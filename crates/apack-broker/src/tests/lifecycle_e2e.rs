@@ -162,14 +162,25 @@ fn e2e_leases_kept_pinning_tier2_compression_foreground_verify_and_kill_escalati
         }
         assert!(!c2.list_sessions().unwrap().iter().any(|s| s.id == s_roll));
 
+        // Wait for the detached WAL reaper to finish flushing/sealing all rolled segments on disk.
         let reg_check = apack_wal::RecordingRegistry::new();
-        let wal_check = apack_wal::WalReader::open(&rec_dir, &reg_check).unwrap();
+        let wal_dl = std::time::Instant::now() + Duration::from_secs(5);
+        let mut seg_count = 0;
+        let mut tail_sealed = false;
+        while std::time::Instant::now() < wal_dl {
+            if let Ok(wal_check) = apack_wal::WalReader::open(&rec_dir, &reg_check) {
+                seg_count = wal_check.segments().len();
+                tail_sealed = wal_check.segments().last().is_some_and(|s| s.sealed);
+                if seg_count >= 2 && tail_sealed {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
         assert!(
-            wal_check.segments().len() >= 2,
-            "expected WAL segment rollover (>=2 segments), found {}",
-            wal_check.segments().len()
+            seg_count >= 2 && tail_sealed,
+            "expected sealed WAL segment rollover (>=2 segments), found seg_count={seg_count} tail_sealed={tail_sealed}"
         );
-        drop(wal_check);
 
         let (rew_sid, _, _) = c2.rewind(rec_dir.to_string_lossy().into_owned(), Some(0)).unwrap();
         assert!(matches!(
@@ -762,6 +773,16 @@ fn pr6_session_lifetime_conn_bound_rewind_and_unleased_disconnect_e2e() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(rec_client.list_sessions().unwrap().is_empty());
+    let rec_wait_reg = apack_wal::RecordingRegistry::new();
+    let rec_wait_dl = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < rec_wait_dl {
+        if let Ok(r) = apack_wal::WalReader::open(&rec_dir, &rec_wait_reg)
+            && r.segments().last().is_some_and(|s| s.sealed)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 
     // 2. Two unleased clients connect:
     //    - `owner` opens a `Rewind` session (`ConnBound(owner)`), a live `LeaseBound` session,

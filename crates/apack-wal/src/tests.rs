@@ -2072,3 +2072,36 @@ fn pr4_async_close_reaper_panic_guard_backlog_atomic_degrade_and_security() {
         fs::set_permissions(&blobs_dir, fs::Permissions::from_mode(0o700)).unwrap();
     }
 }
+
+#[test]
+fn open_or_create_seals_unsealed_non_tail_segment_with_exact_byte_len() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("unsealed-non-tail");
+    let registry = RecordingRegistry::new();
+
+    // Create seg-0001 via WalWriter and drop WITHOUT sealing so it stays unsealed on disk.
+    let mut w1 = WalWriter::open_or_create(&dir, [77; 16], 100, WalConfig::default(), registry.clone()).unwrap();
+    w1.start_segment_with_keyframe(100, &sample_keyframe(None, None, None)).unwrap();
+    w1.record_output(150, b"seg1", true).unwrap();
+    drop(w1);
+
+    let seg1_path = dir.join(segment_filename(1));
+    let seg1_valid_len = fs::metadata(&seg1_path).unwrap().len() as usize;
+
+    // Write an unsealed seg-0002 directly on disk so seg-0001 is `!is_last` when reopened.
+    let mut seg2_bytes = Vec::new();
+    encode_framed_record(200, &WalRecord::Keyframe(Box::new(sample_keyframe(None, None, None))), &mut seg2_bytes)
+        .unwrap();
+    let seg2_path = dir.join(segment_filename(2));
+    fs::write(&seg2_path, &seg2_bytes).unwrap();
+
+    let writer = WalWriter::open_or_create(&dir, [77; 16], 100, WalConfig::default(), registry.clone()).unwrap();
+    let seg1_on_disk = fs::metadata(&seg1_path).unwrap().len();
+    assert_eq!(seg1_on_disk, (seg1_valid_len + SEGMENT_FOOTER_LEN) as u64);
+    assert_eq!(writer.total_segment_bytes(), seg1_on_disk + seg2_bytes.len() as u64);
+    drop(writer);
+
+    let reader = WalReader::open(&dir, &registry).unwrap();
+    assert_eq!(reader.segments().len(), 2);
+    assert!(reader.segments()[0].sealed);
+}

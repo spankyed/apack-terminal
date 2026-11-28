@@ -432,3 +432,30 @@ impl StatusTable {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finish_replay_verification_clears_pending_verify_on_all_entries() {
+        let mut table = StatusTable::new();
+        let mut effects = Vec::new();
+        table.ingest_update(
+            ProgramStatusUpdate::Set {
+                id: String::new(),
+                state: StatusState::Working,
+                kind: None,
+                progress: None,
+                app: Some(String::from("codex")),
+                title: None,
+                message: None,
+            },
+            WallMs::from_millis(100),
+            &mut effects,
+        );
+        assert!(table.records.get("").expect("root entry").pending_verify);
+        table.finish_replay_verification();
+        assert!(!table.records.get("").expect("root entry").pending_verify);
+    }
+}
