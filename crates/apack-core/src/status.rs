@@ -102,10 +102,9 @@ pub(crate) fn foreground_program_name(argv: &[String]) -> Option<String> {
     Some(String::from(run_as))
 }
 
-/// Returns the first positional script argument passed to an interpreter, skipping known
-/// value-taking option arguments and returning `None` for inline-eval invocations (including
-/// `--eval=...`, `--print=...`, attached `-c...`, and short-flag clusters such as `-uc` / `-pe`)
-/// so flag values and trailing arguments cannot spoof `app` confirmation.
+/// Returns the first positional script (or Python `-m` module) argument passed to an interpreter,
+/// failing closed (`None`) on stdin (`-`), inline-eval flags, and unknown space-separated options
+/// so flag values or trailing arguments cannot spoof `app` confirmation.
 fn interpreter_script_arg<'a>(interpreter: &str, args: &'a [String]) -> Option<&'a str> {
     let is_python = interpreter.eq_ignore_ascii_case("python") || interpreter.eq_ignore_ascii_case("python3");
     let is_bun = interpreter.eq_ignore_ascii_case("bun");
@@ -115,43 +114,91 @@ fn interpreter_script_arg<'a>(interpreter: &str, args: &'a [String]) -> Option<&
         if s == "--" {
             return iter.next().map(String::as_str);
         }
-        if is_python {
-            if s.starts_with('-') && !s.starts_with("--") && s.contains('c') {
-                return None;
-            }
-            if matches!(s, "-W" | "-X" | "--check-hash-based-pycs") {
-                let _ = iter.next();
-                continue;
-            }
-        } else {
-            if matches!(s, "--eval" | "--print")
-                || s.starts_with("--eval=")
-                || s.starts_with("--print=")
-                || (s.starts_with('-') && !s.starts_with("--") && (s.contains('e') || s.contains('p')))
-            {
-                return None;
-            }
-            if matches!(
-                s,
-                "-r" | "-C"
-                    | "--require"
-                    | "--preload"
-                    | "--import"
-                    | "--loader"
-                    | "--conditions"
-                    | "--title"
-                    | "--env-file"
-                    | "--env-file-if-exists"
-                    | "--config"
-                    | "--cwd"
-            ) || (is_bun && s == "-c")
-            {
-                let _ = iter.next();
-                continue;
-            }
+        if s == "-" {
+            return None;
         }
         if !s.starts_with('-') {
             return Some(s);
+        }
+        if is_python {
+            if let Some(rest) = s.strip_prefix("--") {
+                if rest == "check-hash-based-pycs" {
+                    let _ = iter.next();
+                    continue;
+                }
+                if rest.starts_with("check-hash-based-pycs=") {
+                    continue;
+                }
+                return None;
+            }
+            let tail = &s[1..];
+            for (idx, ch) in tail.char_indices() {
+                match ch {
+                    'm' => {
+                        let mod_name = &tail[idx + 1..];
+                        return if mod_name.is_empty() { iter.next().map(String::as_str) } else { Some(mod_name) };
+                    }
+                    'W' | 'X' => {
+                        if tail[idx + 1..].is_empty() {
+                            let _ = iter.next();
+                        }
+                        break;
+                    }
+                    'b' | 'B' | 'd' | 'E' | 'i' | 'I' | 'O' | 'P' | 'q' | 's' | 'S' | 'u' | 'v' | 'x' => {}
+                    // Includes `-c` inline code and any unknown option: fail closed.
+                    _ => return None,
+                }
+            }
+        } else {
+            if let Some(rest) = s.strip_prefix("--") {
+                if rest.starts_with("eval=") || rest.starts_with("print=") {
+                    return None;
+                }
+                if rest.contains('=') {
+                    continue;
+                }
+                if matches!(
+                    rest,
+                    "require"
+                        | "preload"
+                        | "import"
+                        | "loader"
+                        | "conditions"
+                        | "title"
+                        | "env-file"
+                        | "env-file-if-exists"
+                        | "config"
+                        | "cwd"
+                ) {
+                    let _ = iter.next();
+                    continue;
+                }
+                if rest.starts_with("no-") || rest == "enable-source-maps" {
+                    continue;
+                }
+                // Fail closed on unknown space-separated `--flag` so value-taking flags
+                // (e.g. `--diagnostic-dir /nonexistent/claude evil.js`) cannot spoof `app`.
+                return None;
+            }
+            let tail = &s[1..];
+            for (idx, ch) in tail.char_indices() {
+                match ch {
+                    'r' | 'C' => {
+                        if tail[idx + 1..].is_empty() {
+                            let _ = iter.next();
+                        }
+                        break;
+                    }
+                    'c' if is_bun => {
+                        if tail[idx + 1..].is_empty() {
+                            let _ = iter.next();
+                        }
+                        break;
+                    }
+                    'b' if is_bun => {}
+                    _ => return None,
+                }
+            }
         }
     }
     None
@@ -540,43 +587,62 @@ mod tests {
 
         // L2: Interpreter preload/eval/value flags cannot spoof `app` and legitimate flags work.
         let s = |vals: &[&str]| vals.iter().map(|v| String::from(*v)).collect::<Vec<_>>();
-        assert_eq!(foreground_program_name(&s(&["node", "-r", "claude.js", "evil.js"])).as_deref(), Some("evil"));
-        assert_eq!(
-            foreground_program_name(&s(&["node", "--require", "claude.js", "--preload", "codex.js", "app.mjs"]))
-                .as_deref(),
-            Some("app")
-        );
-        assert_eq!(
-            foreground_program_name(&s(&["node", "--conditions", "dev", "claude.js"])).as_deref(),
-            Some("claude")
-        );
-        assert_eq!(foreground_program_name(&s(&["node", "-C", "claude", "evil.js"])).as_deref(), Some("evil"));
-        assert_eq!(foreground_program_name(&s(&["node", "--title", "claude", "-e", "1"])).as_deref(), Some("node"));
-        assert_eq!(foreground_program_name(&s(&["node", "--eval=evil()", "claude"])).as_deref(), Some("node"));
-        assert_eq!(foreground_program_name(&s(&["node", "--print=1", "claude"])).as_deref(), Some("node"));
-        assert_eq!(foreground_program_name(&s(&["node", "-pe", "claude"])).as_deref(), Some("node"));
-        assert_eq!(foreground_program_name(&s(&["node", "-e", "claude"])).as_deref(), Some("node"));
-        assert_eq!(foreground_program_name(&s(&["node", "--", "claude.js"])).as_deref(), Some("claude"));
-        assert_eq!(foreground_program_name(&s(&["node", "--import", "claude.mjs"])).as_deref(), Some("node"));
-        assert_eq!(foreground_program_name(&s(&["bun", "-c", "bunfig.toml", "claude.ts"])).as_deref(), Some("claude"));
-        assert_eq!(foreground_program_name(&s(&["bun", "--cwd", "/tmp/claude", "-e", "1"])).as_deref(), Some("bun"));
-        assert_eq!(foreground_program_name(&s(&["python3", "-c", "claude"])).as_deref(), Some("python3"));
-        assert_eq!(foreground_program_name(&s(&["python3", "-cimport os", "claude"])).as_deref(), Some("python3"));
-        assert_eq!(foreground_program_name(&s(&["python3", "-uc", "1", "claude"])).as_deref(), Some("python3"));
-        assert_eq!(foreground_program_name(&s(&["python", "-W", "ignore", "claude.py"])).as_deref(), Some("claude"));
-        assert_eq!(foreground_program_name(&s(&["python3", "-X", "claude", "evil.py"])).as_deref(), Some("evil"));
-        assert_eq!(
-            confirm_foreground_app("claude", Some(&s(&["node", "--eval=evil()", "claude"]))),
-            Confirmed::Mismatched
-        );
-        assert_eq!(
-            confirm_foreground_app("claude", Some(&s(&["python3", "-uc", "pass", "claude"]))),
-            Confirmed::Mismatched
-        );
+        let cases: &[(&[&str], &str)] = &[
+            (&["node", "-r", "claude.js", "evil.js"], "evil"),
+            (&["node", "--require", "claude.js", "--preload", "codex.js", "app.mjs"], "app"),
+            (&["node", "--conditions", "dev", "claude.js"], "claude"),
+            (&["node", "-C", "claude", "evil.js"], "evil"),
+            (&["node", "--title", "claude", "-e", "1"], "node"),
+            (&["node", "--eval=evil()", "claude"], "node"),
+            (&["node", "--print=1", "claude"], "node"),
+            (&["node", "--eval", "evil()", "claude"], "node"),
+            (&["node", "--print", "1", "claude"], "node"),
+            (&["node", "-", "claude"], "node"),
+            (&["node", "-pe", "claude"], "node"),
+            (&["node", "-e", "claude"], "node"),
+            (&["node", "-c", "claude", "evil.js"], "node"),
+            (&["node", "-b", "claude.js"], "node"),
+            (&["node", "-rpreload", "claude.js"], "claude"),
+            (&["node", "--no-warnings", "--enable-source-maps", "claude.js"], "claude"),
+            (&["node", "--max-old-space-size=4096", "claude.js"], "claude"),
+            (&["node", "--diagnostic-dir", "/nonexistent/claude", "evil.js"], "node"),
+            (&["node", "--report-filename", "claude", "evil.js"], "node"),
+            (&["node", "--", "claude.js"], "claude"),
+            (&["node", "--import", "claude.mjs"], "node"),
+            (&["bun", "-c", "bunfig.toml", "claude.ts"], "claude"),
+            (&["bun", "-cbunfig.toml", "-b", "claude.ts"], "claude"),
+            (&["bun", "--cwd", "/tmp/claude", "-e", "1"], "bun"),
+            (&["python3", "-", "claude"], "python3"),
+            (&["python3", "-c", "claude"], "python3"),
+            (&["python3", "-cimport os", "claude"], "python3"),
+            (&["python3", "-uc", "1", "claude"], "python3"),
+            (&["python", "-W", "ignore", "claude.py"], "claude"),
+            (&["python3", "-Wonce", "claude.py"], "claude"),
+            (&["python3", "-Xtracemalloc", "claude.py"], "claude"),
+            (&["python3", "-X", "claude", "evil.py"], "evil"),
+            (&["python3", "-uX", "claude", "evil.py"], "evil"),
+            (&["python3", "-uXfoo", "claude.py"], "claude"),
+            (&["python3", "-mclaude"], "claude"),
+            (&["python3", "-m", "claude"], "claude"),
+            (&["python3", "-mhttp.server", "claude"], "http"),
+            (&["python3", "-umbase64", "claude"], "base64"),
+            (&["python3", "--check-hash-based-pycs", "claude", "evil.py"], "evil"),
+            (&["python3", "--check-hash-based-pycs=default", "claude.py"], "claude"),
+            (&["python3", "--unknown", "claude.py"], "python3"),
+        ];
+        for &(argv, expected) in cases {
+            assert_eq!(foreground_program_name(&s(argv)).as_deref(), Some(expected), "argv={argv:?}");
+        }
+        for argv in [
+            &["node", "--diagnostic-dir", "/x/claude", "evil.js"][..],
+            &["python3", "-uX", "claude", "evil.py"],
+            &["python3", "-", "claude"],
+        ] {
+            assert_eq!(confirm_foreground_app("claude", Some(&s(argv))), Confirmed::Mismatched);
+        }
 
-        // L1/L4: Deduplication re-verifies idle Mismatched entries with `app` in place (emitting
-        // ONLY `VerifyForeground`, never flapping `Updated(Unknown)`), while still deduplicating
-        // Matched, pending_verify, and app-less entries.
+        // L1/L4: Deduplication re-verifies idle Mismatched entries with `app` in place (emitting ONLY
+        // `VerifyForeground`, never flapping `Updated(Unknown)`), while deduplicating all other cases.
         let mut table = StatusTable::new();
         let mut fx = Vec::new();
         let report_app = || ProgramStatusUpdate::Set {
@@ -591,14 +657,9 @@ mod tests {
         table.ingest_update(report_app(), WallMs::from_millis(10), &mut fx);
         assert_eq!(fx.len(), 2);
         let ch1 = table.get("").unwrap().changed;
-
-        // While `pending_verify == true`, identical repeat is still deduplicated.
         fx.clear();
         table.ingest_update(report_app(), WallMs::from_millis(11), &mut fx);
         assert!(fx.is_empty(), "pending_verify entry must deduplicate identical repeat");
-
-        // Confirm as Mismatched -> identical repeat MUST re-emit ONLY VerifyForeground (no Updated flap)
-        // while keeping `changed == ch1` and `confirmed == Mismatched`.
         table.apply_confirmation("", ch1, Confirmed::Mismatched, &mut fx);
         fx.clear();
         table.ingest_update(report_app(), WallMs::from_millis(12), &mut fx);
@@ -608,14 +669,10 @@ mod tests {
             "idle Mismatched entry with app must re-verify in place without flapping Updated"
         );
         assert_eq!(table.get("").unwrap().confirmed, Confirmed::Mismatched);
-
-        // Once confirmed Matched, identical repeat is deduplicated again.
         table.apply_confirmation("", ch1, Confirmed::Matched, &mut fx);
         fx.clear();
         table.ingest_update(report_app(), WallMs::from_millis(13), &mut fx);
         assert!(fx.is_empty(), "Matched entry must deduplicate identical repeat");
-
-        // App-less entry (Unknown, !pending_verify) still deduplicates identical repeats.
         let mut t2 = StatusTable::new();
         let report_no_app = || ProgramStatusUpdate::Set {
             id: String::new(),
