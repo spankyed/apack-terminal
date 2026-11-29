@@ -91,7 +91,7 @@ pub(crate) fn foreground_program_name(argv: &[String]) -> Option<String> {
         return None;
     }
     if INTERPRETERS.iter().any(|interpreter| interpreter.eq_ignore_ascii_case(run_as))
-        && let Some(script) = argv.iter().skip(1).find(|arg| !arg.starts_with('-'))
+        && let Some(script) = interpreter_script_arg(&argv[1..])
     {
         let base = path_base(script);
         let stem = base.rsplit_once('.').map_or(base, |(s, _)| s);
@@ -102,12 +102,40 @@ pub(crate) fn foreground_program_name(argv: &[String]) -> Option<String> {
     Some(String::from(run_as))
 }
 
+/// Returns the first positional script argument passed to an interpreter, skipping known
+/// preload/module-option value arguments and falling back to `None` for inline-eval invocations
+/// (`-c`, `-e`, `-p`, `--eval`, `--print`) so flag values cannot spoof `app` confirmation.
+fn interpreter_script_arg(args: &[String]) -> Option<&str> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            return iter.next().map(String::as_str);
+        }
+        if matches!(arg.as_str(), "-c" | "-e" | "-p" | "--eval" | "--print") {
+            return None;
+        }
+        if matches!(arg.as_str(), "-r" | "--require" | "--preload" | "--import" | "--loader") {
+            let _ = iter.next();
+            continue;
+        }
+        if !arg.starts_with('-') {
+            return Some(arg.as_str());
+        }
+    }
+    None
+}
+
 fn path_base(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
 fn strip_exe_suffix(name: &str) -> &str {
-    if name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".exe") { &name[..name.len() - 4] } else { name }
+    let bytes = name.as_bytes();
+    if bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".exe") {
+        &name[..bytes.len() - 4]
+    } else {
+        name
+    }
 }
 
 /// Returns `true` when `id` is hierarchically beneath `of` (e.g., `"build/test"` is beneath `"build"`).
@@ -243,10 +271,14 @@ impl StatusTable {
             ),
         };
 
-        // Identical-report deduplication: a program repeating the exact same record emits nothing.
+        // Identical-report deduplication: a program repeating the exact same record emits nothing,
+        // unless a prior unconfirmed/mismatched entry with an `app` is idle and needs re-verification.
         if let Some(prev) = self.records.get(&id) {
             let effective_app = own_app.clone().or_else(|| self.ancestor_app_of(&id));
-            if prev.record.state == state
+            let needs_reverify =
+                prev.record.confirmed != Confirmed::Matched && !prev.pending_verify && effective_app.is_some();
+            if !needs_reverify
+                && prev.record.state == state
                 && prev.record.kind == kind
                 && prev.record.progress == progress
                 && prev.own_app == own_app
@@ -457,5 +489,90 @@ mod tests {
         assert!(table.records.get("").expect("root entry").pending_verify);
         table.finish_replay_verification();
         assert!(!table.records.get("").expect("root entry").pending_verify);
+    }
+
+    #[test]
+    fn pr114_round3_strip_exe_utf8_interpreter_flags_and_mismatched_reverify() {
+        // H1: Non-ASCII argv[0] basenames where `len - 4` falls mid-codepoint must NEVER panic.
+        assert_eq!(strip_exe_suffix("éabc"), "éabc");
+        assert_eq!(strip_exe_suffix("🦀x"), "🦀x");
+        assert_eq!(strip_exe_suffix("é.EXE"), "é");
+        assert_eq!(strip_exe_suffix("foo.exe"), "foo");
+        assert_eq!(strip_exe_suffix("abc"), "abc");
+        let non_ascii_argv = vec![String::from("/tmp/éabc")];
+        assert_eq!(confirm_foreground_app("claude", Some(&non_ascii_argv)), Confirmed::Mismatched);
+
+        // L2: Interpreter preload/eval flags cannot spoof `app` via flag value arguments.
+        let s = |vals: &[&str]| vals.iter().map(|v| String::from(*v)).collect::<Vec<_>>();
+        assert_eq!(foreground_program_name(&s(&["node", "-r", "claude.js", "evil.js"])).as_deref(), Some("evil"));
+        assert_eq!(
+            foreground_program_name(&s(&["node", "--require", "claude.js", "--preload", "codex.js", "app.mjs"]))
+                .as_deref(),
+            Some("app")
+        );
+        assert_eq!(foreground_program_name(&s(&["python3", "-c", "claude"])).as_deref(), Some("python3"));
+        assert_eq!(foreground_program_name(&s(&["node", "-e", "claude"])).as_deref(), Some("node"));
+        assert_eq!(foreground_program_name(&s(&["node", "--eval", "claude"])).as_deref(), Some("node"));
+        assert_eq!(foreground_program_name(&s(&["node", "--", "claude.js"])).as_deref(), Some("claude"));
+        assert_eq!(foreground_program_name(&s(&["node", "--import", "claude.mjs"])).as_deref(), Some("node"));
+        assert_eq!(
+            confirm_foreground_app("claude", Some(&s(&["node", "-r", "claude.js", "evil.js"]))),
+            Confirmed::Mismatched
+        );
+        assert_eq!(confirm_foreground_app("claude", Some(&s(&["python3", "-c", "claude"]))), Confirmed::Mismatched);
+
+        // L1: Deduplication re-verifies idle Mismatched entries with `app`, while still deduplicating
+        // Matched, pending_verify, and app-less entries.
+        let mut table = StatusTable::new();
+        let mut fx = Vec::new();
+        let report_app = || ProgramStatusUpdate::Set {
+            id: String::new(),
+            state: StatusState::Working,
+            kind: None,
+            progress: None,
+            app: Some(String::from("claude")),
+            title: None,
+            message: None,
+        };
+        table.ingest_update(report_app(), WallMs::from_millis(10), &mut fx);
+        assert_eq!(fx.len(), 2);
+        let ch1 = table.get("").unwrap().changed;
+
+        // While `pending_verify == true`, identical repeat is still deduplicated.
+        fx.clear();
+        table.ingest_update(report_app(), WallMs::from_millis(11), &mut fx);
+        assert!(fx.is_empty(), "pending_verify entry must deduplicate identical repeat");
+
+        // Confirm as Mismatched -> identical repeat MUST re-emit VerifyForeground.
+        table.apply_confirmation("", ch1, Confirmed::Mismatched, &mut fx);
+        fx.clear();
+        table.ingest_update(report_app(), WallMs::from_millis(12), &mut fx);
+        assert!(
+            fx.iter().any(|e| matches!(e, StatusEffect::VerifyForeground { app, .. } if app == "claude")),
+            "idle Mismatched entry with app must re-verify on identical repeat"
+        );
+        let ch2 = table.get("").unwrap().changed;
+
+        // Once confirmed Matched, identical repeat is deduplicated again.
+        table.apply_confirmation("", ch2, Confirmed::Matched, &mut fx);
+        fx.clear();
+        table.ingest_update(report_app(), WallMs::from_millis(13), &mut fx);
+        assert!(fx.is_empty(), "Matched entry must deduplicate identical repeat");
+
+        // App-less entry (Unknown, !pending_verify) still deduplicates identical repeats.
+        let mut t2 = StatusTable::new();
+        let report_no_app = || ProgramStatusUpdate::Set {
+            id: String::new(),
+            state: StatusState::Working,
+            kind: None,
+            progress: None,
+            app: None,
+            title: None,
+            message: None,
+        };
+        t2.ingest_update(report_no_app(), WallMs::from_millis(20), &mut fx);
+        fx.clear();
+        t2.ingest_update(report_no_app(), WallMs::from_millis(21), &mut fx);
+        assert!(fx.is_empty(), "app-less entry must deduplicate identical repeat");
     }
 }

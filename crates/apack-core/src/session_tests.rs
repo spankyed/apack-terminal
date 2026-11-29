@@ -3519,3 +3519,48 @@ fn text_matches_in_range_chunked_halves_on_max_string_truncation() {
     assert!(!table.apply_confirmation("", root_ch, Confirmed::Mismatched, &mut sfx), "root Mismatched -> false");
     assert!(table.apply_confirmation("", root_ch, Confirmed::Matched, &mut sfx), "root Matched -> true");
 }
+
+#[test]
+fn pr114_round3_unkeyed_osc133a_finalizes_running_command_and_wakes_idle() {
+    let vt = StubVt::new(40, 6);
+    let mut sess =
+        SessionMachine::new(sid(77), vt, ResizePolicy::ExplicitOverride, MarksMode::Claimed, CellPx::default());
+    let k1 = (conn(1), nz_stream(1));
+    let mut fx = Vec::new();
+    sess.attach_stream(k1, att_for(k1), SubFlags::from_bits(SubFlags::EVENTS).unwrap(), None, &mut fx);
+
+    // Emit unkeyed OSC 133;A -> 133;C (running command, no 133;D), register WaitCondition::Idle.
+    sess.vt_mut().next_events = vec![
+        VtEvent::Osc133 { payload: String::from("A"), cursor_line: 0 },
+        VtEvent::Osc133 { payload: String::from("C"), cursor_line: 0 },
+    ];
+    fx.clear();
+    sess.on_pty_output(b"running", ts(10), wall(10), &mut fx);
+    assert_eq!(sess.commands()[0].outcome, CommandOutcome::Running);
+    sess.register_wait(conn(1), RequestId::from_raw(55), WaitCondition::Idle, 1000, ts(11), &mut fx);
+    assert!(!fx.iter().any(|e| matches!(e, SessionEffect::Send { msg: BrokerMsg::Waited { .. }, .. })));
+
+    // Interrupted command returns straight to prompt with OSC 133;A (omitting D):
+    // must finalize command as Claimed(None), emit CommandFinished, and wake WaitCondition::Idle!
+    sess.vt_mut().next_events = vec![VtEvent::Osc133 { payload: String::from("A"), cursor_line: 2 }];
+    fx.clear();
+    sess.on_pty_output(b"prompt$ ", ts(20), wall(20), &mut fx);
+    assert_eq!(sess.commands()[0].outcome, CommandOutcome::Claimed(None));
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        SessionEffect::Send {
+            msg: BrokerMsg::CommandFinished(cmd),
+            ..
+        } if cmd.outcome == CommandOutcome::Claimed(None)
+            && cmd.end_line == Some(2)
+            && cmd.finished_ms == Some(20)
+    )));
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        SessionEffect::Send {
+            req_id,
+            msg: BrokerMsg::Waited { outcome: WaitOutcome::Met },
+            ..
+        } if *req_id == RequestId::from_raw(55)
+    )));
+}

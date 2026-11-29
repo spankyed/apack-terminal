@@ -34,6 +34,11 @@ pub(super) fn detach_failed_wal(sess: &mut LiveSession, wal_reaper: &WalReaper) 
     true
 }
 
+/// Returns `true` when `len` falls within WAL's valid blob file bounds (`1..=max_blob_bytes`).
+pub(crate) fn is_wal_persistable_blob_under(len: usize, max_blob_bytes: u64) -> bool {
+    len > 0 && (len as u64) <= max_blob_bytes
+}
+
 /// Persists any newly created image blobs (direct + virtual `U=1`) referenced by `sess.machine`
 /// into `sess.wal` (`<dir>/blobs/`), rehydrating from `GhosttyEngine` on `ImageStore` eviction
 /// and retrying automatically if `WalWorker` is transiently backlogged.
@@ -41,6 +46,18 @@ pub(super) fn sync_wal_image_blobs(
     sess: &mut LiveSession,
     image_store: &Arc<Mutex<ImageStore>>,
     wal_reaper: &WalReaper,
+) {
+    sync_wal_image_blobs_with(sess, image_store, wal_reaper, apack_wal::MAX_BLOB_FILE_BYTES, |wal, enc, bytes| {
+        wal.write_blob(enc, bytes)
+    });
+}
+
+pub(crate) fn sync_wal_image_blobs_with(
+    sess: &mut LiveSession,
+    image_store: &Arc<Mutex<ImageStore>>,
+    wal_reaper: &WalReaper,
+    max_blob_bytes: u64,
+    mut write_blob: impl FnMut(&WalHandle, apack_proto::types::ImageEncoding, Vec<u8>) -> bool,
 ) {
     if detach_failed_wal(sess, wal_reaper) {
         return;
@@ -68,12 +85,20 @@ pub(super) fn sync_wal_image_blobs(
             let mut store = image_store.lock().unwrap_or_else(|e| e.into_inner());
             loaded = store.get_blob(blob);
         }
-        if let Some((encoding, bytes)) = loaded
-            && wal.write_blob(encoding, bytes)
-        {
-            sess.wal_written_blobs.insert(blob);
-        } else {
-            all_persisted = false;
+        match loaded {
+            Some((encoding, bytes)) if is_wal_persistable_blob_under(bytes.len(), max_blob_bytes) => {
+                if write_blob(wal, encoding, bytes) {
+                    sess.wal_written_blobs.insert(blob);
+                } else {
+                    all_persisted = false;
+                }
+            }
+            // Permanently unpersistable (evicted without rehydration, empty, or exceeding WAL's
+            // hard blob cap): record as skipped so `wal_images_gen` advances and rollover/seal
+            // never wedge in a 50 Hz clone/lock spin.
+            _ => {
+                sess.wal_written_blobs.insert(blob);
+            }
         }
     }
     sess.wal_written_blobs.retain(|h| active.contains(h));
@@ -130,7 +155,17 @@ pub(super) fn close_session_wal(
     image_store: &Arc<Mutex<ImageStore>>,
     wal_reaper: &WalReaper,
 ) {
-    sync_wal_image_blobs(sess, image_store, wal_reaper);
+    close_session_wal_with(sess, abi_hash, image_store, wal_reaper, |wal, enc, bytes| wal.write_blob(enc, bytes));
+}
+
+pub(crate) fn close_session_wal_with(
+    sess: &mut LiveSession,
+    abi_hash: &[u8; 32],
+    image_store: &Arc<Mutex<ImageStore>>,
+    wal_reaper: &WalReaper,
+    mut write_blob: impl FnMut(&WalHandle, apack_proto::types::ImageEncoding, Vec<u8>) -> bool,
+) {
+    sync_wal_image_blobs_with(sess, image_store, wal_reaper, apack_wal::MAX_BLOB_FILE_BYTES, &mut write_blob);
     let blobs_synced = sess.wal_images_gen == sess.machine.vt().generations().images;
     if sess.pending_wal_rollover && blobs_synced {
         let now_ms = now_unix_ms();
@@ -431,4 +466,105 @@ pub(super) fn restore_machine_from_dir(
     let live_mode = live_marks_key.map_or(MarksMode::Claimed, MarksMode::Keyed);
     machine.prepare_for_live_after_restore(live_mode, now_wall_ms());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use apack_proto::types::SessionId;
+    use apack_vt_ghostty::{GhosttyConfig, GhosttyEngine, ImageStore, encode_png_rgba};
+    use apack_wal::{MAX_BLOB_FILE_BYTES, WalConfig, WalWorker, WalWriter};
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Instant;
+
+    #[test]
+    fn pr114_round3_unpersistable_image_blobs_do_not_spin_or_wedge_wal() {
+        assert!(!is_wal_persistable_blob_under(0, MAX_BLOB_FILE_BYTES));
+        assert!(is_wal_persistable_blob_under(1, MAX_BLOB_FILE_BYTES));
+        assert!(is_wal_persistable_blob_under(MAX_BLOB_FILE_BYTES as usize, MAX_BLOB_FILE_BYTES));
+        assert!(!is_wal_persistable_blob_under(MAX_BLOB_FILE_BYTES as usize + 1, MAX_BLOB_FILE_BYTES));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = RecordingRegistry::new();
+        let writer = WalWriter::open_or_create(tmp.path(), [1u8; 16], 1, WalConfig::default(), registry).unwrap();
+        let wal = WalWorker::spawn(writer);
+        let reaper = WalReaper::new();
+        let store = Arc::new(Mutex::new(ImageStore::new(1024 * 1024)));
+        let mut cfg = GhosttyConfig::new(GridSize::new(20, 6).unwrap());
+        cfg.image_store = Some(store.clone());
+        let vt = GhosttyEngine::new(cfg).unwrap();
+        let mut machine = SessionMachine::new(
+            SessionId::new(9).unwrap(),
+            vt,
+            ResizePolicy::ExplicitOverride,
+            MarksMode::Claimed,
+            CellPx::default(),
+        );
+        let png = encode_png_rgba(1, 1, &[10, 20, 30, 255]).unwrap();
+        let b64 = apack_os::image_sources::encoded(&png);
+        let cmd = format!("\x1b_Ga=T,f=100,i=7,q=2;{}\x1b\\", std::str::from_utf8(&b64).unwrap());
+        let mut fx = Vec::new();
+        machine.on_pty_output(cmd.as_bytes(), apack_core::time::TimestampMs::from_millis(1), now_wall_ms(), &mut fx);
+        assert!(!machine.vt().active_image_blobs().is_empty());
+
+        let mut sess = super::super::LiveSession {
+            machine,
+            pty: None,
+            child: None,
+            killer: None,
+            tree: None,
+            pid: None,
+            kept: false,
+            rewound: false,
+            created_ms: 0,
+            wal: Some(wal),
+            wal_has_segment: false,
+            wal_skip_prefix: 0,
+            pending_wal_rollover: true,
+            wal_images_gen: 0,
+            wal_written_blobs: HashSet::new(),
+            rewind_reader: None,
+            rewind_at_ms: 0,
+            last_activity: Instant::now(),
+            compressed_idle: false,
+            paused_by_stream: false,
+            paused_by_raw_flow: false,
+            paused_by_raw_inflight: false,
+            raw_output_inflight: Arc::new(AtomicUsize::new(0)),
+            terminating_since: None,
+            escalated_sigkill: false,
+            view_slot_free: HashSet::new(),
+            raw_output_subs: HashSet::new(),
+            image_scanner: None,
+            image_worker: None,
+            image_ticket: 0,
+            pending_image: None,
+            pending_image_tail: Vec::new(),
+            reaped_exit: None,
+            exit_drain: None,
+        };
+        let abi_hash = [0u8; 32];
+
+        // 1. Oversized blob (> max_blob_bytes) in the live store must be skipped WITHOUT invoking
+        //    `wal.write_blob`, advancing `wal_images_gen` on pass 1.
+        sync_wal_image_blobs_with(&mut sess, &store, &reaper, 8, |_wal, _enc, _bytes| {
+            panic!("oversized blob must be skipped before calling wal.write_blob")
+        });
+        assert_eq!(sess.wal_images_gen, sess.machine.vt().generations().images);
+
+        // 2. Missing/evicted blob (`loaded == None`) also advances `wal_images_gen` so rollover &
+        //    close seal cleanly instead of spinning at 50 Hz.
+        sess.wal_images_gen = 0;
+        sess.wal_written_blobs.clear();
+        let empty_store = Arc::new(Mutex::new(ImageStore::new(1024)));
+        sync_wal_image_blobs(&mut sess, &empty_store, &reaper);
+        assert_eq!(
+            sess.wal_images_gen,
+            sess.machine.vt().generations().images,
+            "unpersistable/missing blob must advance wal_images_gen instead of spinning forever"
+        );
+        maybe_rollover_wal(&mut sess, 100, true, &abi_hash, &empty_store, &reaper);
+        assert!(sess.wal_has_segment && !sess.pending_wal_rollover, "rollover must not wedge on unpersistable blob");
+        close_session_wal(&mut sess, &abi_hash, &empty_store, &reaper);
+    }
 }

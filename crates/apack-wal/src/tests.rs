@@ -940,7 +940,7 @@ fn constants_and_error_display_and_registry_debug_are_exact() {
     assert_eq!(DEFAULT_BUDGET_BYTES, 32 * 1024 * 1024);
     assert_eq!(DEFAULT_MAX_BACKLOG_BYTES, 16 * 1024 * 1024);
     assert_eq!(DEFAULT_MAX_NON_GROUND_BYTES, 4 * 1024 * 1024);
-    assert_eq!(MAX_BLOB_FILE_BYTES, 64 * 1024 * 1024);
+    assert_eq!(MAX_BLOB_FILE_BYTES, 65 * 1024 * 1024);
     assert_eq!(MAX_SEGMENT_FILE_BYTES, 64 * 1024 * 1024);
     assert_eq!(MAX_CONTROL_QUEUE_LEN, 1_024);
 

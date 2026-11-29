@@ -1120,6 +1120,10 @@ fn broker_multiplexing_frame_pacing_exit_ordering_and_slow_reader() {
     assert_eq!(broker.pop_outbound(conn(1)).unwrap().msg, BrokerMsg::Throttled { waited_us: 15_000 });
     assert_eq!(broker.metrics_snapshot().total_throttled_us, 15_000);
 
+    // Confirm attaches (simulating shard `BrokerMsg::Attached` reply) before session exit ordering checks.
+    confirm_attach_stream(&mut broker, conn(1), sid(1), nz_stream(1), ts(217));
+    confirm_attach_stream(&mut broker, conn(1), sid(1), nz_stream(3), ts(217));
+
     // Session exit ordering: queued Exited + final Output MUST drain BEFORE StreamClosed (unsent frames dropped!)
     actions.clear();
     assert!(broker.publish_frame(conn(1), nz_stream(1), s1_att, sample_frame(), ts(218), &mut actions));
@@ -1965,6 +1969,8 @@ fn pr4_stream_attachment_phase_decoders_unified_budget_and_exited_suppression() 
     );
     let reused_att = broker.stream_attachment(conn(1), nz_stream(1)).expect("reused stream 1");
     assert_eq!(broker.stream_session(conn(1), nz_stream(1)), Some(sid(2)));
+    // Confirm stream 2 (VIEW-only) before unregister_session(sid(1)) runs on Turn 2.
+    confirm_attach_stream(&mut broker, conn(1), sid(1), nz_stream(2), ts(28));
     // Now unregister_session(sid(1)) runs on Turn 2: emits StreamClosed ONLY for stream 2 (VIEW-only),
     // leaves reused stream 1 untouched, and emits NO duplicate StreamClosed for stream 1!
     broker.unregister_session(sid(1), "session ended", ts(29), &mut actions);
@@ -2262,6 +2268,7 @@ fn pr2_unauth_conn_does_not_pin_attached_unpin_survives_and_backpressure_flushes
     );
 
     // 3. `BACKPRESSURE_PTY` pending output buffered while credit == 0 MUST flush strictly before `StreamClosed` on exit!
+    confirm_attach_stream(&mut broker, conn(2), sid(10), nz_stream(1), ts(7));
     actions.clear();
     broker.publish_raw_output(sid(10), b"FINAL_BUFFERED_OUTPUT", ts(8), &mut actions);
     broker.publish_raw_output(sid(10), &[0xE2, 0x82], ts(8), &mut actions); // trailing incomplete UTF-8
@@ -2414,6 +2421,7 @@ fn pr3_final_frame_delivery_stalled_budget_pacer_precheck_and_inspect_client() {
         },
     );
     broker.feed_bytes(conn(1), &attach2, ts(14), &mut actions);
+    confirm_attach_stream(&mut broker, conn(1), sid(1), nz_stream(2), ts(14));
     let att2 = broker.stream_attachment(conn(1), nz_stream(2)).expect("att2");
     assert!(broker.can_publish_frame_now(conn(1), nz_stream(2), att2));
     // Queue a stale P1 frame first, then publish_final_frame must replace/drop it and survive unregister_session.
@@ -2458,4 +2466,87 @@ fn pr3_final_frame_delivery_stalled_budget_pacer_precheck_and_inspect_client() {
 
     handshake_ready(&mut b2, conn(11), ts(3));
     assert!(b2.is_lifecycle_client_ready(conn(11)));
+}
+
+fn confirm_attach_stream(
+    broker: &mut BrokerCore,
+    c: ConnId,
+    session: SessionId,
+    stream_id: NonZeroStreamId,
+    at: TimestampMs,
+) {
+    let mut actions = Vec::new();
+    broker.enqueue_message(
+        c,
+        StreamId::CONTROL,
+        RequestId::from_raw(1),
+        OutboundPriority::Control,
+        BrokerMsg::Attached {
+            session,
+            stream_id,
+            size: GridSize::new(80, 24).unwrap(),
+            epoch: 1,
+            first_active_line: 0,
+            scrollback_lines: 0,
+            foreground: None,
+            statuses: Vec::new(),
+        },
+        at,
+        &mut actions,
+    );
+    let popped = broker.pop_outbound(c).expect("Attached reply must be queued");
+    assert!(matches!(popped.msg, BrokerMsg::Attached { .. }));
+}
+
+#[test]
+fn pr114_round3_unconfirmed_attach_skips_stream_closed() {
+    let mut broker = BrokerCore::new(AuthConfig::None);
+    let mut actions = Vec::new();
+    handshake_ready(&mut broker, conn(1), ts(1));
+    broker.register_session(sid(1), crate::broker::SessionLifetime::Kept, false, &mut actions);
+    broker.register_session(sid(2), crate::broker::SessionLifetime::Kept, false, &mut actions);
+
+    // Attach stream 1 (confirmed) and stream 2 (unconfirmed, racing SessionEnded).
+    for (req, st) in [(10, nz_stream(1)), (11, nz_stream(2))] {
+        broker.feed_bytes(
+            conn(1),
+            &encode_client(
+                StreamId::CONTROL,
+                req,
+                &ClientMsg::Attach {
+                    session: sid(1),
+                    stream_id: st,
+                    flags: SubFlags::from_bits(SubFlags::VIEW | SubFlags::RAW_OUTPUT | SubFlags::BACKPRESSURE_PTY)
+                        .unwrap(),
+                    initial_viewport: None,
+                    initial_output_credit: 0,
+                    initial_frame_credit: FrameCredit { max_frames: 1, max_bytes: 65_536 },
+                },
+            ),
+            ts(2),
+            &mut actions,
+        );
+    }
+    // Mismatched-session Attached for stream 2 must NOT confirm stream 2.
+    confirm_attach_stream(&mut broker, conn(1), sid(2), nz_stream(2), ts(3));
+    // Matching-session Attached confirms stream 1 only.
+    confirm_attach_stream(&mut broker, conn(1), sid(1), nz_stream(1), ts(3));
+    // Buffer pending raw output on both streams so we verify unconfirmed stream releases its budget cleanly.
+    broker.publish_raw_output(sid(1), b"tail", ts(4), &mut actions);
+
+    actions.clear();
+    broker.unregister_session(sid(1), "session ended", ts(5), &mut actions);
+    let mut drained = Vec::new();
+    while let Some(q) = broker.pop_outbound(conn(1)) {
+        drained.push((q.stream_id, q.msg));
+    }
+    assert_eq!(
+        drained,
+        vec![
+            (nz_stream(1).as_stream_id(), BrokerMsg::Output { text: String::from("tail") }),
+            (nz_stream(1).as_stream_id(), BrokerMsg::StreamClosed { reason: String::from("session ended") }),
+        ],
+        "unconfirmed attach on stream 2 must not emit spurious Output or StreamClosed"
+    );
+    assert_eq!(broker.connection_budget_used(conn(1)), Some(0), "unconfirmed stream pending bytes must be released");
 }

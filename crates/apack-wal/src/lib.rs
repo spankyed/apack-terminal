@@ -71,8 +71,9 @@ pub const DEFAULT_MAX_BACKLOG_BYTES: usize = 16 << 20;
 /// Default maximum bytes written during a continuous non-ground escape run (`4 MiB`).
 pub const DEFAULT_MAX_NON_GROUND_BYTES: u64 = 4 << 20;
 
-/// Maximum size of a single content-addressed blob file (`64 MiB`).
-pub const MAX_BLOB_FILE_BYTES: u64 = 64 << 20;
+/// Maximum size of a single content-addressed blob file (`65 MiB`, leaving headroom for PNG
+/// headers, scanline filter bytes, and zlib stored blocks on max 64 MiB RGBA images).
+pub const MAX_BLOB_FILE_BYTES: u64 = 65 << 20;
 
 /// Hard maximum size of a single segment file read into memory (`64 MiB`).
 pub const MAX_SEGMENT_FILE_BYTES: u64 = 64 << 20;

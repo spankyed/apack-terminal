@@ -255,7 +255,13 @@ pub(crate) enum StalledFrame {
     },
     /// `MemoryBudget` was too full to park the frame payload; wait until `reason` clears and
     /// `needed_bytes` of budget headroom opens, then request a fresh `full_sync` via `ViewSlotFree`.
-    DeferredResync { stream_id: NonZeroStreamId, session: SessionId, reason: FrameStallReason, needed_bytes: usize },
+    DeferredResync {
+        stream_id: NonZeroStreamId,
+        session: SessionId,
+        reason: FrameStallReason,
+        needed_bytes: usize,
+        stalled_remaining: usize,
+    },
 }
 
 impl StalledFrame {
@@ -1037,12 +1043,14 @@ impl ReactorState {
             StalledFrame::Buffered { stream_id, session, frame, .. } => {
                 self.try_publish_or_stall_frame(conn, stream_id, attachment_id, session, frame, now);
             }
-            StalledFrame::DeferredResync { stream_id, session, needed_bytes, .. } => {
+            StalledFrame::DeferredResync { stream_id, session, needed_bytes, stalled_remaining, .. } => {
                 if !self.core.is_attachment_active(conn, stream_id, attachment_id) {
                     return;
                 }
                 let can_pub = self.core.can_publish_frame_now(conn, stream_id, attachment_id);
-                let has_room = self.core.connection_budget_remaining(conn) >= needed_bytes;
+                let remaining = self.core.connection_budget_remaining(conn);
+                let has_room =
+                    deferred_resync_has_room(remaining, needed_bytes, stalled_remaining, self.core.max_queue_bytes());
                 if can_pub && has_room {
                     if let Some(&shard_idx) = self.session_shard.get(&session) {
                         self.shards[shard_idx].send(ShardCmd::ViewSlotFree {
@@ -1061,7 +1069,13 @@ impl ReactorState {
                     };
                     c.stalled_frames.insert(
                         attachment_id,
-                        StalledFrame::DeferredResync { stream_id, session, reason: next_reason, needed_bytes },
+                        StalledFrame::DeferredResync {
+                            stream_id,
+                            session,
+                            reason: next_reason,
+                            needed_bytes,
+                            stalled_remaining,
+                        },
                     );
                 }
             }
@@ -1160,15 +1174,14 @@ impl ReactorState {
                     }
                 } else if let Some(c) = self.conns.get_mut(&conn) {
                     // MemoryBudget headroom is full: drop the frame payload immediately and defer a
-                    // fresh `full_sync` via `ViewSlotFree`. Cap `needed_bytes` at the reserved
-                    // headroom (`min(max_queue_bytes / 4, RAW_PENDING_BUDGET_HEADROOM)`) so parked
-                    // frames on sibling streams can never permanently wedge this stream's resync!
-                    let resync_cap =
-                        (self.core.max_queue_bytes() / 4).min(apack_core::flow::RAW_PENDING_BUDGET_HEADROOM);
-                    let needed_bytes = charge.min(resync_cap);
+                    // fresh `full_sync` via `ViewSlotFree` once enough memory frees (either full
+                    // `needed_bytes` or strictly more remaining room above the `resync_cap` floor,
+                    // preventing full-viewport extract/serialize/drop thrashing on every pop).
+                    let needed_bytes = charge.min(self.core.max_queue_bytes());
+                    let stalled_remaining = self.core.connection_budget_remaining(conn);
                     c.stalled_frames.insert(
                         attachment_id,
-                        StalledFrame::DeferredResync { stream_id, session, reason, needed_bytes },
+                        StalledFrame::DeferredResync { stream_id, session, reason, needed_bytes, stalled_remaining },
                     );
                 }
             }
@@ -1678,6 +1691,18 @@ impl ReactorState {
     }
 }
 
+/// Returns `true` when a `DeferredResync` entry has enough newly freed connection budget to
+/// request a fresh `full_sync` without thrashing on every unrelated outbound pop.
+pub(crate) fn deferred_resync_has_room(
+    remaining: usize,
+    needed_bytes: usize,
+    stalled_remaining: usize,
+    max_queue_bytes: usize,
+) -> bool {
+    let resync_cap = (max_queue_bytes / 4).min(apack_core::flow::RAW_PENDING_BUDGET_HEADROOM);
+    remaining >= needed_bytes || (remaining > stalled_remaining && remaining >= resync_cap)
+}
+
 #[cfg(test)]
 mod reactor_unit_tests {
     #[cfg(unix)]
@@ -1886,7 +1911,12 @@ mod reactor_unit_tests {
         state.try_publish_or_stall_frame(conn2, st2, att2, sid, make_frame(&"A".repeat(150)), now);
         assert!(matches!(
             state.conns[&conn2].stalled_frames.get(&att2),
-            Some(StalledFrame::DeferredResync { reason: FrameStallReason::OutboundOrBudget, needed_bytes: 128, .. })
+            Some(StalledFrame::DeferredResync {
+                reason: FrameStallReason::OutboundOrBudget,
+                needed_bytes,
+                stalled_remaining,
+                ..
+            }) if *needed_bytes > 128 && *stalled_remaining < 128
         ));
         // Still insufficient headroom (remaining < 128): retry keeps DeferredResync as OutboundOrBudget!
         state.retry_budget_stalled_frames(conn2, None, now);
@@ -1943,6 +1973,7 @@ mod reactor_unit_tests {
                 session: sid,
                 reason: FrameStallReason::OutboundOrBudget,
                 needed_bytes: 1,
+                stalled_remaining: 0,
             },
         );
         state.retry_stalled_frame(conn2, stale_att, now);
@@ -2080,6 +2111,7 @@ mod reactor_unit_tests {
                 session: sid_keep,
                 reason: FrameStallReason::OutboundOrBudget,
                 needed_bytes: 512 - used_with_parked + 10,
+                stalled_remaining: 512 - used_with_parked,
             },
         );
         mailbox.lock().unwrap().queue.clear();
@@ -2176,5 +2208,59 @@ mod reactor_unit_tests {
         let mut got_drain = [0u8; 5];
         drain_peer.read_exact(&mut got_drain).expect("peer must receive drained tail bytes");
         assert_eq!(&got_drain, b"DRAIN");
+
+        // 8. Round-3 M2: `DeferredResync` does NOT thrash when `remaining >= resync_cap` has not
+        //    grown past `stalled_remaining`, and DOES wake once `remaining` actually grows!
+        assert!(deferred_resync_has_room(100, 100, 100, 512), "full needed_bytes satisfies even without growth");
+        assert!(
+            deferred_resync_has_room(200, 400, 150, 512),
+            "growth above stalled_remaining and >= resync_cap (128) wakes"
+        );
+        assert!(!deferred_resync_has_room(100, 400, 50, 512), "growth still below resync_cap (128) must stay parked");
+        assert!(!deferred_resync_has_room(200, 400, 200, 512), "unchanged remaining above resync_cap must not thrash");
+        assert!(!deferred_resync_has_room(150, 400, 200, 512), "shrunk remaining above resync_cap must not thrash");
+
+        let (conn_thrash, st_thrash, att_thrash, _p_thrash) =
+            attach_conn_stream(&sock, &mut state, sid_keep, FrameCredit { max_frames: 4, max_bytes: 65_536 });
+        // Fill ~320B of 512B budget so remaining (~192B) >= resync_cap (128B) while a ~260B frame
+        // still exceeds remaining and stalls into DeferredResync.
+        let mut t_actions = Vec::new();
+        for _ in 0..2 {
+            state.core.enqueue_message(
+                conn_thrash,
+                StreamId::CONTROL,
+                RequestId::PUSH,
+                OutboundPriority::Event,
+                BrokerMsg::Title { title: "M".repeat(140) },
+                now,
+                &mut t_actions,
+            );
+        }
+        let rem_before = state.core.connection_budget_remaining(conn_thrash);
+        assert!((128..260).contains(&rem_before), "rem_before={rem_before}");
+        state.try_publish_or_stall_frame(
+            conn_thrash,
+            st_thrash,
+            att_thrash,
+            sid_keep,
+            make_frame(&"Z".repeat(260)),
+            now,
+        );
+        mailbox.lock().unwrap().queue.clear();
+        // Retry with unchanged remaining: MUST stay parked (zero ViewSlotFree thrashing).
+        state.retry_budget_stalled_frames(conn_thrash, None, now);
+        assert!(
+            mailbox.lock().unwrap().queue.is_empty(),
+            "DeferredResync must not thrash while remaining == stalled_remaining"
+        );
+        assert!(state.conns[&conn_thrash].stalled_frames.contains_key(&att_thrash));
+        // Pop one 140B message so remaining strictly grows (> stalled_remaining && >= resync_cap): wakes!
+        assert!(state.core.pop_outbound(conn_thrash).is_some());
+        state.retry_budget_stalled_frames(conn_thrash, None, now);
+        assert!(!state.conns[&conn_thrash].stalled_frames.contains_key(&att_thrash));
+        let woke = mailbox.lock().unwrap().queue.pop_front().expect("growth above stalled_remaining must wake").0;
+        assert!(
+            matches!(woke, ShardCmd::ViewSlotFree { attachment_id, force_full_sync: true, .. } if attachment_id == att_thrash)
+        );
     }
 }

@@ -117,7 +117,7 @@ interface AttachedStream {
 const DEFAULT_MAX_FRAMES = 2
 const DEFAULT_MAX_BYTES = 262_144
 const IMAGE_PIPELINE_WINDOW = 8
-const MAX_IMAGE_BLOB_BYTES = 64 * 1024 * 1024
+const MAX_IMAGE_BLOB_BYTES = 65 * 1024 * 1024
 
 /**
  * Single-connection multiplexed client speaking the unified v2 binary protocol.
