@@ -24,8 +24,12 @@ const REVERSE_VIDEO_MODE: u16 = 5;
 const BRACKETED_PASTE_MODE: u16 = 2004;
 
 impl GhosttyEngine {
-    pub(super) fn update_scroll_and_screen(&mut self, events: &mut Vec<VtEvent>) -> u64 {
-        if self.reconcile_pty_size_divergence(events) {
+    pub(super) fn update_scroll_and_screen(
+        &mut self,
+        events: &mut Vec<VtEvent>,
+        post_events: &mut Vec<VtEvent>,
+    ) -> u64 {
+        if self.reconcile_pty_size_divergence(events, post_events) {
             return 0;
         }
 
@@ -634,7 +638,9 @@ impl GhosttyEngine {
 
             // Synchronize scroll / alt-screen epoch BEFORE stamping cursor_line on callbacks from this slice!
             let mut pending = self.callbacks.with_mut(|cb| std::mem::take(&mut cb.events));
-            total_scrolled = total_scrolled.saturating_add(self.update_scroll_and_screen(&mut raw_events));
+            let mut post_events = Vec::new();
+            total_scrolled =
+                total_scrolled.saturating_add(self.update_scroll_and_screen(&mut raw_events, &mut post_events));
             let cur_y = read_u16(self.handle, sys::TerminalData::CURSOR_Y).unwrap_or(0);
             let abs_cursor_line = self.first_active_line.saturating_add(u64::from(cur_y));
             for ev in &mut pending {
@@ -646,6 +652,7 @@ impl GhosttyEngine {
                 }
             }
             raw_events.extend(pending);
+            raw_events.extend(post_events);
 
             if stop_on_apc
                 && res == sys::Result::SUCCESS

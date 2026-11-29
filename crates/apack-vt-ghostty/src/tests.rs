@@ -1855,6 +1855,27 @@ fn pr114_round3_deccolm_reconcile_row_col_bounds_and_event_coalescing() {
     assert_eq!(vt.live_cols_rows(), (120, 24));
     assert_eq!(vt.meta().first_active_line, 0);
 
+    // Cross-chunk DEC mode 2026 + DECCOLM must emit `SyncOutput(false)` while suppressing mode-2048 replies.
+    ev.clear();
+    vt.feed(b"\x1b[?2026h", &mut ev);
+    assert!(ev.contains(&VtEvent::SyncOutput(true)));
+    ev.clear();
+    vt.feed(b"\x1b[?40h\x1b[?3l", &mut ev);
+    assert!(ev.contains(&VtEvent::SyncOutput(false)), "cross-chunk DECCOLM must release SyncOutput(false)");
+    assert!(!ev.iter().any(|e| matches!(e, VtEvent::DeviceResponse(_))));
+
+    // Same-chunk DEC mode 2026 + DECCOLM must emit `SyncOutput(false)` AFTER `SyncOutput(true)`.
+    ev.clear();
+    vt.feed(b"\x1b[?2026h\x1b[?40h\x1b[?3l", &mut ev);
+    let syncs: Vec<bool> = ev
+        .iter()
+        .filter_map(|e| match e {
+            VtEvent::SyncOutput(v) => Some(*v),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(syncs, vec![true, false], "same-chunk DECCOLM must release SyncOutput(false) after true");
+
     // 2. B1 grow direction: DECCOLM 132-col on a narrow (40x24) terminal restores 40x24 so
     //    subsequent `vt.resize(40x24, ...)` never hits a stale-size no-op.
     let mut narrow = GhosttyEngine::new(GhosttyConfig::new(grid(40, 24))).unwrap();

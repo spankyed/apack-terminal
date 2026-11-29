@@ -34,6 +34,7 @@ pub(crate) use vt_impl::coalesce_feed_events;
 use ffi_queries::{handle_at_ground, query_alt_screen, query_scrollback_rows, read_u16, track_active_top};
 
 pub(super) const CURSOR_BLINK_MODE: u16 = 12;
+const SYNC_OUTPUT_MODE: u16 = 2026;
 
 /// Linked `libghostty-vt` compile-time feature flags queried via `ghostty_build_info`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -361,7 +362,15 @@ impl GhosttyEngine {
 
     /// Reconciles PTY-driven grid resizes (e.g. `DECCOLM` `\x1b[?40h\x1b[?3l`) before any row
     /// hashing or extraction so `self.size` can never outstrip `libghostty-vt`'s page width.
-    pub(super) fn reconcile_pty_size_divergence(&mut self, events: &mut Vec<VtEvent>) -> bool {
+    ///
+    /// Drops spurious mode-2048 `DeviceResponse` replies triggered by the internal restore resize
+    /// while forwarding state-releasing events (such as `SyncOutput(false)`) into `post_events`
+    /// so they arrive chronologically after callbacks from the triggering VT slice.
+    pub(super) fn reconcile_pty_size_divergence(
+        &mut self,
+        events: &mut Vec<VtEvent>,
+        post_events: &mut Vec<VtEvent>,
+    ) -> bool {
         let live_cols = read_u16(self.handle, sys::TerminalData::COLS);
         let live_rows = read_u16(self.handle, sys::TerminalData::ROWS);
         let Some((lc, lr)) = live_cols.zip(live_rows) else {
@@ -380,7 +389,15 @@ impl GhosttyEngine {
                 u32::from(self.cell_px.height),
             )
         };
-        self.callbacks.with_mut(|cb| cb.events.clear());
+        let restore_events = self.callbacks.with_mut(|cb| std::mem::take(&mut cb.events));
+        for ev in restore_events {
+            if !matches!(ev, VtEvent::DeviceResponse(_)) {
+                post_events.push(ev);
+            }
+        }
+        if !crate::input::query_mode(self.handle, SYNC_OUTPUT_MODE) {
+            post_events.push(VtEvent::SyncOutput(false));
+        }
         let committed = resolve_reconciled_size(res, self.size, lc, lr);
         self.size = committed;
         self.alt_screen = query_alt_screen(self.handle);

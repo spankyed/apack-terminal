@@ -146,8 +146,9 @@ pub fn fuzz_v2_vt(data: &[u8]) {
     let _ = vt.palette_overrides();
     let _ = vt.images();
     let dirty = vt.take_dirty_viewport();
+    let row_indices: Vec<u16> = if dirty.full_dirty { (0..meta.size.rows.get()).collect() } else { dirty.dirty_rows };
     let mut extracted = Vec::new();
-    vt.extract_viewport_rows(&dirty.dirty_rows, &mut extracted);
+    vt.extract_viewport_rows(&row_indices, &mut extracted);
     if meta.scrollback_lines > 0 {
         let mut sb_rows = Vec::new();
         let oldest = meta.first_active_line.saturating_sub(meta.scrollback_lines);
@@ -167,9 +168,12 @@ pub fn fuzz_v2_vt(data: &[u8]) {
     if data.len() >= 3 && (data[2] & 1) == 1 {
         let next_size = fuzz_grid_at(size_idx + 1);
         let _ = vt.resize(next_size, CellPx { width: 8, height: 16 }, &mut events);
+        let after_meta = vt.meta();
         let after_dirty = vt.take_dirty_viewport();
+        let after_rows: Vec<u16> =
+            if after_dirty.full_dirty { (0..after_meta.size.rows.get()).collect() } else { after_dirty.dirty_rows };
         extracted.clear();
-        vt.extract_viewport_rows(&after_dirty.dirty_rows, &mut extracted);
+        vt.extract_viewport_rows(&after_rows, &mut extracted);
     }
 }
 
