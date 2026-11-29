@@ -1789,3 +1789,148 @@ fn pr114_round2_scrollback_caps_resize_rollback_and_history_budget() {
     assert_eq!(cols_aware_batch_rows(1_000, 2), 2);
     assert_eq!(cols_aware_batch_rows(0, 64), 64);
 }
+
+#[test]
+fn pr114_round3_deccolm_reconcile_row_col_bounds_and_event_coalescing() {
+    use crate::engine::{clamp_row_cols, coalesce_feed_events, resolve_reconciled_size};
+    use ghostty_vt_rs_sys as sys;
+
+    // 1. B1: Hostile DECCOLM 80-col shrink on a wide (120x24) terminal with styled/grapheme/linked
+    //    row + scrollback + mode 2048 must NOT OOB-read, must restore broker-authoritative 120x24,
+    //    bump epoch, preserve scrollback-relative first_active_line, and not leak mode-2048 replies.
+    let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(120, 24))).unwrap();
+    let mut ev = Vec::new();
+    for i in 0..35u32 {
+        vt.feed(
+            format!("sb-{i:02} \x1b[31mstyled\x1b[0m \x1b]8;;https://example.com\x07link\x1b]8;;\x07 e\u{0301}\r\n")
+                .as_bytes(),
+            &mut ev,
+        );
+    }
+    vt.feed(b"\x1b[?2048h", &mut ev);
+    let epoch_before = vt.meta().epoch;
+    ev.clear();
+    vt.feed(b"\x1b[?40h\x1b[?3lafter-deccolm", &mut ev);
+    assert_eq!(vt.meta().size, grid(120, 24));
+    assert_eq!(vt.live_cols_rows(), (120, 24));
+    assert!(vt.meta().epoch > epoch_before, "DECCOLM reconciliation must bump epoch");
+    assert!(ev.iter().any(|e| matches!(e, VtEvent::EpochChanged)));
+    let meta = vt.meta();
+    assert_eq!(meta.first_active_line, meta.scrollback_lines);
+
+    // Ensure no leaked mode-2048 DeviceResponse arrives on the next unrelated feed.
+    ev.clear();
+    vt.feed(b"ok", &mut ev);
+    assert!(!ev.iter().any(|e| matches!(e, VtEvent::DeviceResponse(_))));
+
+    // Extract viewport, history, and rect across the full 120-column width safely.
+    let mut rows = Vec::new();
+    vt.extract_viewport_rows(&(0..24).collect::<Vec<_>>(), &mut rows);
+    assert_eq!(rows.len(), 24);
+    let mut hist = Vec::new();
+    let oldest = meta.first_active_line.saturating_sub(meta.scrollback_lines);
+    vt.extract_history_rows(oldest, 5, apack_proto::MAX_FRAME_PAYLOAD, &mut hist);
+    assert!(!hist.is_empty());
+    let rect = vt.text_of_rect(
+        CellSpan {
+            start: CellPos { line: meta.first_active_line, col: 0 },
+            end: CellPos { line: meta.first_active_line, col: 119 },
+        },
+        4096,
+    );
+    assert!(rect.contains("after-deccolm"));
+    let exact_rect = vt.text_of_rect(
+        CellSpan {
+            start: CellPos { line: meta.first_active_line, col: 0 },
+            end: CellPos { line: meta.first_active_line, col: 4 },
+        },
+        4096,
+    );
+    assert_eq!(exact_rect, "after");
+
+    // DECCOLM in alt-screen keeps `first_active_line == 0` and restores 120x24.
+    ev.clear();
+    vt.feed(b"\x1b[?1049h\x1b[?40h\x1b[?3l", &mut ev);
+    assert_eq!(vt.meta().size, grid(120, 24));
+    assert_eq!(vt.live_cols_rows(), (120, 24));
+    assert_eq!(vt.meta().first_active_line, 0);
+
+    // Cross-chunk DEC mode 2026 + DECCOLM must emit `SyncOutput(false)` while suppressing mode-2048 replies.
+    ev.clear();
+    vt.feed(b"\x1b[?2026h", &mut ev);
+    assert!(ev.contains(&VtEvent::SyncOutput(true)));
+    ev.clear();
+    vt.feed(b"\x1b[?40h\x1b[?3l", &mut ev);
+    assert!(ev.contains(&VtEvent::SyncOutput(false)), "cross-chunk DECCOLM must release SyncOutput(false)");
+    assert!(!ev.iter().any(|e| matches!(e, VtEvent::DeviceResponse(_))));
+
+    // Same-chunk DEC mode 2026 + DECCOLM must emit `SyncOutput(false)` AFTER `SyncOutput(true)`.
+    ev.clear();
+    vt.feed(b"\x1b[?2026h\x1b[?40h\x1b[?3l", &mut ev);
+    let syncs: Vec<bool> = ev
+        .iter()
+        .filter_map(|e| match e {
+            VtEvent::SyncOutput(v) => Some(*v),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(syncs, vec![true, false], "same-chunk DECCOLM must release SyncOutput(false) after true");
+
+    // 2. B1 grow direction: DECCOLM 132-col on a narrow (40x24) terminal restores 40x24 so
+    //    subsequent `vt.resize(40x24, ...)` never hits a stale-size no-op.
+    let mut narrow = GhosttyEngine::new(GhosttyConfig::new(grid(40, 24))).unwrap();
+    ev.clear();
+    narrow.feed(b"\x1b[?40h\x1b[?3hwide?", &mut ev);
+    assert_eq!(narrow.meta().size, grid(40, 24));
+    assert_eq!(narrow.live_cols_rows(), (40, 24));
+    assert!(narrow.resize(grid(40, 24), CellPx::default(), &mut ev));
+    assert_eq!(narrow.live_cols_rows(), (40, 24));
+
+    // 3. `resolve_reconciled_size`, `clamp_row_cols`, and `safe_row_col_limit` bounds.
+    let desired = grid(120, 24);
+    assert_eq!(resolve_reconciled_size(sys::Result::SUCCESS, desired, 80, 20), desired);
+    assert_eq!(resolve_reconciled_size(sys::Result::OUT_OF_MEMORY, desired, 80, 20), grid(80, 20));
+    assert_eq!(resolve_reconciled_size(sys::Result::OUT_OF_MEMORY, desired, 0, 0), desired);
+
+    assert_eq!(clamp_row_cols(0, |_| true), 0);
+    let mut fast_probes = 0usize;
+    assert_eq!(
+        clamp_row_cols(120, |x| {
+            fast_probes += 1;
+            x < 120
+        }),
+        120
+    );
+    assert_eq!(fast_probes, 1, "full-width row must take O(1) single-probe fast path");
+    assert_eq!(clamp_row_cols(120, |x| x < 80), 80);
+    assert_eq!(clamp_row_cols(120, |x| x < 1), 1);
+    assert_eq!(clamp_row_cols(120, |_| false), 0);
+    assert_eq!(vt.safe_active_row_cols(0, 200), 120);
+    assert_eq!(vt.safe_active_row_cols(0, 50), 50);
+
+    // 4. L3: `coalesce_feed_events` coalesces non-adjacent interleaved Title/Progress/Bell floods
+    //    while preserving marks/epochs/replies.
+    use apack_proto::types::ProgressState;
+    let raw = vec![
+        VtEvent::Title("t1".to_owned()),
+        VtEvent::Progress { state: ProgressState::Running, percent: Some(10) },
+        VtEvent::Bell,
+        VtEvent::Title("t2".to_owned()),
+        VtEvent::EpochChanged,
+        VtEvent::Progress { state: ProgressState::Running, percent: Some(50) },
+        VtEvent::Bell,
+        VtEvent::Title("t3".to_owned()),
+        VtEvent::Progress { state: ProgressState::None, percent: None },
+    ];
+    let mut coalesced = Vec::new();
+    coalesce_feed_events(raw, &mut coalesced);
+    assert_eq!(
+        coalesced,
+        vec![
+            VtEvent::Bell,
+            VtEvent::EpochChanged,
+            VtEvent::Title("t3".to_owned()),
+            VtEvent::Progress { state: ProgressState::None, percent: None },
+        ]
+    );
+}

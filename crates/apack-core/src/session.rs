@@ -767,6 +767,7 @@ impl<V: VtEngine> SessionMachine<V> {
         let result = feed(&mut self.vt, &mut vt_events);
 
         let after_meta = self.vt.meta();
+        self.current_size = after_meta.size;
         let dirty = self.vt.take_dirty_viewport();
         let epoch_changed = after_meta.epoch != before_meta.epoch;
 

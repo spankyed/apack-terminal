@@ -156,6 +156,14 @@ fn run_libfuzzer(
 ) -> Result<(), String> {
     let mut cmd = Command::new("cargo");
     cmd.current_dir(fuzz_dir).args(["+nightly", "fuzz", "run"]);
+    // Keep ASan quarantine small and release freed pages promptly so stateless per-input
+    // `GhosttyEngine` fuzzing does not accumulate multi-GiB dirty allocator slabs in 10s runs.
+    let base_asan = "quarantine_size_mb=16:max_redzone=64:allocator_release_to_os_interval_ms=50";
+    let asan_opts = match std::env::var("ASAN_OPTIONS") {
+        Ok(existing) if !existing.trim().is_empty() => format!("{base_asan}:{existing}"),
+        _ => base_asan.to_owned(),
+    };
+    cmd.env("ASAN_OPTIONS", asan_opts);
     if let Some(triple) = &config.target_triple {
         cmd.args(["--target", triple]);
     }

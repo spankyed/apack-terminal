@@ -20,19 +20,21 @@ use crate::input::InputEncoders;
 
 #[cfg(test)]
 pub(crate) use callbacks::{escape_osc633_field, ffi_guard, sanitize_osc633_body};
-pub(crate) use ffi_queries::read_grapheme_codepoints;
 #[cfg(test)]
 pub(crate) use ffi_queries::{
-    checked_image_placement, cols_aware_batch_rows, commit_resize_state, decode_osc7_cwd, resolve_drawn_pixel_size,
+    checked_image_placement, clamp_row_cols, cols_aware_batch_rows, commit_resize_state, decode_osc7_cwd,
+    resolve_drawn_pixel_size,
 };
+pub(crate) use ffi_queries::{read_grapheme_codepoints, resolve_reconciled_size, safe_row_col_limit};
 #[cfg(test)]
 pub(crate) use snapshot::{check_decode_loop_outcome, last_snapshot_record_end};
 #[cfg(test)]
 pub(crate) use vt_impl::coalesce_feed_events;
 
-use ffi_queries::{handle_at_ground, track_active_top};
+use ffi_queries::{handle_at_ground, query_alt_screen, query_scrollback_rows, read_u16, track_active_top};
 
 pub(super) const CURSOR_BLINK_MODE: u16 = 12;
+const SYNC_OUTPUT_MODE: u16 = 2026;
 
 /// Linked `libghostty-vt` compile-time feature flags queried via `ghostty_build_info`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -356,6 +358,77 @@ impl GhosttyEngine {
     /// Returns `true` when the VT parser and UTF-8 decoder are cleanly at ground state (no pending continuation).
     pub fn at_ground(&self) -> bool {
         handle_at_ground(self.handle)
+    }
+
+    /// Reconciles PTY-driven grid resizes (e.g. `DECCOLM` `\x1b[?40h\x1b[?3l`) before any row
+    /// hashing or extraction so `self.size` can never outstrip `libghostty-vt`'s page width.
+    ///
+    /// Drops spurious mode-2048 `DeviceResponse` replies triggered by the internal restore resize
+    /// while forwarding state-releasing events (such as `SyncOutput(false)`) into `post_events`
+    /// so they arrive chronologically after callbacks from the triggering VT slice.
+    pub(super) fn reconcile_pty_size_divergence(
+        &mut self,
+        events: &mut Vec<VtEvent>,
+        post_events: &mut Vec<VtEvent>,
+    ) -> bool {
+        let live_cols = read_u16(self.handle, sys::TerminalData::COLS);
+        let live_rows = read_u16(self.handle, sys::TerminalData::ROWS);
+        let Some((lc, lr)) = live_cols.zip(live_rows) else {
+            return false;
+        };
+        if lc == self.size.cols.get() && lr == self.size.rows.get() {
+            return false;
+        }
+        // SAFETY: `self.handle` is live for `&mut self`; restore broker-authoritative geometry.
+        let res = unsafe {
+            sys::ghostty_terminal_resize(
+                self.handle,
+                self.size.cols.get(),
+                self.size.rows.get(),
+                u32::from(self.cell_px.width),
+                u32::from(self.cell_px.height),
+            )
+        };
+        let restore_events = self.callbacks.with_mut(|cb| std::mem::take(&mut cb.events));
+        for ev in restore_events {
+            if !matches!(ev, VtEvent::DeviceResponse(_)) {
+                post_events.push(ev);
+            }
+        }
+        if !crate::input::query_mode(self.handle, SYNC_OUTPUT_MODE) {
+            post_events.push(VtEvent::SyncOutput(false));
+        }
+        let committed = resolve_reconciled_size(res, self.size, lc, lr);
+        self.size = committed;
+        self.alt_screen = query_alt_screen(self.handle);
+        self.scrollback_lines = query_scrollback_rows(self.handle);
+        self.first_active_line = if self.alt_screen { 0 } else { self.scrollback_lines };
+        let first = self.first_active_line;
+        self.callbacks.with_mut(|cb| {
+            cb.cols = committed.cols.get();
+            cb.rows = committed.rows.get();
+            cb.first_active_line = first;
+        });
+        self.epoch += 1;
+        self.full_dirty = true;
+        self.dirty_rows.clear();
+        self.scroll_delta = 0;
+        self.reset_active_top_mark();
+        events.push(VtEvent::EpochChanged);
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_cols_rows(&self) -> (u16, u16) {
+        (
+            read_u16(self.handle, sys::TerminalData::COLS).unwrap_or(0),
+            read_u16(self.handle, sys::TerminalData::ROWS).unwrap_or(0),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn safe_active_row_cols(&self, row: u32, requested: u16) -> u16 {
+        safe_row_col_limit(self.handle, sys::PointTag::ACTIVE, row, requested)
     }
 }
 

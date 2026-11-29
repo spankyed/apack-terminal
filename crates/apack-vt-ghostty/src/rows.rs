@@ -127,7 +127,8 @@ pub(crate) fn extract_row(
     let mut link_scratch: Vec<u8> = Vec::new();
     let mut placeholders: Vec<PlaceholderRun> = Vec::new();
 
-    for col in 0..cols {
+    let safe_cols = crate::engine::safe_row_col_limit(terminal, tag, raw_row, cols);
+    for col in 0..safe_cols {
         grid_ref.x = col;
         let mut cell: sys::Cell = 0;
         // SAFETY: `grid_ref` names a valid column in the row resolved above.
