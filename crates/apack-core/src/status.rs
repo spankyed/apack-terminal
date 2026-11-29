@@ -91,7 +91,7 @@ pub(crate) fn foreground_program_name(argv: &[String]) -> Option<String> {
         return None;
     }
     if INTERPRETERS.iter().any(|interpreter| interpreter.eq_ignore_ascii_case(run_as))
-        && let Some(script) = argv.iter().skip(1).find(|arg| !arg.starts_with('-'))
+        && let Some(script) = interpreter_script_arg(run_as, &argv[1..])
     {
         let base = path_base(script);
         let stem = base.rsplit_once('.').map_or(base, |(s, _)| s);
@@ -102,12 +102,123 @@ pub(crate) fn foreground_program_name(argv: &[String]) -> Option<String> {
     Some(String::from(run_as))
 }
 
+/// Returns the first positional script (or Python `-m` module) argument passed to an interpreter,
+/// failing closed (`None`) on stdin (`-`), inline-eval flags, and unknown space-separated options
+/// so flag values or trailing arguments cannot spoof `app` confirmation.
+fn interpreter_script_arg<'a>(interpreter: &str, args: &'a [String]) -> Option<&'a str> {
+    let is_python = interpreter.eq_ignore_ascii_case("python") || interpreter.eq_ignore_ascii_case("python3");
+    let is_bun = interpreter.eq_ignore_ascii_case("bun");
+    let is_deno = interpreter.eq_ignore_ascii_case("deno");
+    let is_node = !is_bun && !is_deno;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let s = arg.as_str();
+        if s == "--" {
+            return iter.next().map(String::as_str);
+        }
+        if s == "-" {
+            return None;
+        }
+        if !s.starts_with('-') {
+            return Some(s);
+        }
+        if is_python {
+            if let Some(rest) = s.strip_prefix("--") {
+                if rest == "check-hash-based-pycs" {
+                    let _ = iter.next();
+                    continue;
+                }
+                if rest.starts_with("check-hash-based-pycs=") {
+                    continue;
+                }
+                return None;
+            }
+            let tail = &s[1..];
+            for (idx, ch) in tail.char_indices() {
+                match ch {
+                    'm' => {
+                        let mod_name = &tail[idx + 1..];
+                        return if mod_name.is_empty() { iter.next().map(String::as_str) } else { Some(mod_name) };
+                    }
+                    'W' | 'X' => {
+                        if tail[idx + 1..].is_empty() {
+                            let _ = iter.next();
+                        }
+                        break;
+                    }
+                    'b' | 'B' | 'd' | 'E' | 'i' | 'I' | 'O' | 'P' | 'q' | 's' | 'S' | 'u' | 'v' | 'x' => {}
+                    // Includes `-c` inline code and any unknown option: fail closed.
+                    _ => return None,
+                }
+            }
+        } else {
+            if let Some(rest) = s.strip_prefix("--") {
+                if rest.starts_with("eval=") || rest.starts_with("print=") || rest.starts_with("run=") {
+                    return None;
+                }
+                if rest.contains('=') {
+                    continue;
+                }
+                let takes_value = (!is_deno
+                    && matches!(
+                        rest,
+                        "require" | "preload" | "import" | "loader" | "conditions" | "title" | "env-file"
+                    ))
+                    || (is_node && rest == "env-file-if-exists")
+                    || (is_bun && rest == "cwd");
+                if takes_value {
+                    let _ = iter.next();
+                    continue;
+                }
+                if rest.starts_with("no-") || rest == "enable-source-maps" {
+                    continue;
+                }
+                // Fail closed on unknown space-separated `--flag` so value-taking flags
+                // (e.g. `--diagnostic-dir /nonexistent/claude evil.js`) cannot spoof `app`.
+                return None;
+            }
+            let tail = &s[1..];
+            for (idx, ch) in tail.char_indices() {
+                match ch {
+                    'r' if !is_deno => {
+                        if tail[idx + 1..].is_empty() {
+                            let _ = iter.next();
+                        }
+                        break;
+                    }
+                    'C' if is_node => {
+                        if tail[idx + 1..].is_empty() {
+                            let _ = iter.next();
+                        }
+                        break;
+                    }
+                    // Bun's bare `-c` does not consume the next arg (only attached `-c<file>` does).
+                    'c' if is_bun => {
+                        if tail[idx + 1..].is_empty() {
+                            return None;
+                        }
+                        break;
+                    }
+                    'b' if is_bun => {}
+                    _ => return None,
+                }
+            }
+        }
+    }
+    None
+}
+
 fn path_base(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
 fn strip_exe_suffix(name: &str) -> &str {
-    if name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".exe") { &name[..name.len() - 4] } else { name }
+    let bytes = name.as_bytes();
+    if bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".exe") {
+        &name[..bytes.len() - 4]
+    } else {
+        name
+    }
 }
 
 /// Returns `true` when `id` is hierarchically beneath `of` (e.g., `"build/test"` is beneath `"build"`).
@@ -244,18 +355,26 @@ impl StatusTable {
         };
 
         // Identical-report deduplication: a program repeating the exact same record emits nothing.
-        if let Some(prev) = self.records.get(&id) {
-            let effective_app = own_app.clone().or_else(|| self.ancestor_app_of(&id));
-            if prev.record.state == state
-                && prev.record.kind == kind
-                && prev.record.progress == progress
-                && prev.own_app == own_app
-                && prev.record.app == effective_app
-                && prev.record.title == title
-                && prev.record.message == message
+        // If an idle unconfirmed/mismatched entry carries an `app`, re-verify in place without
+        // resetting `confirmed` or emitting a redundant `Updated` wire event (preventing flapping).
+        let effective_app = own_app.clone().or_else(|| self.ancestor_app_of(&id));
+        if let Some(prev) = self.records.get_mut(&id)
+            && prev.record.state == state
+            && prev.record.kind == kind
+            && prev.record.progress == progress
+            && prev.own_app == own_app
+            && prev.record.app == effective_app
+            && prev.record.title == title
+            && prev.record.message == message
+        {
+            if prev.record.confirmed != Confirmed::Matched
+                && !prev.pending_verify
+                && let Some(app_name) = effective_app
             {
-                return;
+                prev.pending_verify = true;
+                effects.push(StatusEffect::VerifyForeground { id, changed: prev.record.changed, app: app_name });
             }
+            return;
         }
 
         let prev_own_app = self.records.get(&id).and_then(|e| e.own_app.clone());
@@ -457,5 +576,123 @@ mod tests {
         assert!(table.records.get("").expect("root entry").pending_verify);
         table.finish_replay_verification();
         assert!(!table.records.get("").expect("root entry").pending_verify);
+    }
+
+    #[test]
+    fn pr114_round3_strip_exe_utf8_interpreter_flags_and_mismatched_reverify() {
+        // H1: Non-ASCII argv[0] basenames where `len - 4` falls mid-codepoint must NEVER panic.
+        assert_eq!(strip_exe_suffix("éabc"), "éabc");
+        assert_eq!(strip_exe_suffix("🦀x"), "🦀x");
+        assert_eq!(strip_exe_suffix("é.EXE"), "é");
+        assert_eq!(strip_exe_suffix("foo.exe"), "foo");
+        assert_eq!(strip_exe_suffix("abc"), "abc");
+        let non_ascii_argv = vec![String::from("/tmp/éabc")];
+        assert_eq!(confirm_foreground_app("claude", Some(&non_ascii_argv)), Confirmed::Mismatched);
+
+        // L2: Interpreter preload/eval/value flags cannot spoof `app` and legitimate flags work.
+        let s = |vals: &[&str]| vals.iter().map(|v| String::from(*v)).collect::<Vec<_>>();
+        let cases: &[(&[&str], &str)] = &[
+            (&["node", "-r", "claude.js", "evil.js"], "evil"),
+            (&["node", "--require", "claude.js", "--preload", "codex.js", "app.mjs"], "app"),
+            (&["node", "--conditions", "dev", "claude.js"], "claude"),
+            (&["node", "-C", "claude", "evil.js"], "evil"),
+            (&["node", "--title", "claude", "-e", "1"], "node"),
+            (&["node", "--eval=evil()", "claude"], "node"),
+            (&["node", "--print=1", "claude"], "node"),
+            (&["node", "--run=evil", "--", "claude"], "node"),
+            (&["node", "--eval", "evil()", "claude"], "node"),
+            (&["node", "--print", "1", "claude"], "node"),
+            (&["node", "-", "claude"], "node"),
+            (&["node", "-pe", "claude"], "node"),
+            (&["node", "-e", "claude"], "node"),
+            (&["node", "-c", "claude", "evil.js"], "node"),
+            (&["node", "-cfoo", "claude.js"], "node"),
+            (&["node", "-b", "claude.js"], "node"),
+            (&["node", "-rpreload", "claude.js"], "claude"),
+            (&["node", "--no-warnings", "--enable-source-maps", "claude.js"], "claude"),
+            (&["node", "--max-old-space-size=4096", "claude.js"], "claude"),
+            (&["node", "--env-file-if-exists", ".env", "claude.js"], "claude"),
+            (&["node", "--cwd", "/tmp/claude", "evil.js"], "node"),
+            (&["node", "--diagnostic-dir", "/nonexistent/claude", "evil.js"], "node"),
+            (&["node", "--report-filename", "claude", "evil.js"], "node"),
+            (&["node", "--", "claude.js"], "claude"),
+            (&["node", "--import", "claude.mjs"], "node"),
+            (&["bun", "-c", "evil.ts", "claude"], "bun"),
+            (&["bun", "-C", "evil.ts", "claude"], "bun"),
+            (&["bun", "--config", "evil.ts", "claude"], "bun"),
+            (&["bun", "--config=bunfig.toml", "claude.ts"], "claude"),
+            (&["bun", "--env-file-if-exists", "evil.ts", "claude"], "bun"),
+            (&["bun", "-cbunfig.toml", "-b", "claude.ts"], "claude"),
+            (&["bun", "--cwd", "/tmp", "claude.ts"], "claude"),
+            (&["deno", "-r", "evil.ts", "claude"], "deno"),
+            (&["deno", "-C", "evil.ts", "claude"], "deno"),
+            (&["deno", "--env-file", "evil.ts", "claude"], "deno"),
+            (&["deno", "--no-warnings", "claude.ts"], "claude"),
+            (&["python3", "-", "claude"], "python3"),
+            (&["python3", "-c", "claude"], "python3"),
+            (&["python3", "-cimport os", "claude"], "python3"),
+            (&["python3", "-uc", "1", "claude"], "python3"),
+            (&["python", "-W", "ignore", "claude.py"], "claude"),
+            (&["python3", "-Wonce", "claude.py"], "claude"),
+            (&["python3", "-Xtracemalloc", "claude.py"], "claude"),
+            (&["python3", "-X", "claude", "evil.py"], "evil"),
+            (&["python3", "-uX", "claude", "evil.py"], "evil"),
+            (&["python3", "-uXfoo", "claude.py"], "claude"),
+            (&["python3", "-mclaude"], "claude"),
+            (&["python3", "-m", "claude"], "claude"),
+            (&["python3", "-mhttp.server", "claude"], "http"),
+            (&["python3", "-umbase64", "claude"], "base64"),
+            (&["python3", "--check-hash-based-pycs", "claude", "evil.py"], "evil"),
+            (&["python3", "--check-hash-based-pycs=default", "claude.py"], "claude"),
+            (&["python3", "--unknown", "claude.py"], "python3"),
+        ];
+        for &(argv, expected) in cases {
+            assert_eq!(foreground_program_name(&s(argv)).as_deref(), Some(expected), "argv={argv:?}");
+        }
+        for argv in [
+            &["node", "--diagnostic-dir", "/x/claude", "evil.js"][..],
+            &["python3", "-uX", "claude", "evil.py"],
+            &["python3", "-", "claude"],
+        ] {
+            assert_eq!(confirm_foreground_app("claude", Some(&s(argv))), Confirmed::Mismatched);
+        }
+
+        // L1/L4: Deduplication re-verifies idle Mismatched entries with `app` in place (emitting ONLY
+        // `VerifyForeground`, never flapping `Updated(Unknown)`), while deduplicating all other cases.
+        let mut table = StatusTable::new();
+        let mut fx = Vec::new();
+        let report = |app: Option<&str>| ProgramStatusUpdate::Set {
+            id: String::new(),
+            state: StatusState::Working,
+            kind: None,
+            progress: None,
+            app: app.map(String::from),
+            title: None,
+            message: None,
+        };
+        table.ingest_update(report(Some("claude")), WallMs::from_millis(10), &mut fx);
+        assert_eq!(fx.len(), 2);
+        let ch1 = table.get("").unwrap().changed;
+        fx.clear();
+        table.ingest_update(report(Some("claude")), WallMs::from_millis(11), &mut fx);
+        assert!(fx.is_empty(), "pending_verify entry must deduplicate identical repeat");
+        table.apply_confirmation("", ch1, Confirmed::Mismatched, &mut fx);
+        fx.clear();
+        table.ingest_update(report(Some("claude")), WallMs::from_millis(12), &mut fx);
+        assert_eq!(
+            fx,
+            vec![StatusEffect::VerifyForeground { id: String::new(), changed: ch1, app: String::from("claude") }],
+            "idle Mismatched entry with app must re-verify in place without flapping Updated"
+        );
+        assert_eq!(table.get("").unwrap().confirmed, Confirmed::Mismatched);
+        table.apply_confirmation("", ch1, Confirmed::Matched, &mut fx);
+        fx.clear();
+        table.ingest_update(report(Some("claude")), WallMs::from_millis(13), &mut fx);
+        assert!(fx.is_empty(), "Matched entry must deduplicate identical repeat");
+        let mut t2 = StatusTable::new();
+        t2.ingest_update(report(None), WallMs::from_millis(20), &mut fx);
+        fx.clear();
+        t2.ingest_update(report(None), WallMs::from_millis(21), &mut fx);
+        assert!(fx.is_empty(), "app-less entry must deduplicate identical repeat");
     }
 }

@@ -307,6 +307,7 @@ struct AttachedStream {
     attachment_id: StreamAttachmentId,
     session: SessionId,
     flags: SubFlags,
+    attach_confirmed: bool,
     frame_pacer: Option<FramePacer>,
     raw_output: Option<RawOutputFlow>,
 }
@@ -527,18 +528,27 @@ impl BrokerCore {
             }
         }
         for (conn_id, stream_id) in to_close {
-            let flushed_raw = if let Some(conn) = self.conns.get_mut(&conn_id)
-                && let Some(mut st) = conn.streams.remove(&stream_id)
-            {
+            let Some((attach_confirmed, flushed_raw)) = self.conns.get_mut(&conn_id).and_then(|conn| {
+                let mut st = conn.streams.remove(&stream_id)?;
+                if !st.attach_confirmed {
+                    if let Some(flow) = st.raw_output.as_mut() {
+                        flow.clear_pending(&mut conn.budget);
+                    }
+                    conn.outbound.remove_stream(stream_id.as_stream_id(), &mut conn.budget);
+                    return Some((false, Vec::new()));
+                }
                 let chunks =
                     st.raw_output.as_mut().map(|flow| flow.flush_on_exit(&mut conn.budget)).unwrap_or_default();
                 // Preserve already-queued `Exited` events and final `Output` chunks; drop only unsent frames.
                 conn.outbound.remove_stream_frames(stream_id.as_stream_id(), &mut conn.budget);
                 conn.closing_streams.insert(stream_id);
-                chunks
-            } else {
-                Vec::new()
+                Some((true, chunks))
+            }) else {
+                continue;
             };
+            if !attach_confirmed {
+                continue;
+            }
             for text in flushed_raw {
                 self.enqueue_message(
                     conn_id,
@@ -1036,7 +1046,25 @@ impl BrokerCore {
         self.conns.get(&conn)?.streams.get(&stream_id)?.frame_pacer.as_ref()?.ewma_rtt_ms()
     }
 
-    /// Distributes raw PTY output bytes to every `SUB_RAW_OUTPUT` stream attached to `session`.
+    /// Marks `(conn, stream_id)` confirmed once the shard emits `BrokerMsg::Attached` for the exact
+    /// `attachment_id`, enabling raw output distribution and exit-time `StreamClosed` notifications.
+    pub fn confirm_attach(
+        &mut self,
+        conn: ConnId,
+        stream_id: NonZeroStreamId,
+        attachment_id: StreamAttachmentId,
+    ) -> bool {
+        let Some(st) = self.conns.get_mut(&conn).and_then(|c| c.streams.get_mut(&stream_id)) else {
+            return false;
+        };
+        if st.attachment_id != attachment_id {
+            return false;
+        }
+        st.attach_confirmed = true;
+        true
+    }
+
+    /// Distributes raw PTY output bytes to every confirmed `SUB_RAW_OUTPUT` stream attached to `session`.
     pub fn publish_raw_output(
         &mut self,
         session: SessionId,
@@ -1049,7 +1077,11 @@ impl BrokerCore {
             .iter()
             .flat_map(|(&cid, c)| {
                 c.streams.iter().filter_map(move |(&sid, st)| {
-                    if st.session == session && st.raw_output.is_some() { Some((cid, sid)) } else { None }
+                    if st.attach_confirmed && st.session == session && st.raw_output.is_some() {
+                        Some((cid, sid))
+                    } else {
+                        None
+                    }
                 })
             })
             .collect();
@@ -1563,9 +1595,17 @@ impl BrokerCore {
                     None
                 };
                 if let Some(state) = self.conns.get_mut(&conn) {
-                    state
-                        .streams
-                        .insert(stream_id, AttachedStream { attachment_id, session, flags, frame_pacer, raw_output });
+                    state.streams.insert(
+                        stream_id,
+                        AttachedStream {
+                            attachment_id,
+                            session,
+                            flags,
+                            attach_confirmed: false,
+                            frame_pacer,
+                            raw_output,
+                        },
+                    );
                 }
                 actions.push(BrokerAction::StreamAttached {
                     conn,

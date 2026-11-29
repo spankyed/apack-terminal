@@ -634,6 +634,7 @@ impl SimWorld {
                     initial_viewport,
                     ..
                 } => {
+                    let _ = self.broker.confirm_attach(conn, stream_id, attachment_id);
                     self.stream_sessions.insert((conn, stream_id), session);
                     if flags.contains(SubFlags::VIEW) {
                         let size = self

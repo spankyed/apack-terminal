@@ -406,11 +406,17 @@ impl MarksTracker {
         };
         match kind {
             "A" => {
-                self.pending_prompt_line = Some(cursor_line);
-                if self.active_index.is_none() {
-                    self.at_prompt = true;
-                    effects.push(MarkEffect::PromptArrived);
+                if let Some(idx) = self.active_index.take()
+                    && let Some(cmd) = self.commands.get_mut(idx)
+                {
+                    cmd.finished_ms = Some(now.as_millis());
+                    cmd.end_line = Some(cursor_line);
+                    cmd.outcome = CommandOutcome::Claimed(None);
+                    effects.push(MarkEffect::CommandFinished(cmd.clone()));
                 }
+                self.pending_prompt_line = Some(cursor_line);
+                self.at_prompt = true;
+                effects.push(MarkEffect::PromptArrived);
             }
             "E" => {
                 if let Some(cmd_text) = arg {

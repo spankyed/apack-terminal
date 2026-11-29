@@ -1696,22 +1696,21 @@ mod image_source_shard_tests {
                 &mut Vec::new(),
             );
             assert_ne!(sess.wal_images_gen, sess.machine.vt().generations().images);
-            // Calling `maybe_rollover_wal` with a different empty store where rehydrate puts into
-            // `runner.shared.image_store` (NOT `alt_store`) proves rollover REFUSES while `wal_images_gen != cur_gen`!
-            let empty_store = Arc::new(Mutex::new(ImageStore::default()));
+            // Simulate transient WAL backlog saturation (`write_blob` returns `false`):
+            // `wal_images_gen` MUST NOT advance so rollover stays deferred until backlog drains!
             sess.pending_wal_rollover = true;
-            crate::shard::replay::maybe_rollover_wal(
+            crate::shard::replay::sync_wal_image_blobs_with(
                 sess,
-                150,
-                true,
-                &runner.shared.engine_abi_hash,
-                &empty_store,
+                &runner.shared.image_store,
                 &runner.shared.wal_reaper,
+                apack_wal::MAX_BLOB_FILE_BYTES,
+                |_wal, _enc, _bytes| false,
             );
-            assert!(sess.pending_wal_rollover, "rollover must refuse while active image blob is unpersisted");
+            assert!(sess.pending_wal_rollover, "rollover must stay pending while blob write is transiently backlogged");
             assert_ne!(sess.wal_images_gen, sess.machine.vt().generations().images);
+            assert!(sess.wal_written_blobs.is_empty());
 
-            // Now with the real image store, `maybe_rollover_wal` persists the blob and rolls over cleanly!
+            // Now with the real image store & WAL writer, `maybe_rollover_wal` persists the blob and rolls over cleanly!
             crate::shard::replay::maybe_rollover_wal(
                 sess,
                 200,
@@ -1780,12 +1779,12 @@ mod image_source_shard_tests {
                 &mut Vec::new(),
             );
             sess.pending_wal_rollover = true;
-            let empty_store = Arc::new(Mutex::new(ImageStore::default()));
-            crate::shard::replay::close_session_wal(
+            crate::shard::replay::close_session_wal_with(
                 sess,
                 &runner.shared.engine_abi_hash,
-                &empty_store,
+                &runner.shared.image_store,
                 &runner.shared.wal_reaper,
+                |_wal, _enc, _bytes| false,
             );
         }
         assert!(runner.shared.wal_reaper.drain_bounded(Duration::from_secs(3)));
