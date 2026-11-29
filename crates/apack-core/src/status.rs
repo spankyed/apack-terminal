@@ -108,6 +108,8 @@ pub(crate) fn foreground_program_name(argv: &[String]) -> Option<String> {
 fn interpreter_script_arg<'a>(interpreter: &str, args: &'a [String]) -> Option<&'a str> {
     let is_python = interpreter.eq_ignore_ascii_case("python") || interpreter.eq_ignore_ascii_case("python3");
     let is_bun = interpreter.eq_ignore_ascii_case("bun");
+    let is_deno = interpreter.eq_ignore_ascii_case("deno");
+    let is_node = !is_bun && !is_deno;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         let s = arg.as_str();
@@ -151,25 +153,20 @@ fn interpreter_script_arg<'a>(interpreter: &str, args: &'a [String]) -> Option<&
             }
         } else {
             if let Some(rest) = s.strip_prefix("--") {
-                if rest.starts_with("eval=") || rest.starts_with("print=") {
+                if rest.starts_with("eval=") || rest.starts_with("print=") || rest.starts_with("run=") {
                     return None;
                 }
                 if rest.contains('=') {
                     continue;
                 }
-                if matches!(
-                    rest,
-                    "require"
-                        | "preload"
-                        | "import"
-                        | "loader"
-                        | "conditions"
-                        | "title"
-                        | "env-file"
-                        | "env-file-if-exists"
-                        | "config"
-                        | "cwd"
-                ) {
+                let takes_value = (!is_deno
+                    && matches!(
+                        rest,
+                        "require" | "preload" | "import" | "loader" | "conditions" | "title" | "env-file"
+                    ))
+                    || (is_node && rest == "env-file-if-exists")
+                    || (is_bun && rest == "cwd");
+                if takes_value {
                     let _ = iter.next();
                     continue;
                 }
@@ -183,15 +180,22 @@ fn interpreter_script_arg<'a>(interpreter: &str, args: &'a [String]) -> Option<&
             let tail = &s[1..];
             for (idx, ch) in tail.char_indices() {
                 match ch {
-                    'r' | 'C' => {
+                    'r' if !is_deno => {
                         if tail[idx + 1..].is_empty() {
                             let _ = iter.next();
                         }
                         break;
                     }
-                    'c' if is_bun => {
+                    'C' if is_node => {
                         if tail[idx + 1..].is_empty() {
                             let _ = iter.next();
+                        }
+                        break;
+                    }
+                    // Bun's bare `-c` does not consume the next arg (only attached `-c<file>` does).
+                    'c' if is_bun => {
+                        if tail[idx + 1..].is_empty() {
+                            return None;
                         }
                         break;
                     }
@@ -595,23 +599,35 @@ mod tests {
             (&["node", "--title", "claude", "-e", "1"], "node"),
             (&["node", "--eval=evil()", "claude"], "node"),
             (&["node", "--print=1", "claude"], "node"),
+            (&["node", "--run=evil", "--", "claude"], "node"),
             (&["node", "--eval", "evil()", "claude"], "node"),
             (&["node", "--print", "1", "claude"], "node"),
             (&["node", "-", "claude"], "node"),
             (&["node", "-pe", "claude"], "node"),
             (&["node", "-e", "claude"], "node"),
             (&["node", "-c", "claude", "evil.js"], "node"),
+            (&["node", "-cfoo", "claude.js"], "node"),
             (&["node", "-b", "claude.js"], "node"),
             (&["node", "-rpreload", "claude.js"], "claude"),
             (&["node", "--no-warnings", "--enable-source-maps", "claude.js"], "claude"),
             (&["node", "--max-old-space-size=4096", "claude.js"], "claude"),
+            (&["node", "--env-file-if-exists", ".env", "claude.js"], "claude"),
+            (&["node", "--cwd", "/tmp/claude", "evil.js"], "node"),
             (&["node", "--diagnostic-dir", "/nonexistent/claude", "evil.js"], "node"),
             (&["node", "--report-filename", "claude", "evil.js"], "node"),
             (&["node", "--", "claude.js"], "claude"),
             (&["node", "--import", "claude.mjs"], "node"),
-            (&["bun", "-c", "bunfig.toml", "claude.ts"], "claude"),
+            (&["bun", "-c", "evil.ts", "claude"], "bun"),
+            (&["bun", "-C", "evil.ts", "claude"], "bun"),
+            (&["bun", "--config", "evil.ts", "claude"], "bun"),
+            (&["bun", "--config=bunfig.toml", "claude.ts"], "claude"),
+            (&["bun", "--env-file-if-exists", "evil.ts", "claude"], "bun"),
             (&["bun", "-cbunfig.toml", "-b", "claude.ts"], "claude"),
-            (&["bun", "--cwd", "/tmp/claude", "-e", "1"], "bun"),
+            (&["bun", "--cwd", "/tmp", "claude.ts"], "claude"),
+            (&["deno", "-r", "evil.ts", "claude"], "deno"),
+            (&["deno", "-C", "evil.ts", "claude"], "deno"),
+            (&["deno", "--env-file", "evil.ts", "claude"], "deno"),
+            (&["deno", "--no-warnings", "claude.ts"], "claude"),
             (&["python3", "-", "claude"], "python3"),
             (&["python3", "-c", "claude"], "python3"),
             (&["python3", "-cimport os", "claude"], "python3"),
@@ -645,24 +661,24 @@ mod tests {
         // `VerifyForeground`, never flapping `Updated(Unknown)`), while deduplicating all other cases.
         let mut table = StatusTable::new();
         let mut fx = Vec::new();
-        let report_app = || ProgramStatusUpdate::Set {
+        let report = |app: Option<&str>| ProgramStatusUpdate::Set {
             id: String::new(),
             state: StatusState::Working,
             kind: None,
             progress: None,
-            app: Some(String::from("claude")),
+            app: app.map(String::from),
             title: None,
             message: None,
         };
-        table.ingest_update(report_app(), WallMs::from_millis(10), &mut fx);
+        table.ingest_update(report(Some("claude")), WallMs::from_millis(10), &mut fx);
         assert_eq!(fx.len(), 2);
         let ch1 = table.get("").unwrap().changed;
         fx.clear();
-        table.ingest_update(report_app(), WallMs::from_millis(11), &mut fx);
+        table.ingest_update(report(Some("claude")), WallMs::from_millis(11), &mut fx);
         assert!(fx.is_empty(), "pending_verify entry must deduplicate identical repeat");
         table.apply_confirmation("", ch1, Confirmed::Mismatched, &mut fx);
         fx.clear();
-        table.ingest_update(report_app(), WallMs::from_millis(12), &mut fx);
+        table.ingest_update(report(Some("claude")), WallMs::from_millis(12), &mut fx);
         assert_eq!(
             fx,
             vec![StatusEffect::VerifyForeground { id: String::new(), changed: ch1, app: String::from("claude") }],
@@ -671,21 +687,12 @@ mod tests {
         assert_eq!(table.get("").unwrap().confirmed, Confirmed::Mismatched);
         table.apply_confirmation("", ch1, Confirmed::Matched, &mut fx);
         fx.clear();
-        table.ingest_update(report_app(), WallMs::from_millis(13), &mut fx);
+        table.ingest_update(report(Some("claude")), WallMs::from_millis(13), &mut fx);
         assert!(fx.is_empty(), "Matched entry must deduplicate identical repeat");
         let mut t2 = StatusTable::new();
-        let report_no_app = || ProgramStatusUpdate::Set {
-            id: String::new(),
-            state: StatusState::Working,
-            kind: None,
-            progress: None,
-            app: None,
-            title: None,
-            message: None,
-        };
-        t2.ingest_update(report_no_app(), WallMs::from_millis(20), &mut fx);
+        t2.ingest_update(report(None), WallMs::from_millis(20), &mut fx);
         fx.clear();
-        t2.ingest_update(report_no_app(), WallMs::from_millis(21), &mut fx);
+        t2.ingest_update(report(None), WallMs::from_millis(21), &mut fx);
         assert!(fx.is_empty(), "app-less entry must deduplicate identical repeat");
     }
 }
