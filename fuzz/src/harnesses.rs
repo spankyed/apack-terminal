@@ -1,6 +1,7 @@
 //! Pure-Rust fuzz harnesses shared between `fuzz/fuzz_targets/*.rs` (libFuzzer) and
 //! `tests/fuzz_corpus.rs` (cross-platform deterministic corpus replay on stable Rust).
 
+use std::cell::RefCell;
 use std::num::NonZeroU16;
 use std::sync::{Arc, Mutex};
 
@@ -113,6 +114,46 @@ fn new_fuzz_vt(cols: u16, rows: u16, scrollback_lines: usize, image_bytes: usize
     .expect("fixed-size GhosttyEngine must construct")
 }
 
+const VT_REUSE_ITERS: u32 = 512;
+
+struct ReusableVt {
+    vt: GhosttyEngine,
+    uses: u32,
+}
+
+fn with_fuzz_vt(
+    slot: &'static std::thread::LocalKey<RefCell<Option<ReusableVt>>>,
+    cols: u16,
+    rows: u16,
+    scrollback_lines: usize,
+    image_bytes: usize,
+    f: impl FnOnce(&mut GhosttyEngine),
+) {
+    slot.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let needs_new = match guard.as_ref() {
+            Some(state) => state.uses >= VT_REUSE_ITERS,
+            None => true,
+        };
+        if needs_new {
+            *guard = Some(ReusableVt { vt: new_fuzz_vt(cols, rows, scrollback_lines, image_bytes), uses: 0 });
+        } else if let Some(state) = guard.as_mut() {
+            // Terminate any open APC/OSC/DCS/CSI sequence and perform a full RIS hard reset so
+            // reusing the engine across iterations avoids 2 GB/s ASAN SizeClassAllocator churn.
+            let mut reset_events = Vec::new();
+            state.vt.feed(b"\x1b\\\x18\x1bc", &mut reset_events);
+        }
+        let state = guard.as_mut().expect("ReusableVt initialized");
+        state.uses += 1;
+        f(&mut state.vt);
+    });
+}
+
+thread_local! {
+    static FUZZ_VT: RefCell<Option<ReusableVt>> = const { RefCell::new(None) };
+    static FUZZ_KITTY_VT: RefCell<Option<ReusableVt>> = const { RefCell::new(None) };
+}
+
 /// Fuzzes the `libghostty-vt` FFI wrapper and OSC 7501 parser against hostile byte streams,
 /// checking totality, mid-sequence chunk splits, bounded row extraction, and metadata consistency.
 pub fn fuzz_v2_vt(data: &[u8]) {
@@ -120,30 +161,30 @@ pub fn fuzz_v2_vt(data: &[u8]) {
         let _ = parse_osc7501(text);
     }
 
-    let mut vt = new_fuzz_vt(80, 24, 256, 1 << 20);
+    with_fuzz_vt(&FUZZ_VT, 80, 24, 256, 1 << 20, |vt| {
+        let mut events = Vec::new();
+        // Split once at a data-derived offset so multi-byte CSI/OSC/DCS/UTF-8 sequences cross chunks.
+        if data.len() >= 2 {
+            let split = usize::from(data[0]) % data.len();
+            vt.feed(&data[..split], &mut events);
+            vt.feed(&data[split..], &mut events);
+        } else {
+            vt.feed(data, &mut events);
+        }
 
-    let mut events = Vec::new();
-    // Split once at a data-derived offset so multi-byte CSI/OSC/DCS/UTF-8 sequences cross chunks.
-    if data.len() >= 2 {
-        let split = usize::from(data[0]) % data.len();
-        vt.feed(&data[..split], &mut events);
-        vt.feed(&data[split..], &mut events);
-    } else {
-        vt.feed(data, &mut events);
-    }
-
-    let meta = vt.meta();
-    let _ = vt.palette_overrides();
-    let _ = vt.images();
-    let dirty = vt.take_dirty_viewport();
-    let mut rows = Vec::new();
-    vt.extract_viewport_rows(&dirty.dirty_rows, &mut rows);
-    if meta.scrollback_lines > 0 {
-        let mut sb_rows = Vec::new();
-        let count = meta.scrollback_lines.min(8) as u32;
-        vt.extract_history_rows(0, count, apack_proto::MAX_FRAME_PAYLOAD, &mut sb_rows);
-        assert!(sb_rows.len() <= count as usize);
-    }
+        let meta = vt.meta();
+        let _ = vt.palette_overrides();
+        let _ = vt.images();
+        let dirty = vt.take_dirty_viewport();
+        let mut rows = Vec::new();
+        vt.extract_viewport_rows(&dirty.dirty_rows, &mut rows);
+        if meta.scrollback_lines > 0 {
+            let mut sb_rows = Vec::new();
+            let count = meta.scrollback_lines.min(8) as u32;
+            vt.extract_history_rows(0, count, apack_proto::MAX_FRAME_PAYLOAD, &mut sb_rows);
+            assert!(sb_rows.len() <= count as usize);
+        }
+    });
 }
 
 /// Fuzzes the Kitty graphics APC scanner (`Scanner`, `Base64`, `rules`) and its integration with
@@ -189,35 +230,35 @@ pub fn fuzz_v2_kitty_apc(data: &[u8]) {
     }
 
     // 3. End-to-end `GhosttyEngine::feed_until_apc` + `Scanner` shard loop (zero host I/O).
-    let mut vt = new_fuzz_vt(40, 12, 16, 256 * 1024);
-
-    let mut scanner = Scanner::default();
-    let mut events = Vec::new();
-    let mut rest = data;
-    while !rest.is_empty() {
-        if !scanner.reading() {
-            let (used, entered_apc) = vt.feed_until_apc(rest, &mut events);
-            assert!(used > 0 || entered_apc, "feed_until_apc must make forward progress");
-            rest = &rest[used..];
-            if entered_apc {
-                scanner.begin();
-            }
-        } else {
-            let mut passthrough = Vec::new();
-            let (used, maybe_load) = scanner.read(rest, |b| passthrough.extend_from_slice(b));
-            assert!(used > 0 || !scanner.reading(), "scanner.read must make forward progress");
-            rest = &rest[used..];
-            if !passthrough.is_empty() {
-                vt.feed(&passthrough, &mut events);
-            }
-            if let Some(load) = maybe_load {
-                let refusal = apack_vt_ghostty::NamedImageProbe::parse(load.refusal())
-                    .expect("Load::refusal must always be a valid NamedImageProbe");
-                inspect_load_without_io(load);
-                vt.feed_named_probe(&refusal, &mut events);
+    with_fuzz_vt(&FUZZ_KITTY_VT, 40, 12, 16, 256 * 1024, |vt| {
+        let mut scanner = Scanner::default();
+        let mut events = Vec::new();
+        let mut rest = data;
+        while !rest.is_empty() {
+            if !scanner.reading() {
+                let (used, entered_apc) = vt.feed_until_apc(rest, &mut events);
+                assert!(used > 0 || entered_apc, "feed_until_apc must make forward progress");
+                rest = &rest[used..];
+                if entered_apc {
+                    scanner.begin();
+                }
+            } else {
+                let mut passthrough = Vec::new();
+                let (used, maybe_load) = scanner.read(rest, |b| passthrough.extend_from_slice(b));
+                assert!(used > 0 || !scanner.reading(), "scanner.read must make forward progress");
+                rest = &rest[used..];
+                if !passthrough.is_empty() {
+                    vt.feed(&passthrough, &mut events);
+                }
+                if let Some(load) = maybe_load {
+                    let refusal = apack_vt_ghostty::NamedImageProbe::parse(load.refusal())
+                        .expect("Load::refusal must always be a valid NamedImageProbe");
+                    inspect_load_without_io(load);
+                    vt.feed_named_probe(&refusal, &mut events);
+                }
             }
         }
-    }
+    });
 }
 
 fn scan_once(data: &[u8], chunk_size: usize) -> (Vec<u8>, Option<Load>, usize) {
