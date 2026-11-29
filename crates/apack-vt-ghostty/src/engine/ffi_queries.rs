@@ -45,8 +45,9 @@ pub(super) fn hash_viewport_row(handle: sys::Terminal, row: u32, cols: u16) -> u
     }
     let mut h: u64 =
         0xcbf2_9ce4_8422_2325u64.wrapping_add(u64::from(wrapped)).wrapping_mul(PRIME).wrapping_add(u64::from(prompt));
+    let safe_cols = safe_row_col_limit(handle, sys::PointTag::ACTIVE, row, cols);
     let mut link_scratch: Vec<u8> = Vec::new();
-    for col in 0..cols {
+    for col in 0..safe_cols {
         grid_ref.x = col;
         let mut cell: sys::Cell = 0;
         // SAFETY: `grid_ref` names a valid column in the resolved row.
@@ -443,6 +444,63 @@ pub(crate) fn commit_resize_state(
     next_cell_px: apack_proto::types::CellPx,
 ) -> Option<(apack_proto::types::GridSize, apack_proto::types::CellPx)> {
     (res == sys::Result::SUCCESS).then_some((next_size, next_cell_px))
+}
+
+/// Resolves the grid size to commit after attempting to restore `desired` following a PTY-driven
+/// resize (e.g. `DECCOLM`). Keeps `desired` on `SUCCESS`, or reconciles to live `(live_cols,
+/// live_rows)` if restoring failed (e.g. OOM) so `self.size` never outstrips the underlying grid.
+pub(crate) fn resolve_reconciled_size(
+    restore_res: sys::Result::Type,
+    desired: apack_proto::types::GridSize,
+    live_cols: u16,
+    live_rows: u16,
+) -> apack_proto::types::GridSize {
+    if restore_res == sys::Result::SUCCESS {
+        return desired;
+    }
+    apack_proto::types::GridSize {
+        cols: std::num::NonZeroU16::new(live_cols).unwrap_or(desired.cols),
+        rows: std::num::NonZeroU16::new(live_rows).unwrap_or(desired.rows),
+    }
+}
+
+/// Binary-searches the largest valid column count in `0..=limit` admitted by `probe(x)`,
+/// returning in O(1) on the fast path where `probe(limit - 1)` succeeds.
+pub(crate) fn clamp_row_cols(limit: u16, mut probe: impl FnMut(u16) -> bool) -> u16 {
+    if limit == 0 || probe(limit - 1) {
+        return limit;
+    }
+    let (mut lo, mut hi) = (0u16, limit);
+    for _ in 0..16 {
+        if lo == hi {
+            break;
+        }
+        let mid = lo + (hi - lo) / 2;
+        if probe(mid) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+/// Queries live `TerminalData::COLS` and verifies via `ghostty_terminal_grid_ref` that every
+/// column in `0..safe_cols` is in-bounds on the resolved page at `(tag, raw_row)` before any
+/// `grid_ref.x = col` mutation.
+pub(crate) fn safe_row_col_limit(
+    handle: sys::Terminal,
+    tag: sys::PointTag::Type,
+    raw_row: u32,
+    requested_cols: u16,
+) -> u16 {
+    let upper = read_u16(handle, sys::TerminalData::COLS).map_or(requested_cols, |live| requested_cols.min(live));
+    clamp_row_cols(upper, |x| {
+        let pt = sys::Point { tag, value: sys::PointValue { coordinate: sys::PointCoordinate { x, y: raw_row } } };
+        let mut gr = sys::GridRef::default();
+        // SAFETY: `gr` is a valid out-pointer on live `handle`.
+        unsafe { sys::ghostty_terminal_grid_ref(handle, pt, &raw mut gr) == sys::Result::SUCCESS }
+    })
 }
 
 /// Returns the exact wire-encoded byte length of `row` using a reusable scratch writer.

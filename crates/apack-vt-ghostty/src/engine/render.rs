@@ -25,6 +25,10 @@ const BRACKETED_PASTE_MODE: u16 = 2004;
 
 impl GhosttyEngine {
     pub(super) fn update_scroll_and_screen(&mut self, events: &mut Vec<VtEvent>) -> u64 {
+        if self.reconcile_pty_size_divergence(events) {
+            return 0;
+        }
+
         let after_alt = query_alt_screen(self.handle);
         let after_sb = query_scrollback_rows(self.handle);
         if after_alt != self.alt_screen {

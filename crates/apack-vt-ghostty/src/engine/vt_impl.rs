@@ -16,7 +16,7 @@ use super::GhosttyEngine;
 use super::ffi_queries::{
     MAX_FORMAT_BATCH_ROWS, checked_image_placement, cols_aware_batch_rows, commit_resize_state, push_row_within_budget,
     query_graphics, query_image_generation, query_scrollback_rows, read_grapheme_codepoints, read_placement_u32,
-    resolve_drawn_pixel_size, selection_matches_exact, viewport_row_has_placeholder,
+    resolve_drawn_pixel_size, safe_row_col_limit, selection_matches_exact, viewport_row_has_placeholder,
 };
 
 /// Hard cap on `ghostty_search_get(MATCHES)` allocation (~3 MiB) to prevent OOM on dense single-page bursts.
@@ -217,8 +217,12 @@ impl VtEngine for GhosttyEngine {
             {
                 continue;
             }
+            let safe_cols = safe_row_col_limit(self.handle, sys::PointTag::SCREEN, screen_y, self.size.cols.get());
             let mut row_text = String::new();
-            for col in lo_col..=hi_col {
+            for col in lo_col..safe_cols {
+                if col > hi_col {
+                    break;
+                }
                 grid_ref.x = col;
                 let mut cell: sys::Cell = 0;
                 // SAFETY: `grid_ref` names a valid column in the resolved row.
@@ -354,33 +358,23 @@ pub(super) fn apply_cursor_defaults(handle: sys::Terminal, shape: CursorShape, b
     }
 }
 
-/// Coalesces flood-prone stateless/latest-wins events (`Bell`, consecutive `Title`/`Progress`)
-/// within a single `feed()` call while strictly preserving ordering of marks, epochs, and replies.
+/// Coalesces flood-prone stateless/latest-wins events (`Bell`, `Title`, `Progress`) across the
+/// entire `feed()` batch while strictly preserving ordering of marks, epochs, and replies.
 pub(crate) fn coalesce_feed_events(raw: Vec<VtEvent>, out: &mut Vec<VtEvent>) {
-    let mut saw_bell = false;
-    for ev in raw {
+    let (mut first_bell, mut last_title, mut last_progress) = (None, None, None);
+    for (idx, ev) in raw.iter().enumerate() {
         match ev {
-            VtEvent::Bell => {
-                if !saw_bell {
-                    saw_bell = true;
-                    out.push(VtEvent::Bell);
-                }
-            }
-            VtEvent::Title(title) => {
-                if let Some(VtEvent::Title(prev)) = out.last_mut() {
-                    *prev = title;
-                } else {
-                    out.push(VtEvent::Title(title));
-                }
-            }
-            VtEvent::Progress { state, percent } => {
-                if let Some(VtEvent::Progress { state: ps, percent: pp }) = out.last_mut() {
-                    *ps = state;
-                    *pp = percent;
-                } else {
-                    out.push(VtEvent::Progress { state, percent });
-                }
-            }
+            VtEvent::Bell if first_bell.is_none() => first_bell = Some(idx),
+            VtEvent::Title(_) => last_title = Some(idx),
+            VtEvent::Progress { .. } => last_progress = Some(idx),
+            _ => {}
+        }
+    }
+    for (idx, ev) in raw.into_iter().enumerate() {
+        match ev {
+            VtEvent::Bell if first_bell != Some(idx) => {}
+            VtEvent::Title(_) if last_title != Some(idx) => {}
+            VtEvent::Progress { .. } if last_progress != Some(idx) => {}
             other => out.push(other),
         }
     }
