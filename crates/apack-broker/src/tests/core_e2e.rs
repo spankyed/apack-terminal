@@ -418,10 +418,23 @@ fn e2e_remote_lease_grace_resume_and_recording_rewind_seek_restore() {
     assert!(c2.list_sessions().unwrap().is_empty());
 
     // 2. Rewind the recording (must have stayed in a single segment for small output) and Seek!
+    // Wait for the detached WAL reaper to finish sealing seg-0001 on disk before opening.
     let reg_single = apack_wal::RecordingRegistry::new();
-    let wal_single = apack_wal::WalReader::open(&rec_dir, &reg_single).unwrap();
-    assert_eq!(wal_single.segments().len(), 1, "small output below target must stay in 1 WAL segment");
-    drop(wal_single);
+    let wal_dl = std::time::Instant::now() + Duration::from_secs(5);
+    let mut single_segs = 0;
+    let mut single_sealed = false;
+    while std::time::Instant::now() < wal_dl {
+        if let Ok(wal_single) = apack_wal::WalReader::open(&rec_dir, &reg_single) {
+            single_segs = wal_single.segments().len();
+            single_sealed = wal_single.segments().last().is_some_and(|s| s.sealed);
+            if single_segs == 1 && single_sealed {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(single_segs, 1, "small output below target must stay in 1 WAL segment");
+    assert!(single_sealed, "expected WAL segment to be sealed by detached reaper");
 
     let (rew_sid, duration_ms, at_ms) = c2.rewind(rec_dir.to_string_lossy().into_owned(), None).unwrap();
     assert_eq!(at_ms, duration_ms);
