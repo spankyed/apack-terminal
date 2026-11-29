@@ -630,7 +630,7 @@ impl ShardRunner {
         self.emit(ReactorEvent::SendMsg {
             conn,
             stream_id: StreamId::CONTROL,
-            attachment: None,
+            attachment: Some(attachment_id),
             req_id,
             priority: OutboundPriority::Control,
             msg: reply,

@@ -530,20 +530,19 @@ impl BrokerCore {
         for (conn_id, stream_id) in to_close {
             let Some((attach_confirmed, flushed_raw)) = self.conns.get_mut(&conn_id).and_then(|conn| {
                 let mut st = conn.streams.remove(&stream_id)?;
-                let chunks = if st.attach_confirmed {
-                    st.raw_output.as_mut().map(|flow| flow.flush_on_exit(&mut conn.budget)).unwrap_or_default()
-                } else {
+                if !st.attach_confirmed {
                     if let Some(flow) = st.raw_output.as_mut() {
                         flow.clear_pending(&mut conn.budget);
                     }
-                    Vec::new()
-                };
+                    conn.outbound.remove_stream(stream_id.as_stream_id(), &mut conn.budget);
+                    return Some((false, Vec::new()));
+                }
+                let chunks =
+                    st.raw_output.as_mut().map(|flow| flow.flush_on_exit(&mut conn.budget)).unwrap_or_default();
                 // Preserve already-queued `Exited` events and final `Output` chunks; drop only unsent frames.
                 conn.outbound.remove_stream_frames(stream_id.as_stream_id(), &mut conn.budget);
-                if st.attach_confirmed {
-                    conn.closing_streams.insert(stream_id);
-                }
-                Some((st.attach_confirmed, chunks))
+                conn.closing_streams.insert(stream_id);
+                Some((true, chunks))
             }) else {
                 continue;
             };
@@ -833,10 +832,6 @@ impl BrokerCore {
         // `Output` or redundant `StreamClosed` follows): enqueue at P4 (`RawOutput`) so any already-queued
         // P1 Frame / P2 Event / P3 Bulk messages strictly drain first, and immediately move the stream into
         // `closing_streams` so `stream_id` becomes reusable the instant `Exited` is popped onto the wire.
-        let confirmed_attach = match &msg {
-            BrokerMsg::Attached { session, stream_id: attached_sid, .. } => Some((*session, *attached_sid)),
-            _ => None,
-        };
         let closes_on_exit = matches!(msg, BrokerMsg::Exited { .. })
             && NonZeroStreamId::new(stream_id.raw()).is_some_and(|nz| {
                 self.conns
@@ -855,13 +850,6 @@ impl BrokerCore {
                     encoded_bytes,
                     &mut state.budget,
                 );
-                if res.is_ok()
-                    && let Some((attached_session, attached_sid)) = confirmed_attach
-                    && let Some(st) = state.streams.get_mut(&attached_sid)
-                    && st.session == attached_session
-                {
-                    st.attach_confirmed = true;
-                }
                 if res.is_ok()
                     && closes_on_exit
                     && let Some(nz) = NonZeroStreamId::new(stream_id.raw())
@@ -1058,7 +1046,25 @@ impl BrokerCore {
         self.conns.get(&conn)?.streams.get(&stream_id)?.frame_pacer.as_ref()?.ewma_rtt_ms()
     }
 
-    /// Distributes raw PTY output bytes to every `SUB_RAW_OUTPUT` stream attached to `session`.
+    /// Marks `(conn, stream_id)` confirmed once the shard emits `BrokerMsg::Attached` for the exact
+    /// `attachment_id`, enabling raw output distribution and exit-time `StreamClosed` notifications.
+    pub fn confirm_attach(
+        &mut self,
+        conn: ConnId,
+        stream_id: NonZeroStreamId,
+        attachment_id: StreamAttachmentId,
+    ) -> bool {
+        let Some(st) = self.conns.get_mut(&conn).and_then(|c| c.streams.get_mut(&stream_id)) else {
+            return false;
+        };
+        if st.attachment_id != attachment_id {
+            return false;
+        }
+        st.attach_confirmed = true;
+        true
+    }
+
+    /// Distributes raw PTY output bytes to every confirmed `SUB_RAW_OUTPUT` stream attached to `session`.
     pub fn publish_raw_output(
         &mut self,
         session: SessionId,
@@ -1071,7 +1077,11 @@ impl BrokerCore {
             .iter()
             .flat_map(|(&cid, c)| {
                 c.streams.iter().filter_map(move |(&sid, st)| {
-                    if st.session == session && st.raw_output.is_some() { Some((cid, sid)) } else { None }
+                    if st.attach_confirmed && st.session == session && st.raw_output.is_some() {
+                        Some((cid, sid))
+                    } else {
+                        None
+                    }
                 })
             })
             .collect();

@@ -1043,14 +1043,19 @@ impl ReactorState {
             StalledFrame::Buffered { stream_id, session, frame, .. } => {
                 self.try_publish_or_stall_frame(conn, stream_id, attachment_id, session, frame, now);
             }
-            StalledFrame::DeferredResync { stream_id, session, needed_bytes, stalled_remaining, .. } => {
+            StalledFrame::DeferredResync { stream_id, session, reason, needed_bytes, stalled_remaining } => {
                 if !self.core.is_attachment_active(conn, stream_id, attachment_id) {
                     return;
                 }
                 let can_pub = self.core.can_publish_frame_now(conn, stream_id, attachment_id);
                 let remaining = self.core.connection_budget_remaining(conn);
-                let has_room =
-                    deferred_resync_has_room(remaining, needed_bytes, stalled_remaining, self.core.max_queue_bytes());
+                let has_room = deferred_resync_has_room(
+                    reason,
+                    remaining,
+                    needed_bytes,
+                    stalled_remaining,
+                    self.core.max_queue_bytes(),
+                );
                 if can_pub && has_room {
                     if let Some(&shard_idx) = self.session_shard.get(&session) {
                         self.shards[shard_idx].send(ShardCmd::ViewSlotFree {
@@ -1067,6 +1072,12 @@ impl ReactorState {
                     } else {
                         FrameStallReason::OutboundOrBudget
                     };
+                    let next_stalled_remaining =
+                        if reason == FrameStallReason::Pacer && next_reason == FrameStallReason::OutboundOrBudget {
+                            remaining
+                        } else {
+                            stalled_remaining
+                        };
                     c.stalled_frames.insert(
                         attachment_id,
                         StalledFrame::DeferredResync {
@@ -1074,7 +1085,7 @@ impl ReactorState {
                             session,
                             reason: next_reason,
                             needed_bytes,
-                            stalled_remaining,
+                            stalled_remaining: next_stalled_remaining,
                         },
                     );
                 }
@@ -1321,9 +1332,15 @@ impl ReactorState {
             ReactorEvent::SendMsg { conn, stream_id, attachment, req_id, priority, msg, permit } => {
                 let mut valid = true;
                 if let Some(att) = attachment {
-                    match NonZeroStreamId::new(stream_id.raw()) {
-                        Some(nz) if self.core.is_attachment_active(conn, nz, att) => {}
-                        _ => valid = false,
+                    if let BrokerMsg::Attached { stream_id: attached_sid, .. } = &msg {
+                        // Always deliver the RPC reply; confirm the stream ONLY when `(conn, attached_sid)`
+                        // still belongs to this exact `attachment_id`.
+                        let _ = self.core.confirm_attach(conn, *attached_sid, att);
+                    } else {
+                        match NonZeroStreamId::new(stream_id.raw()) {
+                            Some(nz) if self.core.is_attachment_active(conn, nz, att) => {}
+                            _ => valid = false,
+                        }
                     }
                 }
                 if valid {
@@ -1693,13 +1710,22 @@ impl ReactorState {
 
 /// Returns `true` when a `DeferredResync` entry has enough newly freed connection budget to
 /// request a fresh `full_sync` without thrashing on every unrelated outbound pop.
+///
+/// A `Pacer`-stalled stream has not yet attempted publication under the current budget, so once
+/// `FrameAck` re-opens the pacer it is allowed one attempt whenever `remaining >= resync_cap`
+/// (or `>= needed_bytes`); if that attempt still fails budget, `try_publish_or_stall_frame`
+/// re-parks it as `OutboundOrBudget` with the exact wire size and current remaining budget.
 pub(crate) fn deferred_resync_has_room(
+    reason: FrameStallReason,
     remaining: usize,
     needed_bytes: usize,
     stalled_remaining: usize,
     max_queue_bytes: usize,
 ) -> bool {
     let resync_cap = (max_queue_bytes / 4).min(apack_core::flow::RAW_PENDING_BUDGET_HEADROOM);
+    if reason == FrameStallReason::Pacer {
+        return remaining >= needed_bytes || remaining >= resync_cap;
+    }
     remaining >= needed_bytes || (remaining > stalled_remaining && remaining >= resync_cap)
 }
 
@@ -2210,17 +2236,42 @@ mod reactor_unit_tests {
         assert_eq!(&got_drain, b"DRAIN");
 
         // 8. Round-3 M2: `DeferredResync` does NOT thrash when `remaining >= resync_cap` has not
-        //    grown past `stalled_remaining`, and DOES wake once `remaining` actually grows!
-        assert!(deferred_resync_has_room(100, 100, 100, 512), "full needed_bytes satisfies even without growth");
+        //    grown past `stalled_remaining`, DOES wake once `remaining` grows, AND never starves
+        //    `Pacer`-stalled streams on `FrameAck` (both immediate and after a transient burst)!
         assert!(
-            deferred_resync_has_room(200, 400, 150, 512),
+            deferred_resync_has_room(FrameStallReason::OutboundOrBudget, 100, 100, 100, 512),
+            "full needed_bytes satisfies even without growth"
+        );
+        assert!(
+            deferred_resync_has_room(FrameStallReason::OutboundOrBudget, 200, 400, 150, 512),
             "growth above stalled_remaining and >= resync_cap (128) wakes"
         );
-        assert!(!deferred_resync_has_room(100, 400, 50, 512), "growth still below resync_cap (128) must stay parked");
-        assert!(!deferred_resync_has_room(200, 400, 200, 512), "unchanged remaining above resync_cap must not thrash");
-        assert!(!deferred_resync_has_room(150, 400, 200, 512), "shrunk remaining above resync_cap must not thrash");
+        assert!(
+            !deferred_resync_has_room(FrameStallReason::OutboundOrBudget, 100, 400, 50, 512),
+            "growth still below resync_cap (128) must stay parked"
+        );
+        assert!(
+            !deferred_resync_has_room(FrameStallReason::OutboundOrBudget, 200, 400, 200, 512),
+            "unchanged remaining above resync_cap must not thrash"
+        );
+        assert!(
+            !deferred_resync_has_room(FrameStallReason::OutboundOrBudget, 150, 400, 200, 512),
+            "shrunk remaining above resync_cap must not thrash"
+        );
+        assert!(
+            deferred_resync_has_room(FrameStallReason::Pacer, 200, 400, 200, 512),
+            "Pacer stall with remaining >= resync_cap must get one attempt on FrameAck"
+        );
+        assert!(
+            deferred_resync_has_room(FrameStallReason::Pacer, 100, 100, 100, 512),
+            "Pacer stall with remaining >= needed_bytes must wake even below resync_cap"
+        );
+        assert!(
+            !deferred_resync_has_room(FrameStallReason::Pacer, 100, 400, 300, 512),
+            "Pacer stall during transient burst (< resync_cap and < needed) transitions to OutboundOrBudget"
+        );
 
-        let (conn_thrash, st_thrash, att_thrash, _p_thrash) =
+        let (conn_thrash, st_thrash, att_thrash, mut p_thrash) =
             attach_conn_stream(&sock, &mut state, sid_keep, FrameCredit { max_frames: 4, max_bytes: 65_536 });
         // Fill ~320B of 512B budget so remaining (~192B) >= resync_cap (128B) while a ~260B frame
         // still exceeds remaining and stalls into DeferredResync.
@@ -2254,13 +2305,137 @@ mod reactor_unit_tests {
             "DeferredResync must not thrash while remaining == stalled_remaining"
         );
         assert!(state.conns[&conn_thrash].stalled_frames.contains_key(&att_thrash));
-        // Pop one 140B message so remaining strictly grows (> stalled_remaining && >= resync_cap): wakes!
+        // Even if remaining temporarily dips below `stalled_remaining` while already `OutboundOrBudget`,
+        // `stalled_remaining` must NOT be lowered (otherwise draining back to `rem_before` would thrash).
+        state.core.enqueue_message(
+            conn_thrash,
+            StreamId::CONTROL,
+            RequestId::PUSH,
+            OutboundPriority::Event,
+            BrokerMsg::Title { title: "D".repeat(60) },
+            now,
+            &mut t_actions,
+        );
+        assert!(state.core.connection_budget_remaining(conn_thrash) < rem_before);
+        state.retry_budget_stalled_frames(conn_thrash, None, now);
+        assert!(matches!(
+            state.conns[&conn_thrash].stalled_frames.get(&att_thrash),
+            Some(StalledFrame::DeferredResync {
+                reason: FrameStallReason::OutboundOrBudget,
+                stalled_remaining,
+                ..
+            }) if *stalled_remaining == rem_before
+        ));
+        // Pop the extra 60B message + one 140B message so remaining strictly grows (> rem_before && >= resync_cap): wakes!
+        assert!(state.core.pop_outbound(conn_thrash).is_some());
         assert!(state.core.pop_outbound(conn_thrash).is_some());
         state.retry_budget_stalled_frames(conn_thrash, None, now);
         assert!(!state.conns[&conn_thrash].stalled_frames.contains_key(&att_thrash));
         let woke = mailbox.lock().unwrap().queue.pop_front().expect("growth above stalled_remaining must wake").0;
         assert!(
             matches!(woke, ShardCmd::ViewSlotFree { attachment_id, force_full_sync: true, .. } if attachment_id == att_thrash)
+        );
+
+        // Scenario B: Pacer-stalled DeferredResync transitioning Pacer -> OutboundOrBudget during a
+        // transient burst must record the burst's lower `remaining` as `stalled_remaining` so it
+        // wakes when the burst drains back to the pre-burst level!
+        state.core.enqueue_message(
+            conn_thrash,
+            StreamId::CONTROL,
+            RequestId::PUSH,
+            OutboundPriority::Event,
+            BrokerMsg::Title { title: "B".repeat(340) },
+            now,
+            &mut t_actions,
+        );
+        let burst_rem = state.core.connection_budget_remaining(conn_thrash);
+        assert!(burst_rem < 128, "burst_rem={burst_rem}");
+        state.conns.get_mut(&conn_thrash).unwrap().stalled_frames.insert(
+            att_thrash,
+            StalledFrame::DeferredResync {
+                stream_id: st_thrash,
+                session: sid_keep,
+                reason: FrameStallReason::Pacer,
+                needed_bytes: 400,
+                stalled_remaining: 312,
+            },
+        );
+        state.retry_stalled_frame(conn_thrash, att_thrash, now);
+        assert!(matches!(
+            state.conns[&conn_thrash].stalled_frames.get(&att_thrash),
+            Some(StalledFrame::DeferredResync {
+                reason: FrameStallReason::OutboundOrBudget,
+                stalled_remaining,
+                ..
+            }) if *stalled_remaining == burst_rem
+        ));
+        assert!(state.core.pop_outbound(conn_thrash).is_some());
+        assert!(state.core.pop_outbound(conn_thrash).is_some());
+        state.retry_budget_stalled_frames(conn_thrash, None, now);
+        let woke_b =
+            mailbox.lock().unwrap().queue.pop_front().expect("burst drain must wake transitioned Pacer stall").0;
+        assert!(
+            matches!(woke_b, ShardCmd::ViewSlotFree { attachment_id, force_full_sync: true, .. } if attachment_id == att_thrash)
+        );
+
+        // Verify `ReactorEvent::SendMsg` with `BrokerMsg::Attached` delivers the control reply on
+        // `StreamId::CONTROL` AND confirms ONLY the matching `attachment_id` (enabling `RAW_OUTPUT`).
+        let st_raw = NonZeroStreamId::new(2).unwrap();
+        let mut attach_wire = Vec::new();
+        ClientMsg::Attach {
+            session: sid_keep,
+            stream_id: st_raw,
+            flags: SubFlags::from_bits(SubFlags::RAW_OUTPUT).unwrap(),
+            initial_viewport: None,
+            initial_output_credit: 64,
+            initial_frame_credit: FrameCredit { max_frames: 1, max_bytes: 65_536 },
+        }
+        .encode_to_frame(StreamId::CONTROL, RequestId::from_raw(98), &mut attach_wire)
+        .unwrap();
+        state.core.feed_bytes(conn_thrash, &attach_wire, now, &mut t_actions);
+        let att_raw = state.core.stream_attachment(conn_thrash, st_raw).expect("raw attached");
+        let make_attached = || BrokerMsg::Attached {
+            session: sid_keep,
+            stream_id: st_raw,
+            size: GridSize::new(80, 24).unwrap(),
+            epoch: 1,
+            first_active_line: 0,
+            scrollback_lines: 0,
+            foreground: None,
+            statuses: Vec::new(),
+        };
+        // Stale attachment_id: reply is delivered on the socket, but `st_raw` remains unconfirmed.
+        state.handle_shard_event(ReactorEvent::SendMsg {
+            conn: conn_thrash,
+            stream_id: StreamId::CONTROL,
+            attachment: Some(StreamAttachmentId::new(att_raw.get() + 99).unwrap()),
+            req_id: RequestId::from_raw(98),
+            priority: OutboundPriority::Control,
+            msg: make_attached(),
+            permit: None,
+        });
+        let mut peer_buf = [0u8; 512];
+        let n1 = std::io::Read::read(&mut p_thrash, &mut peer_buf).expect("Attached flushed to peer");
+        assert!(n1 > 0, "Attached reply must be flushed on StreamId::CONTROL");
+        state.core.publish_raw_output(sid_keep, b"pre", now, &mut t_actions);
+        assert!(state.core.pop_outbound(conn_thrash).is_none(), "stale Attached must not confirm raw stream");
+
+        // Matching attachment_id: confirms `st_raw` so subsequent `publish_raw_output` emits `Output`.
+        state.handle_shard_event(ReactorEvent::SendMsg {
+            conn: conn_thrash,
+            stream_id: StreamId::CONTROL,
+            attachment: Some(att_raw),
+            req_id: RequestId::from_raw(99),
+            priority: OutboundPriority::Control,
+            msg: make_attached(),
+            permit: None,
+        });
+        let n2 = std::io::Read::read(&mut p_thrash, &mut peer_buf).expect("Attached flushed to peer");
+        assert!(n2 > 0);
+        state.core.publish_raw_output(sid_keep, b"ok", now, &mut t_actions);
+        assert_eq!(
+            state.core.pop_outbound(conn_thrash).map(|m| m.msg),
+            Some(BrokerMsg::Output { text: String::from("ok") })
         );
     }
 }

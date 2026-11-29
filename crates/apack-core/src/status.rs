@@ -91,7 +91,7 @@ pub(crate) fn foreground_program_name(argv: &[String]) -> Option<String> {
         return None;
     }
     if INTERPRETERS.iter().any(|interpreter| interpreter.eq_ignore_ascii_case(run_as))
-        && let Some(script) = interpreter_script_arg(&argv[1..])
+        && let Some(script) = interpreter_script_arg(run_as, &argv[1..])
     {
         let base = path_base(script);
         let stem = base.rsplit_once('.').map_or(base, |(s, _)| s);
@@ -103,23 +103,55 @@ pub(crate) fn foreground_program_name(argv: &[String]) -> Option<String> {
 }
 
 /// Returns the first positional script argument passed to an interpreter, skipping known
-/// preload/module-option value arguments and falling back to `None` for inline-eval invocations
-/// (`-c`, `-e`, `-p`, `--eval`, `--print`) so flag values cannot spoof `app` confirmation.
-fn interpreter_script_arg(args: &[String]) -> Option<&str> {
+/// value-taking option arguments and returning `None` for inline-eval invocations (including
+/// `--eval=...`, `--print=...`, attached `-c...`, and short-flag clusters such as `-uc` / `-pe`)
+/// so flag values and trailing arguments cannot spoof `app` confirmation.
+fn interpreter_script_arg<'a>(interpreter: &str, args: &'a [String]) -> Option<&'a str> {
+    let is_python = interpreter.eq_ignore_ascii_case("python") || interpreter.eq_ignore_ascii_case("python3");
+    let is_bun = interpreter.eq_ignore_ascii_case("bun");
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
-        if arg == "--" {
+        let s = arg.as_str();
+        if s == "--" {
             return iter.next().map(String::as_str);
         }
-        if matches!(arg.as_str(), "-c" | "-e" | "-p" | "--eval" | "--print") {
-            return None;
+        if is_python {
+            if s.starts_with('-') && !s.starts_with("--") && s.contains('c') {
+                return None;
+            }
+            if matches!(s, "-W" | "-X" | "--check-hash-based-pycs") {
+                let _ = iter.next();
+                continue;
+            }
+        } else {
+            if matches!(s, "--eval" | "--print")
+                || s.starts_with("--eval=")
+                || s.starts_with("--print=")
+                || (s.starts_with('-') && !s.starts_with("--") && (s.contains('e') || s.contains('p')))
+            {
+                return None;
+            }
+            if matches!(
+                s,
+                "-r" | "-C"
+                    | "--require"
+                    | "--preload"
+                    | "--import"
+                    | "--loader"
+                    | "--conditions"
+                    | "--title"
+                    | "--env-file"
+                    | "--env-file-if-exists"
+                    | "--config"
+                    | "--cwd"
+            ) || (is_bun && s == "-c")
+            {
+                let _ = iter.next();
+                continue;
+            }
         }
-        if matches!(arg.as_str(), "-r" | "--require" | "--preload" | "--import" | "--loader") {
-            let _ = iter.next();
-            continue;
-        }
-        if !arg.starts_with('-') {
-            return Some(arg.as_str());
+        if !s.starts_with('-') {
+            return Some(s);
         }
     }
     None
@@ -271,23 +303,27 @@ impl StatusTable {
             ),
         };
 
-        // Identical-report deduplication: a program repeating the exact same record emits nothing,
-        // unless a prior unconfirmed/mismatched entry with an `app` is idle and needs re-verification.
-        if let Some(prev) = self.records.get(&id) {
-            let effective_app = own_app.clone().or_else(|| self.ancestor_app_of(&id));
-            let needs_reverify =
-                prev.record.confirmed != Confirmed::Matched && !prev.pending_verify && effective_app.is_some();
-            if !needs_reverify
-                && prev.record.state == state
-                && prev.record.kind == kind
-                && prev.record.progress == progress
-                && prev.own_app == own_app
-                && prev.record.app == effective_app
-                && prev.record.title == title
-                && prev.record.message == message
+        // Identical-report deduplication: a program repeating the exact same record emits nothing.
+        // If an idle unconfirmed/mismatched entry carries an `app`, re-verify in place without
+        // resetting `confirmed` or emitting a redundant `Updated` wire event (preventing flapping).
+        let effective_app = own_app.clone().or_else(|| self.ancestor_app_of(&id));
+        if let Some(prev) = self.records.get_mut(&id)
+            && prev.record.state == state
+            && prev.record.kind == kind
+            && prev.record.progress == progress
+            && prev.own_app == own_app
+            && prev.record.app == effective_app
+            && prev.record.title == title
+            && prev.record.message == message
+        {
+            if prev.record.confirmed != Confirmed::Matched
+                && !prev.pending_verify
+                && let Some(app_name) = effective_app
             {
-                return;
+                prev.pending_verify = true;
+                effects.push(StatusEffect::VerifyForeground { id, changed: prev.record.changed, app: app_name });
             }
+            return;
         }
 
         let prev_own_app = self.records.get(&id).and_then(|e| e.own_app.clone());
@@ -502,7 +538,7 @@ mod tests {
         let non_ascii_argv = vec![String::from("/tmp/éabc")];
         assert_eq!(confirm_foreground_app("claude", Some(&non_ascii_argv)), Confirmed::Mismatched);
 
-        // L2: Interpreter preload/eval flags cannot spoof `app` via flag value arguments.
+        // L2: Interpreter preload/eval/value flags cannot spoof `app` and legitimate flags work.
         let s = |vals: &[&str]| vals.iter().map(|v| String::from(*v)).collect::<Vec<_>>();
         assert_eq!(foreground_program_name(&s(&["node", "-r", "claude.js", "evil.js"])).as_deref(), Some("evil"));
         assert_eq!(
@@ -510,18 +546,36 @@ mod tests {
                 .as_deref(),
             Some("app")
         );
-        assert_eq!(foreground_program_name(&s(&["python3", "-c", "claude"])).as_deref(), Some("python3"));
+        assert_eq!(
+            foreground_program_name(&s(&["node", "--conditions", "dev", "claude.js"])).as_deref(),
+            Some("claude")
+        );
+        assert_eq!(foreground_program_name(&s(&["node", "-C", "claude", "evil.js"])).as_deref(), Some("evil"));
+        assert_eq!(foreground_program_name(&s(&["node", "--title", "claude", "-e", "1"])).as_deref(), Some("node"));
+        assert_eq!(foreground_program_name(&s(&["node", "--eval=evil()", "claude"])).as_deref(), Some("node"));
+        assert_eq!(foreground_program_name(&s(&["node", "--print=1", "claude"])).as_deref(), Some("node"));
+        assert_eq!(foreground_program_name(&s(&["node", "-pe", "claude"])).as_deref(), Some("node"));
         assert_eq!(foreground_program_name(&s(&["node", "-e", "claude"])).as_deref(), Some("node"));
-        assert_eq!(foreground_program_name(&s(&["node", "--eval", "claude"])).as_deref(), Some("node"));
         assert_eq!(foreground_program_name(&s(&["node", "--", "claude.js"])).as_deref(), Some("claude"));
         assert_eq!(foreground_program_name(&s(&["node", "--import", "claude.mjs"])).as_deref(), Some("node"));
+        assert_eq!(foreground_program_name(&s(&["bun", "-c", "bunfig.toml", "claude.ts"])).as_deref(), Some("claude"));
+        assert_eq!(foreground_program_name(&s(&["bun", "--cwd", "/tmp/claude", "-e", "1"])).as_deref(), Some("bun"));
+        assert_eq!(foreground_program_name(&s(&["python3", "-c", "claude"])).as_deref(), Some("python3"));
+        assert_eq!(foreground_program_name(&s(&["python3", "-cimport os", "claude"])).as_deref(), Some("python3"));
+        assert_eq!(foreground_program_name(&s(&["python3", "-uc", "1", "claude"])).as_deref(), Some("python3"));
+        assert_eq!(foreground_program_name(&s(&["python", "-W", "ignore", "claude.py"])).as_deref(), Some("claude"));
+        assert_eq!(foreground_program_name(&s(&["python3", "-X", "claude", "evil.py"])).as_deref(), Some("evil"));
         assert_eq!(
-            confirm_foreground_app("claude", Some(&s(&["node", "-r", "claude.js", "evil.js"]))),
+            confirm_foreground_app("claude", Some(&s(&["node", "--eval=evil()", "claude"]))),
             Confirmed::Mismatched
         );
-        assert_eq!(confirm_foreground_app("claude", Some(&s(&["python3", "-c", "claude"]))), Confirmed::Mismatched);
+        assert_eq!(
+            confirm_foreground_app("claude", Some(&s(&["python3", "-uc", "pass", "claude"]))),
+            Confirmed::Mismatched
+        );
 
-        // L1: Deduplication re-verifies idle Mismatched entries with `app`, while still deduplicating
+        // L1/L4: Deduplication re-verifies idle Mismatched entries with `app` in place (emitting
+        // ONLY `VerifyForeground`, never flapping `Updated(Unknown)`), while still deduplicating
         // Matched, pending_verify, and app-less entries.
         let mut table = StatusTable::new();
         let mut fx = Vec::new();
@@ -543,18 +597,20 @@ mod tests {
         table.ingest_update(report_app(), WallMs::from_millis(11), &mut fx);
         assert!(fx.is_empty(), "pending_verify entry must deduplicate identical repeat");
 
-        // Confirm as Mismatched -> identical repeat MUST re-emit VerifyForeground.
+        // Confirm as Mismatched -> identical repeat MUST re-emit ONLY VerifyForeground (no Updated flap)
+        // while keeping `changed == ch1` and `confirmed == Mismatched`.
         table.apply_confirmation("", ch1, Confirmed::Mismatched, &mut fx);
         fx.clear();
         table.ingest_update(report_app(), WallMs::from_millis(12), &mut fx);
-        assert!(
-            fx.iter().any(|e| matches!(e, StatusEffect::VerifyForeground { app, .. } if app == "claude")),
-            "idle Mismatched entry with app must re-verify on identical repeat"
+        assert_eq!(
+            fx,
+            vec![StatusEffect::VerifyForeground { id: String::new(), changed: ch1, app: String::from("claude") }],
+            "idle Mismatched entry with app must re-verify in place without flapping Updated"
         );
-        let ch2 = table.get("").unwrap().changed;
+        assert_eq!(table.get("").unwrap().confirmed, Confirmed::Mismatched);
 
         // Once confirmed Matched, identical repeat is deduplicated again.
-        table.apply_confirmation("", ch2, Confirmed::Matched, &mut fx);
+        table.apply_confirmation("", ch1, Confirmed::Matched, &mut fx);
         fx.clear();
         table.ingest_update(report_app(), WallMs::from_millis(13), &mut fx);
         assert!(fx.is_empty(), "Matched entry must deduplicate identical repeat");
