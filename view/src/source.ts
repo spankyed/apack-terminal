@@ -158,7 +158,10 @@ export interface TerminalSource {
   readonly wordDelimiters: string
 
   /** Registers the view's frame/search/event sink and starts delivery. Returns an unsubscribe fn. */
-  subscribe(sink: SourceSink, options?: { readonly manualAck?: boolean }): () => void
+  subscribe(
+    sink: SourceSink,
+    options?: { readonly manualAck?: boolean; readonly onSubscribed?: (unsubscribe: () => void) => void },
+  ): () => void
 
   /** Acknowledges a painted frame sequence for end-to-end paint-paced credit replenishment. */
   ackFrame?(seq: number): void

@@ -1,5 +1,6 @@
 // Pointer, selection, wheel, mouse reporting, links, and zero getBoundingClientRect() on pointermove.
 import { beforeEach, describe, expect, it } from 'vitest'
+import { packRow } from '../src/index.ts'
 import { installFrames } from './_frames.ts'
 import { frame, row } from './_support.ts'
 import { mountedView } from './_view.ts'
@@ -251,5 +252,40 @@ describe('pointer, selection, wheel, links, and layout caching', () => {
     point('pointermove', 5, 0, { button: 0, pointerId: 41, at: 140 })
     point('pointerup', 5, 0, { button: 0, pointerId: 41, at: 160 })
     expect(view.selection.span).toEqual({ start: { line: 0, col: 1 }, end: { line: 0, col: 5 } })
+  })
+
+  it('refreshes hover tooltip when an OSC 8 target mutates in-place at identical columns and clears hover on unmount', () => {
+    const opened: string[] = []
+    const { source, view, host, painted, point } = mountedView({
+      linkPreview: 'osc8',
+      onLink: (link) => opened.push(link.target),
+    })
+    const linkRow = (target: string) =>
+      packRow({
+        line: 0,
+        links: ['', target],
+        runs: [{ colStart: 0, colLen: 10, text: 'click-here', linkIdx: 1 }],
+      })
+
+    source.send(frame({ seq: 1, size: { cols: 20, rows: 2 }, rows: [linkRow('https://safe.example')] }))
+    painted()
+    point('pointermove', 2, 0, { at: 10 })
+    expect(view.element.title).toBe('https://safe.example')
+    expect(view.element.style.cursor).toBe('pointer')
+
+    // Hostile PTY overwrites row 0 cols 0..10 with a different OSC 8 target at identical columns
+    source.send(frame({ seq: 2, size: { cols: 20, rows: 2 }, rows: [linkRow('https://evil.example')] }))
+    painted()
+    point('pointermove', 3, 0, { at: 20 })
+    expect(view.element.title).toBe('https://evil.example')
+
+    // Unmounting clears stale hover title and pointer cursor before remount
+    view.unmount()
+    expect(view.element.title).toBe('')
+    expect(view.element.style.cursor).toBe('text')
+    view.mount(host)
+    expect(view.element.title).toBe('')
+    expect(view.element.style.cursor).toBe('text')
+    expect(opened).toEqual([])
   })
 })

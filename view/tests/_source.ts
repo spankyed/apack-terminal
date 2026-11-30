@@ -55,12 +55,17 @@ export class FakeSource implements TerminalSource {
   remoteWordAnswer: CellSpan | null = null
   remoteLineAnswer: CellSpan | null = null
 
-  subscribe(sink: SourceSink): () => void {
+  subscribe(
+    sink: SourceSink,
+    options?: { readonly manualAck?: boolean; readonly onSubscribed?: (unsubscribe: () => void) => void },
+  ): () => void {
     this.sink = sink
     this.subscribed += 1
-    return () => {
+    const unsub = () => {
       if (this.sink === sink) this.sink = null
     }
+    options?.onSubscribed?.(unsub)
+    return unsub
   }
 
   send(frame: FrameUpdate): void {

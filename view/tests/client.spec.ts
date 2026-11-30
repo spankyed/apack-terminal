@@ -944,6 +944,68 @@ describe('TerminalClient & BrokerSessionSource', () => {
     expect(acks.at(-1)).toMatchObject({ streamId: autoHandoff.streamId, seq: 2 })
     unsubAutoB()
 
+    // 7. H1: Unconditional post-subscribe auto-ack when `bufferedFrames` is empty and `lastSeq > lastAckedSeq`
+    //    (a) Auto-ack sinkA unsubscribes inside live onFrame(1) -> bufferedFrames stays empty; sinkB must ack 1!
+    const emptyBufAuto = await client.attachSession(207, { maxInFlightFrames: 1 })
+    let unsubEmptyA!: () => void
+    unsubEmptyA = emptyBufAuto.subscribe({
+      onFrame: () => { unsubEmptyA() },
+      onSearchMatches: () => {},
+      onSearchDelta: () => {},
+    })
+    const acksBeforeEmptyAuto = acks.length
+    pipe.pushBroker(emptyBufAuto.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(1, 'e1') })
+    expect(acks.length).toBe(acksBeforeEmptyAuto)
+    const unsubEmptyB = emptyBufAuto.subscribe({
+      onFrame: () => {},
+      onSearchMatches: () => {},
+      onSearchDelta: () => {},
+    })
+    expect(acks.length).toBe(acksBeforeEmptyAuto + 1)
+    expect(acks.at(-1)).toMatchObject({ streamId: emptyBufAuto.streamId, seq: 1 })
+    unsubEmptyB()
+
+    //    (b) Sole manualAck sink unsubscribes without acking live frame 1 -> auto-ack sinkB must ack 1!
+    const emptyBufManual = await client.attachSession(208, { maxInFlightFrames: 1 })
+    const unsubManualOnly = emptyBufManual.subscribe(
+      { onFrame: () => {}, onSearchMatches: () => {}, onSearchDelta: () => {} },
+      { manualAck: true },
+    )
+    const acksBeforeEmptyManual = acks.length
+    pipe.pushBroker(emptyBufManual.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(1, 'm1') })
+    unsubManualOnly()
+    expect(acks.length).toBe(acksBeforeEmptyManual)
+    const unsubAutoAfterManual = emptyBufManual.subscribe({
+      onFrame: () => {},
+      onSearchMatches: () => {},
+      onSearchDelta: () => {},
+    })
+    expect(acks.length).toBe(acksBeforeEmptyManual + 1)
+    expect(acks.at(-1)).toMatchObject({ streamId: emptyBufManual.streamId, seq: 1 })
+    unsubAutoAfterManual()
+
+    // 8. L2: Sibling sink unsubscribed during markClosed() / exited (!hasRawOutput) fan-out must NOT fire
+    const fanOutClose = await client.attachSession(209)
+    const fanEvents: string[] = []
+    let unsubFanB!: () => void
+    fanOutClose.subscribe({
+      onFrame: () => {},
+      onSearchMatches: () => {},
+      onSearchDelta: () => {},
+      onEvent: (ev) => {
+        fanEvents.push(`A:${ev.kind}`)
+        unsubFanB()
+      },
+    })
+    unsubFanB = fanOutClose.subscribe({
+      onFrame: () => {},
+      onSearchMatches: () => {},
+      onSearchDelta: () => {},
+      onEvent: (ev) => { fanEvents.push(`B:${ev.kind}`) },
+    })
+    pipe.pushBroker(fanOutClose.streamId, PUSH_REQ_ID, { kind: 'exited', exitCode: 0, signal: null })
+    expect(fanEvents).toEqual(['A:exited'])
+
     client.close()
   })
 })

@@ -24,19 +24,7 @@ import {
 
 export { BLINK_MS, MATCH_HIGHLIGHTS, MIRROR_DEBOUNCE_MS, type Fold, type LinkPreview, type ViewOptions }
 
-/**
- * Clean-room v2 `@apackdev/terminal-view`.
- *
- * Key architectural properties:
- * - Zero VT interpretation: renders authoritative `PackedRow`s from `FrameUpdate`s.
- * - Declarative `ViewportHint` resize & visibility (`setVisible(false)` pauses broker frames).
- * - Zero search polling: driven entirely by push `SearchMatches` / `SearchDelta` from `SearchWatch`.
- * - 0 ms synchronous local `wordAt` / `lineAt` / `textOf` / `textOfRect` via `RowStore` + `local-query.ts`.
- * - Zero `getBoundingClientRect()` on `pointermove` (cached via `ResizeObserver` / resize / scroll / pointerdown).
- * - Numeric dirty-checked `RowDrawing` cache (zero per-row string key allocations).
- * - Lazy `Clock`-coalesced `[data-terminal-text]` DOM mirror (`MIRROR_DEBOUNCE_MS = 200` + `flushMirror()`).
- * - Bounded LRU `ImageCache` with off-main-thread `createImageBitmap` decoding.
- */
+/** Clean-room v2 `@apackdev/terminal-view` rendering authoritative `FrameUpdate`s from a `TerminalSource`. */
 export class TerminalView {
   readonly element: HTMLDivElement
   readonly store = new RowStore()
@@ -70,6 +58,7 @@ export class TerminalView {
   private unacknowledgedSeq: number | null = null
   private unsubscribe: (() => void) | null = null
   private listening = false
+  private listenGen = 0
   private visible = true
   private ended = false
   private commandsSeq = 0
@@ -96,13 +85,8 @@ export class TerminalView {
     this.hostTheme = options.theme
     this.detectors = [urls, ...(options.detectors ?? [])]
 
-    if (options.imageCache) {
-      this.imageCache = options.imageCache
-      this.ownsImageCache = false
-    } else {
-      this.imageCache = new ImageCache(options.imageCacheOptions)
-      this.ownsImageCache = true
-    }
+    this.imageCache = options.imageCache ?? new ImageCache(options.imageCacheOptions)
+    this.ownsImageCache = !options.imageCache
 
     this.element = document.createElement('div')
     this.element.style.cssText = 'position:relative;width:100%;height:100%;overflow:hidden;cursor:text'
@@ -445,8 +429,9 @@ export class TerminalView {
     }
     host.appendChild(this.element)
     const sized = this.display.attach(host)
+    if (this.disposed || !this.display.mounted) return
     this.resume()
-    if (sized) this.schedule()
+    if (sized && !this.disposed && this.listening) this.schedule()
   }
 
   unmount(): void {
@@ -513,8 +498,11 @@ export class TerminalView {
 
   private resume(): void {
     if (this.listening || this.disposed) return
+    const gen = ++this.listenGen
     this.listening = true
     if (this.ended) {
+      this.followingMayHaveChanged()
+      if (this.disposed || !this.listening || gen !== this.listenGen) return
       this.blink.resetCursor()
       this.schedule()
       return
@@ -526,10 +514,17 @@ export class TerminalView {
         onSearchDelta: (patch) => this.search.applyDelta(patch),
         onEvent: (event) => this.handleEvent(event),
       },
-      { manualAck: true },
+      {
+        manualAck: true,
+        onSubscribed: (u) => {
+          if (this.disposed || !this.listening || gen !== this.listenGen) u()
+          else this.unsubscribe = u
+        },
+      },
     )
-    if (this.disposed || !this.listening) {
+    if (this.disposed || !this.listening || gen !== this.listenGen) {
       unsub()
+      if (this.unsubscribe === unsub) this.unsubscribe = null
       return
     }
     this.unsubscribe = unsub
@@ -540,18 +535,23 @@ export class TerminalView {
       if (this.frame) this.renderer.syncFrameImages(this.frame)
       this.renderer.wantPicturesInView()
     }
+    this.followingMayHaveChanged()
+    if (this.disposed || !this.listening || gen !== this.listenGen) return
     this.blink.resetCursor()
     this.schedule()
   }
 
   private pause(): void {
+    this.listenGen += 1
+    this.commandsSeq += 1
     if (this.unacknowledgedSeq !== null && !this.ended) {
       this.source.ackFrame?.(this.unacknowledgedSeq)
     }
     this.unacknowledgedSeq = null
-    this.unsubscribe?.()
+    const unsub = this.unsubscribe
     this.unsubscribe = null
     this.listening = false
+    unsub?.()
     this.renderer.cancelMirrorTimer()
     if (this.scheduled !== null) cancelAnimationFrame(this.scheduled)
     this.scheduled = null
@@ -561,7 +561,7 @@ export class TerminalView {
   }
 
   private handleEvent(event: SessionEvent): void {
-    if (this.disposed) return
+    if (this.disposed || !this.listening) return
     switch (event.kind) {
       case 'commandStarted':
       case 'commandFinished':
@@ -584,7 +584,7 @@ export class TerminalView {
       default:
         break
     }
-    if (this.disposed) return
+    if (this.disposed || !this.listening) return
     this.options.onEvent?.(event)
   }
 
@@ -593,7 +593,7 @@ export class TerminalView {
     const epoch = this.store.epoch
     const seq = ++this.commandsSeq
     void this.source.commands().then((commands) => {
-      if (this.disposed || seq !== this.commandsSeq || (epoch >= 0 && epoch !== this.store.epoch)) return
+      if (this.disposed || !this.listening || seq !== this.commandsSeq || (epoch >= 0 && epoch !== this.store.epoch)) return
       this.commandFolds.setCommands(commands)
       this.schedule()
     }, () => {})
