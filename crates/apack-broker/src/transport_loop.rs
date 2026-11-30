@@ -2363,6 +2363,66 @@ mod reactor_unit_tests {
         drain_peer.read_exact(&mut got_drain).expect("peer must receive drained tail bytes");
         assert_eq!(&got_drain, b"DRAIN");
 
+        // 7b. `execute_actions(CloseConn)` on a saturated Unix socket parks in `draining_unix`
+        //     with a future deadline (`Instant::now() + graceful_drain_timeout`), surviving an
+        //     immediate `reap_draining_conns()` pass.
+        {
+            use std::io::Write;
+            let _sat_peer = connect_local_stream(&sock).unwrap();
+            let mut sat_server = state.listener.accept().unwrap();
+            set_stream_nonblocking(&sat_server, true).unwrap();
+            let fill = [0x55u8; 4096];
+            loop {
+                match sat_server.write(&fill) {
+                    Ok(0) => break,
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => panic!("unexpected fill write error: {e}"),
+                }
+            }
+            let sat_conn = state.alloc_conn_id();
+            let sat_tok = PollToken(sat_conn.get());
+            state.poller.register(sat_tok, stream_fd(&sat_server), Interest::READ).unwrap();
+            state.token_to_conn.insert(sat_tok, sat_conn);
+            state.core.open_connection(sat_conn, [0u8; 32], now).unwrap();
+            state.conns.insert(
+                sat_conn,
+                ConnState {
+                    stream: sat_server,
+                    token: sat_tok,
+                    write_queue: VecDeque::new(),
+                    write_queue_bytes: 0,
+                    stalled_frames: HashMap::new(),
+                    queued_frame_streams: HashMap::new(),
+                    inflight_shard_cmds: Arc::new(AtomicUsize::new(0)),
+                    inflight_input_cmds: Arc::new(AtomicUsize::new(0)),
+                    fin_pending: Arc::new(AtomicBool::new(false)),
+                },
+            );
+            state.graceful_drain_timeout = Duration::from_secs(5);
+            let before_close = Instant::now();
+            state.execute_actions(
+                vec![BrokerAction::CloseConn {
+                    conn: sat_conn,
+                    reason: CloseReason::ClientFin,
+                    final_error: Some((StreamId::CONTROL, RequestId::PUSH, BrokerMsg::Ok)),
+                    drained: Vec::new(),
+                }],
+                now,
+            );
+            let parked =
+                state.draining_unix.get(&sat_tok).expect("saturated graceful close must park in draining_unix");
+            assert!(parked.deadline > before_close, "draining_unix deadline must be in the future");
+            state.reap_draining_conns();
+            assert!(
+                state.draining_unix.contains_key(&sat_tok),
+                "fresh draining_unix conn must not be reaped immediately"
+            );
+            let _ = state.draining_unix.remove(&sat_tok);
+            let _ = state.poller.deregister(sat_tok);
+        }
+
         // 8. Round-3 M2: `DeferredResync` does NOT thrash when `remaining >= resync_cap` has not
         //    grown past `stalled_remaining`, DOES wake once `remaining` grows, AND never starves
         //    `Pacer`-stalled streams on `FrameAck` (both immediate and after a transient burst)!
