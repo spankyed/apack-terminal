@@ -88,7 +88,7 @@ describe('links (OSC 8 declared & URL/custom detectors on PackedRow)', () => {
         { colStart: 5, colLen: 4, text: 'http', linkIdx: 2 },
       ],
     })
-    expect(linkAt(allowedMailto, 1, [urls])?.target).toBe('  MAILTO:ops@example.com')
+    expect(linkAt(allowedMailto, 1, [urls])?.target).toBe('MAILTO:ops@example.com')
     expect(linkAt(allowedMailto, 6, [urls])?.target).toBe('http://example.com/ok')
 
     for (const target of [
@@ -104,6 +104,12 @@ describe('links (OSC 8 declared & URL/custom detectors on PackedRow)', () => {
       'ftp://files.example.com/a',
       'ssh://user@host',
       '/relative/path',
+      'https://evil .com',
+      'https://',
+      'mailto:',
+      'mailto:   ',
+      'https://example.com/\u009b31m',
+      '\uFEFFhttps://example.com',
     ]) {
       const bad = packRow({
         line: 3,
@@ -112,6 +118,19 @@ describe('links (OSC 8 declared & URL/custom detectors on PackedRow)', () => {
       })
       expect(linkAt(bad, 1, [urls]), `should reject ${target}`).toBeNull()
     }
+
+    // Valid ASCII-space-padded OSC 8 target returns the validated trimmed target
+    const padded = packRow({
+      line: 4,
+      links: ['', '  https://example.com/path?a=1  '],
+      runs: [{ colStart: 0, colLen: 4, text: 'good', linkIdx: 1 }],
+    })
+    expect(linkAt(padded, 1, [urls])).toEqual({
+      target: 'https://example.com/path?a=1',
+      kind: 'declared',
+      from: 0,
+      to: 4,
+    })
   })
 
   it('supports custom host detectors', () => {

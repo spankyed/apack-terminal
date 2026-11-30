@@ -360,4 +360,123 @@ describe('TerminalView v2 core lifecycle', () => {
     selfDisposing.mount(mSync.host)
     expect(activeSubscribers).toBe(0)
   })
+
+  it('guards take() against re-entrant dispose/unmount inside onSelectionChange & onFit, prevents stale fetchCommands clobbering, and releases thumb pointer capture (H4, M7, L9)', async () => {
+    // 1. H4: view.dispose() inside onSelectionChange during epoch reset aborts take() cleanly
+    const selSrc = new FakeSource()
+    let selView!: ReturnType<typeof mountedView>['view']
+    const selMount = mountedView(
+      {
+        onSelectionChange: (selected) => {
+          if (!selected) selView.dispose()
+        },
+      },
+      selSrc,
+    )
+    selView = selMount.view
+    selSrc.send(frame({ seq: 1, epoch: 1, rows: [row(0, 'hello world')] }))
+    selMount.painted()
+    // Create a selection so epoch reset triggers onSelectionChange(false) -> dispose()
+    selMount.point('pointerdown', 0, 0, { button: 0, pointerId: 1, at: 10 })
+    selMount.point('pointermove', 4, 0, { button: 0, pointerId: 1, at: 20 })
+    selMount.point('pointerup', 4, 0, { button: 0, pointerId: 1, at: 30 })
+    expect(selView.selection.span).not.toBeNull()
+    const cmdsBefore = selSrc.commandsAsked
+    // Epoch reset invokes selection.reset() -> onSelectionChange(false) -> selView.dispose() -> must abort before fetchCommands/schedule!
+    selSrc.send(frame({ seq: 2, epoch: 2, rows: [row(0, 'after reset')] }))
+    expect(selSrc.commandsAsked).toBe(cmdsBefore)
+    expect(framesWaiting()).toBe(0)
+
+    // 2. H4: view.unmount() inside onFit during frame resize aborts take() cleanly (no dangling schedule)
+    const fitSrc = new FakeSource()
+    let fitView!: ReturnType<typeof mountedView>['view']
+    let unmountOnNextFit = false
+    const fitMount = mountedView(
+      {
+        onFit: () => {
+          if (unmountOnNextFit) {
+            unmountOnNextFit = false
+            fitView.unmount()
+          }
+        },
+      },
+      fitSrc,
+    )
+    fitView = fitMount.view
+    Object.defineProperty(fitMount.host, 'clientWidth', { value: 200, configurable: true })
+    Object.defineProperty(fitMount.host, 'clientHeight', { value: 100, configurable: true })
+    const origResize = fitMount.painter.resize.bind(fitMount.painter)
+    fitMount.painter.resize = () => {
+      origResize()
+      if (unmountOnNextFit) {
+        ;(fitMount.painter as { metrics: { cellWidth: number; cellHeight: number; baseline: number } }).metrics = {
+          cellWidth: 12,
+          cellHeight: 20,
+          baseline: 16,
+        }
+      }
+    }
+    fitSrc.send(frame({ seq: 1, epoch: 1, size: { cols: 80, rows: 24 }, rows: [row(0, 'fit1')] }))
+    fitMount.painted()
+    unmountOnNextFit = true
+    fitSrc.send(frame({ seq: 2, epoch: 1, size: { cols: 100, rows: 30 }, rows: [row(0, 'fit2')] }))
+    expect(unmountOnNextFit).toBe(false)
+    expect(framesWaiting()).toBe(0)
+    fitView.dispose()
+
+    // 3. M7: Priority-3 CommandsReply started at epoch === -1 MUST NOT clobber newer Priority-2 commandStarted/commandFinished!
+    const cmdSrc = new FakeSource()
+    let resolveInitialCmds!: (cmds: CommandRecord[]) => void
+    cmdSrc.commands = () =>
+      new Promise<CommandRecord[]>((res) => {
+        resolveInitialCmds = res
+      })
+    const cmdMount = mountedView({}, cmdSrc)
+    // Before initial fetchCommands() resolves (still at epoch === -1!), a live P2 commandStarted arrives:
+    const liveCmd: CommandRecord = {
+      id: 99,
+      command: 'live-cmd',
+      cwd: '/tmp',
+      startedMs: 100,
+      finishedMs: null,
+      outcome: { kind: 'running' },
+      promptLine: 0,
+      outputLine: null,
+      endLine: null,
+    }
+    cmdSrc.pushEvent({ kind: 'commandStarted', record: liveCmd })
+    expect(cmdMount.view.commands).toEqual([liveCmd])
+    // Now stale initial CommandsReply resolves with empty list -> MUST be ignored by commandsSeq!
+    resolveInitialCmds([])
+    await settled()
+    expect(cmdMount.view.commands).toEqual([liveCmd])
+    cmdMount.view.dispose()
+
+    // 4. L9: thumbDown cleanup calls releasePointerCapture(pointerId)
+    const thumbSrc = new FakeSource()
+    const thumbMount = mountedView({}, thumbSrc)
+    thumbSrc.send(
+      frame({
+        seq: 1,
+        epoch: 1,
+        size: { cols: 20, rows: 4 },
+        firstActiveLine: 20,
+        scrollbackLines: 20,
+        rows: [row(20, 'a'), row(21, 'b'), row(22, 'c'), row(23, 'd')],
+      }),
+    )
+    thumbMount.painted()
+    const thumbEl = thumbMount.view.element.lastElementChild as HTMLElement
+    const releasedIds: number[] = []
+    thumbEl.setPointerCapture = () => {}
+    thumbEl.releasePointerCapture = (id: number) => {
+      releasedIds.push(id)
+    }
+    thumbEl.dispatchEvent(
+      Object.assign(new MouseEvent('pointerdown', { button: 0, clientY: 10, bubbles: true }), { pointerId: 7 }),
+    )
+    window.dispatchEvent(Object.assign(new MouseEvent('pointerup', { button: 0, clientY: 10 }), { pointerId: 7 }))
+    expect(releasedIds).toEqual([7])
+    thumbMount.view.dispose()
+  })
 })

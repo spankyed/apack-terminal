@@ -511,6 +511,81 @@ describe('ImageCache and TerminalView image placements', () => {
     expect(await cache.ensure(sourceFail, retryBlob)).not.toBeNull()
     expect(retryCalls).toBe(2)
 
+    // 9. L7: Non-finite maxBytes (NaN / Infinity) falls back to DEFAULT_MAX_BYTES instead of bricking cache!
+    const nanCache = new ImageCache({
+      maxBytes: Number.NaN,
+      decode: async () => {
+        const bm = fakeBitmap(8, 8)
+        return { source: bm as unknown as CanvasImageSource, width: 8, height: 8 }
+      },
+    })
+    expect(await nanCache.ensure(sourceHealthy, missingBlob)).not.toBeNull()
+    expect(nanCache.size).toBe(1)
+    nanCache.dispose()
+
+    // 10. L9: Non-finite ImagePlacement coordinates (NaN line/col/cellSpan/zIndex) are skipped without crashing!
+    const badPlaceSource = new FakeSource()
+    badPlaceSource.blobs.set(blobHashToHex(pieceBlob), { blob: pieceBlob, encoding: 'png', bytes: new Uint8Array([5]) })
+    badPlaceSource.imagePlacements = [
+      {
+        blob: pieceBlob,
+        line: Number.NaN,
+        col: 0,
+        cellSpan: [2, 2],
+        cellOffset: [0, 0],
+        pixelSize: [16, 16],
+        sourceRect: [0, 0, 16, 16],
+        zIndex: 0,
+      },
+      {
+        blob: pieceBlob,
+        line: 0,
+        col: Number.NaN,
+        cellSpan: [2, 2],
+        cellOffset: [0, 0],
+        pixelSize: [16, 16],
+        sourceRect: [0, 0, 16, 16],
+        zIndex: 0,
+      },
+      {
+        blob: pieceBlob,
+        line: 0,
+        col: 0,
+        cellSpan: [Number.NaN, 2],
+        cellOffset: [0, 0],
+        pixelSize: [16, 16],
+        sourceRect: [0, 0, 16, 16],
+        zIndex: 0,
+      },
+      {
+        blob: pieceBlob,
+        line: 0,
+        col: 0,
+        cellSpan: [2, 2],
+        cellOffset: [0, 0],
+        pixelSize: [16, 16],
+        sourceRect: [0, 0, 16, 16],
+        zIndex: Number.NaN,
+      },
+      {
+        blob: pieceBlob,
+        line: 0,
+        col: 1,
+        cellSpan: [2, 1],
+        cellOffset: [0, 0],
+        pixelSize: [16, 16],
+        sourceRect: [0, 0, 16, 16],
+        zIndex: 1,
+      },
+    ]
+    const badPlaceMount = mountedView({ imageCache: pieceCache }, badPlaceSource)
+    badPlaceSource.send(frame({ seq: 1, imagesGen: 1, rows: [row(0, 'ok')] }))
+    await settled()
+    const placeScene = badPlaceMount.painted()
+    expect(placeScene.images).toHaveLength(1)
+    expect(placeScene.images![0]!.x).toBe(10)
+    badPlaceMount.view.dispose()
+
     view.dispose()
     pieceCache.dispose()
     badDimCache.dispose()

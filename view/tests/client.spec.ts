@@ -763,4 +763,121 @@ describe('TerminalClient & BrokerSessionSource', () => {
 
     client.close()
   })
+
+  it('re-prepends undelivered replay frames on re-entrant unsub, guards auto-ack on sinks.size > 0, snapshots sinks, and clamps maxInFlightFrames to u16', async () => {
+    const pipe = new MockBrokerPipe()
+    const acks: Array<{ streamId: number; seq: number; maxFrames: number }> = []
+    pipe.onClientFrame = (streamId, reqId, msg) => {
+      if (msg.kind === 'hello') {
+        pipe.pushBroker(CONTROL_STREAM_ID, reqId, {
+          kind: 'helloOk',
+          protocolVersion: PROTOCOL_VERSION,
+          authRequired: false,
+          serverNonce: new Uint8Array(32),
+          wordDelimiters: ' ',
+          capabilities: 0,
+        })
+      } else if (msg.kind === 'attach') {
+        pipe.pushBroker(CONTROL_STREAM_ID, reqId, {
+          kind: 'attached',
+          session: msg.session,
+          streamId: msg.streamId,
+          size: { cols: 80, rows: 24 },
+          epoch: 1,
+          firstActiveLine: 0,
+          scrollbackLines: 0,
+          foreground: null,
+          statuses: [],
+        })
+      } else if (msg.kind === 'frameAck') {
+        acks.push({ streamId, seq: msg.seq, maxFrames: msg.credit.maxFrames })
+      }
+    }
+
+    const client = await TerminalClient.connect(pipe.stream, { clientName: 'reentrancy-test' })
+
+    // 1. L8: maxInFlightFrames > 0xffff clamps to 0xffff (valid u16)
+    const clamped = await client.attachSession(201, { maxInFlightFrames: 100_000 })
+    const clampedSub = clamped.subscribe({ onFrame: () => {}, onSearchMatches: () => {}, onSearchDelta: () => {} })
+    expect(clamped.currentCredit().maxFrames).toBe(0xffff)
+    clampedSub()
+
+    // 2. H4: Manual-ack sole sink unsubscribing inside live onFrame MUST NOT auto-ack!
+    const acksBefore = acks.length
+    const manualOnly = await client.attachSession(203)
+    const manualSeen: number[] = []
+    const unsubManual = manualOnly.subscribe(
+      {
+        onFrame: (f) => {
+          manualSeen.push(f.seq)
+          if (f.seq === 1) unsubManual()
+        },
+        onSearchMatches: () => {},
+        onSearchDelta: () => {},
+      },
+      { manualAck: true },
+    )
+    pipe.pushBroker(manualOnly.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(1, 'live1') })
+    expect(manualSeen).toEqual([1])
+    // Because zero sinks remain after unsubManual(), NEITHER unsub() NOR handleStreamMessage() may auto-ack!
+    expect(acks.length).toBe(acksBefore)
+
+    // 3. H4: Snapshot `[...this.sinks]` skips sibling sink removed during live frame dispatch
+    const snapA: number[] = []
+    const snapB: number[] = []
+    let unsubB!: () => void
+    const liveSnap = await client.attachSession(204)
+    const unsubA = liveSnap.subscribe({
+      onFrame: (f) => {
+        snapA.push(f.seq)
+        unsubB()
+      },
+      onSearchMatches: () => {},
+      onSearchDelta: () => {},
+    })
+    unsubB = liveSnap.subscribe({
+      onFrame: (f) => snapB.push(f.seq),
+      onSearchMatches: () => {},
+      onSearchDelta: () => {},
+    })
+    pipe.pushBroker(liveSnap.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(1, 'snap') })
+    expect(snapA).toEqual([1])
+    expect(snapB).toEqual([])
+    unsubA()
+
+    // 4. H4: Re-entrant unsubscribe during multi-frame subscribe() replay preserves undelivered frames
+    //    [2, 3] for the next subscriber AND does not auto-ack when zero sinks remain!
+    const replay = await client.attachSession(202)
+    pipe.pushBroker(replay.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(1, 'f1') })
+    pipe.pushBroker(replay.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(2, 'f2') })
+    pipe.pushBroker(replay.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(3, 'f3') })
+    const replaySeen1: number[] = []
+    const replaySeen2: number[] = []
+    let unsubSame!: () => void
+    const sameSink = {
+      onFrame: (f: FrameUpdate) => {
+        replaySeen1.push(f.seq)
+        if (f.seq === 1) {
+          unsubSame = replay.subscribe(sameSink)
+          unsubSame()
+        }
+      },
+      onSearchMatches: () => {},
+      onSearchDelta: () => {},
+    }
+    const acksBeforeReplay = acks.length
+    replay.subscribe(sameSink, { manualAck: true })
+    expect(replaySeen1).toEqual([1])
+    expect(acks.length).toBe(acksBeforeReplay)
+    const unsubNext = replay.subscribe({
+      onFrame: (f) => replaySeen2.push(f.seq),
+      onSearchMatches: () => {},
+      onSearchDelta: () => {},
+    })
+    expect(replaySeen2).toEqual([2, 3])
+    expect(acks.length).toBe(acksBeforeReplay + 1)
+    unsubNext()
+
+    client.close()
+  })
 })

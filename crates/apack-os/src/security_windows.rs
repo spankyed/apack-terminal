@@ -102,6 +102,9 @@ pub(crate) fn user_sid_for_process(process: HANDLE) -> io::Result<U16CString> {
 
 #[cfg(test)]
 mod tests {
+    use interprocess::os::windows::security_descriptor::AsSecurityDescriptorExt;
+    use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION};
+
     use super::*;
 
     #[test]
@@ -113,6 +116,14 @@ mod tests {
         let sid = current_user_sid().expect("read current user SID");
         let text = sid.to_string_lossy();
         assert!(text.starts_with("S-1-"), "unexpected SID format: {text}");
-        let _sd = owner_only_security_descriptor().expect("build owner-only descriptor");
+        let sd = owner_only_security_descriptor().expect("build owner-only descriptor");
+        let sddl = sd
+            .serialize(OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, |s| s.to_string_lossy())
+            .expect("serialize owner-only descriptor");
+        assert!(sddl.starts_with("O:"), "expected explicit owner in SDDL, got {sddl}");
+        assert!(sddl.contains("D:P("), "expected protected owner-only DACL in SDDL, got {sddl}");
+        assert!(sddl.contains(&text), "expected current user SID {text} in SDDL, got {sddl}");
+        assert!(sddl.contains("SY"), "expected SYSTEM ACE in SDDL, got {sddl}");
+        assert!(!sddl.contains("WD"), "must never grant Everyone (WD): {sddl}");
     }
 }

@@ -56,7 +56,8 @@ export class ImageCache {
   private disposed = false
 
   constructor(options: ImageCacheOptions = {}) {
-    this.maxBytes = Math.max(1024, options.maxBytes ?? DEFAULT_MAX_BYTES)
+    const rawMax = options.maxBytes ?? DEFAULT_MAX_BYTES
+    this.maxBytes = Number.isFinite(rawMax) ? Math.max(1024, rawMax) : DEFAULT_MAX_BYTES
     this.decode = options.decode ?? defaultDecodeBlob
   }
 
