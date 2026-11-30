@@ -121,7 +121,6 @@ pub struct WalWriter {
     dir: PathBuf,
     meta: RecordingMeta,
     config: WalConfig,
-    claim: WriterClaim,
     registry: RecordingRegistry,
     closed: Vec<ClosedSegment>,
     active: Option<ActiveSegment>,
@@ -133,6 +132,9 @@ pub struct WalWriter {
     non_ground_dropped: u64,
     overflow_dropped: u64,
     encode_buf: Vec<u8>,
+    /// Declared LAST so `active` closes its OS `File` handle strictly BEFORE `WriterClaim::drop`
+    /// removes the registry entry and broadcasts `WriterStage::Done` to waiting readers/writers.
+    claim: WriterClaim,
 }
 
 pub(crate) fn seal_unsealed_non_tail_file(
@@ -145,6 +147,7 @@ pub(crate) fn seal_unsealed_non_tail_file(
     if sealed_len > max_file_bytes {
         return Err(WalError::LimitExceeded("unsealed non-tail segment exceeds MAX_SEGMENT_FILE_BYTES"));
     }
+    file.seek(SeekFrom::Start(valid_records_end as u64))?;
     if let Err(err) = file.write_all(encoded_footer).and_then(|()| file.sync_data()) {
         let _ = file.set_len(valid_records_end as u64);
         return Err(WalError::Io(err));

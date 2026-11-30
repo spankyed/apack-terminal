@@ -267,8 +267,10 @@ fn e2e_leases_kept_pinning_tier2_compression_foreground_verify_and_kill_escalati
                 break;
             }
         }
-        assert!(saw_exited2, "expected BrokerMsg::Exited before immediate restore Spawn");
-        let resume_spec = echo_command_spec("H3_RESUMED_OK", Some(handoff_spawn_str.clone()), Some(handoff_spawn_str));
+        assert!(saw_exited2, "expected BrokerMsg::Exited before immediate Spawn");
+        // Use `restore_from: None` so `handle_spawn` exercises `claim_writer` directly without
+        // `discover_and_pin` settling `Finishing -> Done` beforehand.
+        let resume_spec = echo_command_spec("H3_RESUMED_OK", Some(handoff_spawn_str), None);
         let (s_resumed, _) = c2.spawn(resume_spec).unwrap();
         assert_eq!(
             c2.wait(s_resumed, WaitCondition::Text(String::from("H3_RESUMED_OK")), 5_000).unwrap(),
