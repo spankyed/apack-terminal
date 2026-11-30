@@ -222,3 +222,13 @@ test('packs @apackdev/terminal-view with gitHead stamped and refuses missing bui
   fs.rmSync(path.join(fakeView, 'dist', 'index.js'));
   assert.throws(() => packView({ commit: COMMIT, viewDir: fakeView, out }), /dist\/index\.js/);
 });
+
+test('quoteCmdArg safely escapes Windows trailing backslashes and %VAR% and rejects illegal cmd chars', async () => {
+  const { quoteCmdArg } = await import('../release/pack.mjs');
+  assert.equal(quoteCmdArg('C:\\'), '"C:\\\\"');
+  assert.equal(quoteCmdArg('C:\\tmp\\%TEMP%\\out'), '"C:\\tmp\\\\"^%"TEMP"^%"\\out"');
+  assert.equal(quoteCmdArg('C:\\work\\%20 dir\\out\\'), '"C:\\work\\\\"^%"20 dir\\out\\\\"');
+  for (const bad of ['foo"bar&calc', 'line1\nline2', 'line1\rline2', 'nul\0byte']) {
+    assert.throws(() => quoteCmdArg(bad), /unsafe Windows cmd\.exe argument/);
+  }
+});

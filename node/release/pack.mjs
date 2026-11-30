@@ -94,14 +94,19 @@ export function releasedMainManifest(main, repo, commit) {
   return { ...rest, optionalDependencies, gitHead: commit };
 }
 
-function quoteCmdArg(value) {
-  // Double backslashes that immediately precede a quote or end-of-argument so Windows CRT
-  // CommandLineToArgvW does not treat a trailing `\` as escaping the closing `"`, and double `%`
-  // so cmd.exe does not expand environment variables inside directory names.
-  const escaped = String(value)
-    .replace(/(\\*)"/g, '$1$1""')
-    .replace(/(\\+)$/g, '$1$1')
-    .replace(/%/g, '%%');
+export function quoteCmdArg(value) {
+  const text = String(value);
+  // Reject characters that are illegal in Windows paths and cannot safely round-trip through
+  // `cmd.exe /c` + `.cmd` `%*` forwarding (CVE-2024-24576 class).
+  if (/["\r\n\0]/.test(text)) {
+    throw new Error(`unsafe Windows cmd.exe argument: ${JSON.stringify(text)}`);
+  }
+  // Double backslashes immediately preceding `%` or end-of-argument so Windows CRT
+  // CommandLineToArgvW does not treat `\"` as an escaped quote, and break out of quotes around
+  // each `%` (`"^%"`) so non-batch `cmd.exe /c` cannot expand `%VAR%`.
+  const escaped = text
+    .replace(/(\\*)(%)/g, '$1$1"^%"')
+    .replace(/(\\+)$/g, '$1$1');
   return `"${escaped}"`;
 }
 
@@ -109,9 +114,11 @@ function npmPack(directory, out) {
   const args = ['pack', '--json', '--pack-destination', out];
   let packed;
   if (process.platform === 'win32') {
-    const npmCli =
-      process.env.npm_execpath ||
-      path.join(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js');
+    const envCli = process.env.npm_execpath;
+    const isNpmCli = Boolean(envCli && path.basename(envCli).toLowerCase() === 'npm-cli.js' && fs.existsSync(envCli));
+    const npmCli = isNpmCli
+      ? envCli
+      : path.join(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js');
     if (fs.existsSync(npmCli)) {
       packed = spawnSync(process.execPath, [npmCli, ...args], {
         cwd: directory,

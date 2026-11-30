@@ -63,11 +63,18 @@ const THEN: &[Step] = &[
 /// A repository check this task runs in-process, by the name it prints
 pub type Check<'a> = (&'a str, &'a dyn Fn() -> Result<(), String>);
 
+/// Resolves a step executable name for `os` (on Windows, `npm` is shipped as `npm.cmd`, which
+/// `std::process::Command` only resolves when the `.cmd` suffix is explicit).
+pub fn resolve_program<'a>(os: &str, program: &'a str) -> &'a str {
+    if os == "windows" && program == "npm" { "npm.cmd" } else { program }
+}
+
 fn run(root: &Path, step: &Step) -> Result<(), String> {
     let (program, args) = step.command.split_first().expect("a step runs something");
+    let executable = resolve_program(std::env::consts::OS, program);
     let started = Instant::now();
     println!("pre-push: {}", step.name);
-    let status = Command::new(program)
+    let status = Command::new(executable)
         .args(args.iter().copied())
         .envs(step.env.iter().copied())
         .current_dir(root)
@@ -240,4 +247,17 @@ pub fn pre_push(root: &Path, args: &[String], checks: &[Check<'_>]) -> Result<()
     mutants_of_the_change(root, &base)?;
     println!("pre-push: everything passed in {:.0?}", started.elapsed());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_program;
+
+    #[test]
+    fn resolve_program_maps_npm_to_npm_cmd_on_windows_only() {
+        assert_eq!(resolve_program("windows", "npm"), "npm.cmd");
+        assert_eq!(resolve_program("windows", "cargo"), "cargo");
+        assert_eq!(resolve_program("linux", "npm"), "npm");
+        assert_eq!(resolve_program("macos", "npm"), "npm");
+    }
 }
