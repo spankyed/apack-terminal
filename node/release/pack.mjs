@@ -94,13 +94,19 @@ export function releasedMainManifest(main, repo, commit) {
   return { ...rest, optionalDependencies, gitHead: commit };
 }
 
-function quoteCmdArg(value) {
-  // Escape for Windows CRT CommandLineToArgvW (`\"` and trailing `\`) and prevent `%VAR%`
-  // expansion under non-batch `cmd.exe /c` by breaking out of quotes around each `%`.
-  const escaped = String(value)
-    .replace(/(\\*)"/g, '$1$1\\"')
-    .replace(/(\\+)$/g, '$1$1')
-    .replace(/%/g, '"^%"');
+export function quoteCmdArg(value) {
+  const text = String(value);
+  // Reject characters that are illegal in Windows paths and cannot safely round-trip through
+  // `cmd.exe /c` + `.cmd` `%*` forwarding (CVE-2024-24576 class).
+  if (/["\r\n\0]/.test(text)) {
+    throw new Error(`unsafe Windows cmd.exe argument: ${JSON.stringify(text)}`);
+  }
+  // Double backslashes immediately preceding `%` or end-of-argument so Windows CRT
+  // CommandLineToArgvW does not treat `\"` as an escaped quote, and break out of quotes around
+  // each `%` (`"^%"`) so non-batch `cmd.exe /c` cannot expand `%VAR%`.
+  const escaped = text
+    .replace(/(\\*)(%)/g, '$1$1"^%"')
+    .replace(/(\\+)$/g, '$1$1');
   return `"${escaped}"`;
 }
 
@@ -109,7 +115,7 @@ function npmPack(directory, out) {
   let packed;
   if (process.platform === 'win32') {
     const envCli = process.env.npm_execpath;
-    const isNpmCli = envCli && path.basename(envCli).toLowerCase() === 'npm-cli.js';
+    const isNpmCli = Boolean(envCli && path.basename(envCli).toLowerCase() === 'npm-cli.js' && fs.existsSync(envCli));
     const npmCli = isNpmCli
       ? envCli
       : path.join(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js');
