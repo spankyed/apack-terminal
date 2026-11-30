@@ -601,15 +601,14 @@ export class TerminalView {
 
   private take(frame: FrameUpdate): void {
     if (this.disposed || !this.listening) return
+    const gen = this.listenGen
     const moved = frame.epoch !== this.store.epoch
     const after = moved ? this.viewport.acrossReset() : undefined
     const near = moved || this.viewport.following ? frame.firstActiveLine : this.viewport.top
     const { reset, changed } = this.store.apply(frame, near)
-
     if (reset) this.commandFolds.clearFolds()
     after?.()
     this.viewport.settle()
-
     // Commit pure view state, canvas size & `unacknowledgedSeq` before synchronous host callbacks.
     const resized = frame.size.cols !== this.columns || frame.size.rows !== this.rows
     this.columns = frame.size.cols
@@ -622,7 +621,6 @@ export class TerminalView {
       this.reverseVideo = frame.modes.reverseVideo
       this.recolour()
     }
-
     if (reset) {
       this.commandsSeq += 1
       this.renderer.resetForEpoch()
@@ -632,21 +630,20 @@ export class TerminalView {
       this.commandFolds.setCommands([])
       if (this.disposed) return
       this.search.resetForEpoch()
-      if (this.disposed || !this.listening) return
+      if (this.disposed || !this.listening || gen !== this.listenGen) return
       this.fetchCommands()
     } else {
       for (const line of changed) this.renderer.deleteDrawing(line)
     }
-
     this.renderer.syncFrameImages(frame)
     if (resized) {
       if (metricsChanged) this.fit()
-      if (this.disposed || !this.listening) return
+      if (this.disposed || !this.listening || gen !== this.listenGen) return
       this.pointer.refreshBox()
     }
     this.blink.resetCursor()
     this.followingMayHaveChanged()
-    if (this.disposed || !this.listening) return
+    if (this.disposed || !this.listening || gen !== this.listenGen) return
     this.schedule()
   }
 

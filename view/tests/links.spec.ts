@@ -117,6 +117,8 @@ describe('links (OSC 8 declared & URL/custom detectors on PackedRow)', () => {
       'https:///etc/passwd',
       'https://\\evil.com',
       'mailto:/foo',
+      'mailto:\\foo',
+      'mailto:\\\\evil.com\\share',
       'mailto:?subject=hi',
     ]) {
       const bad = packRow({

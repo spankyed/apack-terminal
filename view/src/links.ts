@@ -54,7 +54,7 @@ function safeDeclaredTarget(target: string): string | null {
   }
   if (parsed.protocol === 'mailto:') {
     const recipient = parsed.pathname.trim()
-    return recipient.length > 0 && !recipient.startsWith('/') ? trimmed : null
+    return recipient.length > 0 && !/^[/\\]/.test(recipient) ? trimmed : null
   }
   return null
 }

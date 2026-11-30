@@ -613,15 +613,8 @@ describe('TerminalView v2 core lifecycle', () => {
           if (this.sink === sink) this.sink = null
         }
         options?.onSubscribed?.(unsub)
-        if (this.buffered.length > 0) {
-          const frames = this.buffered.splice(0, this.buffered.length)
-          for (let i = 0; i < frames.length; i += 1) {
-            if (!this.activeSinks.has(sink)) {
-              if (this.activeSinks.size === 0) this.buffered.unshift(...frames.slice(i))
-              break
-            }
-            sink.onFrame(frames[i]!)
-          }
+        while (this.activeSinks.has(sink) && this.buffered.length > 0) {
+          sink.onFrame(this.buffered.shift()!)
         }
         if (this.pendingEnded !== null && this.activeSinks.has(sink)) {
           sink.onEvent?.(this.pendingEnded)
@@ -658,13 +651,23 @@ describe('TerminalView v2 core lifecycle', () => {
     reparentSrc.send(frame({ seq: 1, epoch: 1, rows: [row(0, 'reparent-1')] }))
     reparentMount.painted()
     reparentView.unmount()
-    reparentSrc.buffered.push(frame({ seq: 2, epoch: 2, rows: [row(0, 'reparent-2')] }))
+    reparentSrc.buffered.push(
+      frame({ seq: 2, epoch: 2, imagesGen: 2, rows: [row(0, 'reparent-2')] }),
+      frame({ seq: 3, epoch: 2, imagesGen: 3, rows: [row(0, 'reparent-3')] }),
+    )
+    const cmdsBeforeReparent = reparentSrc.commandsAsked
+    const imgsBeforeReparent = reparentSrc.imagesAsked
     reparentOnce = true
     reparentView.mount(reparentMount.host)
     expect(reparentOnce).toBe(false)
     expect(reparentSrc.activeSinks.size).toBe(1)
+    // Outer take(f2) must abort via listenGen without duplicating fetchCommands() or clobbering f3's imagesGen=3!
+    expect(reparentSrc.commandsAsked).toBe(cmdsBeforeReparent + 1)
+    expect(reparentSrc.imagesAsked).toBe(imgsBeforeReparent + 1)
+    const afterReparentScene = reparentMount.painted()
+    expect(afterReparentScene.rows[0]?.glyphs.map((g) => g.text).join('')).toBe('reparent-3')
     const paintsBeforeLive = reparentMount.painter.scenes.length
-    reparentSrc.send(frame({ seq: 3, epoch: 2, rows: [row(0, 'live-after-reparent')] }))
+    reparentSrc.send(frame({ seq: 4, epoch: 2, imagesGen: 3, rows: [row(0, 'live-after-reparent')] }))
     const liveScene = reparentMount.painted()
     expect(reparentMount.painter.scenes.length).toBe(paintsBeforeLive + 1)
     expect(liveScene.rows[0]?.glyphs.map((g) => g.text).join('')).toBe('live-after-reparent')

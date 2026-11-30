@@ -840,15 +840,8 @@ export class BrokerSessionSource implements TerminalSource {
         active = false
       }
       options?.onSubscribed?.(unsubDisposed)
-      if (this.bufferedFrames.length > 0) {
-        const frames = this.bufferedFrames.splice(0, this.bufferedFrames.length)
-        for (let i = 0; i < frames.length; i += 1) {
-          if (!active) {
-            for (let j = i; j < frames.length; j += 1) this.pushBufferedFrame(frames[j]!)
-            break
-          }
-          sink.onFrame(frames[i]!)
-        }
+      while (active && this.bufferedFrames.length > 0) {
+        sink.onFrame(this.bufferedFrames.shift()!)
       }
       if (pendingEnded !== null && active) sink.onEvent?.(pendingEnded)
       return unsubDisposed
@@ -869,19 +862,8 @@ export class BrokerSessionSource implements TerminalSource {
     this.sinks.add(sink)
     if (options?.manualAck) this.manualAckSinks.add(sink)
     options?.onSubscribed?.(unsub)
-    if (this.bufferedFrames.length > 0) {
-      const frames = this.bufferedFrames.splice(0, this.bufferedFrames.length)
-      for (let i = 0; i < frames.length; i += 1) {
-        if (this.disposed || !this.sinks.has(sink)) {
-          if (!this.disposed && this.sinks.size === 0) {
-            const newlyBuffered = this.bufferedFrames.splice(0, this.bufferedFrames.length)
-            for (let j = i; j < frames.length; j += 1) this.pushBufferedFrame(frames[j]!)
-            for (const newer of newlyBuffered) this.pushBufferedFrame(newer)
-          }
-          break
-        }
-        sink.onFrame(frames[i]!)
-      }
+    while (!this.disposed && this.sinks.has(sink) && this.bufferedFrames.length > 0) {
+      sink.onFrame(this.bufferedFrames.shift()!)
     }
     if (!this.disposed && this.sinks.size > 0 && this.manualAckSinks.size === 0 && this.lastSeq > this.lastAckedSeq) {
       this.ackFrame(this.lastSeq)
