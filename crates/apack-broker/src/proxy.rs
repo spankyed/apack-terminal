@@ -148,10 +148,24 @@ pub(crate) fn connect_or_autostart_with<F>(
     socket_path: &str,
     autostart: bool,
     timeout: Duration,
-    mut spawn_broker: F,
+    spawn_broker: F,
 ) -> io::Result<Stream>
 where
     F: FnMut(&str) -> io::Result<Option<Child>>,
+{
+    connect_or_autostart_with_hook(socket_path, autostart, timeout, spawn_broker, |_| {})
+}
+
+pub(crate) fn connect_or_autostart_with_hook<F, H>(
+    socket_path: &str,
+    autostart: bool,
+    timeout: Duration,
+    mut spawn_broker: F,
+    mut on_held_poll: H,
+) -> io::Result<Stream>
+where
+    F: FnMut(&str) -> io::Result<Option<Child>>,
+    H: FnMut(usize),
 {
     match connect_verified(socket_path) {
         Ok(stream) => return Ok(stream),
@@ -222,6 +236,7 @@ where
                 if needs_respawn {
                     if held_polls_left > 0 {
                         held_polls_left -= 1;
+                        on_held_poll(held_polls_left);
                     } else if spawns < MAX_AUTOSTART_SPAWNS {
                         spawns += 1;
                         needs_respawn = false;
@@ -431,10 +446,9 @@ where
         let replay_writer = match thread::Builder::new().name(String::from("apack-proxy-replay")).spawn(move || {
             if !replay_cancel_w.load(Ordering::Acquire) {
                 let mut tx2: &Stream = &replay_stream;
-                let write_ok = tx2.write_all(&replay_bytes).and_then(|()| tx2.flush()).is_ok();
+                let write_ok = tx2.write_all(&replay_bytes).is_ok();
                 if should_send_replay_fin(write_ok, already_eof, replay_cancel_w.load(Ordering::Acquire)) {
                     let _ = tx2.write_all(&FIN_FRAME);
-                    let _ = tx2.flush();
                 }
             }
             let (lock, cond) = &*replay_link;

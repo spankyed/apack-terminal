@@ -222,7 +222,7 @@ impl WalWriter {
             }
 
             // Tail segment or unsealed/corrupt earlier segment: bounded read + full SHA-256 scan.
-            let bytes = read_regular_file_bounded(&path, MAX_SEGMENT_FILE_BYTES, "WAL segment file")?;
+            let bytes = read_regular_file_bounded(&path, max_file_bytes, "WAL segment file")?;
             let scan = scan_segment(&bytes);
             let Some((first, kf)) = scan.records.first().and_then(|rec| match &rec.record {
                 WalRecord::Keyframe(kf) => Some((rec, kf)),
@@ -289,6 +289,10 @@ impl WalWriter {
                     )?;
                     Ok((None, Some(sealed_len)))
                 } else {
+                    if (scan.valid_records_end as u64).saturating_add(crate::SEGMENT_FOOTER_LEN as u64) > max_file_bytes
+                    {
+                        return Err(WalError::LimitExceeded("WAL segment file"));
+                    }
                     Ok((Some(file), None))
                 }
             })?;
@@ -615,6 +619,9 @@ impl WalWriter {
         let Some(active) = self.active.as_mut() else {
             return Ok(());
         };
+        if active.size_bytes.saturating_add(crate::SEGMENT_FOOTER_LEN as u64) > max_file_bytes {
+            return Err(WalError::LimitExceeded("WAL segment file"));
+        }
         active.file.sync_data()?;
 
         let footer = SegmentFooter {
@@ -1017,6 +1024,19 @@ impl WalHandle {
         self.rollover_needed.swap(false, Ordering::AcqRel)
     }
 
+    /// Lightweight O(1) preflight matching [`Self::start_segment`] admission rules so callers
+    /// skip expensive keyframe extraction when the async worker is failed, closed, or backlogged.
+    pub fn can_accept_segment(&self) -> bool {
+        if self.is_failed() {
+            return false;
+        }
+        let (lock, _) = &*self.shared;
+        let state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        !state.closed
+            && state.control_queued < MAX_CONTROL_QUEUE_LEN
+            && (state.queued_bytes == 0 || state.queued_bytes < self.max_backlog)
+    }
+
     /// Enqueues a new segment starting with `keyframe`, bounded by BOTH [`MAX_CONTROL_QUEUE_LEN`]
     /// and `max_backlog_bytes` (admitting a single keyframe when the queue is empty so rollovers
     /// never deadlock, while preventing zero-cost rollover cascades from exhausting RAM).
@@ -1300,6 +1320,11 @@ impl WalHandle {
         if let Some(handle) = self.thread.take() {
             reaper.reap(handle);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_closed_for_test(&self) {
+        self.shared.0.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
     }
 
     #[cfg(test)]

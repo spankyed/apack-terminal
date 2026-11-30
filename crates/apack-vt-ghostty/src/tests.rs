@@ -1933,4 +1933,64 @@ fn pr114_round3_deccolm_reconcile_row_col_bounds_and_event_coalescing() {
             VtEvent::Progress { state: ProgressState::None, percent: None },
         ]
     );
+
+    // 5. M7: Same-width 80x24 DECCOLM and same-slice round-trip DECCOLM clear DEC mode 2026 silently
+    //    inside `libghostty-vt`; `GhosttyEngine` must still emit `VtEvent::SyncOutput(false)`.
+    let mut vt80 = GhosttyEngine::new(GhosttyConfig::new(grid(80, 24))).unwrap();
+    let mut ev80 = Vec::new();
+    vt80.feed(b"\x1b[?2026h\x1b[?40h\x1b[?3l", &mut ev80);
+    assert!(ev80.contains(&VtEvent::SyncOutput(true)), "mode 2026h must emit SyncOutput(true): {ev80:?}");
+    assert_eq!(
+        ev80.iter().filter(|e| **e == VtEvent::SyncOutput(false)).count(),
+        1,
+        "same-width 80-col DECCOLM must release mode 2026 with exactly one SyncOutput(false): {ev80:?}"
+    );
+    // Round-trip DECCOLM across slices: hold in slice 1, flip 132->80 in slice 2.
+    ev80.clear();
+    vt80.feed(b"\x1b[?2026h", &mut ev80);
+    assert_eq!(ev80, vec![VtEvent::SyncOutput(true)]);
+    ev80.clear();
+    vt80.feed(b"\x1b[?40h\x1b[?3h\x1b[?3l", &mut ev80);
+    assert!(ev80.contains(&VtEvent::SyncOutput(false)), "round-trip DECCOLM must emit SyncOutput(false): {ev80:?}");
+    // Explicit resize while mode 2026 is held must also emit SyncOutput(false), and restore_snapshot
+    // must sync `sync_output_held` from the restored handle so a pre-restore hold cannot leak across
+    // snapshot restore and emit a spurious SyncOutput(false) on the next plain feed.
+    let snap_clean = vt80.export_snapshot(64 * 1024).expect("export clean snapshot");
+    ev80.clear();
+    vt80.feed(b"\x1b[?2026h", &mut ev80);
+    ev80.clear();
+    assert!(vt80.resize(grid(90, 24), CellPx::default(), &mut ev80));
+    assert!(
+        ev80.contains(&VtEvent::SyncOutput(false)),
+        "explicit resize clearing mode 2026 must emit SyncOutput(false)"
+    );
+    // Resizing when mode 2026 is NOT held must NOT emit a spurious SyncOutput(false).
+    ev80.clear();
+    assert!(vt80.resize(grid(92, 24), CellPx::default(), &mut ev80));
+    assert!(
+        !ev80.contains(&VtEvent::SyncOutput(false)),
+        "resize while mode 2026 is not held must not emit spurious SyncOutput(false): {ev80:?}"
+    );
+    // Arm mode 2026h again, then restore `snap_clean` (where mode 2026 is false).
+    ev80.clear();
+    vt80.feed(b"\x1b[?2026h", &mut ev80);
+    vt80.restore_snapshot(&snap_clean).expect("restore snapshot");
+    ev80.clear();
+    vt80.feed(b"hello", &mut ev80);
+    assert!(
+        !ev80.contains(&VtEvent::SyncOutput(false)),
+        "restore_snapshot must resync sync_output_held to false so plain feed emits no spurious SyncOutput(false): {ev80:?}"
+    );
+
+    // 6. L9: Out-of-range `text_of_rect` and `text_of_batched` spans clamp cleanly to `[oldest, total)`
+    //    without emitting spurious blank newlines.
+    let mut vt_clamp = GhosttyEngine::new(GhosttyConfig::new(grid(20, 4))).unwrap();
+    let mut ev_clamp = Vec::new();
+    vt_clamp.feed(b"row0\r\nrow1\r\nrow2\r\nrow3", &mut ev_clamp);
+    let fully_oob = CellSpan { start: CellPos { line: 100, col: 0 }, end: CellPos { line: 105, col: 10 } };
+    assert_eq!(vt_clamp.text_of_rect(fully_oob, 1024), "");
+    assert_eq!(vt_clamp.text_of_batched(fully_oob, 1024, 64), "");
+    let partial_oob = CellSpan { start: CellPos { line: 2, col: 1 }, end: CellPos { line: 10, col: 3 } };
+    assert_eq!(vt_clamp.text_of_rect(partial_oob, 1024), "ow2\now3");
+    assert_eq!(vt_clamp.text_of_batched(partial_oob, 1024, 64), "ow2\nrow3");
 }

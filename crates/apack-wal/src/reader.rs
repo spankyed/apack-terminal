@@ -173,6 +173,7 @@ fn index_segment(seg_id: u64, path: PathBuf, allow_fast_footer: bool) -> Result<
 }
 
 fn try_read_footer_from_file(file: &mut File, len: u64) -> Result<Option<SegmentFooter>, WalError> {
+    check_file_size(len, MAX_SEGMENT_FILE_BYTES, "WAL segment file")?;
     let min_sealed_len = (MIN_RECORD_LEN + SEGMENT_FOOTER_LEN) as u64;
     if len < min_sealed_len {
         return Ok(None);
@@ -206,7 +207,6 @@ pub(crate) fn read_sealed_header_and_footer(
     let Some(footer) = try_read_footer_from_file(&mut file, file_len)? else {
         return Ok(None);
     };
-    check_file_size(file_len, MAX_SEGMENT_FILE_BYTES, "WAL segment file")?;
     file.seek(SeekFrom::Start(0))?;
     let mut head = [0u8; RECORD_HEADER_LEN];
     file.read_exact(&mut head)?;

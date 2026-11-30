@@ -226,6 +226,7 @@ pub struct GhosttyEngine {
     full_dirty: bool,
     viewport_hashes: Vec<u64>,
     cursor_defaults: Option<(CursorShape, bool)>,
+    sync_output_held: bool,
     callbacks: CallbackBox,
 }
 
@@ -331,6 +332,7 @@ impl GhosttyEngine {
             full_dirty: true,
             viewport_hashes: vec![0u64; usize::from(config.size.rows.get())],
             cursor_defaults: None,
+            sync_output_held: false,
             callbacks,
         };
         engine.configure_handle(engine.handle, false)?;
@@ -395,10 +397,9 @@ impl GhosttyEngine {
                 post_events.push(ev);
             }
         }
-        if !crate::input::query_mode(self.handle, SYNC_OUTPUT_MODE) {
-            post_events.push(VtEvent::SyncOutput(false));
-        }
-        let committed = resolve_reconciled_size(res, self.size, lc, lr);
+        let actual_cols = read_u16(self.handle, sys::TerminalData::COLS).unwrap_or(lc);
+        let actual_rows = read_u16(self.handle, sys::TerminalData::ROWS).unwrap_or(lr);
+        let committed = resolve_reconciled_size(res, self.size, actual_cols, actual_rows);
         self.size = committed;
         self.alt_screen = query_alt_screen(self.handle);
         self.scrollback_lines = query_scrollback_rows(self.handle);

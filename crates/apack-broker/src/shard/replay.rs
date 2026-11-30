@@ -117,6 +117,29 @@ pub(super) fn maybe_rollover_wal(
     image_store: &Arc<Mutex<ImageStore>>,
     wal_reaper: &WalReaper,
 ) {
+    maybe_rollover_wal_with(
+        sess,
+        now_ms,
+        at_ground,
+        abi_hash,
+        image_store,
+        wal_reaper,
+        WalHandle::can_accept_segment,
+        capture_keyframe,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn maybe_rollover_wal_with(
+    sess: &mut LiveSession,
+    now_ms: u64,
+    at_ground: bool,
+    abi_hash: &[u8; 32],
+    image_store: &Arc<Mutex<ImageStore>>,
+    wal_reaper: &WalReaper,
+    can_accept: impl FnOnce(&WalHandle) -> bool,
+    capture: impl FnOnce(&SessionMachine<GhosttyEngine>, &[u8; 32]) -> KeyframeV2,
+) {
     if detach_failed_wal(sess, wal_reaper) {
         return;
     }
@@ -135,7 +158,10 @@ pub(super) fn maybe_rollover_wal(
     let Some(wal) = &sess.wal else {
         return;
     };
-    let kf = capture_keyframe(&sess.machine, abi_hash);
+    if !can_accept(wal) {
+        return;
+    }
+    let kf = capture(&sess.machine, abi_hash);
     if wal.start_segment(now_ms, kf) {
         sess.wal_has_segment = true;
         sess.pending_wal_rollover = false;

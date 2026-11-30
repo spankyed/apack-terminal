@@ -61,7 +61,16 @@ impl VtEngine for GhosttyEngine {
         };
         self.size = committed_size;
         self.cell_px = committed_cell_px;
+        for ev in &pending {
+            if let VtEvent::SyncOutput(held) = ev {
+                self.sync_output_held = *held;
+            }
+        }
         events.extend(pending);
+        if self.sync_output_held {
+            self.sync_output_held = false;
+            events.push(VtEvent::SyncOutput(false));
+        }
         if grid_changed {
             self.epoch += 1;
             self.scrollback_lines = query_scrollback_rows(self.handle);
@@ -194,10 +203,13 @@ impl VtEngine for GhosttyEngine {
         if max_bytes == 0 {
             return String::new();
         }
+        let Some((start_line, end_line)) = self.clamp_line_range(span.start.line, span.end.line) else {
+            return String::new();
+        };
         let lo_col = span.start.col.min(span.end.col);
         let hi_col = span.start.col.max(span.end.col).min(self.size.cols.get().saturating_sub(1));
         let mut out = String::new();
-        for (i, line) in (span.start.line..=span.end.line).enumerate() {
+        for (i, line) in (start_line..=end_line).enumerate() {
             if out.len() >= max_bytes {
                 break;
             }
@@ -514,16 +526,29 @@ impl GhosttyEngine {
         out
     }
 
+    fn clamp_line_range(&self, start_line: u64, end_line: u64) -> Option<(u64, u64)> {
+        let oldest = self.first_active_line.saturating_sub(self.scrollback_lines);
+        let last_valid = self.first_active_line.saturating_add(u64::from(self.size.rows.get())).checked_sub(1)?;
+        let lo = start_line.max(oldest);
+        let hi = end_line.min(last_valid);
+        (lo <= hi).then_some((lo, hi))
+    }
+
     pub(crate) fn text_of_batched(&self, span: CellSpan, max_bytes: usize, batch_lines: u64) -> String {
+        let Some((start_line, end_line)) = self.clamp_line_range(span.start.line, span.end.line) else {
+            return String::new();
+        };
         let step = cols_aware_batch_rows(self.size.cols.get(), batch_lines);
         let max_batch_rows = step.saturating_mul(2).min(MAX_FORMAT_BATCH_ROWS);
         let max_col = self.size.cols.get().saturating_sub(1);
+        let start_col = if start_line == span.start.line { span.start.col } else { 0 };
+        let end_col = if end_line == span.end.line { span.end.col } else { max_col };
         let mut out = String::new();
-        let mut cur_line = span.start.line;
+        let mut cur_line = start_line;
         let mut prev_wrapped = false;
-        while cur_line <= span.end.line && out.len() < max_bytes {
-            let base_end = cur_line.saturating_add(step.saturating_sub(1)).min(span.end.line);
-            let hard_end = cur_line.saturating_add(max_batch_rows.saturating_sub(1)).min(span.end.line);
+        while cur_line <= end_line && out.len() < max_bytes {
+            let base_end = cur_line.saturating_add(step.saturating_sub(1)).min(end_line);
+            let hard_end = cur_line.saturating_add(max_batch_rows.saturating_sub(1)).min(end_line);
             let batch_end = match self.line_at(base_end) {
                 Some(logical) => {
                     let ext = logical.end.line.clamp(base_end, hard_end);
@@ -538,10 +563,10 @@ impl GhosttyEngine {
                 None => base_end,
             };
             let sub = CellSpan {
-                start: CellPos { line: cur_line, col: if cur_line == span.start.line { span.start.col } else { 0 } },
-                end: CellPos { line: batch_end, col: if batch_end == span.end.line { span.end.col } else { max_col } },
+                start: CellPos { line: cur_line, col: if cur_line == start_line { start_col } else { 0 } },
+                end: CellPos { line: batch_end, col: if batch_end == end_line { end_col } else { max_col } },
             };
-            if cur_line > span.start.line && !prev_wrapped {
+            if cur_line > start_line && !prev_wrapped {
                 out.push('\n');
             }
             let wrapped = self.screen_row_is_wrapped(batch_end);

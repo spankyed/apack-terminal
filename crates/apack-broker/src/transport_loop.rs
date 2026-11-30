@@ -1199,6 +1199,55 @@ impl ReactorState {
         }
     }
 
+    fn evict_buffered_stalled_frames(&mut self, conn: ConnId, needed_bytes: usize) {
+        let max_queue_bytes = self.core.max_queue_bytes();
+        while self.core.connection_budget_remaining(conn) < needed_bytes {
+            let next_buffered = self.conns.get(&conn).and_then(|c| {
+                c.stalled_frames
+                    .iter()
+                    .find_map(|(&att, sf)| matches!(sf, StalledFrame::Buffered { .. }).then_some(att))
+            });
+            let Some(att) = next_buffered else {
+                break;
+            };
+            let Some(StalledFrame::Buffered { stream_id, session, charged_bytes, reason, .. }) =
+                self.take_stalled_frame(conn, att)
+            else {
+                continue;
+            };
+            let stalled_remaining = self.core.connection_budget_remaining(conn);
+            if let Some(c) = self.conns.get_mut(&conn) {
+                c.stalled_frames.insert(
+                    att,
+                    StalledFrame::DeferredResync {
+                        stream_id,
+                        session,
+                        reason,
+                        needed_bytes: charged_bytes.min(max_queue_bytes),
+                        stalled_remaining,
+                    },
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_message_evicting(
+        &mut self,
+        conn: ConnId,
+        stream_id: StreamId,
+        req_id: RequestId,
+        priority: OutboundPriority,
+        msg: BrokerMsg,
+        now: TimestampMs,
+    ) {
+        let needed = apack_core::broker::estimate_encoded_bytes(&msg).min(apack_core::broker::MAX_WIRE_FRAME_BYTES);
+        self.evict_buffered_stalled_frames(conn, needed);
+        let mut actions = Vec::new();
+        self.core.enqueue_message(conn, stream_id, req_id, priority, msg, now, &mut actions);
+        self.execute_actions(actions, now);
+    }
+
     fn publish_final_frame(
         &mut self,
         conn: ConnId,
@@ -1214,6 +1263,9 @@ impl ReactorState {
         if let Some(c) = self.conns.get_mut(&conn) {
             c.queued_frame_streams.remove(&attachment_id);
         }
+        let needed =
+            apack_core::broker::estimate_frame_encoded_bytes(&frame).min(apack_core::broker::MAX_WIRE_FRAME_BYTES);
+        self.evict_buffered_stalled_frames(conn, needed);
         let mut actions = Vec::new();
         self.core.publish_final_frame(conn, stream_id, attachment_id, frame, now, &mut actions);
         self.execute_actions(actions, now);
@@ -1242,8 +1294,7 @@ impl ReactorState {
         ) {
             Some(permit) => Some(Arc::new(permit)),
             None => {
-                let mut actions = Vec::new();
-                self.core.enqueue_message(
+                self.enqueue_message_evicting(
                     conn,
                     stream_id,
                     req_id,
@@ -1253,9 +1304,7 @@ impl ReactorState {
                         message: String::from("too many in-flight shard commands"),
                     },
                     now,
-                    &mut actions,
                 );
-                self.execute_actions(actions, now);
                 None
             }
         }
@@ -1344,9 +1393,7 @@ impl ReactorState {
                     }
                 }
                 if valid {
-                    let mut actions = Vec::new();
-                    self.core.enqueue_message(conn, stream_id, req_id, priority, msg, now, &mut actions);
-                    self.execute_actions(actions, now);
+                    self.enqueue_message_evicting(conn, stream_id, req_id, priority, msg, now);
                 }
                 drop(permit);
                 self.maybe_finish_pending_fin(conn, now);
@@ -1426,17 +1473,14 @@ impl ReactorState {
                 };
                 if ready && let Some(mut pending) = self.pending_lists.remove(&list_id) {
                     pending.collected.sort_by_key(|s| s.id);
-                    let mut actions = Vec::new();
-                    self.core.enqueue_message(
+                    self.enqueue_message_evicting(
                         pending.conn,
                         StreamId::CONTROL,
                         pending.req_id,
                         OutboundPriority::Control,
                         BrokerMsg::SessionsList { sessions: pending.collected },
                         now,
-                        &mut actions,
                     );
-                    self.execute_actions(actions, now);
                 }
                 drop(permit);
                 if let Some(conn) = conn_opt {
@@ -2437,5 +2481,114 @@ mod reactor_unit_tests {
             state.core.pop_outbound(conn_thrash).map(|m| m.msg),
             Some(BrokerMsg::Output { text: String::from("ok") })
         );
+
+        // M6: Paused sibling tab holding droppable `StalledFrame::Buffered` payloads must be demoted
+        // into `StalledFrame::DeferredResync` before `enqueue_message_evicting` or `publish_final_frame`
+        // instead of disconnecting the healthy client with `CloseReason::SlowReader`!
+        let st_active = NonZeroStreamId::new(3).unwrap();
+        let mut attach_active = Vec::new();
+        ClientMsg::Attach {
+            session: sid_keep,
+            stream_id: st_active,
+            flags: SubFlags::from_bits(SubFlags::VIEW).unwrap(),
+            initial_viewport: None,
+            initial_output_credit: 0,
+            initial_frame_credit: FrameCredit { max_frames: 2, max_bytes: 65_536 },
+        }
+        .encode_to_frame(StreamId::CONTROL, RequestId::from_raw(101), &mut attach_active)
+        .unwrap();
+        state.core.feed_bytes(conn_thrash, &attach_active, now, &mut t_actions);
+        let att_active = state.core.stream_attachment(conn_thrash, st_active).expect("active view attached");
+        let _ = state.core.confirm_attach(conn_thrash, st_active, att_active);
+
+        // Park a large droppable `StalledFrame::Buffered` on paused sibling `att_thrash` leaving only
+        // 128 bytes of headroom in the 512-byte connection budget.
+        let buffered_charge = 384usize;
+        assert!(state.core.reserve_stalled_frame_bytes(conn_thrash, buffered_charge));
+        let dummy_frame = Box::new(FrameUpdate {
+            seq: 1,
+            epoch: 1,
+            size: GridSize::new(80, 24).unwrap(),
+            first_active_line: 0,
+            scrollback_lines: 0,
+            cursor: apack_proto::types::CursorState {
+                col: 0,
+                row: 0,
+                shape: apack_proto::types::CursorShape::Block,
+                blinking: false,
+                hidden: false,
+            },
+            modes: apack_proto::types::ViewModes::default(),
+            palette: None,
+            images_gen: 0,
+            scroll_delta: 0,
+            full_sync: true,
+            rows: Vec::new(),
+        });
+        state.conns.get_mut(&conn_thrash).unwrap().stalled_frames.insert(
+            att_thrash,
+            StalledFrame::Buffered {
+                stream_id: st_thrash,
+                session: sid_keep,
+                frame: dummy_frame.clone(),
+                charged_bytes: buffered_charge,
+                reason: FrameStallReason::Pacer,
+            },
+        );
+        // Exact boundary: when `remaining == needed_bytes` (128 == 128), sibling `Buffered` MUST stay parked.
+        let exact_rem = state.core.connection_budget_remaining(conn_thrash);
+        state.evict_buffered_stalled_frames(conn_thrash, exact_rem);
+        assert!(matches!(
+            state.conns[&conn_thrash].stalled_frames.get(&att_thrash),
+            Some(StalledFrame::Buffered { .. })
+        ));
+        // (a) Active tab sends a >128B bulk reply via `enqueue_message_evicting` -> demotes sibling `Buffered`!
+        state.enqueue_message_evicting(
+            conn_thrash,
+            StreamId::CONTROL,
+            RequestId::from_raw(102),
+            OutboundPriority::Bulk,
+            BrokerMsg::Title { title: "M".repeat(220) },
+            now,
+        );
+        assert!(state.conns.contains_key(&conn_thrash), "enqueue_message_evicting must not SlowReader-disconnect");
+        assert!(matches!(
+            state.conns[&conn_thrash].stalled_frames.get(&att_thrash),
+            Some(StalledFrame::DeferredResync { needed_bytes: 384, .. })
+        ));
+        let mut drain_buf = [0u8; 1024];
+        let _ = std::io::Read::read(&mut p_thrash, &mut drain_buf);
+
+        // (b) Re-park a 384B sibling `StalledFrame::Buffered` and emit a >128B final exit frame on `st_active`.
+        state.conns.get_mut(&conn_thrash).unwrap().stalled_frames.remove(&att_thrash);
+        assert!(state.core.reserve_stalled_frame_bytes(conn_thrash, buffered_charge));
+        state.conns.get_mut(&conn_thrash).unwrap().stalled_frames.insert(
+            att_thrash,
+            StalledFrame::Buffered {
+                stream_id: st_thrash,
+                session: sid_keep,
+                frame: dummy_frame.clone(),
+                charged_bytes: buffered_charge,
+                reason: FrameStallReason::Pacer,
+            },
+        );
+        let mut big_final = dummy_frame;
+        big_final.rows.push(apack_proto::types::PackedRow {
+            line: 0,
+            flags: 0,
+            text: "F".repeat(220),
+            runs: Vec::new(),
+            styles: Vec::new(),
+            links: Vec::new(),
+            pieces: Vec::new(),
+        });
+        state.publish_final_frame(conn_thrash, st_active, att_active, big_final, now);
+        assert!(state.conns.contains_key(&conn_thrash), "publish_final_frame must not SlowReader-disconnect");
+        assert!(matches!(
+            state.conns[&conn_thrash].stalled_frames.get(&att_thrash),
+            Some(StalledFrame::DeferredResync { needed_bytes: 384, .. })
+        ));
+        let n_final = std::io::Read::read(&mut p_thrash, &mut drain_buf).expect("final frame delivered");
+        assert!(n_final > 220, "active tab final exit frame must reach peer cleanly");
     }
 }

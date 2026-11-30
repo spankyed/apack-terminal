@@ -29,7 +29,8 @@ use crate::{
 };
 
 /// Maximum wire-encoded size of any single protocol frame (14-byte header + 8 MiB payload).
-pub(crate) const MAX_WIRE_FRAME_BYTES: usize = apack_proto::FRAME_HEADER_LEN + apack_proto::MAX_FRAME_PAYLOAD;
+/// Maximum encoded wire size of a single broker frame (`FRAME_HEADER_LEN + MAX_FRAME_PAYLOAD`).
+pub const MAX_WIRE_FRAME_BYTES: usize = apack_proto::FRAME_HEADER_LEN + apack_proto::MAX_FRAME_PAYLOAD;
 
 /// Client name reported by `apack-terminal inspect` so read-only diagnostic probes do not flip
 /// idle broker lifecycle tracking (`ever_connected`) or pin `LeaseBound` sessions.
@@ -1923,13 +1924,15 @@ impl BrokerCore {
     }
 }
 
-fn estimate_encoded_bytes(msg: &BrokerMsg) -> usize {
+/// Exact encoded wire frame size (`FRAME_HEADER_LEN` + encoded `BrokerMsg` payload) for budget accounting.
+pub fn estimate_encoded_bytes(msg: &BrokerMsg) -> usize {
     let mut w = Writer::new();
     msg.encode(&mut w);
     FRAME_HEADER_LEN + w.as_slice().len()
 }
 
-fn estimate_frame_encoded_bytes(frame: &FrameUpdate) -> usize {
+/// Exact encoded wire frame size (`FRAME_HEADER_LEN` + encoded `FrameUpdate` payload) for budget accounting.
+pub fn estimate_frame_encoded_bytes(frame: &FrameUpdate) -> usize {
     let mut w = Writer::new();
     frame.encode(&mut w);
     FRAME_HEADER_LEN + w.as_slice().len()

@@ -45,7 +45,7 @@ jobs:
             push) base=$BEFORE; git fetch --depth=1 origin "$base" 2>/dev/null || base= ;;
             *) base= ;;
           esac
-          changed=$([ -n "$base" ] && git diff --name-only "$base" HEAD || true)
+          changed=$([ -n "$base" ] && git diff --no-renames --name-only "$base" HEAD || true)
           if [ -n "$base" ] && [ -n "$changed" ] && ! grep -qx 'view/README\.md' <<< "$changed" && ! grep -qvE '^docs/|\.md$' <<< "$changed"; then
             echo "code=false" >> "$GITHUB_OUTPUT"
           else

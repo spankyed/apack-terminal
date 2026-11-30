@@ -81,9 +81,15 @@ test('the released main manifest names each platform package by its release URL,
   assert.throws(() => releasedMainManifest({ ...MAIN, optionalDependencies: {} }, REPO, COMMIT), /missing/);
 });
 
+function mktemp(t, prefix) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
 /** Every platform's release assets, as `binaries.yml` collects them; `except` leaves one out */
-function assets(except) {
-  const files = fs.mkdtempSync(path.join(os.tmpdir(), 'apack-terminal-assets-'));
+function assets(t, except) {
+  const files = mktemp(t, 'apack-terminal-assets-');
   for (const { platform, binary, beside } of PLATFORMS) {
     for (const file of [binary, ...beside, 'LICENSE-MIT', 'THIRD-PARTY-NOTICES']) {
       if (`${platform}__${file}` !== except) fs.writeFileSync(path.join(files, `${platform}__${file}`), file, { mode: 0o644 });
@@ -92,23 +98,23 @@ function assets(except) {
   return files;
 }
 
-function unpack(tarball) {
-  const into = fs.mkdtempSync(path.join(os.tmpdir(), 'apack-terminal-unpacked-'));
+function unpack(t, tarball) {
+  const into = mktemp(t, 'apack-terminal-unpacked-');
   const ran = spawnSync('tar', ['-xzf', tarball, '-C', into]);
   assert.equal(ran.status, 0, String(ran.stderr));
   return path.join(into, 'package');
 }
 
-test('packs every platform package and the main package, read back out of their tarballs', () => {
-  const out = fs.mkdtempSync(path.join(os.tmpdir(), 'apack-terminal-packed-'));
-  const tarballs = packAll({ commit: COMMIT, files: assets(), out, repo: REPO });
+test('packs every platform package and the main package, read back out of their tarballs', (t) => {
+  const out = mktemp(t, 'apack-terminal-packed-');
+  const tarballs = packAll({ commit: COMMIT, files: assets(t), out, repo: REPO });
   assert.deepEqual(
     tarballs.map((file) => path.basename(file)),
     [...PLATFORMS.map(({ platform }) => tarballName(`@apackdev/terminal-${platform}`, MAIN.version)), tarballName(MAIN.name, MAIN.version)],
   );
 
   for (const [index, { platform, binary, beside }] of PLATFORMS.entries()) {
-    const unpacked = unpack(tarballs[index]);
+    const unpacked = unpack(t, tarballs[index]);
     const manifest = JSON.parse(fs.readFileSync(path.join(unpacked, 'package.json'), 'utf8'));
     assert.equal(manifest.name, `@apackdev/terminal-${platform}`);
     assert.equal(manifest.files[0], binary);
@@ -118,20 +124,20 @@ test('packs every platform package and the main package, read back out of their 
     assert.equal(fs.statSync(path.join(unpacked, binary)).mode & 0o111, 0o111, `${platform}'s binary is executable`);
   }
 
-  const main = unpack(tarballs.at(-1));
+  const main = unpack(t, tarballs.at(-1));
   const manifest = JSON.parse(fs.readFileSync(path.join(main, 'package.json'), 'utf8'));
   assert.deepEqual(manifest.optionalDependencies, releasedMainManifest(MAIN, REPO, COMMIT).optionalDependencies);
   for (const file of MAIN.files) assert.ok(fs.existsSync(path.join(main, file)), `the main package holds ${file}`);
 });
 
-test('refuses to pack a platform missing a file it must hold', () => {
-  const out = fs.mkdtempSync(path.join(os.tmpdir(), 'apack-terminal-packed-'));
-  assert.throws(() => packAll({ commit: COMMIT, files: assets('win32-x64__conpty.dll'), out, repo: REPO }), /win32-x64__conpty\.dll/);
-  assert.throws(() => packAll({ commit: COMMIT, files: assets('linux-x64__apack-terminal'), out, repo: REPO }), /linux-x64__apack-terminal/);
+test('refuses to pack a platform missing a file it must hold', (t) => {
+  const out = mktemp(t, 'apack-terminal-packed-');
+  assert.throws(() => packAll({ commit: COMMIT, files: assets(t, 'win32-x64__conpty.dll'), out, repo: REPO }), /win32-x64__conpty\.dll/);
+  assert.throws(() => packAll({ commit: COMMIT, files: assets(t, 'linux-x64__apack-terminal'), out, repo: REPO }), /linux-x64__apack-terminal/);
 });
 
-test('packs @apackdev/terminal-view with gitHead stamped and refuses missing built assets or version drift', () => {
-  const fakeView = fs.mkdtempSync(path.join(os.tmpdir(), 'apack-terminal-view-'));
+test('packs @apackdev/terminal-view with gitHead stamped and refuses missing built assets or version drift', (t) => {
+  const fakeView = mktemp(t, 'apack-terminal-view-');
   fs.mkdirSync(path.join(fakeView, 'dist'), { recursive: true });
   fs.writeFileSync(path.join(fakeView, 'dist', 'index.js'), 'export const TerminalView = () => {};\n');
   fs.writeFileSync(path.join(fakeView, 'dist', 'index.d.ts'), 'export declare const TerminalView: () => void;\n');
@@ -153,10 +159,10 @@ test('packs @apackdev/terminal-view with gitHead stamped and refuses missing bui
   assert.equal(released.scripts, undefined);
   assert.equal(released.devDependencies, undefined);
 
-  const out = fs.mkdtempSync(path.join(os.tmpdir(), 'apack-terminal-view-packed-'));
+  const out = mktemp(t, 'apack-terminal-view-packed-');
   const viewTarball = packView({ commit: COMMIT, viewDir: fakeView, out });
   assert.equal(path.basename(viewTarball), tarballName('@apackdev/terminal-view', MAIN.version));
-  const unpacked = unpack(viewTarball);
+  const unpacked = unpack(t, viewTarball);
   const manifest = JSON.parse(fs.readFileSync(path.join(unpacked, 'package.json'), 'utf8'));
   assert.equal(manifest.gitHead, COMMIT);
   assert.equal(manifest.version, MAIN.version);
@@ -167,7 +173,7 @@ test('packs @apackdev/terminal-view with gitHead stamped and refuses missing bui
   // Version drift between node/package.json and view/package.json must fail packAll
   fs.writeFileSync(path.join(fakeView, 'package.json'), `${JSON.stringify({ ...viewPkg, version: '0.0.1' })}\n`);
   assert.throws(
-    () => packAll({ commit: COMMIT, files: assets(), out, repo: REPO, viewDir: fakeView }),
+    () => packAll({ commit: COMMIT, files: assets(t), out, repo: REPO, viewDir: fakeView }),
     /view\/package\.json is at 0\.0\.1/,
   );
 

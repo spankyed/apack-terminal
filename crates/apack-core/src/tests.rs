@@ -2578,3 +2578,25 @@ fn pr114_round3_unconfirmed_attach_skips_output_and_stream_closed() {
     );
     assert_eq!(broker.connection_budget_used(conn(1)), Some(0), "all stream budgets must be released");
 }
+
+#[test]
+fn l6_unkeyed_prompt_restart_clears_stale_pending_command() {
+    use crate::marks::{MarkEffect, MarksMode, MarksTracker};
+    use crate::time::WallMs;
+
+    let mut tracker = MarksTracker::new(MarksMode::Claimed);
+    let mut effects = Vec::new();
+    tracker.on_osc633("E;stale-cmd", 0, WallMs::from_millis(10), &mut effects);
+    // New prompt arrives before any `C` started the pending command -> must clear `pending_command`.
+    tracker.on_osc133("A", 1, WallMs::from_millis(20), &mut effects);
+    effects.clear();
+    tracker.on_osc133("C", 1, WallMs::from_millis(30), &mut effects);
+    let started = effects
+        .iter()
+        .find_map(|e| match e {
+            MarkEffect::CommandStarted(rec) => Some(rec),
+            _ => None,
+        })
+        .expect("expected CommandStarted");
+    assert_eq!(started.command, None, "stale OSC 633;E command must not leak across a fresh OSC 133;A prompt");
+}
