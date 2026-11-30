@@ -406,8 +406,8 @@ describe('TerminalView v2 core lifecycle', () => {
     Object.defineProperty(fitMount.host, 'clientWidth', { value: 200, configurable: true })
     Object.defineProperty(fitMount.host, 'clientHeight', { value: 100, configurable: true })
     const origResize = fitMount.painter.resize.bind(fitMount.painter)
-    fitMount.painter.resize = () => {
-      origResize()
+    fitMount.painter.resize = (cols, rows) => {
+      origResize(cols, rows)
       if (unmountOnNextFit) {
         ;(fitMount.painter as { metrics: { cellWidth: number; cellHeight: number; baseline: number } }).metrics = {
           cellWidth: 12,
@@ -578,12 +578,18 @@ describe('TerminalView v2 core lifecycle', () => {
     selUnmountMount.point('pointerup', 3, 0, { button: 0, pointerId: 1, at: 30 })
     expect(selUnmountView.selection.span).not.toBeNull()
     unmountOnSelClear = true
-    selUnmountSrc.send(frame({ seq: 2, epoch: 2, size: { cols: 30, rows: 6 }, rows: [row(0, 'epoch2')] }))
+    const imagesBefore = selUnmountSrc.imagesAsked
+    selUnmountSrc.send(frame({ seq: 2, epoch: 2, imagesGen: 2, size: { cols: 30, rows: 6 }, rows: [row(0, 'epoch2')] }))
     expect(unmountOnSelClear).toBe(false)
     expect(selUnmountSrc.acknowledged).toContain(2)
     expect(selUnmountView.commands).toEqual([])
     expect(selUnmountView.found.total).toBe(0)
+    // Painter was resized to 30x6 before the early return, while image RPC stayed suppressed until remount.
+    expect(selUnmountMount.painter.resizes.at(-1)).toEqual({ columns: 30, rows: 6 })
+    expect(selUnmountSrc.imagesAsked).toBe(imagesBefore)
     selUnmountView.mount(selUnmountMount.host)
+    // Remounting re-syncs the skipped epoch-2 imagesGen placements and paints coherent epoch-2 state.
+    expect(selUnmountSrc.imagesAsked).toBe(imagesBefore + 1)
     const remountedSel = selUnmountMount.painted()
     expect(remountedSel.rows[0]?.glyphs.map((g) => g.text).join('')).toBe('epoch2')
     selUnmountView.dispose()

@@ -537,6 +537,7 @@ export class TerminalView {
       this.display.pushViewportHint()
       if (this.focused) this.source.sendFocus(true)
       this.fetchCommands()
+      if (this.frame) this.renderer.syncFrameImages(this.frame)
       this.renderer.wantPicturesInView()
     }
     this.blink.resetCursor()
@@ -609,11 +610,11 @@ export class TerminalView {
     after?.()
     this.viewport.settle()
 
-    // Commit pure view state & `unacknowledgedSeq` BEFORE firing synchronous host callbacks so
-    // re-entrant `unmount()`/`dispose()` always acks `frame.seq` via `pause()` without torn state.
+    // Commit pure view state, canvas size & `unacknowledgedSeq` before synchronous host callbacks.
     const resized = frame.size.cols !== this.columns || frame.size.rows !== this.rows
     this.columns = frame.size.cols
     this.rows = frame.size.rows
+    const metricsChanged = resized ? this.display.size() : false
     this.frame = frame
     this.unacknowledgedSeq = frame.seq
     if (frame.palette !== null || frame.modes.reverseVideo !== this.reverseVideo) {
@@ -639,7 +640,7 @@ export class TerminalView {
 
     this.renderer.syncFrameImages(frame)
     if (resized) {
-      if (this.display.size()) this.fit()
+      if (metricsChanged) this.fit()
       if (this.disposed || !this.listening) return
       this.pointer.refreshBox()
     }
