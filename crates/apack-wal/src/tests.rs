@@ -778,6 +778,7 @@ fn async_worker_preserves_gap_order_reports_rollover_and_sheds_backlog() {
     let writer = WalWriter::open_or_create(&rec_dir, [6; 16], 1_000, cfg, registry.clone()).unwrap();
     let handle = WalWorker::spawn(writer);
     assert!(!handle.is_failed());
+    assert!(!handle.rollover_needed());
     assert!(!handle.take_rollover_needed());
 
     // Zero timeout returns Timeout (distinct from WorkerClosed), Duration::MAX never panics!
@@ -796,7 +797,10 @@ fn async_worker_preserves_gap_order_reports_rollover_and_sheds_backlog() {
     assert!(!handle.write_output(1_045, vec![b'?'; 6_000], true)); // coalesces into same tail BacklogGap!
     assert!(handle.write_output(1_050, vec![b'R'; 4_500], true)); // triggers RolloverHint::NeedKeyframe!
     handle.flush_barrier_timeout(Duration::MAX).unwrap();
+    assert!(handle.rollover_needed(), "rollover_needed observes pending hint non-destructively");
+    assert!(handle.rollover_needed(), "rollover_needed does not clear the hint");
     assert!(handle.take_rollover_needed(), "worker must surface RolloverHint::NeedKeyframe");
+    assert!(!handle.rollover_needed(), "take_rollover_needed clears rollover_needed");
     assert!(!handle.take_rollover_needed(), "take_rollover_needed clears atomically");
 
     assert!(handle.seal());

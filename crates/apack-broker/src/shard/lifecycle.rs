@@ -342,9 +342,8 @@ impl ShardRunner {
             }
             self.apply_effects(id, effects);
 
-            // 3. Retry deferred WAL rollover if backlog cleared while the session is idle.
+            // 3. Process async WAL rollover hints or retry deferred rollover while the session is idle.
             if let Some(sess) = self.sessions.get_mut(&id)
-                && sess.pending_wal_rollover
                 && sess.wal.is_some()
             {
                 let at_ground = sess.machine.vt().at_ground();

@@ -1750,6 +1750,64 @@ mod image_source_shard_tests {
         }
         drop(gate_reader);
 
+        // 2a. Idle `tick_timers` + `compute_wait_timeout` + `close_session_wal` must all honor
+        // asynchronous `WalHandle::rollover_needed()` even when `sess.pending_wal_rollover == false`
+        // (regression for post-burst idle sessions never rolling over before exit).
+        let sid_async_roll = SessionId::new(79).unwrap();
+        insert_image_session(&mut runner, sid_async_roll, false);
+        let async_dir = tmp.path().join("async-idle-rollover");
+        let async_cfg = WalConfig { segment_target_bytes: apack_wal::MIN_SEGMENT_TARGET_BYTES, ..WalConfig::default() };
+        let aw = WalWriter::open_or_create(&async_dir, [0x79; 16], 100, async_cfg, runner.shared.wal_registry.clone())
+            .unwrap();
+        let ah = WalWorker::spawn(aw);
+        {
+            let sess = runner.sessions.get_mut(&sid_async_roll).unwrap();
+            sess.wal = Some(ah);
+            sess.compressed_idle = true;
+            sess.pending_wal_rollover = true;
+            crate::shard::replay::maybe_rollover_wal(
+                sess,
+                100,
+                true,
+                &runner.shared.engine_abi_hash,
+                &runner.shared.image_store,
+                &runner.shared.wal_reaper,
+            );
+            assert!(sess.wal_has_segment && !sess.pending_wal_rollover);
+            let wal = sess.wal.as_ref().unwrap();
+            assert!(wal.write_output(110, vec![b'x'; 5_000], true));
+            wal.flush_barrier().unwrap();
+            assert!(wal.rollover_needed(), "worker must signal rollover_needed after crossing target");
+            assert!(!sess.pending_wal_rollover);
+        }
+        assert_eq!(
+            runner.compute_wait_timeout(TimestampMs::from_millis(10)),
+            TERMINATE_POLL_INTERVAL,
+            "async wal.rollover_needed() must clamp idle shard wait timeout even when pending_wal_rollover is false"
+        );
+        runner.run_tier2(TimestampMs::from_millis(20));
+        {
+            let sess = runner.sessions.get_mut(&sid_async_roll).unwrap();
+            let wal = sess.wal.as_ref().unwrap();
+            wal.flush_barrier().unwrap();
+            assert!(!wal.rollover_needed(), "idle tick_timers must consume rollover_needed and roll over");
+            assert!(!sess.pending_wal_rollover);
+            // Trigger a second async rollover_needed right before close_session_wal with pending_wal_rollover == false.
+            assert!(wal.write_output(120, vec![b'y'; 5_000], true));
+            wal.flush_barrier().unwrap();
+            assert!(wal.rollover_needed());
+        }
+        runner.finish_and_remove_session(sid_async_roll, Some(0), None);
+        assert!(runner.shared.wal_reaper.drain_bounded(Duration::from_secs(3)));
+        let async_reader = WalReader::open(&async_dir, &runner.shared.wal_registry).unwrap();
+        assert_eq!(
+            async_reader.segments().len(),
+            3,
+            "initial segment + idle tick_timers rollover + close_session_wal rollover = 3 sealed segments"
+        );
+        assert!(async_reader.segments().iter().all(|s| s.sealed));
+        drop(async_reader);
+
         // 2b. Verify `close_session_wal` skips `wal.seal()` when active blobs remain unpersisted.
         let sid_unsealed = SessionId::new(74).unwrap();
         insert_image_session(&mut runner, sid_unsealed, false);

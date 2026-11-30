@@ -167,6 +167,9 @@ pub(crate) fn close_session_wal_with(
 ) {
     sync_wal_image_blobs_with(sess, image_store, wal_reaper, apack_wal::MAX_BLOB_FILE_BYTES, &mut write_blob);
     let blobs_synced = sess.wal_images_gen == sess.machine.vt().generations().images;
+    if sess.wal.as_ref().is_some_and(WalHandle::take_rollover_needed) {
+        sess.pending_wal_rollover = true;
+    }
     if sess.pending_wal_rollover && blobs_synced {
         let now_ms = now_unix_ms();
         maybe_rollover_wal(sess, now_ms, true, abi_hash, image_store, wal_reaper);
