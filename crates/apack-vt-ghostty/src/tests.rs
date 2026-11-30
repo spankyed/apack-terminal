@@ -1995,7 +1995,7 @@ fn pr114_round3_deccolm_reconcile_row_col_bounds_and_event_coalescing() {
     assert_eq!(vt_clamp.text_of_batched(partial_oob, 1024, 64), "ow2\nrow3");
     let oob_cols = CellSpan { start: CellPos { line: 0, col: 25 }, end: CellPos { line: 3, col: 30 } };
     assert_eq!(vt_clamp.text_of_rect(oob_cols, 1024), "");
-    assert_eq!(vt_clamp.text_of_batched(oob_cols, 1024, 64), "\nrow1\nrow2\nrow3");
+    assert_eq!(vt_clamp.text_of_batched(oob_cols, 1024, 64), "row1\nrow2\nrow3");
     let inverted_same_line = CellSpan { start: CellPos { line: 0, col: 3 }, end: CellPos { line: 0, col: 1 } };
     assert_eq!(vt_clamp.text_of_batched(inverted_same_line, 1024, 64), "");
     let single_cell = CellSpan { start: CellPos { line: 0, col: 1 }, end: CellPos { line: 0, col: 1 } };
@@ -2004,4 +2004,33 @@ fn pr114_round3_deccolm_reconcile_row_col_bounds_and_event_coalescing() {
     assert_eq!(vt_clamp.text_of_batched(clamped_same_line, 1024, 64), "ow0");
     let single_col = CellSpan { start: CellPos { line: 0, col: 1 }, end: CellPos { line: 1, col: 1 } };
     assert_eq!(vt_clamp.text_of_rect(single_col, 1024), "o\no");
+
+    // Round-6 L3: 4-col grid where col 3 holds non-space '0' — strictly right-of-grid and inverted
+    // OOB spans must NEVER pull in col 3.
+    let mut vt_narrow = GhosttyEngine::new(GhosttyConfig::new(grid(4, 2))).unwrap();
+    vt_narrow.feed(b"row0\r\nrow1", &mut ev_clamp);
+    assert_eq!(
+        vt_narrow.text_of_batched(
+            CellSpan { start: CellPos { line: 0, col: 25 }, end: CellPos { line: 0, col: 30 } },
+            1024,
+            64
+        ),
+        ""
+    );
+    assert_eq!(
+        vt_narrow.text_of_batched(
+            CellSpan { start: CellPos { line: 0, col: 30 }, end: CellPos { line: 0, col: 25 } },
+            1024,
+            64
+        ),
+        ""
+    );
+    assert_eq!(
+        vt_narrow.text_of_batched(
+            CellSpan { start: CellPos { line: 0, col: 25 }, end: CellPos { line: 1, col: 3 } },
+            1024,
+            64
+        ),
+        "row1"
+    );
 }

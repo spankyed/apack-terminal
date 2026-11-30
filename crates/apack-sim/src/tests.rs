@@ -393,3 +393,86 @@ fn session_machine_direct_rpcs_and_wait_outcomes() {
         "exit_session must route final frame through publish_final_frame even with 0 pacer credit"
     );
 }
+
+#[test]
+fn pr114_round6_sim_cumulative_search_cap_and_view_only_exit() {
+    // 1. M3: SimWorld incremental search deltas crossing MAX_SEARCH_MATCHES must stay converged
+    //    with full-scan ground truth (and recover surviving older matches if newer lines clear).
+    let mut world = SimWorld::new(601);
+    let sid = SessionId::new(1).unwrap();
+    world.add_session(sid, GridSize::new(40, 20).unwrap(), ResizePolicy::LatestActive, MarksMode::Claimed);
+    let conn = ConnId::new(1).unwrap();
+    world.connect_client(conn);
+    let st = NonZeroStreamId::new(1).unwrap();
+    world.send_client_msg(
+        conn,
+        StreamId::CONTROL,
+        RequestId::from_raw(1),
+        &ClientMsg::Attach {
+            session: sid,
+            stream_id: st,
+            flags: SubFlags::from_bits(SubFlags::VIEW | SubFlags::EVENTS).unwrap(),
+            initial_viewport: None,
+            initial_output_credit: 0,
+            initial_frame_credit: FrameCredit { max_frames: 4, max_bytes: 262_144 },
+        },
+    );
+    // Emit 1200 lines matching "hit" (below MAX_SEARCH_MATCHES = 2000), then start search watch.
+    let mut batch1 = Vec::new();
+    for _ in 0..1200 {
+        batch1.extend_from_slice(b"hit\r\n");
+    }
+    world.feed_pty(sid, &batch1);
+    world.send_client_msg(
+        conn,
+        st.as_stream_id(),
+        RequestId::from_raw(2),
+        &ClientMsg::SetSearch { query: "hit".into(), case_sensitive: true },
+    );
+    world.assert_searches_match_ground_truth();
+
+    // Emit 1000 more matching lines -> cumulative 2200 > MAX_SEARCH_MATCHES.
+    let mut batch2 = Vec::new();
+    for _ in 0..1000 {
+        batch2.extend_from_slice(b"hit\r\n");
+    }
+    world.feed_pty(sid, &batch2);
+    world.advance(200);
+    world.assert_searches_match_ground_truth();
+
+    // Emit non-matching lines to mutate active viewport while truncated -> remains converged.
+    world.feed_pty(sid, b"clean\r\nclean\r\n");
+    world.advance(200);
+    world.assert_searches_match_ground_truth();
+
+    // 2. L7: VIEW-only stream (without SubFlags::EVENTS) under exhausted pacer credit still
+    //    flushes its final frame on exit_session.
+    let mut world_vo = SimWorld::new(602);
+    let sid_vo = SessionId::new(2).unwrap();
+    world_vo.add_session(sid_vo, GridSize::new(40, 6).unwrap(), ResizePolicy::LatestActive, MarksMode::Claimed);
+    let conn_vo = ConnId::new(2).unwrap();
+    world_vo.connect_client(conn_vo);
+    world_vo.set_auto_ack(false);
+    let st_vo = NonZeroStreamId::new(2).unwrap();
+    world_vo.send_client_msg(
+        conn_vo,
+        StreamId::CONTROL,
+        RequestId::from_raw(1),
+        &ClientMsg::Attach {
+            session: sid_vo,
+            stream_id: st_vo,
+            flags: SubFlags::from_bits(SubFlags::VIEW).unwrap(),
+            initial_viewport: None,
+            initial_output_credit: 0,
+            initial_frame_credit: FrameCredit { max_frames: 1, max_bytes: 262_144 },
+        },
+    );
+    world_vo.feed_pty(sid_vo, b"FIRST_CREDIT\r\n");
+    world_vo.feed_pty(sid_vo, b"FINAL_VIEW_ONLY_LINE");
+    world_vo.exit_session(sid_vo, Some(0), None);
+    let view_vo = world_vo.client_view(conn_vo, st_vo).expect("view-only client view");
+    assert!(
+        view_vo.rows.iter().any(|r| r.contains("FINAL_VIEW_ONLY_LINE")),
+        "VIEW-only stream without EVENTS must still receive final frame on exit"
+    );
+}

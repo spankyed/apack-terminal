@@ -122,6 +122,7 @@ pub fn read_meta(dir: &Path) -> Result<RecordingMeta, WalError> {
 
 /// Atomically writes `<dir>/meta.apkm` via a unique private temp file + `sync_data()` + rename + dir sync.
 pub fn write_meta_atomic(dir: &Path, meta: &RecordingMeta) -> Result<(), WalError> {
+    verify_real_dir(dir)?;
     let encoded = meta.encode();
     let tmp_name = format!(".meta.tmp-{}-{}", std::process::id(), META_TMP_COUNTER.fetch_add(1, Ordering::Relaxed));
     let tmp_path = dir.join(tmp_name);

@@ -52,28 +52,20 @@ pub(super) fn sync_wal_image_blobs(
     });
 }
 
-pub(crate) fn sync_wal_image_blobs_with(
+/// Persists every blob in `blobs` that is not currently recorded in `sess.wal_written_blobs`,
+/// returning `true` iff every persistable blob was accepted by `write_blob`.
+fn persist_wal_blob_set(
     sess: &mut LiveSession,
+    blobs: &[apack_proto::types::BlobHash],
     image_store: &Arc<Mutex<ImageStore>>,
-    wal_reaper: &WalReaper,
     max_blob_bytes: u64,
-    mut write_blob: impl FnMut(&WalHandle, apack_proto::types::ImageEncoding, Vec<u8>) -> bool,
-) {
-    if detach_failed_wal(sess, wal_reaper) {
-        return;
-    }
+    write_blob: &mut impl FnMut(&WalHandle, apack_proto::types::ImageEncoding, Vec<u8>) -> bool,
+) -> bool {
     let Some(wal) = &sess.wal else {
-        return;
+        return true;
     };
-    let cur_gen = sess.machine.vt().generations().images;
-    if cur_gen == sess.wal_images_gen {
-        return;
-    }
-    let blobs = sess.machine.vt().active_image_blobs();
-    let mut active = HashSet::with_capacity(blobs.len());
     let mut all_persisted = true;
-    for blob in blobs {
-        active.insert(blob);
+    for &blob in blobs {
         if sess.wal_written_blobs.contains(&blob) {
             continue;
         }
@@ -101,6 +93,26 @@ pub(crate) fn sync_wal_image_blobs_with(
             }
         }
     }
+    all_persisted
+}
+
+pub(crate) fn sync_wal_image_blobs_with(
+    sess: &mut LiveSession,
+    image_store: &Arc<Mutex<ImageStore>>,
+    wal_reaper: &WalReaper,
+    max_blob_bytes: u64,
+    mut write_blob: impl FnMut(&WalHandle, apack_proto::types::ImageEncoding, Vec<u8>) -> bool,
+) {
+    if detach_failed_wal(sess, wal_reaper) || sess.wal.is_none() {
+        return;
+    }
+    let cur_gen = sess.machine.vt().generations().images;
+    if cur_gen == sess.wal_images_gen {
+        return;
+    }
+    let blobs = sess.machine.vt().active_image_blobs();
+    let all_persisted = persist_wal_blob_set(sess, &blobs, image_store, max_blob_bytes, &mut write_blob);
+    let active: HashSet<_> = blobs.into_iter().collect();
     sess.wal_written_blobs.retain(|h| active.contains(h));
     if all_persisted {
         sess.wal_images_gen = cur_gen;
@@ -108,7 +120,7 @@ pub(crate) fn sync_wal_image_blobs_with(
 }
 
 /// Checks for pending WAL rollover and starts a fresh keyframe segment once the VT is at ground
-/// and all active image blobs referenced by the keyframe have been persisted to `<dir>/blobs/`.
+/// and all image blobs referenced by the keyframe have been persisted to `<dir>/blobs/`.
 pub(super) fn maybe_rollover_wal(
     sess: &mut LiveSession,
     now_ms: u64,
@@ -137,8 +149,33 @@ pub(crate) fn maybe_rollover_wal_with(
     abi_hash: &[u8; 32],
     image_store: &Arc<Mutex<ImageStore>>,
     wal_reaper: &WalReaper,
-    can_accept: impl FnOnce(&WalHandle) -> bool,
+    can_accept: impl FnMut(&WalHandle) -> bool,
     capture: impl FnOnce(&SessionMachine<GhosttyEngine>, &[u8; 32]) -> KeyframeV2,
+) {
+    maybe_rollover_wal_inner(
+        sess,
+        now_ms,
+        at_ground,
+        abi_hash,
+        image_store,
+        wal_reaper,
+        can_accept,
+        capture,
+        |wal, enc, bytes| wal.write_blob(enc, bytes),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_rollover_wal_inner(
+    sess: &mut LiveSession,
+    now_ms: u64,
+    at_ground: bool,
+    abi_hash: &[u8; 32],
+    image_store: &Arc<Mutex<ImageStore>>,
+    wal_reaper: &WalReaper,
+    mut can_accept: impl FnMut(&WalHandle) -> bool,
+    capture: impl FnOnce(&SessionMachine<GhosttyEngine>, &[u8; 32]) -> KeyframeV2,
+    mut write_blob: impl FnMut(&WalHandle, apack_proto::types::ImageEncoding, Vec<u8>) -> bool,
 ) {
     if detach_failed_wal(sess, wal_reaper) {
         return;
@@ -155,25 +192,37 @@ pub(crate) fn maybe_rollover_wal_with(
             return;
         }
     }
-    let Some(wal) = &sess.wal else {
-        return;
-    };
-    if !can_accept(wal) {
+    if !sess.wal.as_ref().is_some_and(&mut can_accept) {
         return;
     }
     let kf = capture(&sess.machine, abi_hash);
-    if wal.start_segment(now_ms, kf) {
+    let kf_refs = kf.referenced_blobs();
+    let missing: Vec<_> = kf_refs.iter().copied().filter(|h| !sess.wal_written_blobs.contains(h)).collect();
+    if !missing.is_empty() {
+        let persisted =
+            persist_wal_blob_set(sess, &missing, image_store, apack_wal::MAX_BLOB_FILE_BYTES, &mut write_blob);
+        if !persisted || !sess.wal.as_ref().is_some_and(&mut can_accept) {
+            return;
+        }
+    }
+    if let Some(wal) = &sess.wal
+        && wal.start_segment(now_ms, kf)
+    {
         sess.wal_has_segment = true;
         sess.pending_wal_rollover = false;
+        // `start_segment` clears `pending_blobs` and sweeps any blob absent from retained
+        // keyframes' `referenced_blobs()`; shrink `wal_written_blobs` to the exact pinned set
+        // so swept virtual (`U=1`) blobs are re-written if placed later.
+        sess.wal_written_blobs.retain(|h| kf_refs.contains(h));
     }
 }
 
 /// Non-blockingly finalizes and detaches a session's [`WalHandle`] on exit/teardown:
 /// 1. Syncs any pending image blobs.
 /// 2. If a rollover keyframe (e.g. from a shed `> 16 MiB` `t=f`/`t=s` image or deferred initial
-///    segment) is pending and all active blobs are persisted, commits one terminal keyframe via
+///    segment) is pending and all referenced blobs are persisted, commits one terminal keyframe via
 ///    `start_segment_on_close` so short-lived image commands are never lost.
-/// 3. Seals the active segment iff a segment exists and all active blobs were persisted.
+/// 3. Seals the active segment iff a segment exists and all referenced blobs were persisted.
 /// 4. Hands the worker thread to `wal_reaper` without blocking the shard thread.
 pub(super) fn close_session_wal(
     sess: &mut LiveSession,
@@ -193,23 +242,30 @@ pub(crate) fn close_session_wal_with(
 ) {
     sync_wal_image_blobs_with(sess, image_store, wal_reaper, apack_wal::MAX_BLOB_FILE_BYTES, &mut write_blob);
     let blobs_synced = sess.wal_images_gen == sess.machine.vt().generations().images;
+    let mut all_refs_persisted = blobs_synced;
     if sess.wal.as_ref().is_some_and(WalHandle::take_rollover_needed) {
         sess.pending_wal_rollover = true;
     }
-    if sess.pending_wal_rollover
-        && blobs_synced
-        && !detach_failed_wal(sess, wal_reaper)
-        && let Some(wal) = &sess.wal
-    {
+    if sess.pending_wal_rollover && blobs_synced && !detach_failed_wal(sess, wal_reaper) && sess.wal.is_some() {
         let now_ms = now_unix_ms();
         let kf = capture_keyframe(&sess.machine, abi_hash);
-        if wal.start_segment_on_close(now_ms, kf) {
+        let kf_refs = kf.referenced_blobs();
+        let missing: Vec<_> = kf_refs.iter().copied().filter(|h| !sess.wal_written_blobs.contains(h)).collect();
+        if !missing.is_empty() {
+            all_refs_persisted =
+                persist_wal_blob_set(sess, &missing, image_store, apack_wal::MAX_BLOB_FILE_BYTES, &mut write_blob);
+        }
+        if all_refs_persisted
+            && let Some(wal) = &sess.wal
+            && wal.start_segment_on_close(now_ms, kf)
+        {
             sess.wal_has_segment = true;
             sess.pending_wal_rollover = false;
+            sess.wal_written_blobs.retain(|h| kf_refs.contains(h));
         }
     }
     if let Some(wal) = sess.wal.take() {
-        if sess.wal_has_segment && sess.wal_images_gen == sess.machine.vt().generations().images {
+        if sess.wal_has_segment && all_refs_persisted {
             let _ = wal.seal();
         }
         wal_reaper.close_async(wal);
@@ -594,5 +650,187 @@ mod tests {
         maybe_rollover_wal(&mut sess, 100, true, &abi_hash, &empty_store, &reaper);
         assert!(sess.wal_has_segment && !sess.pending_wal_rollover, "rollover must not wedge on unpersistable blob");
         close_session_wal(&mut sess, &abi_hash, &empty_store, &reaper);
+    }
+
+    #[test]
+    fn pr114_round6_swept_virtual_u1_image_blob_rewritten_on_placement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rec_dir = tmp.path().join("u1-virtual-rewrite");
+        let reg = apack_wal::RecordingRegistry::new();
+        let store = Arc::new(Mutex::new(ImageStore::new(16 << 20)));
+        let reaper = WalReaper::new();
+
+        let mut cfg = GhosttyConfig::new(GridSize::new(20, 4).unwrap());
+        cfg.cell_px = CellPx { width: 8, height: 16 };
+        cfg.image_store = Some(store.clone());
+        let mut engine = GhosttyEngine::new(cfg).unwrap();
+        // 1. Upload a 1x1 Kitty virtual placement (U=1, i=7, p=1) WITHOUT drawing any U+10EEEE cell.
+        let mut vt_ev = Vec::new();
+        engine.feed(b"\x1b_Ga=T,U=1,f=32,s=1,v=1,i=7,p=1,c=1,r=1,q=2;/wAA/w==\x1b\\", &mut vt_ev);
+        let active_blobs = engine.active_image_blobs();
+        assert_eq!(active_blobs.len(), 1, "U=1 virtual image must be cached in active_image_blobs");
+        let blob_hash = active_blobs[0];
+        assert!(engine.images().is_empty(), "U=1 virtual image must not be a direct placement");
+
+        let machine = SessionMachine::new(
+            SessionId::new(98).unwrap(),
+            engine,
+            apack_proto::types::ResizePolicy::LatestActive,
+            MarksMode::Claimed,
+            CellPx::default(),
+        );
+        let wal_writer =
+            WalWriter::open_or_create(&rec_dir, [0x66; 16], 100, WalConfig::default(), reg.clone()).unwrap();
+        let wal = WalWorker::spawn(wal_writer);
+        let mut sess = LiveSession {
+            machine,
+            pty: None,
+            child: None,
+            killer: None,
+            tree: None,
+            pid: None,
+            kept: false,
+            rewound: false,
+            created_ms: 0,
+            wal: Some(wal),
+            wal_has_segment: false,
+            wal_skip_prefix: 0,
+            pending_wal_rollover: true,
+            wal_images_gen: 0,
+            wal_written_blobs: HashSet::new(),
+            rewind_reader: None,
+            rewind_at_ms: 0,
+            last_activity: Instant::now(),
+            compressed_idle: false,
+            paused_by_stream: false,
+            paused_by_raw_flow: false,
+            paused_by_raw_inflight: false,
+            raw_output_inflight: Arc::new(AtomicUsize::new(0)),
+            terminating_since: None,
+            escalated_sigkill: false,
+            view_slot_free: HashSet::new(),
+            raw_output_subs: HashSet::new(),
+            image_scanner: None,
+            image_worker: None,
+            image_ticket: 0,
+            pending_image: None,
+            pending_image_tail: Vec::new(),
+            reaped_exit: None,
+            exit_drain: None,
+        };
+        let abi_hash = [0x42u8; 32];
+
+        // 2. Roll over seg-1 while U=1 image has NO visible placeholder cell -> WalWriter sweeps
+        //    the unreferenced blob from <dir>/blobs/ and replay.rs prunes wal_written_blobs.
+        maybe_rollover_wal(&mut sess, 100, true, &abi_hash, &store, &reaper);
+        assert!(sess.wal_has_segment && !sess.pending_wal_rollover);
+        sess.wal.as_ref().unwrap().flush_barrier().unwrap();
+        assert!(
+            !sess.wal_written_blobs.contains(&blob_hash),
+            "unreferenced U=1 blob must be pruned from wal_written_blobs on rollover"
+        );
+        let r_mid = WalReader::open(&rec_dir, &reg).unwrap();
+        assert!(
+            r_mid.read_blob(blob_hash, apack_proto::types::ImageEncoding::Png).is_err(),
+            "seg-1 sweep must have removed unreferenced U=1 blob from disk"
+        );
+        drop(r_mid);
+
+        // 3. Now draw a U+10EEEE placeholder cell referencing i=7, p=1 and roll over seg-2.
+        let mut fx = Vec::new();
+        sess.machine.on_pty_output(
+            "\x1b[38;2;0;0;7;58;2;0;0;1m\u{10EEEE}\x1b[0m".as_bytes(),
+            apack_core::time::TimestampMs::from_millis(200),
+            apack_core::time::WallMs::from_millis(200),
+            &mut fx,
+        );
+        // Verify that if `can_accept` turns false AFTER re-persisting the swept blob, rollover
+        // defers cleanly (keeping `pending_wal_rollover = true`) without thrashing or dropping.
+        sess.pending_wal_rollover = true;
+        let mut calls = 0usize;
+        maybe_rollover_wal_with(
+            &mut sess,
+            200,
+            true,
+            &abi_hash,
+            &store,
+            &reaper,
+            |_| {
+                calls += 1;
+                calls == 1
+            },
+            capture_keyframe,
+        );
+        assert!(sess.pending_wal_rollover, "rollover must defer when capacity fills after re-persisting swept blob");
+        assert!(sess.wal_written_blobs.contains(&blob_hash), "re-persisted blob must be recorded in wal_written_blobs");
+        // Now commit seg-2 with capacity available and close cleanly.
+        maybe_rollover_wal(&mut sess, 200, true, &abi_hash, &store, &reaper);
+        assert!(!sess.pending_wal_rollover);
+        assert!(sess.wal_written_blobs.contains(&blob_hash));
+        close_session_wal(&mut sess, &abi_hash, &store, &reaper);
+        assert!(reaper.drain_bounded(std::time::Duration::from_secs(3)));
+
+        // 4. Verify latest keyframe references blob_hash AND the blob was re-written to <dir>/blobs/
+        //    so visual-fallback restore (different ABI hash) hydrates it without NotFound!
+        let reader = WalReader::open(&rec_dir, &reg).unwrap();
+        let slice = reader.latest_segment_records().unwrap().unwrap();
+        assert!(
+            slice.keyframe.referenced_blobs().contains(&blob_hash),
+            "seg-2 keyframe must reference the placed U=1 virtual image blob"
+        );
+        assert!(
+            reader.read_blob(blob_hash, apack_proto::types::ImageEncoding::Png).is_ok(),
+            "swept U=1 blob must be re-persisted before seg-2 commits"
+        );
+        let fallback_store = Arc::new(Mutex::new(ImageStore::new(16 << 20)));
+        hydrate_slice_blobs(&reader, &slice, &fallback_store);
+        assert!(fallback_store.lock().unwrap().get_blob(blob_hash).is_some());
+        drop(reader);
+
+        // 5. Verify sync_wal_image_blobs_with is a no-op when `sess.wal` is None,
+        //    maybe_rollover_wal_with defers when re-persisting a swept blob fails (`!persisted`),
+        //    and close_session_wal_with skips start_segment_on_close + seal when write_blob refuses them.
+        let saved_gen = sess.wal_images_gen;
+        sess.wal_images_gen = 0;
+        sync_wal_image_blobs(&mut sess, &store, &reaper);
+        assert_eq!(sess.wal_images_gen, 0, "sync_wal_image_blobs must not advance wal_images_gen when wal is None");
+        sess.wal_images_gen = saved_gen;
+
+        let rec_dir_stopped = tmp.path().join("u1-stopped-rollover");
+        let wal_stopped_w =
+            WalWriter::open_or_create(&rec_dir_stopped, [0x68; 16], 100, WalConfig::default(), reg.clone()).unwrap();
+        let wal_stopped = WalWorker::spawn(wal_stopped_w);
+        sess.wal = Some(wal_stopped);
+        sess.wal_has_segment = false;
+        sess.pending_wal_rollover = true;
+        sess.wal_written_blobs.clear();
+        maybe_rollover_wal_inner(
+            &mut sess,
+            300,
+            true,
+            &abi_hash,
+            &store,
+            &reaper,
+            |_| true,
+            capture_keyframe,
+            |_w, _e, _b| false,
+        );
+        assert!(sess.pending_wal_rollover, "rollover must defer when re-persisting a swept blob returns false");
+        if let Some(w) = sess.wal.take() {
+            reaper.close_async(w);
+        }
+
+        let rec_dir_fail = tmp.path().join("u1-close-refuse");
+        let wal_w2 =
+            WalWriter::open_or_create(&rec_dir_fail, [0x67; 16], 100, WalConfig::default(), reg.clone()).unwrap();
+        let wal2 = WalWorker::spawn(wal_w2);
+        sess.wal = Some(wal2);
+        sess.wal_has_segment = false;
+        sess.pending_wal_rollover = true;
+        sess.wal_written_blobs.clear();
+        close_session_wal_with(&mut sess, &abi_hash, &store, &reaper, |_w, _e, _b| false);
+        assert!(reaper.drain_bounded(std::time::Duration::from_secs(3)));
+        let r_fail = WalReader::open(&rec_dir_fail, &reg).unwrap();
+        assert!(r_fail.segments().is_empty(), "close must not commit/seal a keyframe with unpersisted swept blobs");
     }
 }

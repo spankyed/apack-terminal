@@ -177,17 +177,21 @@ pub struct ShutdownSignalGuard(());
 
 impl Drop for ShutdownSignalGuard {
     fn drop(&mut self) {
-        let mut active = CTRL_REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        {
-            let mut guard = CTRL_HOOK.lock().unwrap_or_else(|e| e.into_inner());
-            *guard = None;
-        }
-        // SAFETY: removes the exact handler registered in `install_shutdown_signals` while
-        // `CTRL_REG_LOCK` serializes registration and `CTRL_HOOK` is NOT held (DAG order).
-        unsafe {
-            SetConsoleCtrlHandler(Some(console_ctrl_handler), 0);
-        }
-        *active = false;
+        let old = {
+            let mut active = CTRL_REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let old = {
+                let mut guard = CTRL_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+                guard.take()
+            };
+            // SAFETY: removes the exact handler registered in `install_shutdown_signals` while
+            // `CTRL_REG_LOCK` serializes registration and `CTRL_HOOK` is NOT held (DAG order).
+            unsafe {
+                SetConsoleCtrlHandler(Some(console_ctrl_handler), 0);
+            }
+            *active = false;
+            old
+        };
+        drop(old);
     }
 }
 
@@ -209,9 +213,15 @@ pub fn install_shutdown_signals(
     // serializes registration and `CTRL_HOOK` is NOT held (strict DAG: `CTRL_REG_LOCK -> OS -> CTRL_HOOK`).
     let ok = unsafe { SetConsoleCtrlHandler(Some(console_ctrl_handler), 1) } != 0;
     if !ok {
-        let mut guard = CTRL_HOOK.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = None;
-        return Err(io::Error::last_os_error());
+        // Capture Win32 `GetLastError()` BEFORE locking `CTRL_HOOK` or dropping caller `wake`.
+        let err = io::Error::last_os_error();
+        let old = {
+            let mut guard = CTRL_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+            guard.take()
+        };
+        drop(active);
+        drop(old);
+        return Err(err);
     }
     *active = true;
     Ok(ShutdownSignalGuard(()))

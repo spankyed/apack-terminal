@@ -2711,3 +2711,74 @@ fn m6_broker_core_frame_seq_and_session_stream_queries() {
     assert_eq!(broker.conn_session_stream_count(conn(1), sid(3), true), 0);
     assert_eq!(broker.conn_session_stream_count(conn(99), sid(1), false), 0);
 }
+
+#[test]
+fn pr114_round6_estimate_frame_approx_bytes_dominates_encoded() {
+    use crate::broker::{estimate_frame_approx_bytes, estimate_frame_encoded_bytes};
+    use apack_proto::messages::FrameUpdate;
+    use apack_proto::types::{
+        BlobHash, CursorShape, CursorState, ImagePiece, PackedRow, PackedRun, PackedStyle, PaletteOverrides, Rgb,
+        ViewModes,
+    };
+
+    let sample_row = |line: u64, n_pieces: usize, n_runs: usize, n_links: usize| PackedRow {
+        line,
+        flags: PackedRow::FLAG_WRAPPED | PackedRow::FLAG_PROMPT,
+        text: "abcdef0123456789".repeat(n_runs.max(1)),
+        runs: (0..n_runs)
+            .map(|i| PackedRun {
+                col_start: (i as u16) * 2,
+                col_len: 2,
+                byte_offset: (i as u32) * 16,
+                byte_len: 16,
+                style_idx: 0,
+                link_idx: if n_links > 0 { 1 } else { 0 },
+                flags: 0,
+            })
+            .collect(),
+        styles: vec![PackedStyle { fg: 0x01ff_ffff, bg: 0x0111_2233, underline_color: 0x01aa_bbcc, flags: 0x00ff }],
+        links: (0..n_links).map(|i| format!("https://example.test/{i}/path")).collect(),
+        pieces: (0..n_pieces)
+            .map(|i| ImagePiece {
+                blob: BlobHash([i as u8; 32]),
+                col_start: i as u16,
+                col_len: 2,
+                src_rect: [100_000, 200_000, 300_000, 400_000],
+                dst_px: [500_000, 600_000],
+            })
+            .collect(),
+    };
+
+    for (rows, with_palette) in [
+        (vec![], false),
+        (vec![sample_row(0, 50, 4, 2)], false),
+        (vec![sample_row(100_000, 100, 12, 4), sample_row(100_001, 25, 8, 1)], true),
+    ] {
+        let palette = with_palette.then(|| PaletteOverrides {
+            fg: Some(Rgb([0xff, 0xff, 0xff])),
+            bg: Some(Rgb([0x10, 0x10, 0x10])),
+            cursor: Some(Rgb([0x00, 0xff, 0x00])),
+            palette: (0u8..=255).map(|i| (i, Rgb([i, i, i]))).collect(),
+        });
+        let frame = FrameUpdate {
+            seq: u64::MAX / 2,
+            epoch: 99,
+            size: GridSize::new(120, 40).unwrap(),
+            first_active_line: 100_000,
+            scrollback_lines: 10_000,
+            scroll_delta: -5,
+            cursor: CursorState { col: 10, row: 5, shape: CursorShape::Bar, blinking: true, hidden: false },
+            modes: ViewModes::default(),
+            palette,
+            rows,
+            images_gen: 42,
+            full_sync: true,
+        };
+        let approx = estimate_frame_approx_bytes(&frame);
+        let exact = estimate_frame_encoded_bytes(&frame);
+        assert!(
+            approx >= exact,
+            "estimate_frame_approx_bytes ({approx}) must conservatively bound estimate_frame_encoded_bytes ({exact})"
+        );
+    }
+}

@@ -234,10 +234,7 @@ impl WalWriter {
                     return Err(WalError::CorruptSegment("corrupt non-tail segment lacks valid keyframe"));
                 }
                 // Tail segment record 0 was torn/empty mid-creation: unlink only if no reader holds a pin.
-                if !registry.try_unlink_if_unpinned(&canonical, seg_id, || {
-                    let _ = fs::remove_file(&path);
-                    Ok(())
-                })? {
+                if !registry.try_unlink_if_unpinned(&canonical, seg_id, || remove_file_if_present(&path))? {
                     return Err(WalError::AlreadyClaimed);
                 }
                 continue;
@@ -672,14 +669,8 @@ impl WalWriter {
                 continue;
             }
             let had_blobs = !seg.referenced_blobs.is_empty();
-            let unlink_res = self.registry.try_unlink_if_unpinned(&canonical, seg.id, || {
-                if let Err(err) = fs::remove_file(&seg.path)
-                    && err.kind() != std::io::ErrorKind::NotFound
-                {
-                    return Err(WalError::Io(err));
-                }
-                Ok(())
-            });
+            let unlink_res =
+                self.registry.try_unlink_if_unpinned(&canonical, seg.id, || remove_file_if_present(&seg.path));
             match unlink_res {
                 Ok(true) => {
                     total = total.saturating_sub(seg.size_bytes);
@@ -1402,5 +1393,13 @@ impl WalHandle {
 impl Drop for WalHandle {
     fn drop(&mut self) {
         self.stop_thread();
+    }
+}
+
+pub(crate) fn remove_file_if_present(path: &Path) -> Result<(), WalError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(WalError::Io(err)),
     }
 }

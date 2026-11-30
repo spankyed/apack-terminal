@@ -94,21 +94,36 @@ export function releasedMainManifest(main, repo, commit) {
   return { ...rest, optionalDependencies, gitHead: commit };
 }
 
+function quoteCmdArg(value) {
+  // Double backslashes that immediately precede a quote or end-of-argument so Windows CRT
+  // CommandLineToArgvW does not treat a trailing `\` as escaping the closing `"`, and double `%`
+  // so cmd.exe does not expand environment variables inside directory names.
+  const escaped = String(value)
+    .replace(/(\\*)"/g, '$1$1""')
+    .replace(/(\\+)$/g, '$1$1')
+    .replace(/%/g, '%%');
+  return `"${escaped}"`;
+}
+
 function npmPack(directory, out) {
   const args = ['pack', '--json', '--pack-destination', out];
   let packed;
-  if (process.platform === 'win32' && process.env.npm_execpath) {
-    packed = spawnSync(process.execPath, [process.env.npm_execpath, ...args], {
-      cwd: directory,
-      encoding: 'utf8',
-    });
-  } else if (process.platform === 'win32') {
-    const quote = (value) => `"${String(value).replace(/"/g, '""')}"`;
-    packed = spawnSync(`npm ${args.map(quote).join(' ')}`, {
-      cwd: directory,
-      encoding: 'utf8',
-      shell: true,
-    });
+  if (process.platform === 'win32') {
+    const npmCli =
+      process.env.npm_execpath ||
+      path.join(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js');
+    if (fs.existsSync(npmCli)) {
+      packed = spawnSync(process.execPath, [npmCli, ...args], {
+        cwd: directory,
+        encoding: 'utf8',
+      });
+    } else {
+      packed = spawnSync(`npm ${args.map(quoteCmdArg).join(' ')}`, {
+        cwd: directory,
+        encoding: 'utf8',
+        shell: true,
+      });
+    }
   } else {
     packed = spawnSync('npm', args, {
       cwd: directory,

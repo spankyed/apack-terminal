@@ -538,17 +538,21 @@ impl GhosttyEngine {
     }
 
     pub(crate) fn text_of_batched(&self, span: CellSpan, max_bytes: usize, batch_lines: u64) -> String {
-        let Some((start_line, end_line)) = self.clamp_line_range(span.start.line, span.end.line) else {
+        let oldest = self.first_active_line.saturating_sub(self.scrollback_lines);
+        let Some(last_valid) = self.first_active_line.saturating_add(u64::from(self.size.rows.get())).checked_sub(1)
+        else {
             return String::new();
         };
+        let Some(clamped) = span.clamp_linear(oldest, last_valid, self.size.cols.get()) else {
+            return String::new();
+        };
+        let start_line = clamped.start.line;
+        let end_line = clamped.end.line;
+        let start_col = clamped.start.col;
+        let end_col = clamped.end.col;
         let step = cols_aware_batch_rows(self.size.cols.get(), batch_lines);
         let max_batch_rows = step.saturating_mul(2).min(MAX_FORMAT_BATCH_ROWS);
         let max_col = self.size.cols.get().saturating_sub(1);
-        let start_col = if start_line == span.start.line { span.start.col.min(max_col) } else { 0 };
-        let end_col = if end_line == span.end.line { span.end.col.min(max_col) } else { max_col };
-        if start_line == end_line && start_col > end_col {
-            return String::new();
-        }
         let mut out = String::new();
         let mut cur_line = start_line;
         let mut prev_wrapped = false;

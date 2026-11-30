@@ -129,7 +129,9 @@ function tarEntryMode(tarball, targetName) {
 
 function unpack(t, tarball) {
   const into = mktemp(t, 'apack-terminal-unpacked-');
-  const ran = spawnSync('tar', ['-xzf', tarball, '-C', into]);
+  // Stream the tarball over stdin (`-f -`) so GNU tar (MSYS2/Git Bash on Windows) never
+  // misinterprets Windows drive letters (`C:\...`) as remote host specs.
+  const ran = spawnSync('tar', ['-xzf', '-', '-C', into], { input: fs.readFileSync(tarball) });
   assert.equal(ran.status, 0, String(ran.stderr));
   return path.join(into, 'package');
 }

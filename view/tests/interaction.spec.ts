@@ -409,5 +409,32 @@ describe('pointer, selection, wheel, links, and layout caching', () => {
     painted()
     expect(view.element.title).toBe('')
     expect(view.element.style.cursor).toBe('text')
+
+    // 4. L1: Left-dragging off a hovered link onto plain text and releasing clears hover immediately
+    source.send(
+      frame({
+        seq: 7,
+        size: { cols: 24, rows: 4 },
+        rows: [row(0, 'https://a.dev  plain text')],
+      }),
+    )
+    painted()
+    point('pointermove', 2, 0, { at: 300 })
+    expect(view.element.style.cursor).toBe('pointer')
+    expect(view.element.title).toBe('https://a.dev')
+    point('pointerdown', 2, 0, { button: 0, pointerId: 9, at: 310 })
+    point('pointermove', 18, 0, { button: 0, pointerId: 9, at: 320 })
+    point('pointerup', 18, 0, { button: 0, pointerId: 9, at: 330 })
+    expect(view.element.style.cursor).toBe('text')
+    expect(view.element.title).toBe('')
+
+    // Same on lostpointercapture / pointercancel
+    point('pointermove', 2, 0, { at: 340 })
+    expect(view.element.style.cursor).toBe('pointer')
+    point('pointerdown', 2, 0, { button: 0, pointerId: 10, at: 350 })
+    point('pointermove', 18, 0, { button: 0, pointerId: 10, at: 360 })
+    point('pointercancel', 18, 0, { button: 0, pointerId: 10, at: 370 })
+    expect(view.element.style.cursor).toBe('text')
+    expect(view.element.title).toBe('')
   })
 })

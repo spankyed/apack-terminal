@@ -2487,3 +2487,60 @@ fn pr114_round3_wal_finishing_handoff_non_tail_cap_gap_carryover_and_hygiene() {
         "WalReader::open must reject oversized non-tail segments upfront via try_read_footer_from_file"
     );
 }
+
+#[test]
+fn pr114_round6_write_meta_atomic_symlink_and_tail_unlink_error() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // L5: Public `write_meta_atomic` rejects nonexistent/non-directory paths cross-platform
+    // and symlinked target directories on Unix with `SymlinkRefused`.
+    let missing_dir = tmp.path().join("does-not-exist");
+    let meta = RecordingMeta::new(100, [0x61; 16]);
+    assert!(crate::directory::write_meta_atomic(&missing_dir, &meta).is_err());
+
+    #[cfg(unix)]
+    {
+        let real_dir = tmp.path().join("real-meta-dir");
+        fs::create_dir(&real_dir).unwrap();
+        let sym_dir = tmp.path().join("sym-meta-dir");
+        std::os::unix::fs::symlink(&real_dir, &sym_dir).unwrap();
+        assert!(
+            matches!(crate::directory::write_meta_atomic(&sym_dir, &meta), Err(WalError::SymlinkRefused)),
+            "write_meta_atomic must refuse symlinked recording directories"
+        );
+        assert!(!real_dir.join(crate::directory::META_FILENAME).exists());
+    }
+
+    // L4: `remove_file_if_present` treats NotFound as Ok(()) while `open_or_create_capped`
+    // propagates non-NotFound `fs::remove_file` errors on corrupt/empty tail segments.
+    assert!(crate::writer::remove_file_if_present(&tmp.path().join("already-gone.apks")).is_ok());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let reg = RecordingRegistry::new();
+        let dir = tmp.path().join("tail-unlink-err");
+        let mut w = WalWriter::open_or_create(&dir, [0x62; 16], 100, WalConfig::default(), reg.clone()).unwrap();
+        w.start_segment_with_keyframe(100, &sample_keyframe(None, None, None)).unwrap();
+        w.seal_active().unwrap();
+        drop(w);
+        // Plant a 0-byte corrupt tail segment and make the directory read-only so unlink fails.
+        fs::write(dir.join("seg-000002.apks"), b"").unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+        // Verify this user is subject to directory write permissions (root bypasses mode 0o500).
+        let enforced = fs::write(dir.join(".ro-probe"), b"").is_err();
+        let res = if enforced {
+            Some(WalWriter::open_or_create(&dir, [0x62; 16], 100, WalConfig::default(), reg.clone()))
+        } else {
+            let _ = fs::remove_file(dir.join(".ro-probe"));
+            None
+        };
+        // Always restore permissions before asserting so tempdir cleanup succeeds.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        if let Some(res) = res {
+            assert!(
+                matches!(res, Err(WalError::Io(_))),
+                "non-NotFound tail unlink error must propagate instead of leaving a corrupt tail"
+            );
+        }
+    }
+}

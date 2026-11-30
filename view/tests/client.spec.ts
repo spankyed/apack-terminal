@@ -66,6 +66,10 @@ class MockBrokerPipe {
     for (const cb of this.dataHandlers) cb(wire)
   }
 
+  pushRaw(bytes: Uint8Array): void {
+    for (const cb of this.dataHandlers) cb(bytes)
+  }
+
   pushFin(): void {
     for (const cb of this.dataHandlers) cb(FIN_FRAME)
   }
@@ -1228,5 +1232,192 @@ describe('TerminalClient & BrokerSessionSource', () => {
     expect(h3Log).toEqual(['frame:1', 'frame:2', 'event:exited', 'frame:3'])
 
     client.close()
+  })
+
+  it('isolates subscriber callback exceptions across multiplexed chunks/streams, guards sendPush write throws, and preserves FIFO order on synchronous loopback (M1, M2, L2)', async () => {
+    // 1. M1: Throwing subscriber on Stream 1 in a multi-frame chunk does NOT close the shared
+    //    TerminalClient, does NOT drop Stream 2's frame or RPC reply in the same chunk, cleans up
+    //    stream state before throwing on streamClosed/exited, and isolates sibling subscribers.
+    const pipe = new MockBrokerPipe()
+    pipe.onClientFrame = (_streamId, reqId, msg) => {
+      if (msg.kind === 'hello') {
+        pipe.pushBroker(CONTROL_STREAM_ID, reqId, {
+          kind: 'helloOk',
+          protocolVersion: PROTOCOL_VERSION,
+          serverNonce: new Uint8Array(32),
+          authRequired: false,
+          capabilities: 0,
+          wordDelimiters: ' ',
+        })
+      } else if (msg.kind === 'attach') {
+        pipe.pushBroker(CONTROL_STREAM_ID, reqId, {
+          kind: 'attached',
+          session: msg.session,
+          streamId: msg.streamId,
+          size: { cols: 80, rows: 24 },
+          epoch: 1,
+          firstActiveLine: 0,
+          scrollbackLines: 0,
+          foreground: null,
+          statuses: [],
+        })
+      } else if (msg.kind === 'detach') {
+        pipe.pushBroker(CONTROL_STREAM_ID, reqId, { kind: 'ok' })
+      }
+    }
+    const callbackErrors: unknown[] = []
+    const client = await TerminalClient.connect(pipe.stream, {
+      onCallbackError: (err) => callbackErrors.push(err),
+    })
+    const s1 = await client.attachSession(401)
+    const s2 = await client.attachSession(402)
+
+    const s1SiblingSeen: number[] = []
+    const s2Seen: number[] = []
+    s1.subscribe({
+      onFrame: () => {
+        throw new Error('tab-1 frame reducer crash')
+      },
+      onSearchMatches: () => {},
+      onSearchDelta: () => {},
+      onEvent: () => {
+        throw new Error('tab-1 event crash')
+      },
+    })
+    s1.subscribe({
+      onFrame: (f) => s1SiblingSeen.push(f.seq),
+      onSearchMatches: () => {},
+      onSearchDelta: () => {},
+    })
+    s2.subscribe({
+      onFrame: (f) => s2Seen.push(f.seq),
+      onSearchMatches: () => {},
+      onSearchDelta: () => {},
+    })
+
+    // Start an unrelated RPC on control stream whose reply is packed AFTER Stream 1's crashing frame.
+    const listPromise = client.listSessions()
+    const listReqId = pipe.sentToBroker.at(-1)!.reqId
+    const f1 = encodeBrokerFrame(s1.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(1, 'boom') })
+    const f2 = encodeBrokerFrame(s2.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(1, 'healthy') })
+    const rpcReply = encodeBrokerFrame(CONTROL_STREAM_ID, listReqId, { kind: 'sessionsList', sessions: [] })
+    const combined = new Uint8Array(f1.length + f2.length + rpcReply.length)
+    combined.set(f1, 0)
+    combined.set(f2, f1.length)
+    combined.set(rpcReply, f1.length + f2.length)
+    pipe.pushRaw(combined)
+
+    expect(client.isClosed).toBe(false)
+    expect(s1SiblingSeen).toEqual([1])
+    expect(s2Seen).toEqual([1])
+    await expect(listPromise).resolves.toEqual([])
+    expect(callbackErrors.map((e) => (e as Error).message)).toEqual(['tab-1 frame reducer crash'])
+
+    // Throwing callback on terminal `exited` still tears down streamId & rejects pending stream RPCs!
+    const pendingOnS1 = s1.commands()
+    pipe.pushBroker(s1.streamId, PUSH_REQ_ID, { kind: 'exited', exitCode: 0, signal: null })
+    await expect(pendingOnS1).rejects.toThrow(DisconnectedError)
+    expect(client.isClosed).toBe(false)
+    expect(callbackErrors.map((e) => (e as Error).message)).toEqual([
+      'tab-1 frame reducer crash',
+      'tab-1 event crash',
+    ])
+
+    // Healthy Stream 2 continues receiving frames after Stream 1's crash + exit
+    pipe.pushBroker(s2.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(2, 'still-alive') })
+    expect(s2Seen).toEqual([1, 2])
+
+    // 2. L2: Synchronous loopback delivering [frame 2, title, exited] inside onFrame(frame 1)
+    //    must deliver strictly FIFO: frame:1 -> frame:2 -> title -> exited!
+    const syncSource = await client.attachSession(403)
+    const fifoLog: string[] = []
+    let loopbackTriggered = false
+    syncSource.subscribe(
+      {
+        onFrame: (f) => {
+          fifoLog.push(`frame:${f.seq}`)
+          if (f.seq === 1 && !loopbackTriggered) {
+            loopbackTriggered = true
+            pipe.pushBroker(syncSource.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(2, 'sync-2') })
+            pipe.pushBroker(syncSource.streamId, PUSH_REQ_ID, { kind: 'title', title: 'mid-title' })
+            pipe.pushBroker(syncSource.streamId, PUSH_REQ_ID, { kind: 'exited', exitCode: 0, signal: null })
+          }
+        },
+        onSearchMatches: () => {},
+        onSearchDelta: () => {},
+        onEvent: (ev) => fifoLog.push(`event:${ev.kind}`),
+      },
+      { manualAck: true },
+    )
+    pipe.pushBroker(syncSource.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(1, 'sync-1') })
+    expect(fifoLog).toEqual(['frame:1', 'frame:2', 'event:title', 'event:exited'])
+    client.close()
+
+    // 3. M2: Synchronous ByteStream.write() throw in sendPush closes client cleanly without throwing,
+    //    while encoding WireErrors still throw loudly.
+    let failWrites = false
+    const pipe2 = new MockBrokerPipe()
+    const rawWrite = pipe2.stream.write
+    const flakyStream: ByteStream = {
+      write: (bytes) => {
+        if (failWrites) throw new Error('EPIPE synchronous write error')
+        rawWrite(bytes)
+      },
+      onData: pipe2.stream.onData,
+      onClose: pipe2.stream.onClose,
+      close: () => {
+        if (failWrites) throw new Error('close also throws')
+        pipe2.stream.close()
+      },
+    }
+    pipe2.onClientFrame = (_sid, reqId, msg) => {
+      if (msg.kind === 'hello') {
+        pipe2.pushBroker(CONTROL_STREAM_ID, reqId, {
+          kind: 'helloOk',
+          protocolVersion: PROTOCOL_VERSION,
+          serverNonce: new Uint8Array(32),
+          authRequired: false,
+          capabilities: 0,
+          wordDelimiters: ' ',
+        })
+      } else if (msg.kind === 'attach') {
+        pipe2.pushBroker(CONTROL_STREAM_ID, reqId, {
+          kind: 'attached',
+          session: msg.session,
+          streamId: msg.streamId,
+          size: { cols: 80, rows: 24 },
+          epoch: 1,
+          firstActiveLine: 0,
+          scrollbackLines: 0,
+          foreground: null,
+          statuses: [],
+        })
+      }
+    }
+    const client2 = await TerminalClient.connect(flakyStream)
+    const sFlaky = await client2.attachSession(404)
+    const closedEvents: string[] = []
+    sFlaky.subscribe({
+      onFrame: () => {},
+      onSearchMatches: () => {},
+      onSearchDelta: () => {},
+      onEvent: (ev) => {
+        if (ev.kind === 'streamClosed') closedEvents.push(ev.reason)
+      },
+    })
+    // Caller WireError during encoding must still surface loudly before touching stream.write
+    expect(() =>
+      client2.sendPush(sFlaky.streamId, {
+        kind: 'text',
+        text: 'a'.repeat(5 * 1024 * 1024),
+      }),
+    ).toThrow(/wire limit|limit exceeded/i)
+    expect(client2.isClosed).toBe(false)
+
+    // Transport write throw must NOT throw from sendPush; it closes the client cleanly.
+    failWrites = true
+    expect(() => sFlaky.sendFocus(false)).not.toThrow()
+    expect(client2.isClosed).toBe(true)
+    expect(closedEvents).toEqual(['EPIPE synchronous write error'])
   })
 })

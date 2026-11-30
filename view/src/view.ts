@@ -390,12 +390,18 @@ export class TerminalView {
   }
 
   unmount(): void {
-    this.display.detach()
-    this.pointer.releaseOnUnmount()
-    this.input.reset()
-    this.setFocused(false)
-    this.pause()
-    this.element.remove()
+    try {
+      this.display.detach()
+      this.pointer.releaseOnUnmount()
+      this.input.reset()
+      this.setFocused(false)
+    } finally {
+      try {
+        this.pause()
+      } finally {
+        this.element.remove()
+      }
+    }
   }
 
   fit(): void {
@@ -442,13 +448,16 @@ export class TerminalView {
 
   dispose(): void {
     if (this.disposed) return
-    this.unmount()
-    this.disposed = true
-    this.unsubImageEvict()
-    this.pointer.dispose()
-    if (this.ownsImageCache) this.imageCache.dispose()
-    this.input.dispose()
-    this.painter.dispose()
+    try {
+      this.unmount()
+    } finally {
+      this.disposed = true
+      this.unsubImageEvict()
+      this.pointer.dispose()
+      if (this.ownsImageCache) this.imageCache.dispose()
+      this.input.dispose()
+      this.painter.dispose()
+    }
   }
 
   private isCurrent(gen: number): boolean {
@@ -507,17 +516,23 @@ export class TerminalView {
   private pause(): void {
     this.listenGen += 1
     this.commandsSeq += 1
-    this.flushAck()
-    const unsub = this.unsubscribe
-    this.unsubscribe = null
-    this.listening = false
-    unsub?.()
-    this.renderer.cancelMirrorTimer()
-    if (this.scheduled !== null) cancelAnimationFrame(this.scheduled)
-    this.scheduled = null
-    this.pointer.stopDragScroll()
-    this.blink.resetCursor()
-    this.blink.setTextBlinking(false)
+    try {
+      this.flushAck()
+    } finally {
+      const unsub = this.unsubscribe
+      this.unsubscribe = null
+      this.listening = false
+      try {
+        unsub?.()
+      } finally {
+        this.renderer.cancelMirrorTimer()
+        if (this.scheduled !== null) cancelAnimationFrame(this.scheduled)
+        this.scheduled = null
+        this.pointer.stopDragScroll()
+        this.blink.resetCursor()
+        this.blink.setTextBlinking(false)
+      }
+    }
   }
 
   private handleEvent(event: SessionEvent): void {

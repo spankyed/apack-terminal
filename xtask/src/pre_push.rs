@@ -129,17 +129,37 @@ fn mutants_of_the_change(root: &Path, base: &str) -> Result<(), String> {
     }
     let started = Instant::now();
     println!("pre-push: mutants of the change");
-    // What only Windows (or Linux-only epoll) compiles is not mutated on platforms that do not compile it.
-    let mut platform_excludes = if cfg!(not(windows)) { crate::mutants::windows_only_files(root)? } else { Vec::new() };
-    if cfg!(not(target_os = "linux")) {
-        platform_excludes.push("crates/apack-os/src/pty_poller_epoll.rs".to_owned());
+    let changed = Command::new("git")
+        .args(["diff", "--merge-base", base, "--name-only", "--diff-filter=d", "--", "*.rs"])
+        .current_dir(root)
+        .output()
+        .map_err(|e| format!("git diff --name-only against {base}: {e}"))?;
+    if !changed.status.success() {
+        return Err(format!(
+            "git diff --name-only against {base} failed: {}",
+            String::from_utf8_lossy(&changed.stderr).trim()
+        ));
     }
+    let changed_files: Vec<String> = String::from_utf8_lossy(&changed.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let windows_only = crate::mutants::windows_only_files(root)?;
+    let platform_args = match crate::mutants::scope_for_platform(std::env::consts::OS, &changed_files, &windows_only) {
+        crate::mutants::MutantScope::None => {
+            println!("pre-push: mutants of the change: the change has none for this platform");
+            return Ok(());
+        }
+        crate::mutants::MutantScope::Args(args) => args,
+    };
     // **Asked first whether the change has any**, because a run with none writes no list, and a missing list
     // is otherwise read as a run that failed. A change that only deletes Rust is the case: it touches Rust and
     // leaves nothing to mutate
     let listed = Command::new("cargo")
         .args(["mutants", "--workspace", "--list", "--in-diff", CHANGE_DIFF])
-        .args(platform_excludes.iter().flat_map(|file| ["--exclude", file.as_str()]))
+        .args(&platform_args)
         .current_dir(root)
         .output()
         .map_err(|e| format!("pre-push: listing the change's mutants didn't start: {e}"))?;
@@ -156,7 +176,7 @@ fn mutants_of_the_change(root: &Path, base: &str) -> Result<(), String> {
     }
     let status = Command::new("cargo")
         .args(["mutants", "--workspace", "--in-diff", CHANGE_DIFF])
-        .args(platform_excludes.iter().flat_map(|file| ["--exclude", file.as_str()]))
+        .args(&platform_args)
         .current_dir(root)
         .status()
         .map_err(|e| format!("pre-push: mutants of the change didn't start: {e}"))?;
