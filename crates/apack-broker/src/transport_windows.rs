@@ -301,12 +301,7 @@ impl ReactorState {
             WinTransportEvent::Bytes(conn, bytes) => {
                 self.sync_shard_telemetry();
                 let now = now_monotonic_ms();
-                let mut actions = Vec::new();
-                self.core.feed_bytes(conn, &bytes, now, &mut actions);
-                if self.core.is_lifecycle_client_ready(conn) {
-                    self.ever_connected = true;
-                }
-                self.execute_actions(actions, now);
+                self.feed_conn_bytes(conn, &bytes, now);
             }
             WinTransportEvent::WriteReady(conn) => {
                 if self.draining_win.contains_key(&conn) {

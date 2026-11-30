@@ -2600,3 +2600,93 @@ fn l6_unkeyed_prompt_restart_clears_stale_pending_command() {
         .expect("expected CommandStarted");
     assert_eq!(started.command, None, "stale OSC 633;E command must not leak across a fresh OSC 133;A prompt");
 }
+
+#[test]
+fn m6_broker_core_frame_seq_and_session_stream_queries() {
+    use crate::broker::SessionLifetime;
+
+    let mut broker = BrokerCore::new(AuthConfig::None);
+    let mut actions = Vec::new();
+    broker.register_session(sid(1), SessionLifetime::Kept, false, &mut actions);
+    broker.register_session(sid(2), SessionLifetime::Kept, false, &mut actions);
+    broker.open_connection(conn(1), [1; 32], ts(0)).unwrap();
+    let hello = encode_client(
+        StreamId::CONTROL,
+        1,
+        &ClientMsg::Hello { protocol_version: PROTOCOL_VERSION, client_nonce: [2; 32], client_name: "t".into() },
+    );
+    broker.feed_bytes(conn(1), &hello, ts(1), &mut actions);
+    let _ = broker.pop_outbound(conn(1));
+
+    // Stream 1: VIEW only on sid(1).
+    let attach_view = encode_client(
+        StreamId::CONTROL,
+        2,
+        &ClientMsg::Attach {
+            session: sid(1),
+            stream_id: nz_stream(1),
+            flags: SubFlags::from_bits(SubFlags::VIEW).unwrap(),
+            initial_viewport: None,
+            initial_output_credit: 0,
+            initial_frame_credit: FrameCredit { max_frames: 4, max_bytes: 65_536 },
+        },
+    );
+    broker.feed_bytes(conn(1), &attach_view, ts(2), &mut actions);
+    let att_view = broker.stream_attachment(conn(1), nz_stream(1)).expect("view attached");
+
+    // Stream 2: RAW_OUTPUT only on sid(2).
+    let attach_raw = encode_client(
+        StreamId::CONTROL,
+        3,
+        &ClientMsg::Attach {
+            session: sid(2),
+            stream_id: nz_stream(2),
+            flags: SubFlags::from_bits(SubFlags::RAW_OUTPUT).unwrap(),
+            initial_viewport: None,
+            initial_output_credit: 64,
+            initial_frame_credit: FrameCredit { max_frames: 1, max_bytes: 1024 },
+        },
+    );
+    broker.feed_bytes(conn(1), &attach_raw, ts(3), &mut actions);
+    let att_raw = broker.stream_attachment(conn(1), nz_stream(2)).expect("raw attached");
+
+    // `peek_next_frame_seq` checks active view attachment & advances after publishing a frame.
+    assert_eq!(broker.peek_next_frame_seq(conn(1), nz_stream(1), att_view), Some(1));
+    assert_eq!(
+        broker.peek_next_frame_seq(conn(1), nz_stream(1), StreamAttachmentId::new(att_view.get() + 1).unwrap()),
+        None
+    );
+    assert_eq!(broker.peek_next_frame_seq(conn(1), nz_stream(2), att_raw), None);
+    assert_eq!(broker.peek_next_frame_seq(conn(99), nz_stream(1), att_view), None);
+
+    // Publish 2 frames so next seq is 3 (distinguishing `Some(3)` from `Some(0)` and `Some(1)`).
+    for seq in 1..=2u64 {
+        let mut frame = Box::new(apack_proto::messages::FrameUpdate {
+            seq,
+            epoch: 1,
+            size: GridSize::new(80, 24).unwrap(),
+            first_active_line: 0,
+            scrollback_lines: 0,
+            cursor: CursorState { col: 0, row: 0, shape: CursorShape::Block, blinking: false, hidden: false },
+            modes: ViewModes::default(),
+            palette: None,
+            images_gen: 0,
+            scroll_delta: 0,
+            full_sync: true,
+            rows: Vec::new(),
+        });
+        frame.seq = seq;
+        broker.publish_frame(conn(1), nz_stream(1), att_view, frame, ts(4 + seq), &mut actions);
+        let _ = broker.pop_outbound(conn(1));
+    }
+    assert_eq!(broker.peek_next_frame_seq(conn(1), nz_stream(1), att_view), Some(3));
+
+    // `conn_has_session_stream` distinguishes session match, RAW_OUTPUT requirement, and unknown sessions.
+    assert!(broker.conn_has_session_stream(conn(1), sid(1), false));
+    assert!(!broker.conn_has_session_stream(conn(1), sid(1), true));
+    assert!(broker.conn_has_session_stream(conn(1), sid(2), false));
+    assert!(broker.conn_has_session_stream(conn(1), sid(2), true));
+    assert!(!broker.conn_has_session_stream(conn(1), sid(3), false));
+    assert!(!broker.conn_has_session_stream(conn(1), sid(3), true));
+    assert!(!broker.conn_has_session_stream(conn(99), sid(1), false));
+}
