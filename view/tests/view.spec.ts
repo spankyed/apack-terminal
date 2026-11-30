@@ -823,4 +823,126 @@ describe('TerminalView v2 core lifecycle', () => {
     expect(followingUpdates).toEqual([false, true])
     followView.dispose()
   })
+
+  it('guards M1 phase-separated epoch callbacks, handleEvent listenGen, mount re-entrancy, and L14 disposed onPasteError', async () => {
+    // 1. M1a: Remounting inside onSelectionChange during epoch reset aborts stale onCommands/onFound/fetchCommands
+    const src1 = new FakeSource()
+    const log: string[] = []
+    let view1!: ReturnType<typeof mountedView>['view']
+    let remountOnSel = false
+    const m1 = mountedView(
+      {
+        onSelectionChange: (sel) => {
+          log.push(`sel:${sel}`)
+          if (!sel && remountOnSel) {
+            remountOnSel = false
+            view1.unmount()
+            view1.mount(m1.host)
+          }
+        },
+        onCommands: (cmds) => log.push(`cmds:${cmds.length}`),
+        onFound: (f) => log.push(`found:${f.total}`),
+      },
+      src1,
+    )
+    view1 = m1.view
+    src1.send(frame({ seq: 1, epoch: 1, rows: [row(0, 'hello match')] }))
+    m1.painted()
+    src1.setSearch = async () => ({
+      epoch: 1,
+      matches: [{ start: { line: 0, col: 6 }, end: { line: 0, col: 10 } }],
+      truncated: false,
+    })
+    await view1.find('match')
+    m1.point('pointerdown', 0, 0, { button: 0, pointerId: 1, at: 10 })
+    m1.point('pointermove', 3, 0, { button: 0, pointerId: 1, at: 20 })
+    m1.point('pointerup', 3, 0, { button: 0, pointerId: 1, at: 30 })
+    log.length = 0
+    const cmdsBefore = src1.commandsAsked
+    remountOnSel = true
+    src1.send(frame({ seq: 2, epoch: 2, rows: [row(0, 'new epoch')] }))
+    // onSelectionChange(false) remounted (listenGen advanced): outer take() MUST abort before stale onCommands/onFound!
+    expect(log).toEqual(['sel:false'])
+    // Only the new mount's resume() called fetchCommands() (not outer take() too)
+    expect(src1.commandsAsked).toBe(cmdsBefore + 1)
+    expect(view1.commands).toEqual([])
+    expect(view1.found.total).toBe(0)
+    view1.dispose()
+
+    // 2. M1b: handleEvent() captures listenGen so remount inside onCommands/onEnded suppresses stale onEvent
+    const src2 = new FakeSource()
+    const events2: string[] = []
+    let view2!: ReturnType<typeof mountedView>['view']
+    let remountOnCmd = false
+    const m2 = mountedView(
+      {
+        onCommands: () => {
+          if (remountOnCmd) {
+            remountOnCmd = false
+            view2.unmount()
+            view2.mount(m2.host)
+          }
+        },
+        onEvent: (ev) => events2.push(ev.kind),
+      },
+      src2,
+    )
+    view2 = m2.view
+    src2.send(frame({ seq: 1, epoch: 1, rows: [row(0, 'cmd')] }))
+    m2.painted()
+    remountOnCmd = true
+    src2.pushEvent({
+      kind: 'commandStarted',
+      record: {
+        id: 1,
+        command: 'ls',
+        cwd: null,
+        startedMs: 1,
+        finishedMs: null,
+        outcome: { kind: 'running' },
+        promptLine: 0,
+        outputLine: 1,
+        endLine: null,
+      },
+    })
+    expect(events2).toEqual([])
+    view2.dispose()
+
+    // 3. M1c: mount(hostB) checks disposed/mounted right after unmount() before attaching to hostB
+    const src3 = new FakeSource()
+    const hostB = document.createElement('div')
+    document.body.appendChild(hostB)
+    const m3 = mountedView({}, src3)
+    const origAck = src3.ackFrame.bind(src3)
+    src3.send(frame({ seq: 1, epoch: 1, rows: [row(0, 'unacked')] }))
+    src3.ackFrame = (seq) => {
+      origAck(seq)
+      // Re-entrantly dispose during unmount()'s pause() -> ackFrame()
+      m3.view.dispose()
+    }
+    m3.view.mount(hostB)
+    expect(hostB.childElementCount).toBe(0)
+    expect(m3.view.element.parentElement).toBeNull()
+    hostB.remove()
+
+    // 4. L14: onPasteError is suppressed if view is disposed before paste() rejects
+    const src4 = new FakeSource()
+    let rejectPaste!: (err: unknown) => void
+    src4.paste = () =>
+      new Promise((_, reject) => {
+        rejectPaste = reject
+      })
+    const pasteErrors: unknown[] = []
+    const m4 = mountedView({ onPasteError: (err) => pasteErrors.push(err) }, src4)
+    src4.send(frame({ seq: 1, epoch: 1, rows: [row(0, 'paste')] }))
+    m4.painted()
+    const textarea = m4.view.element.querySelector('textarea')!
+    const ev = new Event('paste', { bubbles: true, cancelable: true }) as ClipboardEvent
+    Object.defineProperty(ev, 'clipboardData', { value: { getData: () => 'payload' } })
+    textarea.dispatchEvent(ev)
+    m4.view.dispose()
+    rejectPaste(new Error('late paste failure'))
+    await settled()
+    expect(pasteErrors).toEqual([])
+  })
 })

@@ -152,8 +152,9 @@ export class Selection {
     this.notify()
   }
 
-  clear(): void {
-    if (!this.anchor) return
+  /** Clears selection state silently without invoking `changed`; returns whether a selection was cleared. */
+  resetSilent(): boolean {
+    if (!this.anchor) return false
     this.anchorAsked += 1
     this.headAsked += 1
     this.anchor = null
@@ -161,7 +162,12 @@ export class Selection {
     this.headAt = null
     this.anchorAt = null
     this.shape = 'linear'
-    this.notify()
+    this.rev += 1
+    return true
+  }
+
+  clear(): void {
+    if (this.resetSilent()) this.changed()
   }
 
   /** Line numbers are about to change (epoch moved): drop selection. */

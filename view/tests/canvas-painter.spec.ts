@@ -183,4 +183,35 @@ describe('CanvasPainter v2', () => {
     expect(cleared).toBe(1)
     expect(rec.canvas.width).toBe(0)
   })
+
+  it('requires exact integer device-pixel offsets and shifts for tryScrollBlit (M3)', () => {
+    const rec = recordingContext(10)
+    const painter = new CanvasPainter({ family: 'monospace', size: 14 }, rec.canvas, 1)
+    painter.resize(10, 8, 1)
+    const { cellHeight } = painter.metrics
+
+    const rows = Array.from({ length: 8 }, (_, i) => drawRow(row(i, `line-${i}`), theme))
+    // 1. Sub-pixel deltaRows = 1.002 -> |dyDev - rawDyDev| = 0.002 * cellHeight (0.04 at 20px, previously <= 0.05!)
+    //    MUST NOT scroll-blit (prevents unbounded vertical tearing on smooth fractional scrolls).
+    painter.paint({ theme, epoch: 1, rows, offset: 0, scrollPosition: 0 })
+    rec.drawn.length = 0
+    painter.paint({ theme, epoch: 1, rows, offset: 0.002, scrollPosition: 1.002 })
+    expect(rec.drawn.filter((d) => d.kind === 'image')).toHaveLength(0)
+
+    // 2. Non-integer shown.offset * cellHeight * dpr with integer deltaRows MUST NOT scroll-blit either.
+    painter.paint({ theme, epoch: 1, rows, offset: 0.13, scrollPosition: 1.13 })
+    rec.drawn.length = 0
+    painter.paint({ theme, epoch: 1, rows, offset: 0.13, scrollPosition: 2.13 })
+    expect(rec.drawn.filter((d) => d.kind === 'image')).toHaveLength(0)
+
+    // 3. Exact integer device-pixel shift at fractional DPR (1.25) when cellHeight * 1.25 * deltaRows is integer
+    painter.resize(10, 8, 1.25)
+    const stepRows = Number.isInteger(cellHeight * 1.25) ? 1 : 4
+    painter.paint({ theme, epoch: 1, rows, offset: 0, scrollPosition: 0 })
+    rec.drawn.length = 0
+    painter.paint({ theme, epoch: 1, rows, offset: 0, scrollPosition: stepRows })
+    expect(rec.drawn.filter((d) => d.kind === 'image')).toHaveLength(1)
+
+    painter.dispose()
+  })
 })

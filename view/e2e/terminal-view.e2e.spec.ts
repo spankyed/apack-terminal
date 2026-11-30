@@ -16,6 +16,8 @@ interface E2EHarnessApi {
     heightPx?: number
     scrollbackLimit?: number
     imageFiles?: boolean
+    mac?: boolean
+    linkPreview?: 'off' | 'osc8' | 'all'
   }): Promise<{
     session: number
     painterKind: 'webgl2' | 'canvas2d' | 'unknown'
@@ -46,6 +48,8 @@ interface E2EHarnessApi {
   copy(): Promise<{ ok: boolean; text: string }>
   resizeHost(widthPx: number, heightPx: number): void
   redraw(): void
+  hoverInfo(): { title: string; cursor: string; openedLinks: string[] } | null
+  sendText(text: string): void
   loseAndRestoreWebGLContext(): Promise<{
     duringLoss: { isContextLost: boolean; contextLostCount: number }
     afterRestore: { isContextLost: boolean; atlasEntryCount: number; imageTextureCount: number }
@@ -76,7 +80,7 @@ function makeKittyInlineImage(
     raw[i + 3] = rgba[3]
   }
   const b64 = raw.toString('base64')
-  return `\x1b_Ga=T,f=32,s=${widthPx},v=${heightPx},c=${cols},r=${rows},i=${imageId},t=d;${b64}\x1b\\`
+  return `\x1b_Ga=T,f=32,s=${widthPx},v=${heightPx},c=${cols},r=${rows},i=${imageId},t=d,q=2;${b64}\x1b\\`
 }
 
 /**
@@ -104,7 +108,7 @@ function makeKittyCroppedOffsetImage(imageId: number): string {
     }
   }
   const b64 = raw.toString('base64')
-  return `\x1b_Ga=T,f=32,s=${w},v=${h},x=16,y=0,w=16,h=16,X=6,Y=3,c=3,r=2,i=${imageId},t=d;${b64}\x1b\\`
+  return `\x1b_Ga=T,f=32,s=${w},v=${h},x=16,y=0,w=16,h=16,X=6,Y=3,c=3,r=2,i=${imageId},t=d,q=2;${b64}\x1b\\`
 }
 
 let bridge: LiveBrokerBridge
@@ -502,4 +506,98 @@ test('WebGL2AtlasPainter recovers cleanly from WEBGL_lose_context -> webglcontex
 
   expect(pageErrors).toEqual([])
   await page.evaluate(() => window.__apackE2E.teardown())
+})
+
+test('renders crisply at fractional DPR (1.25), opens OSC 8 links on Ctrl-click, and refreshes hover under a stationary pointer', async ({
+  browser,
+}) => {
+  const context = await browser.newContext({
+    viewport: { width: 900, height: 600 },
+    deviceScaleFactor: 1.25,
+  })
+  const page = await context.newPage()
+  const pageErrors: string[] = []
+  page.on('pageerror', (err) => pageErrors.push(err.message))
+
+  try {
+    // Emit an OSC 8 hyperlink on row 0, then wait for stdin newline before overwriting row 0 in-place
+    // with a second OSC 8 target at the exact same columns (same epoch).
+    const sh = [
+      'printf "\\033[1;1H\\033]8;;https://first.apack.dev\\033\\\\OPEN_LINK\\033]8;;\\033\\\\ READY_ONE\\r\\n"',
+      'IFS= read -r _line',
+      'printf "\\033[1;1H\\033]8;;https://second.apack.dev\\033\\\\OPEN_LINK\\033]8;;\\033\\\\ READY_TWO\\r\\n"',
+      'sleep 60',
+    ].join('\n')
+
+    await page.goto(bridge.baseUrl)
+    const dpr = await page.evaluate(() => window.devicePixelRatio)
+    expect(dpr).toBe(1.25)
+
+    const mounted = await page.evaluate(
+      ({ script }) =>
+        window.__apackE2E.mountLiveSession({
+          mode: 'canvas2d',
+          argv: ['/bin/sh', '-c', script],
+          cols: 60,
+          rows: 12,
+          widthPx: 600,
+          heightPx: 260,
+          mac: false,
+          linkPreview: 'osc8',
+        }),
+      { script: sh },
+    )
+    expect(mounted.painterKind).toBe('canvas2d')
+    expect(await page.evaluate(() => window.__apackE2E.waitForText('READY_ONE', 8000))).toBe('met')
+    await expect
+      .poll(async () => page.evaluate(() => window.__apackE2E.mirrorText()), { timeout: 8000 })
+      .toContain('READY_ONE')
+    await page.evaluate(() => window.__apackE2E.waitAnimationFrames(3))
+
+    const canvas = page.locator('#terminal-host canvas').first()
+    const box = await canvas.boundingBox()
+    expect(box).not.toBeNull()
+    const { cellWidth, cellHeight } = mounted.metrics!
+    const linkX = box!.x + cellWidth * 3.5
+    const linkY = box!.y + cellHeight * 0.5
+
+    // Verify real fractional-DPR canvas renders visible glyphs
+    const shot = decodePng(await canvas.screenshot())
+    expect(
+      countNonBackgroundPixels(shot, { x: 0, y: 0, w: shot.width, h: Math.min(shot.height, Math.ceil(cellHeight * 2)) }, BG_RGB),
+    ).toBeGreaterThan(20)
+
+    // Hover OSC 8 link and Ctrl-click to open it
+    await page.mouse.move(linkX, linkY)
+    await expect
+      .poll(async () => page.evaluate(() => window.__apackE2E.hoverInfo()), { timeout: 5000 })
+      .toEqual({ title: 'https://first.apack.dev', cursor: 'pointer', openedLinks: [] })
+
+    await page.keyboard.down('Control')
+    await page.mouse.click(linkX, linkY)
+    await page.keyboard.up('Control')
+    await expect
+      .poll(async () => (await page.evaluate(() => window.__apackE2E.hoverInfo()))?.openedLinks ?? [], { timeout: 5000 })
+      .toEqual(['https://first.apack.dev'])
+
+    // Trigger in-place same-epoch overwrite under the stationary pointer (ZERO mouse movement!)
+    await page.evaluate(() => window.__apackE2E.sendText('\n'))
+    expect(await page.evaluate(() => window.__apackE2E.waitForText('READY_TWO', 8000))).toBe('met')
+    await expect
+      .poll(async () => (await page.evaluate(() => window.__apackE2E.hoverInfo()))?.title ?? '', { timeout: 8000 })
+      .toBe('https://second.apack.dev')
+
+    // Stationary Ctrl-click (`down` + `up` with zero `mousemove`) after silent target mutation MUST NOT open the spoofed link!
+    await page.keyboard.down('Control')
+    await page.mouse.down()
+    await page.mouse.up()
+    await page.keyboard.up('Control')
+    await page.evaluate(() => window.__apackE2E.waitAnimationFrames(2))
+    expect((await page.evaluate(() => window.__apackE2E.hoverInfo()))?.openedLinks).toEqual(['https://first.apack.dev'])
+
+    expect(pageErrors).toEqual([])
+    await page.evaluate(() => window.__apackE2E.teardown())
+  } finally {
+    await context.close()
+  }
 })

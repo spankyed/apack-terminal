@@ -3,7 +3,7 @@ import { linkAt, linkRuns, type Detector, type Link, type LinkRun } from './link
 import { type Painter } from './painter.ts'
 import { type RowStore } from './row-store.ts'
 import { type Granularity, type Selection } from './selection.ts'
-import { type CellPos, type FrameUpdate, type PackedRow, type PointerInput, type TerminalSource } from './source.ts'
+import { type CellPos, type FrameUpdate, type PointerInput, type TerminalSource } from './source.ts'
 import { type Viewport } from './viewport.ts'
 import { sanitizeTitle, type LinkPreview } from './view-types.ts'
 
@@ -19,6 +19,11 @@ interface Pressed {
   readonly at: CellPos
   moved: boolean
   readonly block: boolean
+  readonly hadHoverPos: boolean
+  readonly hoveredTarget: string | null
+  readonly hoveredKind: string | null
+  readonly downTarget: string | null
+  readonly downKind: string | null
 }
 
 interface Point {
@@ -49,6 +54,7 @@ export interface PointerHost {
   rows(): number
   height(): number
   layout(): { first: number; lines: number[] }
+  isFolded(line: number): boolean
   copyOnSelect(): boolean
   linkPreview(): LinkPreview
   onLink(link: Link, event: MouseEvent): void
@@ -68,7 +74,8 @@ export class PointerController {
   private thumbDrawn = { height: 0, top: 0, shown: false }
   private thumbRelease: (() => void) | null = null
   private hovered: { line: number; link: Link; runs: LinkRun[] } | null = null
-  private hoverAt: { line: number; col: number; row: PackedRow | undefined } | null = null
+  private lastClientPos: Point | null = null
+  private hoverMutatedSinceMove = false
   private hoverVer = 0
   private pressed: Pressed | null = null
   private lastPress: { time: number; clientX: number; clientY: number; button: number; count: number } | null = null
@@ -103,9 +110,14 @@ export class PointerController {
     }
   }
 
-  resetHover(): void {
+  resetHover(clearPointer = true): void {
     this.hovered = null
-    this.hoverAt = null
+    if (clearPointer) {
+      this.lastClientPos = null
+      this.hoverMutatedSinceMove = false
+    } else {
+      this.hoverMutatedSinceMove = this.lastClientPos !== null
+    }
     this.hoverVer += 1
     this.host.element.style.cursor = 'text'
     this.host.element.title = ''
@@ -305,7 +317,20 @@ export class PointerController {
     const reporting =
       validButton && this.host.frame()?.modes.mouse === true && !event.shiftKey && this.host.viewport.following
     if (!reporting && event.button !== 0) return
-    this.pressed = { pointerId: event.pointerId, button: event.button, reporting, at, moved: false, block: event.altKey }
+    const downLink = this.linkOn(at)
+    this.pressed = {
+      pointerId: event.pointerId,
+      button: event.button,
+      reporting,
+      at,
+      moved: false,
+      block: event.altKey,
+      hadHoverPos: this.lastClientPos !== null,
+      hoveredTarget: this.hovered?.link.target ?? null,
+      hoveredKind: this.hovered?.link.kind ?? null,
+      downTarget: downLink?.target ?? null,
+      downKind: downLink?.kind ?? null,
+    }
     try {
       this.host.element.setPointerCapture?.(event.pointerId)
     } catch {
@@ -343,6 +368,7 @@ export class PointerController {
     }
     const at = this.positionOf(event)
     if (pressed?.button === 0) {
+      this.lastClientPos = { clientX: event.clientX, clientY: event.clientY }
       if (!pressed.moved && (at.line !== pressed.at.line || at.col !== pressed.at.col)) {
         pressed.moved = true
         if (!this.host.selection.span) {
@@ -355,7 +381,12 @@ export class PointerController {
       }
       return
     }
-    this.hover(at)
+    const movedPointer =
+      this.lastClientPos === null
+      || event.clientX !== this.lastClientPos.clientX
+      || event.clientY !== this.lastClientPos.clientY
+    this.lastClientPos = { clientX: event.clientX, clientY: event.clientY }
+    this.refreshHover(true, movedPointer)
   }
 
   private readonly pointerUp = (event: PointerEvent) => {
@@ -365,7 +396,24 @@ export class PointerController {
     const opening = this.host.mac ? event.metaKey : event.ctrlKey
     if (pressed.button === 0 && !pressed.moved && opening) {
       const link = this.linkOn(this.positionOf(event))
-      if (link) this.host.onLink(link, event)
+      if (!link) {
+        this.refreshHover(true, false)
+        return
+      }
+      const targetSwapped =
+        this.hoverMutatedSinceMove
+        || (pressed.hadHoverPos
+          ? pressed.hoveredTarget !== link.target || pressed.hoveredKind !== link.kind
+          : pressed.downTarget !== link.target || pressed.downKind !== link.kind)
+        || (this.hovered !== null
+          && (this.hovered.link.target !== link.target || this.hovered.link.kind !== link.kind))
+      if (targetSwapped) {
+        this.lastClientPos = { clientX: event.clientX, clientY: event.clientY }
+        this.refreshHover(true, false)
+        this.hoverMutatedSinceMove = true
+        return
+      }
+      this.host.onLink(link, event)
     }
   }
 
@@ -416,43 +464,70 @@ export class PointerController {
     drag.frame = requestAnimationFrame(this.dragScrollStep)
   }
 
-  private readonly pointerLeave = () => this.hover(null)
+  private readonly pointerLeave = () => {
+    this.lastClientPos = null
+    this.hoverMutatedSinceMove = false
+    this.refreshHover(true)
+  }
 
   private readonly contextMenu = (event: MouseEvent) => {
     if (this.host.frame()?.modes.mouse && !event.shiftKey && this.host.viewport.following) event.preventDefault()
   }
 
   private linkOn(at: CellPos): Link | null {
+    if (this.host.isFolded(at.line)) return null
     const row = this.host.store.row(at.line)
     return row ? linkAt(row, at.col, this.host.detectors, (line) => this.host.store.row(line)) : null
   }
 
-  private hover(at: CellPos | null): void {
-    const over = at ? { line: at.line, col: at.col, row: this.host.store.row(at.line) } : null
-    const last = this.hoverAt
-    this.hoverAt = over
-    if (over && last && over.line === last.line && over.col === last.col && over.row === last.row) return
-    const link = at ? this.linkOn(at) : null
-    const before = this.hovered
-    const same =
-      before !== null
-      && link !== null
-      && at !== null
-      && before.line === at.line
-      && before.link.from === link.from
-      && before.link.to === link.to
-      && before.link.target === link.target
-      && before.link.kind === link.kind
-    if (same || (!before && !link)) return
+  /**
+   * Derives hovered link state from the current `RowStore`, `Viewport`, and `CommandFolds`
+   * at `lastClientPos`. Invoked on `pointermove` and on render commit before row drawing.
+   */
+  refreshHover(scheduleIfChanged = false, fromPointerMove = false): void {
+    if (fromPointerMove) this.hoverMutatedSinceMove = false
+    if (this.pressed !== null) return
+    const pos = this.lastClientPos
+    const at = pos !== null ? this.positionOf(pos) : null
     const row = at ? this.host.store.row(at.line) : undefined
-    this.hovered =
-      link && at && row
-        ? { line: at.line, link, runs: linkRuns(link, row, at.col, (line) => this.host.store.row(line)) }
-        : null
+    const link = at && row ? this.linkOn(at) : null
+    const runs = link && at && row ? linkRuns(link, row, at.col, (line) => this.host.store.row(line)) : []
+    const before = this.hovered
+    if (this.sameHover(before, at?.line ?? -1, link, runs)) return
+    if (!fromPointerMove) {
+      this.hoverMutatedSinceMove = true
+    }
+    this.hovered = link && at ? { line: at.line, link, runs } : null
     this.hoverVer += 1
     this.host.element.style.cursor = link ? 'pointer' : 'text'
     this.host.element.title = link && this.previews(link) ? sanitizeTitle(link.target) : ''
-    this.host.schedule()
+    if (scheduleIfChanged) this.host.schedule()
+  }
+
+  private sameHover(
+    before: { line: number; link: Link; runs: LinkRun[] } | null,
+    line: number,
+    link: Link | null,
+    runs: readonly LinkRun[],
+  ): boolean {
+    if (!before && !link) return true
+    if (!before || !link) return false
+    if (
+      before.line !== line
+      || before.link.kind !== link.kind
+      || before.link.target !== link.target
+      || before.link.from !== link.from
+      || before.link.to !== link.to
+      || before.runs.length !== runs.length
+    ) {
+      return false
+    }
+    for (let i = 0; i < runs.length; i += 1) {
+      const a = before.runs[i]!
+      const b = runs[i]!
+      if (a.line !== b.line || a.from !== b.from || a.to !== b.to) return false
+    }
+    return true
   }
 
   private previews(link: Link): boolean {

@@ -634,14 +634,22 @@ function coalesceFrameUpdate(prev: FrameUpdate, next: FrameUpdate): FrameUpdate 
   }
 }
 
+interface Subscription {
+  readonly sink: SourceSink
+  readonly manualAck: boolean
+  active: boolean
+  owedAckSeq: number
+  pendingEnded: SessionEvent | null
+}
+
 /**
  * One multiplexed session attachment implementing `TerminalSource` with byte-bounded BDP
  * `FrameCredit` pacing and pipelined `64 KiB` `GetImageBlob` chunk assembly.
  */
 export class BrokerSessionSource implements TerminalSource {
-  private readonly sinks = new Set<SourceSink>()
-  private readonly manualAckSinks = new Set<SourceSink>()
+  private readonly subs = new Set<Subscription>()
   private readonly bufferedFrames: FrameUpdate[] = []
+  private draining = false
   private lastSeq = 0
   private lastAckedSeq = 0
   private lastFrameAtMs: number | null = null
@@ -689,22 +697,30 @@ export class BrokerSessionSource implements TerminalSource {
     if (!this.visible) return { maxFrames: 0, maxBytes: this.maxBytes }
     // Scale frames smoothly between 1 (tight local) and configured maxFrames (high-RTT SSH)
     const desiredFrames = this.ewmaIntervalMs >= 40 ? Math.min(4, Math.max(2, this.maxFrames)) : this.maxFrames
-    const boundedFrames = this.sinks.size === 0 ? Math.min(desiredFrames, MAX_BUFFERED_FRAMES) : desiredFrames
+    const boundedFrames = this.subs.size === 0 ? Math.min(desiredFrames, MAX_BUFFERED_FRAMES) : desiredFrames
     return { maxFrames: boundedFrames, maxBytes: this.maxBytes }
+  }
+
+  private forEachActiveSub(fn: (sub: Subscription) => void): void {
+    for (const sub of [...this.subs]) {
+      if (this.disposed || !sub.active) continue
+      fn(sub)
+    }
   }
 
   private fanOutTerminalEvent(event: SessionEvent): void {
     if (this.disposed) return
     this.disposed = true
-    const currentSinks = [...this.sinks]
+    const currentSubs = [...this.subs]
     try {
-      for (const sink of currentSinks) {
-        if (!this.sinks.has(sink)) continue
-        sink.onEvent?.(event)
+      for (const sub of currentSubs) {
+        if (!sub.active) continue
+        sub.pendingEnded = null
+        sub.sink.onEvent?.(event)
       }
     } finally {
-      this.sinks.clear()
-      this.manualAckSinks.clear()
+      for (const sub of this.subs) sub.active = false
+      this.subs.clear()
     }
   }
 
@@ -740,6 +756,60 @@ export class BrokerSessionSource implements TerminalSource {
     }
   }
 
+  /**
+   * Single serialized frame & late-ended delivery pump. Guarantees strict FIFO ordering across
+   * buffered frames, re-entrant `subscribe()`/`unsub()`, and live frames arriving during callbacks.
+   */
+  private drainBuffered(): void {
+    if (this.draining || this.disposed) return
+    this.draining = true
+    try {
+      while (!this.disposed && this.subs.size > 0) {
+        if (this.bufferedFrames.length > 0) {
+          const frame = this.bufferedFrames.shift()!
+          this.forEachActiveSub((sub) => {
+            if (sub.manualAck) sub.owedAckSeq = Math.max(sub.owedAckSeq, frame.seq)
+            sub.sink.onFrame(frame)
+          })
+          continue
+        }
+        let deliveredPendingEnded = false
+        for (const sub of [...this.subs]) {
+          if (this.disposed || !sub.active || sub.pendingEnded === null) continue
+          const ended = sub.pendingEnded
+          sub.pendingEnded = null
+          deliveredPendingEnded = true
+          sub.sink.onEvent?.(ended)
+          if (this.bufferedFrames.length > 0) break
+        }
+        if (!deliveredPendingEnded) break
+      }
+    } finally {
+      this.draining = false
+    }
+    this.reconcileFrameCredit()
+  }
+
+  /**
+   * Single-owner credit reconciliation: auto-acks `lastSeq` only when idle, fully drained,
+   * subscribed, and no active `manualAck` subscription still owes an ack beyond `lastAckedSeq`.
+   */
+  private reconcileFrameCredit(): void {
+    if (
+      this.disposed
+      || this.draining
+      || this.bufferedFrames.length > 0
+      || this.subs.size === 0
+      || this.lastSeq <= this.lastAckedSeq
+    ) {
+      return
+    }
+    for (const sub of this.subs) {
+      if (sub.active && sub.manualAck && sub.owedAckSeq > this.lastAckedSeq) return
+    }
+    this.ackFrame(this.lastSeq)
+  }
+
   private handleStreamMessage(msg: BrokerMsg, hasRawOutput: boolean): void {
     switch (msg.kind) {
       case 'frame': {
@@ -750,40 +820,27 @@ export class BrokerSessionSource implements TerminalSource {
         }
         this.lastFrameAtMs = now
         this.lastSeq = msg.frame.seq
-        if (this.sinks.size === 0) {
-          // Coalesce & cap buffered frames while unsubscribed without dropping delta rows;
-          // hold ack until a sink subscribes.
-          this.pushBufferedFrame(msg.frame)
-        } else {
-          for (const sink of [...this.sinks]) {
-            if (this.disposed || !this.sinks.has(sink)) continue
-            sink.onFrame(msg.frame)
-          }
-          // When a view subscribes with `manualAck`, it calls `ackFrame(seq)` after painting so
-          // frame credit paces cleanly to actual render speed. Otherwise auto-ack immediately.
-          if (!this.disposed && this.sinks.size > 0 && this.manualAckSinks.size === 0 && msg.frame.seq > this.lastAckedSeq) {
-            this.ackFrame(msg.frame.seq)
-          }
+        this.pushBufferedFrame(msg.frame)
+        if (!this.draining && this.subs.size > 0) {
+          this.drainBuffered()
         }
         break
       }
       case 'searchMatches':
-        for (const sink of [...this.sinks]) {
-          if (this.disposed || !this.sinks.has(sink)) continue
-          sink.onSearchMatches({ epoch: msg.epoch, matches: msg.matches, truncated: msg.truncated })
-        }
+        this.forEachActiveSub((sub) => {
+          sub.sink.onSearchMatches({ epoch: msg.epoch, matches: msg.matches, truncated: msg.truncated })
+        })
         break
       case 'searchDelta':
-        for (const sink of [...this.sinks]) {
-          if (this.disposed || !this.sinks.has(sink)) continue
-          sink.onSearchDelta({
+        this.forEachActiveSub((sub) => {
+          sub.sink.onSearchDelta({
             epoch: msg.epoch,
             fromLine: msg.fromLine,
             toLine: msg.toLine,
             added: msg.added,
             truncated: msg.truncated,
           })
-        }
+        })
         break
       case 'title':
       case 'bell':
@@ -795,10 +852,9 @@ export class BrokerSessionSource implements TerminalSource {
       case 'commandStarted':
       case 'commandFinished':
       case 'cwdChanged':
-        for (const sink of [...this.sinks]) {
-          if (this.disposed || !this.sinks.has(sink)) continue
-          sink.onEvent?.(msg as SessionEvent)
-        }
+        this.forEachActiveSub((sub) => {
+          sub.sink.onEvent?.(msg as SessionEvent)
+        })
         break
       case 'exited': {
         // Without SUB_RAW_OUTPUT, `exited` is the final frame on this stream (no trailing
@@ -807,10 +863,10 @@ export class BrokerSessionSource implements TerminalSource {
         const event = msg as SessionEvent
         this.endedEvent = event
         if (hasRawOutput) {
-          for (const sink of [...this.sinks]) {
-            if (this.disposed || !this.sinks.has(sink)) continue
-            sink.onEvent?.(event)
-          }
+          this.forEachActiveSub((sub) => {
+            sub.pendingEnded = null
+            sub.sink.onEvent?.(event)
+          })
         } else {
           this.fanOutTerminalEvent(event)
         }
@@ -846,31 +902,23 @@ export class BrokerSessionSource implements TerminalSource {
       if (pendingEnded !== null && active) sink.onEvent?.(pendingEnded)
       return unsubDisposed
     }
+    const sub: Subscription = {
+      sink,
+      manualAck: Boolean(options?.manualAck),
+      active: true,
+      owedAckSeq: 0,
+      pendingEnded,
+    }
     const unsub = () => {
-      this.sinks.delete(sink)
-      const wasManual = this.manualAckSinks.delete(sink)
-      if (
-        !this.disposed &&
-        wasManual &&
-        this.sinks.size > 0 &&
-        this.manualAckSinks.size === 0 &&
-        this.lastSeq > this.lastAckedSeq
-      ) {
-        this.ackFrame(this.lastSeq)
-      }
+      if (!sub.active) return
+      sub.active = false
+      sub.pendingEnded = null
+      this.subs.delete(sub)
+      this.reconcileFrameCredit()
     }
-    this.sinks.add(sink)
-    if (options?.manualAck) this.manualAckSinks.add(sink)
+    this.subs.add(sub)
     options?.onSubscribed?.(unsub)
-    while (!this.disposed && this.sinks.has(sink) && this.bufferedFrames.length > 0) {
-      sink.onFrame(this.bufferedFrames.shift()!)
-    }
-    if (!this.disposed && this.sinks.size > 0 && this.manualAckSinks.size === 0 && this.lastSeq > this.lastAckedSeq) {
-      this.ackFrame(this.lastSeq)
-    }
-    if (pendingEnded !== null && !this.disposed && this.sinks.has(sink)) {
-      sink.onEvent?.(pendingEnded)
-    }
+    this.drainBuffered()
     return unsub
   }
 
@@ -878,6 +926,9 @@ export class BrokerSessionSource implements TerminalSource {
     if (this.disposed) return
     const nextSeq = Math.max(this.lastAckedSeq, seq)
     this.lastAckedSeq = nextSeq
+    for (const sub of this.subs) {
+      if (sub.owedAckSeq <= nextSeq) sub.owedAckSeq = 0
+    }
     const credit = this.currentCredit()
     if (credit.maxFrames > 0) this.everGrantedCredit = true
     this.client.sendPush(this.streamId, {
@@ -1118,8 +1169,8 @@ export class BrokerSessionSource implements TerminalSource {
     }
     if (this.disposed) return
     this.disposed = true
-    this.sinks.clear()
-    this.manualAckSinks.clear()
+    for (const sub of this.subs) sub.active = false
+    this.subs.clear()
     this.client.detachStream(this.streamId)
   }
 }

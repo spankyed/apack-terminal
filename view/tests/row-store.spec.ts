@@ -239,4 +239,38 @@ describe('page-chunked RowStore', () => {
     expect(absorbed).toEqual([5])
     expect(store.missing(5, 1)).toEqual([])
   })
+
+  it('never lets stale fetchRows absorb() overwrite omitted blank active rows after same-epoch firstActive shrink (M5)', () => {
+    const store = new RowStore()
+    store.apply(
+      frame({
+        seq: 1,
+        epoch: 1,
+        firstActiveLine: 10,
+        scrollbackLines: 10,
+        size: { cols: 20, rows: 4 },
+        fullSync: true,
+        rows: [row(10, 'active-0')],
+      }),
+    )
+    // Same-epoch shrink moves firstActive down to 8, with line 8 blank (omitted from fullSync rows)
+    store.apply(
+      frame({
+        seq: 2,
+        epoch: 1,
+        firstActiveLine: 8,
+        scrollbackLines: 8,
+        size: { cols: 20, rows: 4 },
+        fullSync: true,
+        rows: [row(9, 'active-1')],
+      }),
+    )
+    expect(store.row(8)).toBeUndefined()
+    // Stale in-flight fetchRows for lines 7..9 returns old history rows 7 and 8
+    const absorbed = store.absorb(1, 7, 2, [row(7, 'hist-7'), row(8, 'stale-hist-8')])
+    expect(absorbed).toEqual([7])
+    expect(store.row(7)?.text).toBe('hist-7')
+    // Line 8 (>= firstActive) MUST remain blank (owned exclusively by apply(frame))
+    expect(store.row(8)).toBeUndefined()
+  })
 })

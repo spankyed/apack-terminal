@@ -13,7 +13,7 @@ import {
 } from './source.ts'
 import { Viewport } from './viewport.ts'
 import { CommandFoldController } from './view-commands.ts'
-import { BlinkController, DisplayController, copySelection } from './view-display.ts'
+import { BlinkController, DisplayController, copySelection, createViewElements } from './view-display.ts'
 import { PointerController } from './view-pointer.ts'
 import { ViewRenderer } from './view-render.ts'
 import { SearchController } from './view-search.ts'
@@ -88,13 +88,13 @@ export class TerminalView {
     this.imageCache = options.imageCache ?? new ImageCache(options.imageCacheOptions)
     this.ownsImageCache = !options.imageCache
 
-    this.element = document.createElement('div')
-    this.element.style.cssText = 'position:relative;width:100%;height:100%;overflow:hidden;cursor:text'
     this.painter = (options.painter ?? ((font) => new CanvasPainter(font)))(options.font)
-    this.painter.canvas.style.display = 'block'
     this.painter.whenCleared?.(() => this.schedule())
     this.unsubImageEvict = this.imageCache.onEvict((key) => this.painter.releaseImage?.(key))
-    this.element.appendChild(this.painter.canvas)
+    const { element, mirror, thumb } = createViewElements(this.painter.canvas)
+    this.element = element
+    this.mirror = mirror
+    this.thumb = thumb
 
     this.selection = new Selection(source, this.store, () => {
       const selected = this.selection.span !== null
@@ -111,7 +111,7 @@ export class TerminalView {
       intercept: (event) => this.shortcut(event) || (options.onKey?.(event) ?? false),
       paste: (text) => {
         void this.paste(text).catch((error: unknown) => {
-          this.options.onPasteError?.(error)
+          if (!this.disposed) this.options.onPasteError?.(error)
         })
       },
       copy: () => { void this.copy() },
@@ -120,20 +120,7 @@ export class TerminalView {
       compositionStarted: () => this.selection.clear(),
       clock,
     })
-    this.element.appendChild(this.input.field)
-
-    this.mirror = document.createElement('div')
-    this.mirror.setAttribute('role', 'document')
-    this.mirror.setAttribute('aria-label', 'Terminal')
-    this.mirror.dataset.terminalText = ''
-    this.mirror.style.cssText = 'position:absolute;left:0;top:0;width:1px;height:1px;overflow:hidden;'
-      + 'clip-path:inset(50%);white-space:pre;pointer-events:none;user-select:none'
-    this.element.appendChild(this.mirror)
-
-    this.thumb = document.createElement('div')
-    this.thumb.style.cssText = 'position:absolute;right:2px;width:6px;border-radius:3px;top:0;height:0;'
-      + 'background:currentColor;opacity:0;pointer-events:none;transition:opacity 120ms;cursor:default;z-index:2'
-    this.element.appendChild(this.thumb)
+    this.element.append(this.input.field, this.mirror, this.thumb)
 
     this.commandFolds = new CommandFoldController(this.viewport, this.gutter, options.onCommands)
     this.search = new SearchController({
@@ -178,6 +165,7 @@ export class TerminalView {
       rows: () => this.rows,
       height: () => this.display.height,
       layout: () => this.commandFolds.layout(),
+      isFolded: (line) => this.commandFolds.foldStartingAt(line) !== undefined,
       copyOnSelect: () => this.copyOnSelect,
       linkPreview: () => this.linkPreview,
       onLink: (link, event) => this.options.onLink?.(link, event),
@@ -258,10 +246,7 @@ export class TerminalView {
     if (!visible) {
       this.pointer.stopDragScroll()
       this.renderer.cancelMirrorTimer()
-      if (this.unacknowledgedSeq !== null && !this.ended) {
-        this.source.ackFrame?.(this.unacknowledgedSeq)
-        this.unacknowledgedSeq = null
-      }
+      this.flushAck()
     } else {
       this.schedule()
     }
@@ -313,21 +298,13 @@ export class TerminalView {
     })
   }
 
-  /**
-   * Installs or clears (`needle === ''`) an incremental server-side `SearchWatch`.
-   * Zero client-side polling: subsequent terminal mutations push `SearchDelta` patches automatically.
-   */
+  /** Installs or clears (`needle === ''`) an incremental server-side `SearchWatch`. */
   async find(needle: string, options: { matchCase?: boolean } = {}): Promise<number> {
     return this.search.find(needle, options)
   }
 
-  get found(): { current: number; total: number; more: boolean } {
-    return this.search.found
-  }
-
-  findNext(direction: -1 | 1 = 1): void {
-    this.search.findNext(direction)
-  }
+  get found(): { current: number; total: number; more: boolean } { return this.search.found }
+  findNext(direction: -1 | 1 = 1): void { this.search.findNext(direction) }
 
   private showMatch(match: CellSpan | undefined): void {
     if (match) {
@@ -340,9 +317,7 @@ export class TerminalView {
     this.schedule()
   }
 
-  get commands(): readonly CommandRecord[] {
-    return this.commandFolds.commands
-  }
+  get commands(): readonly CommandRecord[] { return this.commandFolds.commands }
 
   setFolds(folds: readonly Fold[]): void {
     this.commandFolds.setFolds(folds)
@@ -351,9 +326,7 @@ export class TerminalView {
     this.schedule()
   }
 
-  commandAt(line: number): CommandRecord | null {
-    return this.commandFolds.commandAt(line)
-  }
+  commandAt(line: number): CommandRecord | null { return this.commandFolds.commandAt(line) }
 
   outputOf(command: CommandRecord): CellSpan | null {
     return this.commandFolds.outputOf(command, this.frame !== null, this.store.firstActive, this.rows, this.columns)
@@ -380,27 +353,13 @@ export class TerminalView {
 
   clear(): void {
     this.source.sendKey({
-      action: 'press',
-      code: 'KeyL',
-      modifiers: Modifier.ctrl,
-      text: '',
-      unshiftedCodepoint: 108,
-      composed: false,
+      action: 'press', code: 'KeyL', modifiers: Modifier.ctrl, text: '', unshiftedCodepoint: 108, composed: false,
     })
   }
 
-  focus(): void {
-    this.input.field.focus({ preventScroll: true })
-  }
-
-  async copyCommand(command: CommandRecord): Promise<boolean> {
-    return this.selectOutput(command) ? this.copy() : false
-  }
-
-  typeText(text: string): void {
-    this.source.sendText(text)
-    this.typed()
-  }
+  focus(): void { this.input.field.focus({ preventScroll: true }) }
+  async copyCommand(command: CommandRecord): Promise<boolean> { return this.selectOutput(command) ? this.copy() : false }
+  typeText(text: string): void { this.source.sendText(text); this.typed() }
 
   async paste(text: string): Promise<void> {
     if (this.disposed) return
@@ -413,19 +372,15 @@ export class TerminalView {
     if (!this.disposed && outcome === 'pasted') this.typed()
   }
 
-  /**
-   * Copies selected text. Resolves synchronously in 0 ms when all selected rows are cached in
-   * `RowStore`, falling back to async broker RPC + Promise `ClipboardItem` only for uncached lines.
-   */
-  async copy(): Promise<boolean> {
-    return copySelection(this.selection, this.options.onCopy)
-  }
+  /** Copies selected text (0 ms when cached in `RowStore`, async broker RPC fallback otherwise). */
+  async copy(): Promise<boolean> { return copySelection(this.selection, this.options.onCopy) }
 
   mount(host: HTMLElement): void {
     if (this.disposed) return
     if (this.display.mounted) {
       if (this.element.parentElement === host) return
       this.unmount()
+      if (this.disposed || this.display.mounted) return
     }
     host.appendChild(this.element)
     const sized = this.display.attach(host)
@@ -496,13 +451,22 @@ export class TerminalView {
     this.painter.dispose()
   }
 
+  private isCurrent(gen: number): boolean {
+    return !this.disposed && this.listening && gen === this.listenGen
+  }
+
+  private emitIfCurrent(gen: number, fn: () => void): boolean {
+    if (!this.isCurrent(gen)) return false
+    fn()
+    return this.isCurrent(gen)
+  }
+
   private resume(): void {
     if (this.listening || this.disposed) return
     const gen = ++this.listenGen
     this.listening = true
     if (this.ended) {
-      this.followingMayHaveChanged()
-      if (this.disposed || !this.listening || gen !== this.listenGen) return
+      if (!this.emitIfCurrent(gen, () => this.followingMayHaveChanged())) return
       this.blink.resetCursor()
       this.schedule()
       return
@@ -517,12 +481,12 @@ export class TerminalView {
       {
         manualAck: true,
         onSubscribed: (u) => {
-          if (this.disposed || !this.listening || gen !== this.listenGen) u()
+          if (!this.isCurrent(gen)) u()
           else this.unsubscribe = u
         },
       },
     )
-    if (this.disposed || !this.listening || gen !== this.listenGen) {
+    if (!this.isCurrent(gen)) {
       unsub()
       if (this.unsubscribe === unsub) this.unsubscribe = null
       return
@@ -535,8 +499,7 @@ export class TerminalView {
       if (this.frame) this.renderer.syncFrameImages(this.frame)
       this.renderer.wantPicturesInView()
     }
-    this.followingMayHaveChanged()
-    if (this.disposed || !this.listening || gen !== this.listenGen) return
+    if (!this.emitIfCurrent(gen, () => this.followingMayHaveChanged())) return
     this.blink.resetCursor()
     this.schedule()
   }
@@ -544,10 +507,7 @@ export class TerminalView {
   private pause(): void {
     this.listenGen += 1
     this.commandsSeq += 1
-    if (this.unacknowledgedSeq !== null && !this.ended) {
-      this.source.ackFrame?.(this.unacknowledgedSeq)
-    }
-    this.unacknowledgedSeq = null
+    this.flushAck()
     const unsub = this.unsubscribe
     this.unsubscribe = null
     this.listening = false
@@ -562,11 +522,13 @@ export class TerminalView {
 
   private handleEvent(event: SessionEvent): void {
     if (this.disposed || !this.listening) return
+    const gen = this.listenGen
     switch (event.kind) {
       case 'commandStarted':
       case 'commandFinished':
         this.commandsSeq += 1
         this.commandFolds.upsertCommand(event.record)
+        if (!this.isCurrent(gen)) return
         this.schedule()
         break
       case 'exited':
@@ -584,8 +546,7 @@ export class TerminalView {
       default:
         break
     }
-    if (this.disposed || !this.listening) return
-    this.options.onEvent?.(event)
+    this.emitIfCurrent(gen, () => this.options.onEvent?.(event))
   }
 
   private fetchCommands(): void {
@@ -602,6 +563,7 @@ export class TerminalView {
   private take(frame: FrameUpdate): void {
     if (this.disposed || !this.listening) return
     const gen = this.listenGen
+    // Phase 1: Pure internal state commit (zero synchronous host callbacks).
     const moved = frame.epoch !== this.store.epoch
     const after = moved ? this.viewport.acrossReset() : undefined
     const near = moved || this.viewport.following ? frame.firstActiveLine : this.viewport.top
@@ -609,7 +571,6 @@ export class TerminalView {
     if (reset) this.commandFolds.clearFolds()
     after?.()
     this.viewport.settle()
-    // Commit pure view state, canvas size & `unacknowledgedSeq` before synchronous host callbacks.
     const resized = frame.size.cols !== this.columns || frame.size.rows !== this.rows
     this.columns = frame.size.cols
     this.rows = frame.size.rows
@@ -621,29 +582,38 @@ export class TerminalView {
       this.reverseVideo = frame.modes.reverseVideo
       this.recolour()
     }
+    let selectionCleared = false
+    let searchCleared = false
     if (reset) {
       this.commandsSeq += 1
       this.renderer.resetForEpoch()
-      this.pointer.resetHover()
-      this.selection.reset()
-      if (this.disposed) return
-      this.commandFolds.setCommands([])
-      if (this.disposed) return
-      this.search.resetForEpoch()
-      if (this.disposed || !this.listening || gen !== this.listenGen) return
-      this.fetchCommands()
+      this.pointer.resetHover(false)
+      selectionCleared = this.selection.resetSilent()
+      this.commandFolds.clearCommandsSilent()
+      searchCleared = this.search.resetForEpochSilent()
     } else {
       for (const line of changed) this.renderer.deleteDrawing(line)
     }
+    this.blink.resetCursor()
+
+    // Phase 2: Guarded post-commit host dispatch & async I/O (aborts on dispose/unmount/remount).
+    if (reset) {
+      if (selectionCleared && this.wasSelected) {
+        if (!this.emitIfCurrent(gen, () => {
+          this.wasSelected = false
+          this.options.onSelectionChange?.(false)
+        })) return
+      }
+      if (!this.emitIfCurrent(gen, () => this.options.onCommands?.(this.commandFolds.commands))) return
+      if (searchCleared && !this.emitIfCurrent(gen, () => this.options.onFound?.(this.search.found))) return
+      this.fetchCommands()
+    }
     this.renderer.syncFrameImages(frame)
     if (resized) {
-      if (metricsChanged) this.fit()
-      if (this.disposed || !this.listening || gen !== this.listenGen) return
+      if (metricsChanged && !this.emitIfCurrent(gen, () => this.fit())) return
       this.pointer.refreshBox()
     }
-    this.blink.resetCursor()
-    this.followingMayHaveChanged()
-    if (this.disposed || !this.listening || gen !== this.listenGen) return
+    if (!this.emitIfCurrent(gen, () => this.followingMayHaveChanged())) return
     this.schedule()
   }
 
@@ -681,16 +651,19 @@ export class TerminalView {
     })
   }
 
+  private flushAck(): void {
+    const seq = this.unacknowledgedSeq
+    this.unacknowledgedSeq = null
+    if (seq !== null && !this.ended) this.source.ackFrame?.(seq)
+  }
+
   private paint(): void {
     const frame = this.frame
     if (!frame) return
     try {
       this.renderer.paint(frame)
     } finally {
-      if (this.unacknowledgedSeq !== null && !this.ended) {
-        this.source.ackFrame?.(this.unacknowledgedSeq)
-      }
-      this.unacknowledgedSeq = null
+      this.flushAck()
     }
   }
 }

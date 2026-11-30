@@ -149,7 +149,8 @@ export class SearchController {
     this.host.schedule()
   }
 
-  resetForEpoch(): void {
+  /** Clears matches on an epoch move without invoking `onFound`; returns whether matches were cleared. */
+  resetForEpochSilent(): boolean {
     const hadMatches = this.matches.length > 0 || this.moreMatches
     // Keep `this.needle` across epoch resets: the broker preserves the active SearchWatch and
     // immediately pushes a fresh `SearchMatches` for the new epoch.
@@ -157,7 +158,11 @@ export class SearchController {
     this.moreMatches = false
     this.currentMatch = -1
     this.matchVersion += 1
-    if (hadMatches) this.host.onFound(this.found)
+    return hadMatches
+  }
+
+  resetForEpoch(): void {
+    if (this.resetForEpochSilent()) this.host.onFound(this.found)
   }
 
   matchesOn(line: number): Array<{ from: number; to: number; current: boolean }> {

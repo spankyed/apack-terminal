@@ -209,6 +209,29 @@ export class DisplayController {
   }
 }
 
+/** Creates the root container, hidden a11y DOM mirror, and floating scrollbar thumb elements. */
+export function createViewElements(
+  canvas: HTMLCanvasElement,
+): { readonly element: HTMLDivElement; readonly mirror: HTMLDivElement; readonly thumb: HTMLDivElement } {
+  const element = document.createElement('div')
+  element.style.cssText = 'position:relative;width:100%;height:100%;overflow:hidden;cursor:text'
+  canvas.style.display = 'block'
+  element.appendChild(canvas)
+
+  const mirror = document.createElement('div')
+  mirror.setAttribute('role', 'document')
+  mirror.setAttribute('aria-label', 'Terminal')
+  mirror.dataset.terminalText = ''
+  mirror.style.cssText = 'position:absolute;left:0;top:0;width:1px;height:1px;overflow:hidden;'
+    + 'clip-path:inset(50%);white-space:pre;pointer-events:none;user-select:none'
+
+  const thumb = document.createElement('div')
+  thumb.style.cssText = 'position:absolute;right:2px;width:6px;border-radius:3px;top:0;height:0;'
+    + 'background:currentColor;opacity:0;pointer-events:none;transition:opacity 120ms;cursor:default;z-index:2'
+
+  return { element, mirror, thumb }
+}
+
 /**
  * Copies selected text. Resolves synchronously in 0 ms when all selected rows are cached in
  * `RowStore`, falling back to async broker RPC + Promise `ClipboardItem` only for uncached lines.

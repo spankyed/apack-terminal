@@ -203,9 +203,18 @@ export class CanvasPainter implements Painter {
     if (deltaRows === 0 || Math.abs(deltaRows) >= this.rows - 1) return false
 
     const { cellHeight } = this.metrics
-    const rawDyDev = deltaRows * cellHeight * this.pixelRatio
+    const scale = cellHeight * this.pixelRatio
+    const shownOffDev = shown.offset * scale
+    const sceneOffDev = scene.offset * scale
+    if (
+      Math.abs(shownOffDev - Math.round(shownOffDev)) > 1e-4
+      || Math.abs(sceneOffDev - Math.round(sceneOffDev)) > 1e-4
+    ) {
+      return false
+    }
+    const rawDyDev = deltaRows * scale
     const dyDev = Math.round(rawDyDev)
-    if (dyDev === 0 || Math.abs(dyDev - rawDyDev) > 0.05) return false
+    if (dyDev === 0 || Math.abs(dyDev - rawDyDev) > 1e-4) return false
 
     const absDy = Math.abs(dyDev)
     const copyH = this.canvas.height - absDy
