@@ -846,7 +846,7 @@ export class BrokerSessionSource implements TerminalSource {
         }
         sink.onFrame(frames[i]!)
       }
-      if (!this.disposed && this.sinks.has(sink) && this.manualAckSinks.size === 0 && this.lastSeq > this.lastAckedSeq) {
+      if (!this.disposed && this.sinks.size > 0 && this.manualAckSinks.size === 0 && this.lastSeq > this.lastAckedSeq) {
         this.ackFrame(this.lastSeq)
       }
     }

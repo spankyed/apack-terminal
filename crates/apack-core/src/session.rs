@@ -529,6 +529,7 @@ impl<V: VtEngine> SessionMachine<V> {
                     let before_epoch = self.vt.meta().epoch;
                     let mut saw_epoch_event = false;
                     self.vt.feed(bytes, &mut vt_events);
+                    self.current_size = self.vt.meta().size;
                     for ev in vt_events.drain(..) {
                         match ev {
                             VtEvent::Title(raw) => {

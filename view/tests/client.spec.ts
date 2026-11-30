@@ -917,6 +917,33 @@ describe('TerminalClient & BrokerSessionSource', () => {
     unsubHandoffB()
     unsubHandoffC()
 
+    // 6. Auto-ack sinkA handing off to auto-ack sinkB during replay MUST still auto-ack `lastSeq`
+    //    because `sinks.size > 0 && manualAckSinks.size === 0`!
+    const autoHandoff = await client.attachSession(206)
+    pipe.pushBroker(autoHandoff.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(1, 'a1') })
+    pipe.pushBroker(autoHandoff.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(2, 'a2') })
+    const acksBeforeAuto = acks.length
+    let unsubAutoB!: () => void
+    const autoA = {
+      onFrame: (f: FrameUpdate) => {
+        if (f.seq === 1) {
+          unsubAutoB = autoHandoff.subscribe({
+            onFrame: () => {},
+            onSearchMatches: () => {},
+            onSearchDelta: () => {},
+          })
+          const removeAutoA = autoHandoff.subscribe(autoA)
+          removeAutoA()
+        }
+      },
+      onSearchMatches: () => {},
+      onSearchDelta: () => {},
+    }
+    autoHandoff.subscribe(autoA)
+    expect(acks.length).toBe(acksBeforeAuto + 1)
+    expect(acks.at(-1)).toMatchObject({ streamId: autoHandoff.streamId, seq: 2 })
+    unsubAutoB()
+
     client.close()
   })
 })

@@ -609,14 +609,27 @@ export class TerminalView {
     after?.()
     this.viewport.settle()
 
+    // Commit pure view state & `unacknowledgedSeq` BEFORE firing synchronous host callbacks so
+    // re-entrant `unmount()`/`dispose()` always acks `frame.seq` via `pause()` without torn state.
+    const resized = frame.size.cols !== this.columns || frame.size.rows !== this.rows
+    this.columns = frame.size.cols
+    this.rows = frame.size.rows
+    this.frame = frame
+    this.unacknowledgedSeq = frame.seq
+    if (frame.palette !== null || frame.modes.reverseVideo !== this.reverseVideo) {
+      if (frame.palette !== null) this.paletteOverrides = frame.palette
+      this.reverseVideo = frame.modes.reverseVideo
+      this.recolour()
+    }
+
     if (reset) {
       this.commandsSeq += 1
       this.renderer.resetForEpoch()
-      this.selection.reset()
-      if (this.disposed || !this.listening) return
       this.pointer.resetHover()
+      this.selection.reset()
+      if (this.disposed) return
       this.commandFolds.setCommands([])
-      if (this.disposed || !this.listening) return
+      if (this.disposed) return
       this.search.resetForEpoch()
       if (this.disposed || !this.listening) return
       this.fetchCommands()
@@ -625,24 +638,11 @@ export class TerminalView {
     }
 
     this.renderer.syncFrameImages(frame)
-
-    if (frame.palette !== null || frame.modes.reverseVideo !== this.reverseVideo) {
-      if (frame.palette !== null) this.paletteOverrides = frame.palette
-      this.reverseVideo = frame.modes.reverseVideo
-      this.recolour()
-    }
-
-    this.frame = frame
-    this.unacknowledgedSeq = frame.seq
-
-    if (frame.size.cols !== this.columns || frame.size.rows !== this.rows) {
-      this.columns = frame.size.cols
-      this.rows = frame.size.rows
+    if (resized) {
       if (this.display.size()) this.fit()
       if (this.disposed || !this.listening) return
       this.pointer.refreshBox()
     }
-
     this.blink.resetCursor()
     this.followingMayHaveChanged()
     if (this.disposed || !this.listening) return
