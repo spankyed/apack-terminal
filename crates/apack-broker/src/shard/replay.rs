@@ -196,17 +196,16 @@ pub(crate) fn close_session_wal_with(
     if sess.wal.as_ref().is_some_and(WalHandle::take_rollover_needed) {
         sess.pending_wal_rollover = true;
     }
-    if sess.pending_wal_rollover && blobs_synced {
+    if sess.pending_wal_rollover
+        && blobs_synced
+        && !detach_failed_wal(sess, wal_reaper)
+        && let Some(wal) = &sess.wal
+    {
         let now_ms = now_unix_ms();
-        maybe_rollover_wal(sess, now_ms, true, abi_hash, image_store, wal_reaper);
-        if sess.pending_wal_rollover
-            && let Some(wal) = &sess.wal
-        {
-            let kf = capture_keyframe(&sess.machine, abi_hash);
-            if wal.start_segment_on_close(now_ms, kf) {
-                sess.wal_has_segment = true;
-                sess.pending_wal_rollover = false;
-            }
+        let kf = capture_keyframe(&sess.machine, abi_hash);
+        if wal.start_segment_on_close(now_ms, kf) {
+            sess.wal_has_segment = true;
+            sess.pending_wal_rollover = false;
         }
     }
     if let Some(wal) = sess.wal.take() {

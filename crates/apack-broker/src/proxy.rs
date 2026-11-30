@@ -394,8 +394,10 @@ where
             Ok(0) | Err(_) => break !saw_broker_byte.load(Ordering::Acquire),
             Ok(n) => {
                 mark_broker_byte_and_clear_replay(&saw_broker_byte, &link.0);
-                output.write_all(&out_buf[..n])?;
-                output.flush()?;
+                if let Err(err) = output.write_all(&out_buf[..n]).and_then(|()| output.flush()) {
+                    let _ = let_go(&stream1, || {});
+                    return Err(err);
+                }
             }
         }
     };

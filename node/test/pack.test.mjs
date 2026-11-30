@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import zlib from 'node:zlib';
 
 import {
   NODE_DIR,
@@ -98,6 +99,34 @@ function assets(t, except) {
   return files;
 }
 
+function tarEntryMode(tarball, targetName) {
+  const tar = zlib.gunzipSync(fs.readFileSync(tarball));
+  let offset = 0;
+  let paxPath = null;
+  while (offset + 512 <= tar.length) {
+    const header = tar.subarray(offset, offset + 512);
+    if (header.every((b) => b === 0)) break;
+    const rawName = header.subarray(0, 100).toString('utf8').replace(/\0.*$/, '');
+    const prefix = header.subarray(345, 500).toString('utf8').replace(/\0.*$/, '');
+    const name = paxPath ?? (prefix ? `${prefix}/${rawName}` : rawName);
+    const modeOctal = header.subarray(100, 108).toString('ascii').replace(/\0.*$/, '').trim();
+    const sizeOctal = header.subarray(124, 136).toString('ascii').replace(/\0.*$/, '').trim();
+    const typeFlag = String.fromCharCode(header[156]);
+    const size = sizeOctal ? parseInt(sizeOctal, 8) : 0;
+    const bodyStart = offset + 512;
+    if (typeFlag === 'x') {
+      const pax = tar.subarray(bodyStart, bodyStart + size).toString('utf8');
+      const match = pax.match(/^\d+ path=(.+)\n/m);
+      paxPath = match ? match[1] : null;
+    } else if (typeFlag !== 'g') {
+      paxPath = null;
+      if (name === targetName) return parseInt(modeOctal, 8);
+    }
+    offset = bodyStart + Math.ceil(size / 512) * 512;
+  }
+  throw new Error(`${targetName} not found in ${tarball}`);
+}
+
 function unpack(t, tarball) {
   const into = mktemp(t, 'apack-terminal-unpacked-');
   const ran = spawnSync('tar', ['-xzf', tarball, '-C', into]);
@@ -121,7 +150,13 @@ test('packs every platform package and the main package, read back out of their 
     for (const file of [binary, ...beside, 'LICENSE-MIT', 'THIRD-PARTY-NOTICES']) {
       assert.ok(fs.existsSync(path.join(unpacked, file)), `${platform} holds ${file}`);
     }
-    assert.equal(fs.statSync(path.join(unpacked, binary)).mode & 0o111, 0o111, `${platform}'s binary is executable`);
+    if (process.platform !== 'win32') {
+      assert.equal(
+        tarEntryMode(tarballs[index], `package/${binary}`) & 0o111,
+        0o111,
+        `${platform}'s binary is executable in the ustar header`,
+      );
+    }
   }
 
   const main = unpack(t, tarballs.at(-1));

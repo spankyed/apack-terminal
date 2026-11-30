@@ -130,7 +130,7 @@ fn mutants_of_the_change(root: &Path, base: &str) -> Result<(), String> {
     let started = Instant::now();
     println!("pre-push: mutants of the change");
     // What only Windows (or Linux-only epoll) compiles is not mutated on platforms that do not compile it.
-    let mut platform_excludes = crate::mutants::windows_only_files(root)?;
+    let mut platform_excludes = if cfg!(not(windows)) { crate::mutants::windows_only_files(root)? } else { Vec::new() };
     if cfg!(not(target_os = "linux")) {
         platform_excludes.push("crates/apack-os/src/pty_poller_epoll.rs".to_owned());
     }

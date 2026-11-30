@@ -1960,14 +1960,14 @@ fn pr4_async_close_reaper_panic_guard_backlog_atomic_degrade_and_security() {
     let _ = block_tx.send(());
     blocked_kf.close_async();
 
-    // Separate blocked handle verifying backlog rejection (with control_queued < cap),
+    // Separate blocked handle verifying over-budget backlog rejection (with control_queued < cap),
     // `start_segment_on_close` terminal bypass + control_queued/closed/failed bounds.
     let (block_tx2, block_rx2) = mpsc::channel();
     let mut blocked_kf2 = WalHandle::spawn_test_blocked(block_rx2);
-    assert!(blocked_kf2.write_output(100, vec![b'z'; 900], true));
+    assert!(blocked_kf2.write_blob(ImageEncoding::Png, vec![0xAB; 2048]));
     assert!(
         !blocked_kf2.start_segment(101, sample_keyframe(None, None, None)),
-        "start_segment must reject when queued_bytes + keyframe_cost > max_backlog_bytes"
+        "start_segment must reject when queued_bytes > max_backlog_bytes"
     );
     assert!(
         blocked_kf2.start_segment_on_close(101, sample_keyframe(None, None, None)),
@@ -2322,8 +2322,17 @@ fn pr114_round3_wal_finishing_handoff_non_tail_cap_gap_carryover_and_hygiene() {
         }
     }
 
-    // 6. M5: `WalHandle::can_accept_segment()` preflight across empty/zero-cap, below-cap, saturated,
+    // 6. M6: `WalHandle::can_accept_segment()` & `start_segment()` obey the exact 1:1 monotonic
+    //    `can_admit_segment_locked` predicate across zero-cap, partial-backlog, at-cap, over-cap,
     //    control-capped, closed, and failed states.
+    let ctrl_cap = crate::writer::MAX_CONTROL_QUEUE_LEN;
+    assert!(crate::writer::can_admit_segment_locked(false, 0, 0, 0));
+    assert!(!crate::writer::can_admit_segment_locked(false, 0, 1, 0));
+    assert!(crate::writer::can_admit_segment_locked(false, ctrl_cap - 1, 1024, 1024));
+    assert!(!crate::writer::can_admit_segment_locked(false, ctrl_cap, 0, 1024));
+    assert!(!crate::writer::can_admit_segment_locked(false, 0, 1025, 1024));
+    assert!(!crate::writer::can_admit_segment_locked(true, 0, 0, 1024));
+
     let reg = RecordingRegistry::new();
     let zero_dir = tmp.path().join("m5-zero-cap");
     let zero_w = WalWriter::open_or_create(
@@ -2342,15 +2351,20 @@ fn pr114_round3_wal_finishing_handoff_non_tail_cap_gap_carryover_and_hygiene() {
     let sat_h = WalHandle::spawn_test_blocked(rx_sat);
     assert!(sat_h.can_accept_segment(), "fresh blocked handle starts empty and can accept segment");
     assert!(sat_h.write_output(100, vec![b'a'; 512], true));
-    assert!(sat_h.can_accept_segment(), "below max_backlog (512 < 1024) still accepts segment");
+    assert!(sat_h.can_accept_segment(), "below max_backlog (512 <= 1024) accepts segment");
     assert!(sat_h.write_output(101, vec![b'b'; 512], true));
-    assert!(!sat_h.can_accept_segment(), "at max_backlog (1024 == 1024) rejects segment preflight");
+    assert!(sat_h.can_accept_segment(), "at max_backlog (1024 <= 1024) monotonically admits one segment");
+    assert!(
+        sat_h.start_segment(102, sample_keyframe(None, None, None)),
+        "start_segment must agree 1:1 with can_accept_segment under partial/at-cap backlog"
+    );
+    assert!(!sat_h.can_accept_segment(), "once segment charges queued_bytes > max_backlog, preflight rejects");
+    assert!(!sat_h.start_segment(103, sample_keyframe(None, None, None)), "second segment rejected over backlog");
     let _ = tx_sat.send(());
     sat_h.close_async();
 
     let (tx_ctrl, rx_ctrl) = mpsc::channel();
     let ctrl_h = WalHandle::spawn_test_blocked(rx_ctrl);
-    let ctrl_cap = crate::writer::MAX_CONTROL_QUEUE_LEN;
     for i in 0..(ctrl_cap - 1) {
         assert!(ctrl_h.write_resize(100 + i as u64, GridSize::new(80, 24).unwrap(), CellPx { width: 8, height: 16 }));
     }
@@ -2381,15 +2395,24 @@ fn pr114_round3_wal_finishing_handoff_non_tail_cap_gap_carryover_and_hygiene() {
     assert!(!failed_h.can_accept_segment(), "failed handle rejects segment preflight");
     failed_h.close_async();
 
-    // 7. L4: `open_or_create_capped` and `seal_active_capped` reject tail segments whose size + 72B footer > max_file_bytes.
+    // 7. L1 & L2: `open_or_create_capped` checks footer-inclusive cap BEFORE truncating torn tails,
+    //    and enforces `check_file_size` on the sealed non-tail fast path.
     let tail_cap_dir = tmp.path().join("l4-tail-cap");
     let mut tw = WalWriter::open_or_create(&tail_cap_dir, [0x81; 16], 100, WalConfig::default(), reg.clone()).unwrap();
     tw.start_segment_with_keyframe(100, &sample_keyframe(None, None, None)).unwrap();
-    let seg_len = fs::metadata(tail_cap_dir.join("seg-000001.apks")).unwrap().len();
+    let seg_path = tail_cap_dir.join("seg-000001.apks");
+    let seg_len = fs::metadata(&seg_path).unwrap().len();
     // Directly test `seal_active_capped` with cap = seg_len + 71 (1 byte short of footer).
     assert!(matches!(tw.seal_active_capped(seg_len + SEGMENT_FOOTER_LEN as u64 - 1), Err(WalError::LimitExceeded(_))));
     drop(tw);
-    // Reopening unsealed tail with cap = seg_len + 71 rejects before adopting it as active.
+    // Append a 5-byte torn tail: `open_or_create_capped` with cap = seg_len + 71 MUST reject
+    // WITHOUT truncating or mutating the torn bytes on disk (`L1`).
+    {
+        let mut f = fs::OpenOptions::new().append(true).open(&seg_path).unwrap();
+        f.write_all(&[0xDE, 0xAD, 0xBE, 0xEF, 0x01]).unwrap();
+    }
+    let torn_len = fs::metadata(&seg_path).unwrap().len();
+    assert_eq!(torn_len, seg_len + 5);
     assert!(matches!(
         WalWriter::open_or_create_capped(
             &tail_cap_dir,
@@ -2401,7 +2424,12 @@ fn pr114_round3_wal_finishing_handoff_non_tail_cap_gap_carryover_and_hygiene() {
         ),
         Err(WalError::LimitExceeded(_))
     ));
-    // Reopening with exact cap = seg_len + 72 succeeds and seals cleanly!
+    assert_eq!(
+        fs::metadata(&seg_path).unwrap().len(),
+        torn_len,
+        "oversized tail segment must NOT be truncated before LimitExceeded rejection"
+    );
+    // Reopening with exact cap = seg_len + 72 truncates torn tail, seeks to valid_records_end, and seals!
     let mut tw_ok = WalWriter::open_or_create_capped(
         &tail_cap_dir,
         [0x81; 16],
@@ -2412,7 +2440,35 @@ fn pr114_round3_wal_finishing_handoff_non_tail_cap_gap_carryover_and_hygiene() {
     )
     .unwrap();
     tw_ok.seal_active_capped(seg_len + SEGMENT_FOOTER_LEN as u64).unwrap();
+    // Start a second segment so seg-000001 becomes a sealed non-tail segment; reopening with
+    // cap = sealed_seg1_len - 1 must reject on the sealed non-tail fast path (`L2`).
+    tw_ok.start_segment_with_keyframe(101, &sample_keyframe(None, None, None)).unwrap();
     drop(tw_ok);
+    let sealed_seg1_len = fs::metadata(&seg_path).unwrap().len();
+    assert!(matches!(
+        WalWriter::open_or_create_capped(
+            &tail_cap_dir,
+            [0x81; 16],
+            100,
+            WalConfig::default(),
+            reg.clone(),
+            sealed_seg1_len - 1,
+        ),
+        Err(WalError::LimitExceeded(_))
+    ));
+
+    // L4: `WalReaper::drain_bounded(Duration::MAX)` must NOT treat `Instant::checked_add` overflow as 0s timeout.
+    let reaper = WalReaper::new();
+    let (tx_r, rx_r) = mpsc::channel::<()>();
+    reaper.reap(std::thread::spawn(move || {
+        let _ = rx_r.recv_timeout(Duration::from_millis(20));
+    }));
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(10));
+        let _ = tx_r.send(());
+    });
+    assert!(reaper.drain_bounded(Duration::MAX), "Duration::MAX deadline overflow must poll instead of failing");
+    releaser.join().unwrap();
 
     // 8. L5: `WalReader::open` (`try_read_footer_from_file`) rejects oversized (> MAX_SEGMENT_FILE_BYTES) non-tail segments upfront.
     let oversized_dir = tmp.path().join("l5-oversized-non-tail");

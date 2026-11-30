@@ -674,6 +674,18 @@ pub(crate) struct ReactorState {
     pub(crate) draining_win: HashMap<ConnId, DrainingWinConn>,
 }
 
+/// Computes the droppable-frame eviction target for an outbound message, or `None` when an
+/// oversized unsolicited `PUSH` (`> MAX_WIRE_FRAME_BYTES`) will be dropped by `BrokerCore`.
+/// Oversized request replies (`req_id != PUSH`) are converted by `BrokerCore::enqueue_message`
+/// into a tiny (`<= 64 B`) `Error(LimitExceeded)` reply, so only 64 bytes need to be evicted.
+const fn evict_bytes_for_message(est: usize, req_id: RequestId) -> Option<usize> {
+    if est > apack_core::broker::MAX_WIRE_FRAME_BYTES {
+        if req_id.raw() == RequestId::PUSH.raw() { None } else { Some(64) }
+    } else {
+        Some(est)
+    }
+}
+
 impl ReactorState {
     fn should_exit(&self) -> bool {
         reactor_should_exit(
@@ -1250,8 +1262,9 @@ impl ReactorState {
 
     pub(crate) fn feed_conn_bytes(&mut self, conn: ConnId, bytes: &[u8], now: TimestampMs) {
         // Bound worst-case synchronous reply amplification (~5.3x for pipelined 14-byte frames
-        // producing ~61-74B `Error`/`Metrics` replies) so droppable sibling frames yield before `SlowReader`.
-        let evicted = self.evict_buffered_stalled_frames(conn, bytes.len().saturating_mul(6));
+        // plus one completed split frame producing a ~74B `Error`/`Metrics` reply) so droppable
+        // sibling frames yield before `SlowReader`.
+        let evicted = self.evict_buffered_stalled_frames(conn, bytes.len().saturating_mul(6).saturating_add(74));
         let mut actions = Vec::new();
         self.core.feed_bytes(conn, bytes, now, &mut actions);
         self.finish_evicted_stalled_frames(conn, &evicted);
@@ -1294,11 +1307,9 @@ impl ReactorState {
         msg: BrokerMsg,
         now: TimestampMs,
     ) {
-        let est = apack_core::broker::estimate_encoded_bytes(&msg);
-        if est > apack_core::broker::MAX_WIRE_FRAME_BYTES && req_id == RequestId::PUSH {
+        let Some(needed) = evict_bytes_for_message(apack_core::broker::estimate_encoded_bytes(&msg), req_id) else {
             return;
-        }
-        let needed = est.min(apack_core::broker::MAX_WIRE_FRAME_BYTES);
+        };
         let evicted = self.evict_buffered_stalled_frames(conn, needed);
         let mut actions = Vec::new();
         self.core.enqueue_message(conn, stream_id, req_id, priority, msg, now, &mut actions);
@@ -2907,5 +2918,96 @@ mod reactor_unit_tests {
             }
             _ => panic!("expected DeferredResync on sibling after SessionEnded"),
         }
+
+        // L5 & L6: Oversized request reply (`est > MAX_WIRE_FRAME_BYTES`, `req_id != PUSH`) evicts
+        // only 64 bytes (preserving sibling frames when budget has >= 64B slack above control_reserve),
+        // and a 1-byte split-frame read evicts `bytes.len() * 6 + 74` bytes to avoid SlowReader.
+        let sid_s = SessionId::new(90).unwrap();
+        state.session_shard.insert(sid_s, 0);
+        state.core.register_session(sid_s, SessionLifetime::Kept, false, &mut t_actions);
+        let (conn_split, st_s, att_s, mut p_split) =
+            attach_conn_stream(&sock, &mut state, sid_s, FrameCredit { max_frames: 2, max_bytes: 65_536 });
+        interprocess::local_socket::traits::Stream::set_nonblocking(&p_split, true).expect("set peer nonblocking");
+
+        // `max_queue_bytes == 512`, `control_reserve == 128`: leave 200 bytes remaining
+        // (`200 >= 128 + 64 = 192`, far below 8 MiB) so an oversized request reply evicts NOTHING!
+        let cap_s = state.core.connection_budget_remaining(conn_split);
+        let keep_charge = cap_s.saturating_sub(200);
+        assert!(state.core.reserve_stalled_frame_bytes(conn_split, keep_charge));
+        state.conns.get_mut(&conn_split).unwrap().stalled_frames.insert(
+            att_s,
+            StalledFrame::Buffered {
+                stream_id: st_s,
+                session: sid_s,
+                frame: Box::new(FrameUpdate {
+                    seq: 1,
+                    epoch: 1,
+                    size: GridSize::new(2, 1).unwrap(),
+                    first_active_line: 0,
+                    scrollback_lines: 0,
+                    scroll_delta: 0,
+                    cursor: apack_proto::types::CursorState {
+                        col: 0,
+                        row: 0,
+                        shape: apack_proto::types::CursorShape::Block,
+                        blinking: false,
+                        hidden: false,
+                    },
+                    modes: apack_proto::types::ViewModes::default(),
+                    palette: None,
+                    rows: Vec::new(),
+                    images_gen: 0,
+                    full_sync: true,
+                }),
+                charged_bytes: keep_charge,
+                reason: FrameStallReason::Pacer,
+            },
+        );
+        let huge_reply = BrokerMsg::TextReply { text: "x".repeat(apack_core::broker::MAX_WIRE_FRAME_BYTES) };
+        state.enqueue_message_evicting(
+            conn_split,
+            st_s.as_stream_id(),
+            RequestId::from_raw(77),
+            OutboundPriority::Control,
+            huge_reply,
+            now,
+        );
+        assert!(
+            matches!(state.conns[&conn_split].stalled_frames.get(&att_s), Some(StalledFrame::Buffered { .. })),
+            "L5: oversized request reply must only require 64B, leaving sibling Buffered intact"
+        );
+        let n_huge = std::io::Read::read(&mut p_split, &mut drain_buf).expect("oversized reply error must flush");
+        assert!(n_huge > 0, "oversized request reply must emit an Error(LimitExceeded) frame");
+
+        // Direct boundary assertions for `evict_bytes_for_message` (`MAX`, `MAX + 1`, PUSH vs reply):
+        let max_wire = apack_core::broker::MAX_WIRE_FRAME_BYTES;
+        assert_eq!(evict_bytes_for_message(max_wire, RequestId::PUSH), Some(max_wire));
+        assert_eq!(evict_bytes_for_message(max_wire, RequestId::from_raw(1)), Some(max_wire));
+        assert_eq!(evict_bytes_for_message(max_wire + 1, RequestId::PUSH), None);
+        assert_eq!(evict_bytes_for_message(max_wire + 1, RequestId::from_raw(1)), Some(64));
+
+        // L6: Split a 14-byte `Metrics` request into `13 + 1` bytes while 150 bytes remain
+        // (`150 >= 128 + 1*6 = 134` without `+ 74`, whereas `150 < 128 + 1*6 + 74 = 208` WITH `+ 74`);
+        // the final 1-byte read must evict the sibling Buffered frame to preserve headroom for the ~74B reply!
+        let mut metrics_req = Vec::new();
+        ClientMsg::Metrics.encode_to_frame(StreamId::CONTROL, RequestId::from_raw(78), &mut metrics_req).unwrap();
+        state.feed_conn_bytes(conn_split, &metrics_req[..metrics_req.len() - 1], now);
+        let rem_now = state.core.connection_budget_remaining(conn_split);
+        let extra = rem_now.saturating_sub(150);
+        if extra > 0 {
+            assert!(state.core.reserve_stalled_frame_bytes(conn_split, extra));
+            if let Some(StalledFrame::Buffered { charged_bytes, .. }) =
+                state.conns.get_mut(&conn_split).unwrap().stalled_frames.get_mut(&att_s)
+            {
+                *charged_bytes += extra;
+            }
+        }
+        state.feed_conn_bytes(conn_split, &metrics_req[metrics_req.len() - 1..], now);
+        assert!(state.conns.contains_key(&conn_split), "L6: 1-byte split read must evict >= 74B before SlowReader");
+        assert!(
+            matches!(state.conns[&conn_split].stalled_frames.get(&att_s), Some(StalledFrame::DeferredResync { .. })),
+            "L6: 1-byte split read must have evicted sibling Buffered frame"
+        );
+        drop(p_split);
     }
 }

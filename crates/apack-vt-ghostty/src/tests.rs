@@ -1995,6 +1995,13 @@ fn pr114_round3_deccolm_reconcile_row_col_bounds_and_event_coalescing() {
     assert_eq!(vt_clamp.text_of_batched(partial_oob, 1024, 64), "ow2\nrow3");
     let oob_cols = CellSpan { start: CellPos { line: 0, col: 25 }, end: CellPos { line: 3, col: 30 } };
     assert_eq!(vt_clamp.text_of_rect(oob_cols, 1024), "");
+    assert_eq!(vt_clamp.text_of_batched(oob_cols, 1024, 64), "\nrow1\nrow2\nrow3");
+    let inverted_same_line = CellSpan { start: CellPos { line: 0, col: 3 }, end: CellPos { line: 0, col: 1 } };
+    assert_eq!(vt_clamp.text_of_batched(inverted_same_line, 1024, 64), "");
+    let single_cell = CellSpan { start: CellPos { line: 0, col: 1 }, end: CellPos { line: 0, col: 1 } };
+    assert_eq!(vt_clamp.text_of_batched(single_cell, 1024, 64), "o");
+    let clamped_same_line = CellSpan { start: CellPos { line: 0, col: 1 }, end: CellPos { line: 0, col: 99 } };
+    assert_eq!(vt_clamp.text_of_batched(clamped_same_line, 1024, 64), "ow0");
     let single_col = CellSpan { start: CellPos { line: 0, col: 1 }, end: CellPos { line: 1, col: 1 } };
     assert_eq!(vt_clamp.text_of_rect(single_col, 1024), "o\no");
 }

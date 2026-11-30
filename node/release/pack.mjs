@@ -95,11 +95,27 @@ export function releasedMainManifest(main, repo, commit) {
 }
 
 function npmPack(directory, out) {
-  const packed = spawnSync('npm', ['pack', '--json', '--pack-destination', out], {
-    cwd: directory,
-    encoding: 'utf8',
-    shell: process.platform === 'win32',
-  });
+  const args = ['pack', '--json', '--pack-destination', out];
+  let packed;
+  if (process.platform === 'win32' && process.env.npm_execpath) {
+    packed = spawnSync(process.execPath, [process.env.npm_execpath, ...args], {
+      cwd: directory,
+      encoding: 'utf8',
+    });
+  } else if (process.platform === 'win32') {
+    const quote = (value) => `"${String(value).replace(/"/g, '""')}"`;
+    packed = spawnSync(`npm ${args.map(quote).join(' ')}`, {
+      cwd: directory,
+      encoding: 'utf8',
+      shell: true,
+    });
+  } else {
+    packed = spawnSync('npm', args, {
+      cwd: directory,
+      encoding: 'utf8',
+    });
+  }
+  if (packed.error) throw new Error(`npm pack in ${directory} failed to start: ${packed.error.message}`);
   if (packed.status !== 0) throw new Error(`npm pack in ${directory} failed: ${packed.stderr}`);
   const [{ filename }] = JSON.parse(packed.stdout);
   return path.join(out, filename);

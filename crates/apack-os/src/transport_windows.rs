@@ -146,6 +146,11 @@ struct CtrlHook {
     wake: Arc<dyn Fn() + Send + Sync>,
 }
 
+// Strict 3-node lock DAG: `CTRL_REG_LOCK -> OS ConsoleHandlerLock -> CTRL_HOOK`.
+// `console_ctrl_handler` (invoked under the OS ConsoleHandlerLock) ONLY touches `CTRL_HOOK`,
+// while `install_shutdown_signals` and `ShutdownSignalGuard::drop` hold `CTRL_REG_LOCK` and
+// drop `CTRL_HOOK` before calling `SetConsoleCtrlHandler`, preventing AB-BA lock inversion.
+static CTRL_REG_LOCK: Mutex<bool> = Mutex::new(false);
 static CTRL_HOOK: Mutex<Option<CtrlHook>> = Mutex::new(None);
 
 // SAFETY: Windows calls this handler on a dedicated OS control thread (not an async POSIX signal
@@ -172,13 +177,17 @@ pub struct ShutdownSignalGuard(());
 
 impl Drop for ShutdownSignalGuard {
     fn drop(&mut self) {
-        let mut guard = CTRL_HOOK.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = None;
-        // SAFETY: removes the exact handler registered in `install_shutdown_signals` while holding
-        // `CTRL_HOOK` so a concurrent `install_shutdown_signals` cannot race with unregistration.
+        let mut active = CTRL_REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut guard = CTRL_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = None;
+        }
+        // SAFETY: removes the exact handler registered in `install_shutdown_signals` while
+        // `CTRL_REG_LOCK` serializes registration and `CTRL_HOOK` is NOT held (DAG order).
         unsafe {
             SetConsoleCtrlHandler(Some(console_ctrl_handler), 0);
         }
+        *active = false;
     }
 }
 
@@ -188,17 +197,23 @@ pub fn install_shutdown_signals(
     flag: Arc<AtomicBool>,
     wake: impl Fn() + Send + Sync + 'static,
 ) -> io::Result<ShutdownSignalGuard> {
-    let mut guard = CTRL_HOOK.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.is_some() {
+    let mut active = CTRL_REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if *active {
         return Err(io::Error::new(io::ErrorKind::AlreadyExists, "shutdown signal handler already installed"));
     }
-    *guard = Some(CtrlHook { flag, wake: Arc::new(wake) });
-    // SAFETY: registers a valid `extern "system"` console control callback while holding `CTRL_HOOK`.
+    {
+        let mut guard = CTRL_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(CtrlHook { flag, wake: Arc::new(wake) });
+    }
+    // SAFETY: registers a valid `extern "system"` console control callback while `CTRL_REG_LOCK`
+    // serializes registration and `CTRL_HOOK` is NOT held (strict DAG: `CTRL_REG_LOCK -> OS -> CTRL_HOOK`).
     let ok = unsafe { SetConsoleCtrlHandler(Some(console_ctrl_handler), 1) } != 0;
     if !ok {
+        let mut guard = CTRL_HOOK.lock().unwrap_or_else(|e| e.into_inner());
         *guard = None;
         return Err(io::Error::last_os_error());
     }
+    *active = true;
     Ok(ShutdownSignalGuard(()))
 }
 
