@@ -218,7 +218,7 @@ test('packs @apackdev/terminal-view with gitHead stamped and refuses missing bui
   fs.writeFileSync(path.join(fakeView, 'package.json'), `${JSON.stringify(viewPkg)}\n`);
   fs.rmSync(path.join(fakeView, 'dist', 'index.d.ts'));
   assert.throws(() => packView({ commit: COMMIT, viewDir: fakeView, out }), /dist\/index\.d\.ts/);
-  fs.writeFileSync(path.join(fakeView, 'dist', 'index.js'), 'export {};\n');
+  fs.writeFileSync(path.join(fakeView, 'dist', 'index.d.ts'), 'export {};\n');
   fs.rmSync(path.join(fakeView, 'dist', 'index.js'));
   assert.throws(() => packView({ commit: COMMIT, viewDir: fakeView, out }), /dist\/index\.js/);
 });
