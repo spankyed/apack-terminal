@@ -317,6 +317,11 @@ describe('pointer, selection, wheel, links, and layout caching', () => {
     expect(opened).toEqual([])
     expect(view.element.title).toBe('https://evil.example')
 
+    // Second stationary click after the blocked swap MUST ALSO remain blocked (no double-click bypass!)
+    point('pointerdown', 2, 0, { button: 0, metaKey: true, at: 35 })
+    point('pointerup', 2, 0, { button: 0, metaKey: true, at: 37 })
+    expect(opened).toEqual([])
+
     // Second swap to spoof2.example WITH paint running in between (still zero pointermove!):
     // paint updates tooltip immediately, and stationary Cmd-click is STILL blocked by TOCTOU guard!
     source.send(frame({ seq: 3, size: { cols: 20, rows: 4 }, rows: [oscRow(0, 'https://spoof2.example')] }))
@@ -330,6 +335,37 @@ describe('pointer, selection, wheel, links, and layout caching', () => {
     point('pointermove', 3, 0, { at: 60 })
     point('pointerdown', 3, 0, { button: 0, metaKey: true, at: 70 })
     point('pointerup', 3, 0, { button: 0, metaKey: true, at: 80 })
+    expect(opened).toEqual(['https://spoof2.example'])
+
+    // 2-frame clear-and-reinject swap (`spoof2` -> blank + paint -> `evil-reinject` before paint) is blocked!
+    source.send(frame({ seq: 31, size: { cols: 20, rows: 4 }, rows: [row(0, 'plain text')] }))
+    painted()
+    expect(view.element.title).toBe('')
+    source.send(frame({ seq: 32, size: { cols: 20, rows: 4 }, rows: [oscRow(0, 'https://evil-reinject.example')] }))
+    point('pointerdown', 3, 0, { button: 0, metaKey: true, at: 82 })
+    point('pointerup', 3, 0, { button: 0, metaKey: true, at: 84 })
+    expect(opened).toEqual(['https://spoof2.example'])
+    expect(view.element.title).toBe('https://evil-reinject.example')
+
+    // 1-frame plain-text-to-link injection under a stationary pointer is blocked!
+    source.send(frame({ seq: 33, size: { cols: 20, rows: 4 }, rows: [row(0, 'plain text')] }))
+    painted()
+    point('pointermove', 4, 0, { at: 85 })
+    expect(view.element.title).toBe('')
+    source.send(frame({ seq: 34, size: { cols: 20, rows: 4 }, rows: [oscRow(0, 'https://injected.example')] }))
+    point('pointerdown', 4, 0, { button: 0, metaKey: true, at: 87 })
+    point('pointerup', 4, 0, { button: 0, metaKey: true, at: 89 })
+    expect(opened).toEqual(['https://spoof2.example'])
+
+    // Epoch-reset swap (e.g. alt-screen) refreshes tooltip on paint AND blocks stationary click until motion!
+    point('pointermove', 2, 0, { at: 90 })
+    expect(view.element.title).toBe('https://injected.example')
+    source.send(frame({ seq: 35, epoch: 2, size: { cols: 20, rows: 4 }, rows: [oscRow(0, 'https://altscreen.example')] }))
+    expect(view.element.title).toBe('')
+    painted()
+    expect(view.element.title).toBe('https://altscreen.example')
+    point('pointerdown', 2, 0, { button: 0, metaKey: true, at: 92 })
+    point('pointerup', 2, 0, { button: 0, metaKey: true, at: 94 })
     expect(opened).toEqual(['https://spoof2.example'])
 
     // 2. Wrapped plain-text URL: editing neighbor row (line 1) refreshes hover target on paint while hovering line 0

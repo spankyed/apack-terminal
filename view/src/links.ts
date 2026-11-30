@@ -51,7 +51,8 @@ function validateUrlAuthority(candidate: string): boolean {
     return parsed.hostname.length > 0 && !/^\.+$/.test(parsed.hostname)
   }
   if (parsed.protocol === 'file:') {
-    return candidate.length > 'file://'.length && (parsed.hostname.length > 0 || parsed.pathname.length > 1)
+    if (parsed.hostname.length > 0) return !/^\.+$/.test(parsed.hostname)
+    return candidate.length > 'file://'.length && /[^/]/.test(parsed.pathname)
   }
   return false
 }

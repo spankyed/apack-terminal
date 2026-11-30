@@ -19,8 +19,11 @@ interface Pressed {
   readonly at: CellPos
   moved: boolean
   readonly block: boolean
+  readonly hadHoverPos: boolean
   readonly hoveredTarget: string | null
   readonly hoveredKind: string | null
+  readonly downTarget: string | null
+  readonly downKind: string | null
 }
 
 interface Point {
@@ -107,10 +110,14 @@ export class PointerController {
     }
   }
 
-  resetHover(): void {
+  resetHover(clearPointer = true): void {
     this.hovered = null
-    this.lastClientPos = null
-    this.hoverMutatedSinceMove = false
+    if (clearPointer) {
+      this.lastClientPos = null
+      this.hoverMutatedSinceMove = false
+    } else {
+      this.hoverMutatedSinceMove = this.lastClientPos !== null
+    }
     this.hoverVer += 1
     this.host.element.style.cursor = 'text'
     this.host.element.title = ''
@@ -310,6 +317,7 @@ export class PointerController {
     const reporting =
       validButton && this.host.frame()?.modes.mouse === true && !event.shiftKey && this.host.viewport.following
     if (!reporting && event.button !== 0) return
+    const downLink = this.linkOn(at)
     this.pressed = {
       pointerId: event.pointerId,
       button: event.button,
@@ -317,8 +325,11 @@ export class PointerController {
       at,
       moved: false,
       block: event.altKey,
+      hadHoverPos: this.lastClientPos !== null,
       hoveredTarget: this.hovered?.link.target ?? null,
       hoveredKind: this.hovered?.link.kind ?? null,
+      downTarget: downLink?.target ?? null,
+      downKind: downLink?.kind ?? null,
     }
     try {
       this.host.element.setPointerCapture?.(event.pointerId)
@@ -386,18 +397,20 @@ export class PointerController {
     if (pressed.button === 0 && !pressed.moved && opening) {
       const link = this.linkOn(this.positionOf(event))
       if (!link) {
-        this.refreshHover(true)
+        this.refreshHover(true, false)
         return
       }
       const targetSwapped =
         this.hoverMutatedSinceMove
-        || (pressed.hoveredTarget !== null
-          && (pressed.hoveredTarget !== link.target || pressed.hoveredKind !== link.kind))
+        || (pressed.hadHoverPos
+          ? pressed.hoveredTarget !== link.target || pressed.hoveredKind !== link.kind
+          : pressed.downTarget !== link.target || pressed.downKind !== link.kind)
         || (this.hovered !== null
           && (this.hovered.link.target !== link.target || this.hovered.link.kind !== link.kind))
       if (targetSwapped) {
         this.lastClientPos = { clientX: event.clientX, clientY: event.clientY }
-        this.refreshHover(true, true)
+        this.refreshHover(true, false)
+        this.hoverMutatedSinceMove = true
         return
       }
       this.host.onLink(link, event)
@@ -482,7 +495,7 @@ export class PointerController {
     const before = this.hovered
     if (this.sameHover(before, at?.line ?? -1, link, runs)) return
     if (!fromPointerMove) {
-      this.hoverMutatedSinceMove = link !== null
+      this.hoverMutatedSinceMove = true
     }
     this.hovered = link && at ? { line: at.line, link, runs } : null
     this.hoverVer += 1

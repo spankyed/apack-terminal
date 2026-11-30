@@ -587,7 +587,7 @@ export class TerminalView {
     if (reset) {
       this.commandsSeq += 1
       this.renderer.resetForEpoch()
-      this.pointer.resetHover()
+      this.pointer.resetHover(false)
       selectionCleared = this.selection.resetSilent()
       this.commandFolds.clearCommandsSilent()
       searchCleared = this.search.resetForEpochSilent()
