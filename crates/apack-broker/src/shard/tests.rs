@@ -1785,6 +1785,39 @@ mod image_source_shard_tests {
             TERMINATE_POLL_INTERVAL,
             "async wal.rollover_needed() must clamp idle shard wait timeout even when pending_wal_rollover is false"
         );
+        // M4: Non-ground idle session with rollover_needed/pending_wal_rollover MUST NOT spin at 50 Hz!
+        {
+            let sess = runner.sessions.get_mut(&sid_async_roll).unwrap();
+            sess.machine.on_pty_output(
+                b"\x1b[",
+                TimestampMs::from_millis(12),
+                apack_core::time::WallMs::from_millis(12),
+                &mut Vec::new(),
+            );
+            assert!(!sess.machine.vt().at_ground(), "unterminated CSI leaves VT non-ground");
+            sess.compressed_idle = true;
+        }
+        assert_eq!(
+            runner.compute_wait_timeout(TimestampMs::from_millis(12)),
+            Duration::from_secs(5),
+            "non-ground idle session must not clamp wait timeout to TERMINATE_POLL_INTERVAL"
+        );
+        {
+            let sess = runner.sessions.get_mut(&sid_async_roll).unwrap();
+            sess.machine.on_pty_output(
+                b"0m",
+                TimestampMs::from_millis(13),
+                apack_core::time::WallMs::from_millis(13),
+                &mut Vec::new(),
+            );
+            assert!(sess.machine.vt().at_ground(), "completing CSI returns VT to ground");
+            sess.compressed_idle = true;
+        }
+        assert_eq!(
+            runner.compute_wait_timeout(TimestampMs::from_millis(13)),
+            TERMINATE_POLL_INTERVAL,
+            "returning to ground restores TERMINATE_POLL_INTERVAL rollover wakeup"
+        );
         runner.run_tier2(TimestampMs::from_millis(20));
         {
             let sess = runner.sessions.get_mut(&sid_async_roll).unwrap();
@@ -1807,6 +1840,70 @@ mod image_source_shard_tests {
         );
         assert!(async_reader.segments().iter().all(|s| s.sealed));
         drop(async_reader);
+
+        // M4 + M5: Failed WAL never clamps wait timeout, and backlogged WAL short-circuits
+        // `maybe_rollover_wal_with` BEFORE invoking `capture_keyframe`.
+        let sid_m5 = SessionId::new(80).unwrap();
+        insert_image_session(&mut runner, sid_m5, false);
+        let m5_fail_dir = tmp.path().join("m4-failed-timeout");
+        let m5_fw = WalWriter::open_or_create(
+            &m5_fail_dir,
+            [0x80; 16],
+            100,
+            WalConfig::default(),
+            runner.shared.wal_registry.clone(),
+        )
+        .unwrap();
+        let m5_fh = WalWorker::spawn(m5_fw);
+        assert!(m5_fh.write_output(100, b"no-active-segment".to_vec(), true));
+        assert!(m5_fh.flush_barrier().is_err());
+        assert!(m5_fh.is_failed());
+        {
+            let sess = runner.sessions.get_mut(&sid_m5).unwrap();
+            sess.wal = Some(m5_fh);
+            sess.compressed_idle = true;
+            sess.pending_wal_rollover = true;
+        }
+        assert_eq!(
+            runner.compute_wait_timeout(TimestampMs::from_millis(10)),
+            Duration::from_secs(5),
+            "failed WAL must not clamp idle wait timeout"
+        );
+        let m5_ok_dir = tmp.path().join("m5-preflight-skip");
+        let m5_ow = WalWriter::open_or_create(
+            &m5_ok_dir,
+            [0x81; 16],
+            100,
+            WalConfig::default(),
+            runner.shared.wal_registry.clone(),
+        )
+        .unwrap();
+        let m5_oh = WalWorker::spawn(m5_ow);
+        {
+            let sess = runner.sessions.get_mut(&sid_m5).unwrap();
+            let old = sess.wal.take().unwrap();
+            runner.shared.wal_reaper.close_async(old);
+            sess.wal = Some(m5_oh);
+            sess.pending_wal_rollover = true;
+            let mut captured = false;
+            crate::shard::replay::maybe_rollover_wal_with(
+                sess,
+                150,
+                true,
+                &runner.shared.engine_abi_hash,
+                &runner.shared.image_store,
+                &runner.shared.wal_reaper,
+                |_| false,
+                |m, h| {
+                    captured = true;
+                    crate::shard::replay::capture_keyframe(m, h)
+                },
+            );
+            assert!(!captured, "backlogged WAL must short-circuit before calling capture_keyframe");
+            assert!(sess.pending_wal_rollover, "rollover must remain pending while WAL is backlogged");
+        }
+        runner.finish_and_remove_session(sid_m5, Some(0), None);
+        assert!(runner.shared.wal_reaper.drain_bounded(Duration::from_secs(3)));
 
         // 2b. Verify `close_session_wal` skips `wal.seal()` when active blobs remain unpersisted.
         let sid_unsealed = SessionId::new(74).unwrap();

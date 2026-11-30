@@ -164,6 +164,27 @@ pub fn fuzz_v2_vt(data: &[u8]) {
     };
     let _ = vt.text_of(span, 4096);
     let _ = vt.text_of_rect(span, 4096);
+    let _ = vt.word_at(CellPos { line: meta.first_active_line, col: 0 }, " ");
+    let _ = vt.line_at(meta.first_active_line);
+    let mut matches = Vec::new();
+    let _ = vt.search_lines(
+        meta.first_active_line.saturating_sub(meta.scrollback_lines),
+        end_line.saturating_add(1),
+        "a",
+        false,
+        16,
+        &mut matches,
+    );
+    let _ = vt.compress_step(2);
+    // Exercise binary snapshot export without calling `restore_snapshot` inside the hot per-input
+    // libFuzzer loop: `restore_snapshot` intentionally holds both the live and restored `Terminal`
+    // handles (`UntouchedPool([409600]u8)`) concurrently for atomic rollback, which under ASan's
+    // `LargeMmapAllocator` + shadow pages accumulates ~940 KiB/call of RSS on Linux and trips the
+    // 2 GiB libFuzzer RSS cap (zero non-ASan/LSan leak). Full `export_snapshot` + `restore_snapshot`
+    // round-trips over every committed seed run under `tests/fuzz_corpus.rs` + `AddressSanitizer` CI.
+    if data.len() >= 4 && (data[3] & 1) == 1 {
+        let _ = vt.export_snapshot(64 * 1024);
+    }
 
     if data.len() >= 3 && (data[2] & 1) == 1 {
         let next_size = fuzz_grid_at(size_idx + 1);
@@ -174,6 +195,23 @@ pub fn fuzz_v2_vt(data: &[u8]) {
             if after_dirty.full_dirty { (0..after_meta.size.rows.get()).collect() } else { after_dirty.dirty_rows };
         extracted.clear();
         vt.extract_viewport_rows(&after_rows, &mut extracted);
+        if after_meta.scrollback_lines > 0 {
+            let mut after_sb = Vec::new();
+            let oldest = after_meta.first_active_line.saturating_sub(after_meta.scrollback_lines);
+            vt.extract_history_rows(
+                oldest,
+                after_meta.scrollback_lines.min(8) as u32,
+                apack_proto::MAX_FRAME_PAYLOAD,
+                &mut after_sb,
+            );
+        }
+        let after_end =
+            after_meta.first_active_line.saturating_add(u64::from(after_meta.size.rows.get().saturating_sub(1)));
+        let after_span = CellSpan {
+            start: CellPos { line: after_meta.first_active_line, col: 0 },
+            end: CellPos { line: after_end, col: after_meta.size.cols.get().saturating_sub(1) },
+        };
+        let _ = vt.text_of_rect(after_span, 4096);
     }
 }
 
@@ -249,6 +287,11 @@ pub fn fuzz_v2_kitty_apc(data: &[u8]) {
             }
         }
     }
+    let meta = vt.meta();
+    let row_indices: Vec<u16> = (0..meta.size.rows.get()).collect();
+    let mut extracted = Vec::new();
+    vt.extract_viewport_rows(&row_indices, &mut extracted);
+    let _ = vt.images();
 }
 
 fn scan_once(data: &[u8], chunk_size: usize) -> (Vec<u8>, Option<Load>, usize) {

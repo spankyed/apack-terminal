@@ -543,9 +543,9 @@ fn marks_tracker_keyed_immunity_supersede_exit_ring_and_unescape() {
     fx.clear();
     claimed.on_osc633("P;Cwd=/from-633%20dir", 0, wall(2), &mut fx);
     assert!(fx.is_empty(), "unchanged P;Cwd must not emit duplicate CwdChanged");
-    claimed.on_osc633("E;echo a; echo%20b", 0, wall(3), &mut fx);
-    claimed.on_osc633("A", 0, wall(4), &mut fx);
+    claimed.on_osc633("A", 0, wall(3), &mut fx);
     assert!(claimed.is_idle());
+    claimed.on_osc633("E;echo a; echo%20b", 0, wall(4), &mut fx);
     fx.clear();
     claimed.on_osc133("C", 1, wall(5), &mut fx);
     assert!(matches!(

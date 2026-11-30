@@ -414,6 +414,7 @@ impl MarksTracker {
                     cmd.outcome = CommandOutcome::Claimed(None);
                     effects.push(MarkEffect::CommandFinished(cmd.clone()));
                 }
+                self.pending_command = None;
                 self.pending_prompt_line = Some(cursor_line);
                 self.at_prompt = true;
                 effects.push(MarkEffect::PromptArrived);

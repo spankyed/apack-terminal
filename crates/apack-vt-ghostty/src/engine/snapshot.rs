@@ -184,6 +184,7 @@ impl GhosttyEngine {
 
         self.size = new_size;
         self.alt_screen = query_alt_screen(self.handle);
+        self.sync_output_held = crate::input::query_mode(self.handle, super::SYNC_OUTPUT_MODE);
         self.scrollback_lines = query_scrollback_rows(self.handle);
         self.first_active_line = if self.alt_screen { 0 } else { self.scrollback_lines };
         let first_active = self.first_active_line;

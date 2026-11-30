@@ -911,12 +911,9 @@ impl ReactorState {
                     budget = budget.saturating_sub(n);
                     self.sync_shard_telemetry();
                     let now = now_monotonic_ms();
-                    let mut actions = Vec::new();
-                    self.core.feed_bytes(conn, &self.read_buf[..n], now, &mut actions);
-                    if self.core.is_lifecycle_client_ready(conn) {
-                        self.ever_connected = true;
-                    }
-                    self.execute_actions(actions, now);
+                    let read_buf = std::mem::take(&mut self.read_buf);
+                    self.feed_conn_bytes(conn, &read_buf[..n], now);
+                    self.read_buf = read_buf;
                     if self.conns.get(&conn).is_none_or(|c| c.fin_pending.load(Ordering::Acquire)) {
                         break;
                     }
@@ -1199,23 +1196,134 @@ impl ReactorState {
         }
     }
 
+    fn evict_buffered_stalled_frames(&mut self, conn: ConnId, needed_bytes: usize) -> Vec<StreamAttachmentId> {
+        let max_queue_bytes = self.core.max_queue_bytes();
+        let reserve = apack_core::flow::MemoryBudget::control_reserve(max_queue_bytes);
+        let target = needed_bytes.saturating_add(reserve).min(max_queue_bytes);
+        let mut evicted = Vec::new();
+        while self.core.connection_budget_remaining(conn) < target {
+            let next_buffered = self.conns.get(&conn).and_then(|c| {
+                c.stalled_frames
+                    .iter()
+                    .find_map(|(&att, sf)| matches!(sf, StalledFrame::Buffered { .. }).then_some(att))
+            });
+            let Some(att) = next_buffered else {
+                break;
+            };
+            let Some(StalledFrame::Buffered { stream_id, session, charged_bytes, reason, .. }) =
+                self.take_stalled_frame(conn, att)
+            else {
+                continue;
+            };
+            if let Some(c) = self.conns.get_mut(&conn) {
+                c.stalled_frames.insert(
+                    att,
+                    StalledFrame::DeferredResync {
+                        stream_id,
+                        session,
+                        reason,
+                        needed_bytes: charged_bytes.min(max_queue_bytes),
+                        stalled_remaining: 0,
+                    },
+                );
+                evicted.push(att);
+            }
+        }
+        evicted
+    }
+
+    /// Stamps `DeferredResync.stalled_remaining` with `conn`'s post-enqueue remaining budget so
+    /// the `remaining > stalled_remaining && remaining >= resync_cap` wakeup path stays live.
+    fn finish_evicted_stalled_frames(&mut self, conn: ConnId, evicted: &[StreamAttachmentId]) {
+        if evicted.is_empty() {
+            return;
+        }
+        let post_remaining = self.core.connection_budget_remaining(conn);
+        if let Some(c) = self.conns.get_mut(&conn) {
+            for &att in evicted {
+                if let Some(StalledFrame::DeferredResync { stalled_remaining, .. }) = c.stalled_frames.get_mut(&att) {
+                    *stalled_remaining = post_remaining;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn feed_conn_bytes(&mut self, conn: ConnId, bytes: &[u8], now: TimestampMs) {
+        let evicted = self.evict_buffered_stalled_frames(conn, 0);
+        let mut actions = Vec::new();
+        self.core.feed_bytes(conn, bytes, now, &mut actions);
+        self.finish_evicted_stalled_frames(conn, &evicted);
+        if self.core.is_lifecycle_client_ready(conn) {
+            self.ever_connected = true;
+        }
+        self.execute_actions(actions, now);
+    }
+
+    fn evict_buffered_for_session(
+        &mut self,
+        session: SessionId,
+        require_raw_output: bool,
+        needed_bytes: usize,
+    ) -> Vec<(ConnId, Vec<StreamAttachmentId>)> {
+        let conns_to_evict: Vec<ConnId> = self
+            .conns
+            .keys()
+            .copied()
+            .filter(|&cid| self.core.conn_has_session_stream(cid, session, require_raw_output))
+            .collect();
+        let mut out = Vec::with_capacity(conns_to_evict.len());
+        for cid in conns_to_evict {
+            out.push((cid, self.evict_buffered_stalled_frames(cid, needed_bytes)));
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_message_evicting(
+        &mut self,
+        conn: ConnId,
+        stream_id: StreamId,
+        req_id: RequestId,
+        priority: OutboundPriority,
+        msg: BrokerMsg,
+        now: TimestampMs,
+    ) {
+        let est = apack_core::broker::estimate_encoded_bytes(&msg);
+        if est > apack_core::broker::MAX_WIRE_FRAME_BYTES && req_id == RequestId::PUSH {
+            return;
+        }
+        let needed = est.min(apack_core::broker::MAX_WIRE_FRAME_BYTES);
+        let evicted = self.evict_buffered_stalled_frames(conn, needed);
+        let mut actions = Vec::new();
+        self.core.enqueue_message(conn, stream_id, req_id, priority, msg, now, &mut actions);
+        self.finish_evicted_stalled_frames(conn, &evicted);
+        self.execute_actions(actions, now);
+    }
+
     fn publish_final_frame(
         &mut self,
         conn: ConnId,
         stream_id: NonZeroStreamId,
         attachment_id: StreamAttachmentId,
-        frame: Box<FrameUpdate>,
+        mut frame: Box<FrameUpdate>,
         now: TimestampMs,
     ) {
-        if !self.core.is_attachment_active(conn, stream_id, attachment_id) {
+        let Some(next_seq) = self.core.peek_next_frame_seq(conn, stream_id, attachment_id) else {
             return;
-        }
+        };
         let _ = self.take_stalled_frame(conn, attachment_id);
         if let Some(c) = self.conns.get_mut(&conn) {
             c.queued_frame_streams.remove(&attachment_id);
         }
+        frame.full_sync = true;
+        frame.scroll_delta = 0;
+        frame.seq = next_seq;
+        let needed =
+            apack_core::broker::estimate_frame_encoded_bytes(&frame).min(apack_core::broker::MAX_WIRE_FRAME_BYTES);
+        let evicted = self.evict_buffered_stalled_frames(conn, needed);
         let mut actions = Vec::new();
         self.core.publish_final_frame(conn, stream_id, attachment_id, frame, now, &mut actions);
+        self.finish_evicted_stalled_frames(conn, &evicted);
         self.execute_actions(actions, now);
     }
 
@@ -1242,8 +1350,7 @@ impl ReactorState {
         ) {
             Some(permit) => Some(Arc::new(permit)),
             None => {
-                let mut actions = Vec::new();
-                self.core.enqueue_message(
+                self.enqueue_message_evicting(
                     conn,
                     stream_id,
                     req_id,
@@ -1253,9 +1360,7 @@ impl ReactorState {
                         message: String::from("too many in-flight shard commands"),
                     },
                     now,
-                    &mut actions,
                 );
-                self.execute_actions(actions, now);
                 None
             }
         }
@@ -1344,9 +1449,7 @@ impl ReactorState {
                     }
                 }
                 if valid {
-                    let mut actions = Vec::new();
-                    self.core.enqueue_message(conn, stream_id, req_id, priority, msg, now, &mut actions);
-                    self.execute_actions(actions, now);
+                    self.enqueue_message_evicting(conn, stream_id, req_id, priority, msg, now);
                 }
                 drop(permit);
                 self.maybe_finish_pending_fin(conn, now);
@@ -1360,8 +1463,12 @@ impl ReactorState {
             }
             ReactorEvent::PublishRawOutput { session, bytes, session_inflight, shard_inflight } => {
                 let len = bytes.len();
+                let evicted_by_conn = self.evict_buffered_for_session(session, true, len.saturating_add(64));
                 let mut actions = Vec::new();
                 self.core.publish_raw_output(session, &bytes, now, &mut actions);
+                for (cid, evicted) in evicted_by_conn {
+                    self.finish_evicted_stalled_frames(cid, &evicted);
+                }
                 self.execute_actions(actions, now);
                 let prev_sess = session_inflight.fetch_sub(len, Ordering::AcqRel);
                 let prev_shard = shard_inflight.fetch_sub(len, Ordering::AcqRel);
@@ -1411,8 +1518,12 @@ impl ReactorState {
                         self.retry_budget_stalled_frames(conn, None, now);
                     }
                 }
+                let evicted_by_conn = self.evict_buffered_for_session(session, false, 64);
                 let mut actions = Vec::new();
                 self.core.unregister_session(session, "session ended", now, &mut actions);
+                for (cid, evicted) in evicted_by_conn {
+                    self.finish_evicted_stalled_frames(cid, &evicted);
+                }
                 self.execute_actions(actions, now);
             }
             ReactorEvent::SessionListPart { list_id, sessions, permit } => {
@@ -1426,17 +1537,14 @@ impl ReactorState {
                 };
                 if ready && let Some(mut pending) = self.pending_lists.remove(&list_id) {
                     pending.collected.sort_by_key(|s| s.id);
-                    let mut actions = Vec::new();
-                    self.core.enqueue_message(
+                    self.enqueue_message_evicting(
                         pending.conn,
                         StreamId::CONTROL,
                         pending.req_id,
                         OutboundPriority::Control,
                         BrokerMsg::SessionsList { sessions: pending.collected },
                         now,
-                        &mut actions,
                     );
-                    self.execute_actions(actions, now);
                 }
                 drop(permit);
                 if let Some(conn) = conn_opt {
@@ -1722,7 +1830,7 @@ pub(crate) fn deferred_resync_has_room(
     stalled_remaining: usize,
     max_queue_bytes: usize,
 ) -> bool {
-    let resync_cap = (max_queue_bytes / 4).min(apack_core::flow::RAW_PENDING_BUDGET_HEADROOM);
+    let resync_cap = apack_core::flow::MemoryBudget::control_reserve(max_queue_bytes);
     if reason == FrameStallReason::Pacer {
         return remaining >= needed_bytes || remaining >= resync_cap;
     }
@@ -2437,5 +2545,290 @@ mod reactor_unit_tests {
             state.core.pop_outbound(conn_thrash).map(|m| m.msg),
             Some(BrokerMsg::Output { text: String::from("ok") })
         );
+
+        // M6: Paused sibling tab holding droppable `StalledFrame::Buffered` payloads must be demoted
+        // into `StalledFrame::DeferredResync` before `enqueue_message_evicting` or `publish_final_frame`
+        // instead of disconnecting the healthy client with `CloseReason::SlowReader`!
+        let st_active = NonZeroStreamId::new(3).unwrap();
+        let mut attach_active = Vec::new();
+        ClientMsg::Attach {
+            session: sid_keep,
+            stream_id: st_active,
+            flags: SubFlags::from_bits(SubFlags::VIEW).unwrap(),
+            initial_viewport: None,
+            initial_output_credit: 0,
+            initial_frame_credit: FrameCredit { max_frames: 2, max_bytes: 65_536 },
+        }
+        .encode_to_frame(StreamId::CONTROL, RequestId::from_raw(101), &mut attach_active)
+        .unwrap();
+        state.core.feed_bytes(conn_thrash, &attach_active, now, &mut t_actions);
+        let att_active = state.core.stream_attachment(conn_thrash, st_active).expect("active view attached");
+        let _ = state.core.confirm_attach(conn_thrash, st_active, att_active);
+
+        // Park a large droppable `StalledFrame::Buffered` on paused sibling `att_thrash` leaving only
+        // 128 bytes of headroom in the 512-byte connection budget.
+        let buffered_charge = 384usize;
+        assert!(state.core.reserve_stalled_frame_bytes(conn_thrash, buffered_charge));
+        let dummy_frame = Box::new(FrameUpdate {
+            seq: 1,
+            epoch: 1,
+            size: GridSize::new(80, 24).unwrap(),
+            first_active_line: 0,
+            scrollback_lines: 0,
+            cursor: apack_proto::types::CursorState {
+                col: 0,
+                row: 0,
+                shape: apack_proto::types::CursorShape::Block,
+                blinking: false,
+                hidden: false,
+            },
+            modes: apack_proto::types::ViewModes::default(),
+            palette: None,
+            images_gen: 0,
+            scroll_delta: 0,
+            full_sync: true,
+            rows: Vec::new(),
+        });
+        state.conns.get_mut(&conn_thrash).unwrap().stalled_frames.insert(
+            att_thrash,
+            StalledFrame::Buffered {
+                stream_id: st_thrash,
+                session: sid_keep,
+                frame: dummy_frame.clone(),
+                charged_bytes: buffered_charge,
+                reason: FrameStallReason::Pacer,
+            },
+        );
+        // Exact boundary: `max_queue_bytes == 512`, `control_reserve == 128`, `buffered_charge == 384`,
+        // leaving `exact_rem == 128 == control_reserve`. Eviction with `needed == 0` preserves the parked
+        // frame (`target == 128 == exact_rem`), while `needed >= 1` demotes it to preserve control headroom.
+        assert_eq!(state.core.connection_budget_remaining(conn_thrash), 128);
+        let evicted_zero = state.evict_buffered_stalled_frames(conn_thrash, 0);
+        assert!(evicted_zero.is_empty());
+        assert!(matches!(
+            state.conns[&conn_thrash].stalled_frames.get(&att_thrash),
+            Some(StalledFrame::Buffered { .. })
+        ));
+        // Oversized PUSH (> MAX_WIRE_FRAME_BYTES) is dropped without touching sibling parked frames,
+        // while an exact `MAX_WIRE_FRAME_BYTES` PUSH still passes the guard (test with a fresh conn so
+        // `conn_thrash`'s 512B budget isn't SlowReader-closed).
+        state.enqueue_message_evicting(
+            conn_thrash,
+            StreamId::CONTROL,
+            RequestId::PUSH,
+            OutboundPriority::Bulk,
+            BrokerMsg::Output { text: "x".repeat(apack_core::broker::MAX_WIRE_FRAME_BYTES + 1) },
+            now,
+        );
+        assert!(matches!(
+            state.conns[&conn_thrash].stalled_frames.get(&att_thrash),
+            Some(StalledFrame::Buffered { .. })
+        ));
+        let (conn_cap, _st_cap, _att_cap, p_cap) =
+            attach_conn_stream(&sock, &mut state, sid_keep, FrameCredit { max_frames: 1, max_bytes: 65_536 });
+        let probe_len = apack_core::broker::MAX_WIRE_FRAME_BYTES - 128;
+        let probe_est = apack_core::broker::estimate_encoded_bytes(&BrokerMsg::Output { text: "x".repeat(probe_len) });
+        let exact_max_msg =
+            BrokerMsg::Output { text: "x".repeat(probe_len + (apack_core::broker::MAX_WIRE_FRAME_BYTES - probe_est)) };
+        assert_eq!(
+            apack_core::broker::estimate_encoded_bytes(&exact_max_msg),
+            apack_core::broker::MAX_WIRE_FRAME_BYTES
+        );
+        state.enqueue_message_evicting(
+            conn_cap,
+            StreamId::CONTROL,
+            RequestId::PUSH,
+            OutboundPriority::Bulk,
+            exact_max_msg,
+            now,
+        );
+        // `conn_cap` has 512B budget < 4 MiB, so not dropping exact-cap PUSH closes `conn_cap` as SlowReader.
+        assert!(!state.conns.contains_key(&conn_cap), "exact MAX_WIRE_FRAME_BYTES PUSH must not be dropped early");
+        drop(p_cap);
+
+        // (a) Active tab sends a >128B bulk reply via `enqueue_message_evicting` -> demotes sibling `Buffered`
+        //     and stamps `stalled_remaining` strictly AFTER charging the incoming message (Finding 1), keeping
+        //     the `remaining > stalled_remaining && remaining >= resync_cap` wakeup path live!
+        let title_msg = BrokerMsg::Title { title: "M".repeat(220) };
+        let title_est = apack_core::broker::estimate_encoded_bytes(&title_msg);
+        state.enqueue_message_evicting(
+            conn_thrash,
+            StreamId::CONTROL,
+            RequestId::from_raw(102),
+            OutboundPriority::Bulk,
+            title_msg,
+            now,
+        );
+        assert!(state.conns.contains_key(&conn_thrash), "enqueue_message_evicting must not SlowReader-disconnect");
+        let expected_post_rem = 512usize.saturating_sub(title_est);
+        match state.conns[&conn_thrash].stalled_frames.get(&att_thrash) {
+            Some(StalledFrame::DeferredResync { needed_bytes, stalled_remaining, .. }) => {
+                assert_eq!(*needed_bytes, 384);
+                assert_eq!(
+                    *stalled_remaining, expected_post_rem,
+                    "stalled_remaining must reflect post-enqueue budget, not pre-enqueue max_queue_bytes"
+                );
+                assert!(
+                    deferred_resync_has_room(
+                        FrameStallReason::OutboundOrBudget,
+                        expected_post_rem + 1,
+                        *needed_bytes,
+                        *stalled_remaining,
+                        512,
+                    ),
+                    "any freed byte above post-enqueue remaining must unblock OutboundOrBudget recovery"
+                );
+            }
+            _ => panic!("expected DeferredResync with post-charge stalled_remaining"),
+        }
+        let mut drain_buf = [0u8; 1024];
+        let _ = std::io::Read::read(&mut p_thrash, &mut drain_buf);
+
+        // (b) Finding 2: Advance `st_active`'s frame pacer past seq 127 so `var_u64(seq)` is 2 bytes (+1
+        //     over `seq == 0`), park a sibling `StalledFrame::Buffered` at the EXACT `seq == 0` boundary
+        //     (`remaining == control_reserve + est(seq=0)`), and verify `publish_final_frame` accounts
+        //     for the true `seq == 129` wire size, evicts the sibling, and wakes `OutboundOrBudget` cleanly.
+        for seq in 1..=128u64 {
+            let mut f = dummy_frame.clone();
+            f.seq = seq;
+            let mut p_actions = Vec::new();
+            state.core.publish_frame(conn_thrash, st_active, att_active, f, now, &mut p_actions);
+            let _ = state.core.pop_outbound(conn_thrash);
+            let mut ack_bytes = Vec::new();
+            ClientMsg::FrameAck { seq, credit: FrameCredit { max_frames: 2, max_bytes: 65_536 } }
+                .encode_to_frame(st_active.as_stream_id(), RequestId::PUSH, &mut ack_bytes)
+                .unwrap();
+            state.core.feed_bytes(conn_thrash, &ack_bytes, now, &mut p_actions);
+        }
+        assert_eq!(state.core.peek_next_frame_seq(conn_thrash, st_active, att_active), Some(129));
+        let mut big_final = dummy_frame.clone();
+        big_final.seq = 0; // Matches `SessionMachine`, which leaves `seq = 0` for `BrokerCore` to fill.
+        big_final.rows.push(apack_proto::types::PackedRow {
+            line: 0,
+            flags: 0,
+            text: "F".repeat(120),
+            runs: Vec::new(),
+            styles: Vec::new(),
+            links: Vec::new(),
+            pieces: Vec::new(),
+        });
+        let est_seq0 = apack_core::broker::estimate_frame_encoded_bytes(&big_final);
+        let exact_seq0_charge = 512usize - 128 - est_seq0;
+        state.conns.get_mut(&conn_thrash).unwrap().stalled_frames.remove(&att_thrash);
+        assert!(state.core.reserve_stalled_frame_bytes(conn_thrash, exact_seq0_charge));
+        state.conns.get_mut(&conn_thrash).unwrap().stalled_frames.insert(
+            att_thrash,
+            StalledFrame::Buffered {
+                stream_id: st_thrash,
+                session: sid_keep,
+                frame: dummy_frame.clone(),
+                charged_bytes: exact_seq0_charge,
+                reason: FrameStallReason::Pacer,
+            },
+        );
+        state.publish_final_frame(conn_thrash, st_active, att_active, big_final, now);
+        assert!(state.conns.contains_key(&conn_thrash), "publish_final_frame must not SlowReader-disconnect");
+        match state.conns[&conn_thrash].stalled_frames.get(&att_thrash) {
+            Some(StalledFrame::DeferredResync { needed_bytes, stalled_remaining, .. }) => {
+                assert_eq!(*needed_bytes, exact_seq0_charge);
+                assert_eq!(
+                    *stalled_remaining,
+                    512usize.saturating_sub(est_seq0 + 1),
+                    "publish_final_frame must use exact seq=129 size and stamp post-charge stalled_remaining"
+                );
+            }
+            _ => panic!("expected DeferredResync after publish_final_frame at exact seq=129 boundary"),
+        }
+        let n_final = std::io::Read::read(&mut p_thrash, &mut drain_buf).expect("final frame delivered");
+        assert!(n_final > 120, "active tab final exit frame must reach peer cleanly");
+
+        // (c) Finding 3: `PublishRawOutput`, `feed_conn_bytes`, and `SessionEnded` must also evict sibling
+        //     `StalledFrame::Buffered` payloads before charging so internal `BrokerCore::enqueue_message`
+        //     paths cannot SlowReader-disconnect while droppable buffers remain parked.
+        assert!(state.core.conn_has_session_stream(conn_thrash, sid_keep, true));
+        assert!(state.core.conn_has_session_stream(conn_thrash, sid_keep, false));
+        assert!(!state.core.conn_has_session_stream(conn_thrash, SessionId::new(999).unwrap(), false));
+        // Grant output credit via `feed_conn_bytes` first so the full 200B `PublishRawOutput` emits as
+        // `BrokerMsg::Output` (exceeding the 128B headroom left by `buffered_charge = 384`).
+        let mut credit_raw = Vec::new();
+        ClientMsg::OutputCredit { bytes: 256 }
+            .encode_to_frame(st_raw.as_stream_id(), RequestId::PUSH, &mut credit_raw)
+            .unwrap();
+        state.feed_conn_bytes(conn_thrash, &credit_raw, now);
+        state.conns.get_mut(&conn_thrash).unwrap().stalled_frames.remove(&att_thrash);
+        assert!(state.core.reserve_stalled_frame_bytes(conn_thrash, buffered_charge));
+        state.conns.get_mut(&conn_thrash).unwrap().stalled_frames.insert(
+            att_thrash,
+            StalledFrame::Buffered {
+                stream_id: st_thrash,
+                session: sid_keep,
+                frame: dummy_frame.clone(),
+                charged_bytes: buffered_charge,
+                reason: FrameStallReason::Pacer,
+            },
+        );
+        let session_inflight = Arc::new(AtomicUsize::new(200));
+        let shard_inflight = Arc::new(AtomicUsize::new(200));
+        state.handle_shard_event(ReactorEvent::PublishRawOutput {
+            session: sid_keep,
+            bytes: vec![b'R'; 200],
+            session_inflight,
+            shard_inflight,
+        });
+        assert!(state.conns.contains_key(&conn_thrash), "PublishRawOutput must evict sibling Buffered frames");
+        match state.conns[&conn_thrash].stalled_frames.get(&att_thrash) {
+            Some(StalledFrame::DeferredResync { needed_bytes, stalled_remaining, .. }) => {
+                assert_eq!(*needed_bytes, 384);
+                assert!(*stalled_remaining < 512, "PublishRawOutput must stamp post-charge stalled_remaining");
+            }
+            _ => panic!("expected DeferredResync after PublishRawOutput"),
+        }
+        let n_raw = std::io::Read::read(&mut p_thrash, &mut drain_buf).expect("raw output delivered");
+        assert!(n_raw > 200, "full 200B raw output must flush without SlowReader: got {n_raw}");
+
+        // `feed_conn_bytes` + `SessionEnded` (with another sibling session parked):
+        let sid_other = SessionId::new(89).unwrap();
+        state.session_shard.insert(sid_other, 0);
+        state.core.register_session(sid_other, SessionLifetime::Kept, false, &mut t_actions);
+        let st_other = NonZeroStreamId::new(4).unwrap();
+        let mut attach_other = Vec::new();
+        ClientMsg::Attach {
+            session: sid_other,
+            stream_id: st_other,
+            flags: SubFlags::from_bits(SubFlags::VIEW).unwrap(),
+            initial_viewport: None,
+            initial_output_credit: 0,
+            initial_frame_credit: FrameCredit { max_frames: 2, max_bytes: 65_536 },
+        }
+        .encode_to_frame(StreamId::CONTROL, RequestId::from_raw(103), &mut attach_other)
+        .unwrap();
+        state.feed_conn_bytes(conn_thrash, &attach_other, now);
+        let att_other = state.core.stream_attachment(conn_thrash, st_other).expect("other session attached");
+        let _ = state.core.confirm_attach(conn_thrash, st_other, att_other);
+        // Verify `conn_has_session_stream(sid_other, require_raw_output=true)` is false while `false` is true.
+        assert!(!state.core.conn_has_session_stream(conn_thrash, sid_other, true));
+        assert!(state.core.conn_has_session_stream(conn_thrash, sid_other, false));
+        // Park `att_other` on `sid_other` while ending `sid_keep`.
+        state.conns.get_mut(&conn_thrash).unwrap().stalled_frames.remove(&att_thrash);
+        assert!(state.core.reserve_stalled_frame_bytes(conn_thrash, buffered_charge));
+        state.conns.get_mut(&conn_thrash).unwrap().stalled_frames.insert(
+            att_other,
+            StalledFrame::Buffered {
+                stream_id: st_other,
+                session: sid_other,
+                frame: dummy_frame,
+                charged_bytes: buffered_charge,
+                reason: FrameStallReason::Pacer,
+            },
+        );
+        state.handle_shard_event(ReactorEvent::SessionEnded { session: sid_keep });
+        assert!(state.conns.contains_key(&conn_thrash), "SessionEnded must evict sibling Buffered frames");
+        match state.conns[&conn_thrash].stalled_frames.get(&att_other) {
+            Some(StalledFrame::DeferredResync { needed_bytes, stalled_remaining, .. }) => {
+                assert_eq!(*needed_bytes, 384);
+                assert!(*stalled_remaining < 512, "SessionEnded must stamp post-charge stalled_remaining");
+            }
+            _ => panic!("expected DeferredResync on sibling after SessionEnded"),
+        }
     }
 }

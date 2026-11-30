@@ -99,6 +99,7 @@ jobs:
         working-directory: fuzz
         env:
           SECONDS: ${{ github.event.inputs.seconds || '1200' }}
+          ASAN_OPTIONS: quarantine_size_mb=16:max_redzone=64:allocator_release_to_os_interval_ms=50
         run: |
           if ! [[ "$SECONDS" =~ ^[1-9][0-9]*$ ]]; then
             echo "::error::seconds must be a positive integer, got: $SECONDS"

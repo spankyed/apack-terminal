@@ -66,10 +66,15 @@ impl MemoryBudget {
         self.max_bytes.saturating_sub(self.used_bytes)
     }
 
+    /// Headroom reserved in [`MemoryBudget`] so droppable buffers (`RawOutputFlow::pending_utf8`
+    /// and reactor-parked stalled frames) never starve framing overhead or ordered control replies.
+    pub fn control_reserve(max_bytes: usize) -> usize {
+        (max_bytes / 4).min(RAW_PENDING_BUDGET_HEADROOM)
+    }
+
     /// Remaining headroom usable by `RawOutputFlow::pending_utf8`, preserving a framing/control reserve.
     pub fn pending_raw_room(&self) -> usize {
-        let reserve = (self.max_bytes / 4).min(RAW_PENDING_BUDGET_HEADROOM);
-        self.remaining_bytes().saturating_sub(reserve)
+        self.remaining_bytes().saturating_sub(Self::control_reserve(self.max_bytes))
     }
 
     /// Returns `true` if replacing `freed` bytes with `added` bytes stays within `max_bytes`.

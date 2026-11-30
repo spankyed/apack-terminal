@@ -152,16 +152,19 @@ static CTRL_HOOK: Mutex<Option<CtrlHook>> = Mutex::new(None);
 // context); locking a short non-reentrant mutex to clone the hook and dropping the lock BEFORE
 // invoking `wake()` avoids holding a global mutex across caller callbacks.
 unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> i32 {
-    let cloned = {
-        let guard = CTRL_HOOK.lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().map(|hook| (Arc::clone(&hook.flag), Arc::clone(&hook.wake)))
-    };
-    if let Some((flag, wake)) = cloned {
-        flag.store(true, Ordering::Release);
-        wake();
-        return 1;
-    }
-    0
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let cloned = {
+            let guard = CTRL_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().map(|hook| (Arc::clone(&hook.flag), Arc::clone(&hook.wake)))
+        };
+        if let Some((flag, wake)) = cloned {
+            flag.store(true, Ordering::Release);
+            wake();
+            return 1;
+        }
+        0
+    }))
+    .unwrap_or(0)
 }
 
 /// Guard keeping a Windows `SetConsoleCtrlHandler` registration active until dropped.
@@ -352,6 +355,14 @@ mod tests {
         drop(guard);
         // SAFETY: after dropping the guard, CTRL_HOOK is cleared and the callback returns 0.
         assert_eq!(unsafe { console_ctrl_handler(0) }, 0);
+        // Panicking wake callback must be fenced inside `catch_unwind` and return 0 without aborting.
+        let panic_guard = install_shutdown_signals(Arc::new(AtomicBool::new(false)), || {
+            panic!("synthetic ctrl handler panic");
+        })
+        .expect("install panicking ctrl handler");
+        // SAFETY: invokes the registered callback directly; `catch_unwind` prevents unwinding across FFI.
+        assert_eq!(unsafe { console_ctrl_handler(0) }, 0);
+        drop(panic_guard);
     }
 
     #[test]
@@ -392,9 +403,18 @@ mod tests {
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+        struct ReapGuard(Option<std::process::Child>);
+        impl Drop for ReapGuard {
+            fn drop(&mut self) {
+                if let Some(mut c) = self.0.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+        }
         configure_detached_command(&mut cmd);
-        let mut child = cmd.spawn().expect("spawn detached test helper");
-        let mut child_stderr = child.stderr.take().expect("piped stderr");
+        let mut child = ReapGuard(Some(cmd.spawn().expect("spawn detached test helper")));
+        let mut child_stderr = child.0.as_mut().unwrap().stderr.take().expect("piped stderr");
         let (tx, rx) = std::sync::mpsc::channel();
         let stderr_reader = std::thread::spawn(move || {
             let mut buf = String::new();
@@ -404,8 +424,7 @@ mod tests {
         let stderr_buf = match rx.recv_timeout(Duration::from_secs(3)) {
             Ok(buf) => buf,
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                drop(child);
                 let _ = stderr_reader.join();
                 panic!("prepare_detached_daemon did not close inherited stderr pipe handle before child exit");
             }
@@ -415,8 +434,8 @@ mod tests {
             stderr_buf, "SUPERVISED_STDERR_KEPT\n",
             "prepare_detached_daemon(false) must keep stderr and prepare_detached_daemon(true) must redirect to NUL, got: {stderr_buf:?}"
         );
-        drop(child.stdin.take());
-        let out = child.wait_with_output().expect("wait detached test helper");
+        drop(child.0.as_mut().unwrap().stdin.take());
+        let out = child.0.take().unwrap().wait_with_output().expect("wait detached test helper");
         assert!(out.status.success(), "helper failed: {:?}", out.status);
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(stdout.contains("CONSOLE_CP=0"), "expected detached child with no console, got: {stdout:?}");

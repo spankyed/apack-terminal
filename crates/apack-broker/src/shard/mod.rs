@@ -381,7 +381,11 @@ impl ShardRunner {
                 now_ms,
                 sess.terminating_since.is_some()
                     || sess.exit_drain.is_some()
-                    || sess.wal.as_ref().is_some_and(|w| sess.pending_wal_rollover || w.rollover_needed()),
+                    || (sess.machine.vt().at_ground()
+                        && sess
+                            .wal
+                            .as_ref()
+                            .is_some_and(|w| !w.is_failed() && (sess.pending_wal_rollover || w.rollover_needed()))),
                 sess.is_pty_paused(),
                 pty_eof,
                 sess.compressed_idle,

@@ -421,6 +421,7 @@ mod tests {
     #[test]
     fn kill_target_rejects_broadcast_and_min() {
         assert!(KillTarget::at(0).is_err());
+        assert!(KillTarget::at(1).is_err());
         assert!(KillTarget::at(-1).is_err());
         assert!(KillTarget::at(i32::MIN).is_err());
         assert_eq!(KillTarget::at(2).expect("pid 2").number(), 2);

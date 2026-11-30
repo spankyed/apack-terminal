@@ -2321,4 +2321,113 @@ fn pr114_round3_wal_finishing_handoff_non_tail_cap_gap_carryover_and_hygiene() {
             ));
         }
     }
+
+    // 6. M5: `WalHandle::can_accept_segment()` preflight across empty/zero-cap, below-cap, saturated,
+    //    control-capped, closed, and failed states.
+    let reg = RecordingRegistry::new();
+    let zero_dir = tmp.path().join("m5-zero-cap");
+    let zero_w = WalWriter::open_or_create(
+        &zero_dir,
+        [0x80; 16],
+        100,
+        WalConfig { max_backlog_bytes: 0, ..WalConfig::default() },
+        reg.clone(),
+    )
+    .unwrap();
+    let zero_h = WalWorker::spawn(zero_w);
+    assert!(zero_h.can_accept_segment(), "empty queue admits segment even when max_backlog_bytes == 0");
+    zero_h.shutdown().unwrap();
+
+    let (tx_sat, rx_sat) = mpsc::channel();
+    let sat_h = WalHandle::spawn_test_blocked(rx_sat);
+    assert!(sat_h.can_accept_segment(), "fresh blocked handle starts empty and can accept segment");
+    assert!(sat_h.write_output(100, vec![b'a'; 512], true));
+    assert!(sat_h.can_accept_segment(), "below max_backlog (512 < 1024) still accepts segment");
+    assert!(sat_h.write_output(101, vec![b'b'; 512], true));
+    assert!(!sat_h.can_accept_segment(), "at max_backlog (1024 == 1024) rejects segment preflight");
+    let _ = tx_sat.send(());
+    sat_h.close_async();
+
+    let (tx_ctrl, rx_ctrl) = mpsc::channel();
+    let ctrl_h = WalHandle::spawn_test_blocked(rx_ctrl);
+    let ctrl_cap = crate::writer::MAX_CONTROL_QUEUE_LEN;
+    for i in 0..(ctrl_cap - 1) {
+        assert!(ctrl_h.write_resize(100 + i as u64, GridSize::new(80, 24).unwrap(), CellPx { width: 8, height: 16 }));
+    }
+    assert!(ctrl_h.can_accept_segment(), "control_queued == MAX_CONTROL_QUEUE_LEN - 1 still accepts segment");
+    assert!(ctrl_h.write_resize(
+        100 + ctrl_cap as u64,
+        GridSize::new(80, 24).unwrap(),
+        CellPx { width: 8, height: 16 }
+    ));
+    assert!(!ctrl_h.can_accept_segment(), "control_queued == MAX_CONTROL_QUEUE_LEN rejects segment preflight");
+    let _ = tx_ctrl.send(());
+    ctrl_h.close_async();
+
+    let (tx_closed, rx_closed) = mpsc::channel();
+    let closed_h = WalHandle::spawn_test_blocked(rx_closed);
+    assert!(closed_h.can_accept_segment());
+    closed_h.mark_closed_for_test();
+    assert!(!closed_h.can_accept_segment(), "closed handle rejects segment preflight");
+    let _ = tx_closed.send(());
+    closed_h.close_async();
+
+    let fail_dir = tmp.path().join("m5-failed-preflight");
+    let fw = WalWriter::open_or_create(&fail_dir, [0x83; 16], 100, WalConfig::default(), reg.clone()).unwrap();
+    let failed_h = WalWorker::spawn(fw);
+    assert!(failed_h.write_output(100, b"no-active-segment".to_vec(), true));
+    assert!(failed_h.flush_barrier().is_err());
+    assert!(failed_h.is_failed());
+    assert!(!failed_h.can_accept_segment(), "failed handle rejects segment preflight");
+    failed_h.close_async();
+
+    // 7. L4: `open_or_create_capped` and `seal_active_capped` reject tail segments whose size + 72B footer > max_file_bytes.
+    let tail_cap_dir = tmp.path().join("l4-tail-cap");
+    let mut tw = WalWriter::open_or_create(&tail_cap_dir, [0x81; 16], 100, WalConfig::default(), reg.clone()).unwrap();
+    tw.start_segment_with_keyframe(100, &sample_keyframe(None, None, None)).unwrap();
+    let seg_len = fs::metadata(tail_cap_dir.join("seg-000001.apks")).unwrap().len();
+    // Directly test `seal_active_capped` with cap = seg_len + 71 (1 byte short of footer).
+    assert!(matches!(tw.seal_active_capped(seg_len + SEGMENT_FOOTER_LEN as u64 - 1), Err(WalError::LimitExceeded(_))));
+    drop(tw);
+    // Reopening unsealed tail with cap = seg_len + 71 rejects before adopting it as active.
+    assert!(matches!(
+        WalWriter::open_or_create_capped(
+            &tail_cap_dir,
+            [0x81; 16],
+            100,
+            WalConfig::default(),
+            reg.clone(),
+            seg_len + SEGMENT_FOOTER_LEN as u64 - 1,
+        ),
+        Err(WalError::LimitExceeded(_))
+    ));
+    // Reopening with exact cap = seg_len + 72 succeeds and seals cleanly!
+    let mut tw_ok = WalWriter::open_or_create_capped(
+        &tail_cap_dir,
+        [0x81; 16],
+        100,
+        WalConfig::default(),
+        reg.clone(),
+        seg_len + SEGMENT_FOOTER_LEN as u64,
+    )
+    .unwrap();
+    tw_ok.seal_active_capped(seg_len + SEGMENT_FOOTER_LEN as u64).unwrap();
+    drop(tw_ok);
+
+    // 8. L5: `WalReader::open` (`try_read_footer_from_file`) rejects oversized (> MAX_SEGMENT_FILE_BYTES) non-tail segments upfront.
+    let oversized_dir = tmp.path().join("l5-oversized-non-tail");
+    let mut ow = WalWriter::open_or_create(&oversized_dir, [0x82; 16], 100, WalConfig::default(), reg.clone()).unwrap();
+    ow.start_segment_with_keyframe(100, &sample_keyframe(None, None, None)).unwrap();
+    ow.start_segment_with_keyframe(200, &sample_keyframe(None, None, None)).unwrap();
+    ow.seal_active().unwrap();
+    drop(ow);
+    // Extend sealed non-tail seg-000001.apks to MAX_SEGMENT_FILE_BYTES + 1 using a sparse file (0 disk blocks).
+    let seg0_path = oversized_dir.join("seg-000001.apks");
+    let seg0_file = fs::OpenOptions::new().read(true).write(true).open(&seg0_path).unwrap();
+    seg0_file.set_len(crate::MAX_SEGMENT_FILE_BYTES + 1).unwrap();
+    drop(seg0_file);
+    assert!(
+        matches!(WalReader::open(&oversized_dir, &reg), Err(WalError::LimitExceeded(_))),
+        "WalReader::open must reject oversized non-tail segments upfront via try_read_footer_from_file"
+    );
 }

@@ -648,8 +648,20 @@ impl GhosttyEngine {
                     VtEvent::Osc133 { cursor_line, .. } | VtEvent::Osc633 { cursor_line, .. } => {
                         *cursor_line = abs_cursor_line;
                     }
+                    VtEvent::SyncOutput(held) => {
+                        self.sync_output_held = *held;
+                    }
                     _ => {}
                 }
+            }
+            for ev in &post_events {
+                if let VtEvent::SyncOutput(held) = ev {
+                    self.sync_output_held = *held;
+                }
+            }
+            if self.sync_output_held && !crate::input::query_mode(self.handle, super::SYNC_OUTPUT_MODE) {
+                self.sync_output_held = false;
+                post_events.push(VtEvent::SyncOutput(false));
             }
             raw_events.extend(pending);
             raw_events.extend(post_events);

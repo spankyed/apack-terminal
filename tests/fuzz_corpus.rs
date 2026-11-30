@@ -172,6 +172,27 @@ fn committed_seeds_exercise_deep_parser_branches() {
     let img_bytes = fs::read(seeds_root.join("v2_vt").join("kitty_inline_direct_and_delete")).expect("read img seed");
     vt_img.feed(&img_bytes, &mut ev_img);
     assert!(!vt_img.images().is_empty(), "kitty_inline_direct_and_delete seed must retain a live placed image");
+
+    // 4. Every committed `v2_vt` seed that exports cleanly must round-trip through `restore_snapshot`
+    //    without panicking or corrupting geometry (covered here under Linux ASan, macOS, and Windows).
+    let mut restored_count = 0usize;
+    let mut vt_seeds: Vec<PathBuf> = fs::read_dir(seeds_root.join("v2_vt"))
+        .expect("read v2_vt seeds")
+        .map(|entry| entry.expect("seed entry").path())
+        .filter(|path| path.is_file())
+        .collect();
+    vt_seeds.sort();
+    for seed in vt_seeds {
+        let bytes = fs::read(&seed).expect("read v2_vt seed");
+        let mut vt = make_vt();
+        let mut ev = Vec::new();
+        vt.feed(&bytes, &mut ev);
+        if let Ok(snap) = vt.export_snapshot(64 * 1024) {
+            vt.restore_snapshot(&snap).expect("exported v2_vt seed snapshot must restore cleanly");
+            restored_count += 1;
+        }
+    }
+    assert!(restored_count >= 5, "expected at least 5 v2_vt seeds to export+restore cleanly, got {restored_count}");
 }
 
 /// Regenerates the compact deterministic seed corpora under `fuzz/seeds/<target>/`.

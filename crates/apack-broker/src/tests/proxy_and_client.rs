@@ -1005,35 +1005,47 @@ fn pr3_proxy_autostart_retries_held_exit_clean_exit_timeout_stderr_and_stdin_err
     }
     let winner_spawns = AtomicUsize::new(0);
     let sock_winner_bg = sock_winner.clone();
-    let (spawned_tx, spawned_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let (held_tx, held_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let (bound_tx, bound_rx) = std::sync::mpsc::sync_channel::<()>(1);
     let winner_thread = std::thread::spawn(move || {
-        let _ = spawned_rx.recv();
-        // Wait long enough for the first `exit HELD_EXIT` attempt to be observed and enter the
-        // `held_polls_left > 0` backoff loop (~15ms), while still binding well before the 4*15ms
-        // `HELD_CONNECT_POLLS` window expires (~60ms).
-        std::thread::sleep(Duration::from_millis(35));
+        // Bind strictly after `connect_or_autostart_with_hook` enters the `HELD_CONNECT_POLLS` loop.
+        let _ = held_rx.recv();
         let l = apack_os::transport::bind_local_listener(&sock_winner_bg).expect("winner bind");
+        let _ = bound_tx.send(());
         use interprocess::local_socket::traits::Listener as _;
         let _ = l.accept();
     });
-    let stream_w = crate::proxy::connect_or_autostart_with(&sock_winner, true, Duration::from_secs(3), |_| {
-        winner_spawns.fetch_add(1, Ordering::AcqRel);
-        let _ = spawned_tx.try_send(());
-        #[cfg(unix)]
-        let mut cmd = {
-            let mut c = Command::new("/bin/sh");
-            c.args(["-c", &format!("exit {}", apack_os::transport::HELD_EXIT)]);
-            c
-        };
-        #[cfg(windows)]
-        let mut cmd = {
-            let mut c = Command::new("cmd.exe");
-            c.args(["/C", &format!("exit /B {}", apack_os::transport::HELD_EXIT)]);
-            c
-        };
-        Ok(Some(cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?))
-    })
+    let mut signaled_winner = false;
+    let stream_w = crate::proxy::connect_or_autostart_with_hook(
+        &sock_winner,
+        true,
+        Duration::from_secs(3),
+        |_| {
+            winner_spawns.fetch_add(1, Ordering::AcqRel);
+            #[cfg(unix)]
+            let mut cmd = {
+                let mut c = Command::new("/bin/sh");
+                c.args(["-c", &format!("exit {}", apack_os::transport::HELD_EXIT)]);
+                c
+            };
+            #[cfg(windows)]
+            let mut cmd = {
+                let mut c = Command::new("cmd.exe");
+                c.args(["/C", &format!("exit /B {}", apack_os::transport::HELD_EXIT)]);
+                c
+            };
+            Ok(Some(cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?))
+        },
+        |_| {
+            if !signaled_winner {
+                signaled_winner = true;
+                let _ = held_tx.send(());
+                let _ = bound_rx.recv_timeout(Duration::from_secs(2));
+            }
+        },
+    )
     .expect("must connect to concurrent winner without re-spawning");
+    assert!(signaled_winner, "must exercise HELD_CONNECT_POLLS branch");
     assert_eq!(
         winner_spawns.load(Ordering::Acquire),
         1,

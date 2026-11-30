@@ -29,7 +29,8 @@ use crate::{
 };
 
 /// Maximum wire-encoded size of any single protocol frame (14-byte header + 8 MiB payload).
-pub(crate) const MAX_WIRE_FRAME_BYTES: usize = apack_proto::FRAME_HEADER_LEN + apack_proto::MAX_FRAME_PAYLOAD;
+/// Maximum encoded wire size of a single broker frame (`FRAME_HEADER_LEN + MAX_FRAME_PAYLOAD`).
+pub const MAX_WIRE_FRAME_BYTES: usize = apack_proto::FRAME_HEADER_LEN + apack_proto::MAX_FRAME_PAYLOAD;
 
 /// Client name reported by `apack-terminal inspect` so read-only diagnostic probes do not flip
 /// idle broker lifecycle tracking (`ever_connected`) or pin `LeaseBound` sessions.
@@ -393,6 +394,29 @@ impl BrokerCore {
     /// Returns the hard per-connection [`MemoryBudget`] cap in bytes.
     pub fn max_queue_bytes(&self) -> usize {
         self.max_queue_bytes
+    }
+
+    /// Returns the exact next `FrameUpdate.seq` for an active view attachment, or `None`.
+    pub fn peek_next_frame_seq(
+        &self,
+        conn: ConnId,
+        stream_id: NonZeroStreamId,
+        attachment_id: StreamAttachmentId,
+    ) -> Option<u64> {
+        let stream = self.conns.get(&conn)?.streams.get(&stream_id)?;
+        (stream.attachment_id == attachment_id)
+            .then(|| stream.frame_pacer.as_ref().map(|p| p.peek_next_seq()))
+            .flatten()
+    }
+
+    /// Returns `true` if `conn` currently has an active stream attached to `session`
+    /// (requiring `SubFlags::RAW_OUTPUT` when `require_raw_output` is `true`).
+    pub fn conn_has_session_stream(&self, conn: ConnId, session: SessionId, require_raw_output: bool) -> bool {
+        self.conns.get(&conn).is_some_and(|c| {
+            c.streams
+                .values()
+                .any(|st| st.session == session && (!require_raw_output || st.flags.contains(SubFlags::RAW_OUTPUT)))
+        })
     }
 
     /// Returns remaining byte headroom in `conn`'s [`MemoryBudget`], or `0` if closed.
@@ -1923,13 +1947,15 @@ impl BrokerCore {
     }
 }
 
-fn estimate_encoded_bytes(msg: &BrokerMsg) -> usize {
+/// Exact encoded wire frame size (`FRAME_HEADER_LEN` + encoded `BrokerMsg` payload) for budget accounting.
+pub fn estimate_encoded_bytes(msg: &BrokerMsg) -> usize {
     let mut w = Writer::new();
     msg.encode(&mut w);
     FRAME_HEADER_LEN + w.as_slice().len()
 }
 
-fn estimate_frame_encoded_bytes(frame: &FrameUpdate) -> usize {
+/// Exact encoded wire frame size (`FRAME_HEADER_LEN` + encoded `FrameUpdate` payload) for budget accounting.
+pub fn estimate_frame_encoded_bytes(frame: &FrameUpdate) -> usize {
     let mut w = Writer::new();
     frame.encode(&mut w);
     FRAME_HEADER_LEN + w.as_slice().len()

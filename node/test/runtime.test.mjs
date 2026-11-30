@@ -17,8 +17,9 @@ const BINARY = process.platform === 'win32' ? 'apack-terminal.exe' : 'apack-term
  * A project with `@apackdev/terminal` installed and, unless `platform` is null, this platform's package holding
  * `present` of the `listed` files. Answers the project and its `require` of the package.
  */
-function install({ platform = { listed: [BINARY, 'THIRD-PARTY-NOTICES'] }, gitHead } = {}) {
+function install(t, { platform = { listed: [BINARY, 'THIRD-PARTY-NOTICES'] }, gitHead } = {}) {
   const project = fs.mkdtempSync(path.join(os.tmpdir(), 'apack-terminal-runtime-'));
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }));
   fs.writeFileSync(path.join(project, 'package.json'), '{"name":"probe","private":true}\n');
   const main = path.join(project, 'node_modules', '@apackdev', 'terminal');
   fs.mkdirSync(main, { recursive: true });
@@ -35,56 +36,56 @@ function install({ platform = { listed: [BINARY, 'THIRD-PARTY-NOTICES'] }, gitHe
   return { project, directory, module: createRequire(path.join(project, 'package.json'))('@apackdev/terminal') };
 }
 
-test('names this platform, its binary and its package', () => {
-  const { module } = install();
+test('names this platform, its binary and its package', (t) => {
+  const { module } = install(t);
   assert.equal(module.PLATFORM, PLATFORM);
   assert.equal(module.BINARY_NAME, BINARY);
   assert.equal(module.PACKAGE_NAME, `@apackdev/terminal-${PLATFORM}`);
 });
 
-test('answers the binary in the installed platform package when every file it lists is there', () => {
-  const { module, directory } = install();
+test('answers the binary in the installed platform package when every file it lists is there', (t) => {
+  const { module, directory } = install(t);
   assert.equal(fs.realpathSync(module.brokerDirectory()), fs.realpathSync(directory));
   assert.equal(module.brokerBinary(), path.join(module.brokerDirectory(), BINARY));
   assert.equal(module.brokerBinaryPath(), module.brokerBinary());
 });
 
-test('answers no binary when a file the platform package lists is missing', () => {
-  const { module } = install({ platform: { listed: [BINARY, 'conpty.dll'], present: [BINARY] } });
+test('answers no binary when a file the platform package lists is missing', (t) => {
+  const { module } = install(t, { platform: { listed: [BINARY, 'conpty.dll'], present: [BINARY] } });
   assert.equal(module.brokerBinary(), undefined);
   assert.equal(module.brokerBinaryPath(), path.join(module.brokerDirectory(), BINARY));
 });
 
-test('answers no binary when the binary itself is missing', () => {
-  const { module } = install({ platform: { listed: [BINARY, 'LICENSE-MIT'], present: ['LICENSE-MIT'] } });
+test('answers no binary when the binary itself is missing', (t) => {
+  const { module } = install(t, { platform: { listed: [BINARY, 'LICENSE-MIT'], present: ['LICENSE-MIT'] } });
   assert.equal(module.brokerBinary(), undefined);
 });
 
-test('answers no binary when the platform package does not list one', () => {
-  const { module } = install({ platform: { listed: ['LICENSE-MIT'] } });
+test('answers no binary when the platform package does not list one', (t) => {
+  const { module } = install(t, { platform: { listed: ['LICENSE-MIT'] } });
   assert.equal(module.brokerBinary(), undefined);
 });
 
-test('answers absence, not a throw, when no platform package is installed', () => {
-  const { module } = install({ platform: null });
+test('answers absence, not a throw, when no platform package is installed', (t) => {
+  const { module } = install(t, { platform: null });
   assert.equal(module.brokerBinary(), undefined);
   assert.equal(module.brokerBinaryPath(), undefined);
   assert.equal(module.brokerDirectory(), undefined);
 });
 
-test('a broken platform manifest is a failure, not an absence', () => {
-  const { module, directory } = install();
+test('a broken platform manifest is a failure, not an absence', (t) => {
+  const { module, directory } = install(t);
   fs.writeFileSync(path.join(directory, 'package.json'), '{ not json');
   assert.throws(() => module.brokerBinary(), /package\.json/);
 });
 
-test('answers the commit a release packed it for, and none from a checkout', () => {
-  assert.equal(install({ gitHead: 'abc123' }).module.commit, 'abc123');
-  assert.equal(install().module.commit, undefined);
+test('answers the commit a release packed it for, and none from a checkout', (t) => {
+  assert.equal(install(t, { gitHead: 'abc123' }).module.commit, 'abc123');
+  assert.equal(install(t).module.commit, undefined);
 });
 
-test('an ES module imports the same named exports', async () => {
-  const { project, module } = install();
+test('an ES module imports the same named exports', async (t) => {
+  const { project, module } = install(t);
   const resolved = createRequire(path.join(project, 'package.json')).resolve('@apackdev/terminal');
   const imported = await import(pathToFileURL(resolved));
   for (const name of ['BINARY_NAME', 'PACKAGE_NAME', 'PLATFORM', 'brokerBinary', 'brokerBinaryPath', 'brokerDirectory', 'commit']) {
