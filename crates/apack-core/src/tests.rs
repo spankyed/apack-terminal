@@ -2681,12 +2681,33 @@ fn m6_broker_core_frame_seq_and_session_stream_queries() {
     }
     assert_eq!(broker.peek_next_frame_seq(conn(1), nz_stream(1), att_view), Some(3));
 
-    // `conn_has_session_stream` distinguishes session match, RAW_OUTPUT requirement, and unknown sessions.
-    assert!(broker.conn_has_session_stream(conn(1), sid(1), false));
-    assert!(!broker.conn_has_session_stream(conn(1), sid(1), true));
-    assert!(broker.conn_has_session_stream(conn(1), sid(2), false));
-    assert!(broker.conn_has_session_stream(conn(1), sid(2), true));
-    assert!(!broker.conn_has_session_stream(conn(1), sid(3), false));
-    assert!(!broker.conn_has_session_stream(conn(1), sid(3), true));
-    assert!(!broker.conn_has_session_stream(conn(99), sid(1), false));
+    // `conn_session_stream_count` counts only confirmed streams matching session & RAW_OUTPUT requirement.
+    assert_eq!(broker.conn_session_stream_count(conn(1), sid(1), false), 0);
+    assert_eq!(broker.conn_session_stream_count(conn(1), sid(2), true), 0);
+    assert!(broker.confirm_attach(conn(1), nz_stream(1), att_view));
+    assert!(broker.confirm_attach(conn(1), nz_stream(2), att_raw));
+    // Add a second confirmed RAW_OUTPUT stream on sid(2) to verify count == 2 scaling.
+    let attach_raw2 = encode_client(
+        StreamId::CONTROL,
+        4,
+        &ClientMsg::Attach {
+            session: sid(2),
+            stream_id: nz_stream(3),
+            flags: SubFlags::from_bits(SubFlags::RAW_OUTPUT).unwrap(),
+            initial_viewport: None,
+            initial_output_credit: 64,
+            initial_frame_credit: FrameCredit { max_frames: 1, max_bytes: 1024 },
+        },
+    );
+    broker.feed_bytes(conn(1), &attach_raw2, ts(10), &mut actions);
+    let att_raw2 = broker.stream_attachment(conn(1), nz_stream(3)).expect("second raw attached");
+    assert!(broker.confirm_attach(conn(1), nz_stream(3), att_raw2));
+
+    assert_eq!(broker.conn_session_stream_count(conn(1), sid(1), false), 1);
+    assert_eq!(broker.conn_session_stream_count(conn(1), sid(1), true), 0);
+    assert_eq!(broker.conn_session_stream_count(conn(1), sid(2), false), 2);
+    assert_eq!(broker.conn_session_stream_count(conn(1), sid(2), true), 2);
+    assert_eq!(broker.conn_session_stream_count(conn(1), sid(3), false), 0);
+    assert_eq!(broker.conn_session_stream_count(conn(1), sid(3), true), 0);
+    assert_eq!(broker.conn_session_stream_count(conn(99), sid(1), false), 0);
 }

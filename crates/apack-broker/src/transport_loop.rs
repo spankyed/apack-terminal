@@ -1249,7 +1249,9 @@ impl ReactorState {
     }
 
     pub(crate) fn feed_conn_bytes(&mut self, conn: ConnId, bytes: &[u8], now: TimestampMs) {
-        let evicted = self.evict_buffered_stalled_frames(conn, 0);
+        // Bound worst-case synchronous reply amplification (~5.3x for pipelined 14-byte frames
+        // producing ~61-74B `Error`/`Metrics` replies) so droppable sibling frames yield before `SlowReader`.
+        let evicted = self.evict_buffered_stalled_frames(conn, bytes.len().saturating_mul(6));
         let mut actions = Vec::new();
         self.core.feed_bytes(conn, bytes, now, &mut actions);
         self.finish_evicted_stalled_frames(conn, &evicted);
@@ -1263,16 +1265,20 @@ impl ReactorState {
         &mut self,
         session: SessionId,
         require_raw_output: bool,
-        needed_bytes: usize,
+        per_stream_bytes: usize,
     ) -> Vec<(ConnId, Vec<StreamAttachmentId>)> {
-        let conns_to_evict: Vec<ConnId> = self
+        let conns_to_evict: Vec<(ConnId, usize)> = self
             .conns
             .keys()
             .copied()
-            .filter(|&cid| self.core.conn_has_session_stream(cid, session, require_raw_output))
+            .filter_map(|cid| {
+                let count =
+                    std::num::NonZeroUsize::new(self.core.conn_session_stream_count(cid, session, require_raw_output))?;
+                Some((cid, count.get().saturating_mul(per_stream_bytes)))
+            })
             .collect();
         let mut out = Vec::with_capacity(conns_to_evict.len());
-        for cid in conns_to_evict {
+        for (cid, needed_bytes) in conns_to_evict {
             out.push((cid, self.evict_buffered_stalled_frames(cid, needed_bytes)));
         }
         out
@@ -1463,7 +1469,10 @@ impl ReactorState {
             }
             ReactorEvent::PublishRawOutput { session, bytes, session_inflight, shard_inflight } => {
                 let len = bytes.len();
-                let evicted_by_conn = self.evict_buffered_for_session(session, true, len.saturating_add(64));
+                // Scale per confirmed `RAW_OUTPUT` stream on each connection by worst-case 3x
+                // invalid-UTF-8 (`U+FFFD`) expansion + chunk framing overhead.
+                let per_stream = len.saturating_mul(3).saturating_add(256);
+                let evicted_by_conn = self.evict_buffered_for_session(session, true, per_stream);
                 let mut actions = Vec::new();
                 self.core.publish_raw_output(session, &bytes, now, &mut actions);
                 for (cid, evicted) in evicted_by_conn {
@@ -1518,7 +1527,7 @@ impl ReactorState {
                         self.retry_budget_stalled_frames(conn, None, now);
                     }
                 }
-                let evicted_by_conn = self.evict_buffered_for_session(session, false, 64);
+                let evicted_by_conn = self.evict_buffered_for_session(session, false, 2048);
                 let mut actions = Vec::new();
                 self.core.unregister_session(session, "session ended", now, &mut actions);
                 for (cid, evicted) in evicted_by_conn {
@@ -2742,20 +2751,89 @@ mod reactor_unit_tests {
         let n_final = std::io::Read::read(&mut p_thrash, &mut drain_buf).expect("final frame delivered");
         assert!(n_final > 120, "active tab final exit frame must reach peer cleanly");
 
-        // (c) Finding 3: `PublishRawOutput`, `feed_conn_bytes`, and `SessionEnded` must also evict sibling
-        //     `StalledFrame::Buffered` payloads before charging so internal `BrokerCore::enqueue_message`
-        //     paths cannot SlowReader-disconnect while droppable buffers remain parked.
-        assert!(state.core.conn_has_session_stream(conn_thrash, sid_keep, true));
-        assert!(state.core.conn_has_session_stream(conn_thrash, sid_keep, false));
-        assert!(!state.core.conn_has_session_stream(conn_thrash, SessionId::new(999).unwrap(), false));
-        // Grant output credit via `feed_conn_bytes` first so the full 200B `PublishRawOutput` emits as
-        // `BrokerMsg::Output` (exceeding the 128B headroom left by `buffered_charge = 384`).
+        // (c) Finding 3 + Final-Audit MEDIUM-1 & MEDIUM-2: `PublishRawOutput` (including 3x invalid
+        //     UTF-8 `U+FFFD` expansion across multiple confirmed `RAW_OUTPUT` streams on one conn),
+        //     `feed_conn_bytes` (pipelined 14B frames amplifying >4x into synchronous `Error` replies),
+        //     and `SessionEnded` must all evict sibling `StalledFrame::Buffered` payloads before charging.
+        assert_eq!(state.core.conn_session_stream_count(conn_thrash, sid_keep, true), 1);
+        assert_eq!(state.core.conn_session_stream_count(conn_thrash, sid_keep, false), 2);
+        assert_eq!(state.core.conn_session_stream_count(conn_thrash, SessionId::new(999).unwrap(), false), 0);
+        // Attach a SECOND confirmed `SUB_RAW_OUTPUT` stream on `sid_keep` so invalid-UTF-8 fan-out hits 2 streams.
+        let st_raw2 = NonZeroStreamId::new(5).unwrap();
+        let mut attach_raw2 = Vec::new();
+        ClientMsg::Attach {
+            session: sid_keep,
+            stream_id: st_raw2,
+            flags: SubFlags::from_bits(SubFlags::RAW_OUTPUT).unwrap(),
+            initial_viewport: None,
+            initial_output_credit: 256,
+            initial_frame_credit: FrameCredit { max_frames: 1, max_bytes: 65_536 },
+        }
+        .encode_to_frame(StreamId::CONTROL, RequestId::from_raw(104), &mut attach_raw2)
+        .unwrap();
+        state.feed_conn_bytes(conn_thrash, &attach_raw2, now);
+        let att_raw2 = state.core.stream_attachment(conn_thrash, st_raw2).expect("second raw stream attached");
+        assert!(state.core.confirm_attach(conn_thrash, st_raw2, att_raw2));
+        assert_eq!(state.core.conn_session_stream_count(conn_thrash, sid_keep, true), 2);
+        // Grant output credit via `feed_conn_bytes` on `st_raw` so BOTH `st_raw` and `st_raw2` emit full UTF-8.
         let mut credit_raw = Vec::new();
         ClientMsg::OutputCredit { bytes: 256 }
             .encode_to_frame(st_raw.as_stream_id(), RequestId::PUSH, &mut credit_raw)
             .unwrap();
         state.feed_conn_bytes(conn_thrash, &credit_raw, now);
+        // Park TWO sibling `Buffered` frames (100B + 284B = 384B, remaining = 128B == control_reserve)
+        // and send 50 bytes of invalid UTF-8 (`0xFF` -> 150B `U+FFFD` × 2 streams = 334B > 128B + 100B):
+        // evicting only the 100B frame would SlowReader-disconnect; scaling by `count * (len * 3 + 256)`
+        // evicts both and delivers all 300+ bytes cleanly.
         state.conns.get_mut(&conn_thrash).unwrap().stalled_frames.remove(&att_thrash);
+        assert!(state.core.reserve_stalled_frame_bytes(conn_thrash, 100));
+        assert!(state.core.reserve_stalled_frame_bytes(conn_thrash, 284));
+        state.conns.get_mut(&conn_thrash).unwrap().stalled_frames.insert(
+            att_thrash,
+            StalledFrame::Buffered {
+                stream_id: st_thrash,
+                session: sid_keep,
+                frame: dummy_frame.clone(),
+                charged_bytes: 100,
+                reason: FrameStallReason::Pacer,
+            },
+        );
+        state.conns.get_mut(&conn_thrash).unwrap().stalled_frames.insert(
+            att_active,
+            StalledFrame::Buffered {
+                stream_id: st_active,
+                session: sid_keep,
+                frame: dummy_frame.clone(),
+                charged_bytes: 284,
+                reason: FrameStallReason::Pacer,
+            },
+        );
+        let session_inflight = Arc::new(AtomicUsize::new(50));
+        let shard_inflight = Arc::new(AtomicUsize::new(50));
+        state.handle_shard_event(ReactorEvent::PublishRawOutput {
+            session: sid_keep,
+            bytes: vec![0xFF; 50],
+            session_inflight,
+            shard_inflight,
+        });
+        assert!(state.conns.contains_key(&conn_thrash), "3x UTF-8 fan-out across 2 raw streams must not SlowReader");
+        for &(att, expected_need) in &[(att_thrash, 100usize), (att_active, 284usize)] {
+            match state.conns[&conn_thrash].stalled_frames.get(&att) {
+                Some(StalledFrame::DeferredResync { needed_bytes, stalled_remaining, .. }) => {
+                    assert_eq!(*needed_bytes, expected_need);
+                    assert!(*stalled_remaining < 512, "PublishRawOutput must stamp post-charge stalled_remaining");
+                }
+                _ => panic!("expected DeferredResync after 2-stream 3x UTF-8 PublishRawOutput"),
+            }
+        }
+        let n_raw = std::io::Read::read(&mut p_thrash, &mut drain_buf).expect("raw output delivered");
+        assert!(n_raw > 300, "both raw streams must flush 3x U+FFFD expansion cleanly: got {n_raw}");
+
+        // MEDIUM-2: Pipelined 14-byte `ClientMsg::Pause` frames on `StreamId::CONTROL` (4 frames = 56B
+        // inbound -> 4 × 61B = 244B synchronous `Error` replies > 128B `control_reserve`) must evict
+        // parked sibling `Buffered` frames inside `feed_conn_bytes` instead of hitting `SlowReader`.
+        state.conns.get_mut(&conn_thrash).unwrap().stalled_frames.remove(&att_thrash);
+        state.conns.get_mut(&conn_thrash).unwrap().stalled_frames.remove(&att_active);
         assert!(state.core.reserve_stalled_frame_bytes(conn_thrash, buffered_charge));
         state.conns.get_mut(&conn_thrash).unwrap().stalled_frames.insert(
             att_thrash,
@@ -2767,26 +2845,25 @@ mod reactor_unit_tests {
                 reason: FrameStallReason::Pacer,
             },
         );
-        let session_inflight = Arc::new(AtomicUsize::new(200));
-        let shard_inflight = Arc::new(AtomicUsize::new(200));
-        state.handle_shard_event(ReactorEvent::PublishRawOutput {
-            session: sid_keep,
-            bytes: vec![b'R'; 200],
-            session_inflight,
-            shard_inflight,
-        });
-        assert!(state.conns.contains_key(&conn_thrash), "PublishRawOutput must evict sibling Buffered frames");
-        match state.conns[&conn_thrash].stalled_frames.get(&att_thrash) {
-            Some(StalledFrame::DeferredResync { needed_bytes, stalled_remaining, .. }) => {
-                assert_eq!(*needed_bytes, 384);
-                assert!(*stalled_remaining < 512, "PublishRawOutput must stamp post-charge stalled_remaining");
-            }
-            _ => panic!("expected DeferredResync after PublishRawOutput"),
+        let mut pipelined_errs = Vec::new();
+        for i in 0..4u32 {
+            ClientMsg::Pause
+                .encode_to_frame(StreamId::CONTROL, RequestId::from_raw(200 + i), &mut pipelined_errs)
+                .unwrap();
         }
-        let n_raw = std::io::Read::read(&mut p_thrash, &mut drain_buf).expect("raw output delivered");
-        assert!(n_raw > 200, "full 200B raw output must flush without SlowReader: got {n_raw}");
+        assert!(pipelined_errs.len() < 128, "inbound batch must be smaller than control_reserve");
+        state.feed_conn_bytes(conn_thrash, &pipelined_errs, now);
+        assert!(state.conns.contains_key(&conn_thrash), "pipelined reply amplification must not SlowReader");
+        match state.conns[&conn_thrash].stalled_frames.get(&att_thrash) {
+            Some(StalledFrame::DeferredResync { needed_bytes: 384, stalled_remaining, .. }) => {
+                assert!(*stalled_remaining < 512, "feed_conn_bytes must stamp post-charge stalled_remaining");
+            }
+            _ => panic!("expected DeferredResync after pipelined feed_conn_bytes amplification"),
+        }
+        let n_err = std::io::Read::read(&mut p_thrash, &mut drain_buf).expect("pipelined errors delivered");
+        assert!(n_err > 200, "all 4 pipelined error replies must flush: got {n_err}");
 
-        // `feed_conn_bytes` + `SessionEnded` (with another sibling session parked):
+        // `SessionEnded` (with another sibling session parked):
         let sid_other = SessionId::new(89).unwrap();
         state.session_shard.insert(sid_other, 0);
         state.core.register_session(sid_other, SessionLifetime::Kept, false, &mut t_actions);
@@ -2805,9 +2882,9 @@ mod reactor_unit_tests {
         state.feed_conn_bytes(conn_thrash, &attach_other, now);
         let att_other = state.core.stream_attachment(conn_thrash, st_other).expect("other session attached");
         let _ = state.core.confirm_attach(conn_thrash, st_other, att_other);
-        // Verify `conn_has_session_stream(sid_other, require_raw_output=true)` is false while `false` is true.
-        assert!(!state.core.conn_has_session_stream(conn_thrash, sid_other, true));
-        assert!(state.core.conn_has_session_stream(conn_thrash, sid_other, false));
+        // Verify `conn_session_stream_count(sid_other, require_raw_output=true)` is 0 while `false` is 1.
+        assert_eq!(state.core.conn_session_stream_count(conn_thrash, sid_other, true), 0);
+        assert_eq!(state.core.conn_session_stream_count(conn_thrash, sid_other, false), 1);
         // Park `att_other` on `sid_other` while ending `sid_keep`.
         state.conns.get_mut(&conn_thrash).unwrap().stalled_frames.remove(&att_thrash);
         assert!(state.core.reserve_stalled_frame_bytes(conn_thrash, buffered_charge));

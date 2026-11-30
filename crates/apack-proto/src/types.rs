@@ -873,12 +873,12 @@ impl ViewModes {
     }
 }
 
-/// 32-byte BLAKE3 content hash identifying an immutable image blob.
+/// 32-byte SHA-256 content hash identifying an immutable image blob.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BlobHash(pub [u8; 32]);
 
 impl BlobHash {
-    /// Byte length of a BLAKE3 blob hash.
+    /// Byte length of a SHA-256 blob hash.
     pub const LEN: usize = 32;
 
     /// Encodes the 32-byte hash into `w`.

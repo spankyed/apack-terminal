@@ -5,13 +5,8 @@
 # What CI installs, and the oldest that reads this file as written
 nextest-version = "0.9.148"
 
-# Default deadline for any test that stops making progress
+# Default deadline for any test that stops making progress (gives loaded Windows CI VMs enough headroom for PTY tests)
 [profile.default]
-slow-timeout = { period = "10s", terminate-after = 2 }
-
-# `apack-broker` and root `apack-terminal` CLI tests can spawn multiple PTYs/subprocesses on loaded Windows CI VMs.
-[[profile.default.overrides]]
-filter = "package(apack-broker) | package(apack-terminal)"
 slow-timeout = { period = "10s", terminate-after = 2 }
 
 # Fast pure unit & simulation tests run before tests that spawn real PTYs or broker processes so mutation runs

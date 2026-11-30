@@ -537,7 +537,7 @@ pub enum ClientMsg {
     Images,
     /// Fetch a chunk of a content-addressed image blob.
     GetImageBlob {
-        /// BLAKE3 content hash.
+        /// SHA-256 content hash.
         blob: BlobHash,
         /// Starting byte offset.
         offset: u32,
