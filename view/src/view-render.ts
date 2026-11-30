@@ -118,6 +118,7 @@ export class ViewRenderer {
   paint(frame: FrameUpdate): void {
     const { first, lines } = this.host.commands.layout()
     const span = lines.length > 0 ? lines[lines.length - 1]! - first + 1 : 0
+    this.host.pointer.refreshHover(false)
 
     let blinking = false
     for (const line of lines) {

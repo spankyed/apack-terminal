@@ -230,12 +230,13 @@ export class RowStore {
 
     for (const row of rows) {
       if (row.line < this.oldest || row.line >= this.end) continue
-      // Never overwrite live screen rows or newer doubted placeholder rows with stale history
-      if (row.line >= this.firstActive && this.row(row.line) !== undefined) continue
+      // Strict domain partition: `absorb()` only populates history (`< firstActive`);
+      // active screen rows (`>= firstActive`) are owned exclusively by `apply(frame)`.
+      if (row.line >= this.firstActive) continue
       if (staleImages && (row.flags & RowFlag.HAS_PLACEHOLDER) !== 0) {
         // Never mark a stale-image placeholder line as `absent`; mark it doubted so it refetches.
         seen.add(row.line)
-        if (row.line < this.firstActive) this.doubted.add(row.line)
+        this.doubted.add(row.line)
         continue
       }
       this.setRow(row)

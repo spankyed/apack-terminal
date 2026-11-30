@@ -328,6 +328,7 @@ const HARNESS_HTML = `<!doctype html>
         let lastFit = null
         let lastFound = null
         let lastCopied = ''
+        const openedLinks = []
 
         const view = new TerminalView(source, {
           font: {
@@ -336,6 +337,8 @@ const HARNESS_HTML = `<!doctype html>
           },
           theme: E2E_THEME,
           imageCache,
+          mac: opts.mac,
+          linkPreview: opts.linkPreview ?? 'osc8',
           painter: (font) => {
             painterInstance = createPainter(font, {
               preferWebGL: opts.mode === 'webgl2',
@@ -354,6 +357,9 @@ const HARNESS_HTML = `<!doctype html>
           onCopy: (text) => {
             lastCopied = text
           },
+          onLink: (link) => {
+            openedLinks.push(link.target)
+          },
         })
         view.mount(host)
         view.focus()
@@ -366,6 +372,7 @@ const HARNESS_HTML = `<!doctype html>
           source,
           imageCache,
           view,
+          openedLinks,
           get painter() {
             return painterInstance
           },
@@ -480,6 +487,20 @@ const HARNESS_HTML = `<!doctype html>
       redraw() {
         if (!state) return
         state.view.redraw()
+      },
+
+      hoverInfo() {
+        if (!state) return null
+        return {
+          title: state.view.element.title,
+          cursor: state.view.element.style.cursor,
+          openedLinks: [...state.openedLinks],
+        }
+      },
+
+      sendText(text) {
+        if (!state) throw new Error('not mounted')
+        state.source.sendText(text)
       },
 
       async loseAndRestoreWebGLContext() {

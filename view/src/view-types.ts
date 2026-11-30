@@ -1,7 +1,7 @@
 import { type Clock } from './clock.ts'
 import { blinks, type Theme } from './draw.ts'
 import { type ImageCache, type ImageCacheOptions } from './images.ts'
-import { type Detector, type Link } from './links.ts'
+import { FORBIDDEN_TARGET_CHARS, type Detector, type Link } from './links.ts'
 import { type Font, type Painter } from './painter.ts'
 import {
   RunFlag,
@@ -198,7 +198,7 @@ export function firstAfter(items: ReadonlyArray<{ readonly line: number }>, line
   return low
 }
 
-const UNSAFE_TITLE_CHARS = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g
+const UNSAFE_TITLE_CHARS = new RegExp(FORBIDDEN_TARGET_CHARS.source, 'g')
 
 export function sanitizeTitle(text: string): string {
   return text.replace(UNSAFE_TITLE_CHARS, '')

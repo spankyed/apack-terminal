@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { RowFlag, linkAt, linkRuns, packRow, urls, type Detector } from '../src/index.ts'
+import { sanitizeTitle } from '../src/view-types.ts'
 import { row } from './_support.ts'
 
 describe('links (OSC 8 declared & URL/custom detectors on PackedRow)', () => {
@@ -197,5 +198,40 @@ describe('links (OSC 8 declared & URL/custom detectors on PackedRow)', () => {
       from: 6,
       to: 9,
     })
+  })
+
+  it('rejects bare/malformed authorities and forbidden control/bidi/zero-width chars in plain-text urls and sanitizeTitle (M4)', () => {
+    for (const bad of [
+      'https://',
+      'https://.',
+      'https://..',
+      'http://.',
+      'ftp://.',
+      'file://',
+      'file://.',
+      'https:///etc/passwd',
+      'https://\\evil.com',
+      'ftp:///secret',
+      'https://\u202eevil.com',
+      'https://\u200bexample.com',
+    ]) {
+      expect(urls.find(bad), `urls should reject ${JSON.stringify(bad)}`).toEqual([])
+    }
+
+    // Forbidden C1/bidi/ZWSP/BOM chars terminate the URL match instead of sneaking into target
+    const withBidi = 'see https://safe.example/ok\u202emoc.evil\u200b\ufeff here'
+    const matches = urls.find(withBidi)
+    expect(matches).toHaveLength(1)
+    expect(withBidi.slice(matches[0]!.start, matches[0]!.end)).toBe('https://safe.example/ok')
+
+    // Valid file:// and ftp:// URLs still match cleanly
+    const valid = 'open file:///tmp/demo.txt and ftp://files.example.com/a.tar.gz'
+    expect(urls.find(valid).map((m) => valid.slice(m.start, m.end))).toEqual([
+      'file:///tmp/demo.txt',
+      'ftp://files.example.com/a.tar.gz',
+    ])
+
+    // sanitizeTitle shares FORBIDDEN_TARGET_CHARS including zero-width & BOM
+    expect(sanitizeTitle('a\u0007\u009b\u061c\u200b\u200c\u200d\u200e\u200f\u202e\u2060\u2066\u2069\ufeffb')).toBe('ab')
   })
 })

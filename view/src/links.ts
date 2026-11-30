@@ -27,11 +27,34 @@ export interface Detector {
 /** Explicit allow-list of URI schemes permitted for declared OSC 8 hyperlinks */
 const ALLOWED_SCHEME = /^(?:https?:\/\/|mailto:)/i
 
-/** Reject malformed extra leading slashes/backslashes in http(s) authority (e.g. `https:///etc/passwd`) */
-const BAD_HTTP_AUTHORITY = /^https?:\/\/[/\\]/i
+/** Reject malformed extra leading slashes/backslashes in http(s)/ftp authority (e.g. `https:///etc/passwd`) */
+const BAD_AUTHORITY = /^(?:https?|ftp):\/\/[/\\]/i
 
-/** C0/DEL/C1 controls, bidi overrides/isolates, and zero-width invisible chars forbidden in OSC 8 targets */
-const FORBIDDEN_TARGET_CHARS = /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/
+/**
+ * C0/DEL/C1 controls, bidi overrides/isolates, and zero-width/BOM invisible chars forbidden in
+ * hyperlink targets and tooltip previews.
+ */
+export const FORBIDDEN_TARGET_CHARS =
+  /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/
+
+/** Shared authority & forbidden-char validator for both declared OSC 8 and plain-text URLs. */
+function validateUrlAuthority(candidate: string): boolean {
+  if (FORBIDDEN_TARGET_CHARS.test(candidate)) return false
+  if (BAD_AUTHORITY.test(candidate)) return false
+  let parsed: URL
+  try {
+    parsed = new URL(candidate)
+  } catch {
+    return false
+  }
+  if (parsed.protocol === 'http:' || parsed.protocol === 'https:' || parsed.protocol === 'ftp:') {
+    return parsed.hostname.length > 0 && !/^\.+$/.test(parsed.hostname)
+  }
+  if (parsed.protocol === 'file:') {
+    return candidate.length > 'file://'.length && (parsed.hostname.length > 0 || parsed.pathname.length > 1)
+  }
+  return false
+}
 
 /**
  * Validates and normalizes a declared OSC 8 hyperlink target, returning the ASCII-space-trimmed
@@ -42,22 +65,25 @@ function safeDeclaredTarget(target: string): string | null {
   if (FORBIDDEN_TARGET_CHARS.test(target)) return null
   const trimmed = target.replace(/^ +| +$/g, '')
   if (trimmed.length === 0 || /\s/.test(trimmed)) return null
-  if (!ALLOWED_SCHEME.test(trimmed) || BAD_HTTP_AUTHORITY.test(trimmed)) return null
-  let parsed: URL
-  try {
-    parsed = new URL(trimmed)
-  } catch {
-    return null
-  }
-  if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-    return parsed.hostname.length > 0 ? trimmed : null
-  }
-  if (parsed.protocol === 'mailto:') {
+  if (!ALLOWED_SCHEME.test(trimmed)) return null
+  if (/^mailto:/i.test(trimmed)) {
+    let parsed: URL
+    try {
+      parsed = new URL(trimmed)
+    } catch {
+      return null
+    }
+    if (parsed.protocol !== 'mailto:') return null
     const recipient = parsed.pathname.trim()
     return recipient.length > 0 && !/^[/\\]/.test(recipient) ? trimmed : null
   }
-  return null
+  return validateUrlAuthority(trimmed) ? trimmed : null
 }
+
+const URL_CANDIDATE = new RegExp(
+  `\\b(?:https?|ftp|file):\\/\\/[^\\s<>"'\`${FORBIDDEN_TARGET_CHARS.source.slice(1, -1)}]+`,
+  'g',
+)
 
 /**
  * URLs with a scheme a person would recognise. What may follow one in prose — a full stop, a bracket that
@@ -67,7 +93,7 @@ export const urls: Detector = {
   kind: 'url',
   find(text) {
     const found: Array<{ start: number; end: number }> = []
-    for (const match of text.matchAll(/\b(?:https?|ftp|file):\/\/[^\s<>"'`]+/g)) {
+    for (const match of text.matchAll(URL_CANDIDATE)) {
       const raw = match[0]
       let openParen = 0
       let closeParen = 0
@@ -102,7 +128,12 @@ export const urls: Detector = {
         }
         end -= 1
       }
-      if (end > 0) found.push({ start: match.index, end: match.index + end })
+      if (end > 0) {
+        const candidate = raw.slice(0, end)
+        if (validateUrlAuthority(candidate)) {
+          found.push({ start: match.index, end: match.index + end })
+        }
+      }
     }
     return found
   },

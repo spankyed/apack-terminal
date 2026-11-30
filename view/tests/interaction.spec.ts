@@ -288,4 +288,90 @@ describe('pointer, selection, wheel, links, and layout caching', () => {
     expect(view.element.style.cursor).toBe('text')
     expect(opened).toEqual([])
   })
+
+  it('derives hover from rendered scene on same-epoch mutations, wrapped edits, scroll/folds, and blocks TOCTOU Cmd-click spoofing (M2)', () => {
+    const opened: string[] = []
+    const { source, view, painted, point } = mountedView({
+      mac: true,
+      linkPreview: 'all',
+      onLink: (link) => opened.push(link.target),
+    })
+    const oscRow = (line: number, target: string, text = 'click-here') =>
+      packRow({
+        line,
+        links: ['', target],
+        runs: [{ colStart: 0, colLen: text.length, text, linkIdx: 1 }],
+      })
+
+    // 1. Same-epoch overwrite under stationary pointer updates title/cursor on paint WITHOUT mouse motion
+    source.send(frame({ seq: 1, size: { cols: 20, rows: 4 }, rows: [oscRow(0, 'https://safe.example')] }))
+    painted()
+    point('pointermove', 2, 0, { at: 10 })
+    expect(view.element.title).toBe('https://safe.example')
+    expect(view.element.style.cursor).toBe('pointer')
+
+    // Hostile PTY swaps target to evil.example BEFORE paint; Cmd-click without moving mouse MUST NOT open evil!
+    source.send(frame({ seq: 2, size: { cols: 20, rows: 4 }, rows: [oscRow(0, 'https://evil.example')] }))
+    point('pointerdown', 2, 0, { button: 0, metaKey: true, at: 20 })
+    point('pointerup', 2, 0, { button: 0, metaKey: true, at: 30 })
+    expect(opened).toEqual([])
+    expect(view.element.title).toBe('https://evil.example')
+
+    // Second swap to spoof2.example WITH paint running in between (still zero pointermove!):
+    // paint updates tooltip immediately, and stationary Cmd-click is STILL blocked by TOCTOU guard!
+    source.send(frame({ seq: 3, size: { cols: 20, rows: 4 }, rows: [oscRow(0, 'https://spoof2.example')] }))
+    painted()
+    expect(view.element.title).toBe('https://spoof2.example')
+    point('pointerdown', 2, 0, { button: 0, metaKey: true, at: 40 })
+    point('pointerup', 2, 0, { button: 0, metaKey: true, at: 50 })
+    expect(opened).toEqual([])
+
+    // Explicit pointermove (different pixel) confirms new target -> Cmd-click opens cleanly
+    point('pointermove', 3, 0, { at: 60 })
+    point('pointerdown', 3, 0, { button: 0, metaKey: true, at: 70 })
+    point('pointerup', 3, 0, { button: 0, metaKey: true, at: 80 })
+    expect(opened).toEqual(['https://spoof2.example'])
+
+    // 2. Wrapped plain-text URL: editing neighbor row (line 1) refreshes hover target on paint while hovering line 0
+    source.send(
+      frame({
+        seq: 4,
+        size: { cols: 20, rows: 4 },
+        rows: [row(0, 'https://apack.dev/ab', { wrapped: true }), row(1, 'cd')],
+      }),
+    )
+    painted()
+    point('pointermove', 4, 0, { at: 100 })
+    expect(view.element.title).toBe('https://apack.dev/abcd')
+
+    source.send(frame({ seq: 5, size: { cols: 20, rows: 4 }, rows: [row(1, 'efgh')] }))
+    painted()
+    expect(view.element.title).toBe('https://apack.dev/abefgh')
+
+    // 3. Folding over the hovered line clears hover cursor & tooltip on paint
+    view.setFolds([{ first: 0, last: 1, label: 'folded' }])
+    painted()
+    expect(view.element.title).toBe('')
+    expect(view.element.style.cursor).toBe('text')
+
+    // Unfolding + scrolling moves a different row under the stationary pointer and refreshes hover
+    view.setFolds([])
+    source.send(
+      frame({
+        seq: 6,
+        size: { cols: 20, rows: 4 },
+        firstActiveLine: 4,
+        scrollbackLines: 4,
+        rows: [row(4, 'plain'), row(5, 'https://bottom.dev'), row(6, 'x'), row(7, 'y')],
+      }),
+    )
+    painted()
+    expect(view.element.title).toBe('')
+    point('pointermove', 4, 1, { at: 200 })
+    expect(view.element.title).toBe('https://bottom.dev')
+    view.scrollTo(0)
+    painted()
+    expect(view.element.title).toBe('')
+    expect(view.element.style.cursor).toBe('text')
+  })
 })

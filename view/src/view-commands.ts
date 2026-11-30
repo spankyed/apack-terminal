@@ -98,6 +98,12 @@ export class CommandFoldController {
     return drawing
   }
 
+  clearCommandsSilent(): void {
+    this.commandList = []
+    this.commandStarts = []
+    this.commandPrompts = []
+  }
+
   setCommands(commands: readonly CommandRecord[]): void {
     this.commandList =
       commands.length > MAX_COMMANDS ? commands.slice(commands.length - MAX_COMMANDS) : [...commands]
