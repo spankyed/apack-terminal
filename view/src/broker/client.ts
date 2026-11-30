@@ -1342,6 +1342,7 @@ export class BrokerSessionSource implements TerminalSource {
 
   dispose(): void {
     this.bufferedFrames.length = 0
+    this.liveQueue.length = 0
     if (this.endedEvent === null) {
       this.endedEvent = { kind: 'streamClosed', reason: 'stream disposed' }
     }

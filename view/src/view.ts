@@ -390,16 +390,19 @@ export class TerminalView {
   }
 
   unmount(): void {
+    this.display.detach()
+    this.input.reset()
     try {
-      this.display.detach()
       this.pointer.releaseOnUnmount()
-      this.input.reset()
-      this.setFocused(false)
     } finally {
       try {
-        this.pause()
+        this.setFocused(false)
       } finally {
-        this.element.remove()
+        try {
+          this.pause()
+        } finally {
+          this.element.remove()
+        }
       }
     }
   }
