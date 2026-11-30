@@ -26,8 +26,8 @@ use sha2::{Digest, Sha256};
 
 use crate::blobs::{WalBlob, blobs_total_bytes, sweep_unreferenced, write_blob};
 use crate::directory::{
-    RecordingRegistry, WriterClaim, discover_segments, ensure_recording_dir, prepare_claimed_recording_dir,
-    segment_filename, write_meta_atomic,
+    RecordingRegistry, WriterClaim, WriterState, discover_segments, ensure_recording_dir,
+    prepare_claimed_recording_dir, segment_filename, write_meta_atomic,
 };
 use crate::format::{
     GapReason, KeyframeV2, MAX_RECORD_PAYLOAD, RecordingMeta, SegmentFooter, WalRecord, encode_framed_record,
@@ -121,7 +121,6 @@ pub struct WalWriter {
     dir: PathBuf,
     meta: RecordingMeta,
     config: WalConfig,
-    claim: WriterClaim,
     registry: RecordingRegistry,
     closed: Vec<ClosedSegment>,
     active: Option<ActiveSegment>,
@@ -131,7 +130,29 @@ pub struct WalWriter {
     last_at_ms: u64,
     non_ground_run: u64,
     non_ground_dropped: u64,
+    overflow_dropped: u64,
     encode_buf: Vec<u8>,
+    /// Declared LAST so `active` closes its OS `File` handle strictly BEFORE `WriterClaim::drop`
+    /// removes the registry entry and broadcasts `WriterStage::Done` to waiting readers/writers.
+    claim: WriterClaim,
+}
+
+pub(crate) fn seal_unsealed_non_tail_file(
+    file: &mut File,
+    valid_records_end: usize,
+    encoded_footer: &[u8],
+    max_file_bytes: u64,
+) -> Result<u64, WalError> {
+    let sealed_len = (valid_records_end as u64).saturating_add(encoded_footer.len() as u64);
+    if sealed_len > max_file_bytes {
+        return Err(WalError::LimitExceeded("unsealed non-tail segment exceeds MAX_SEGMENT_FILE_BYTES"));
+    }
+    file.seek(SeekFrom::Start(valid_records_end as u64))?;
+    if let Err(err) = file.write_all(encoded_footer).and_then(|()| file.sync_data()) {
+        let _ = file.set_len(valid_records_end as u64);
+        return Err(WalError::Io(err));
+    }
+    Ok(sealed_len)
 }
 
 impl WalWriter {
@@ -146,6 +167,17 @@ impl WalWriter {
         created_ms: u64,
         config: WalConfig,
         registry: RecordingRegistry,
+    ) -> Result<Self, WalError> {
+        Self::open_or_create_capped(dir, session_uuid, created_ms, config, registry, MAX_SEGMENT_FILE_BYTES)
+    }
+
+    pub(crate) fn open_or_create_capped(
+        dir: impl AsRef<Path>,
+        session_uuid: [u8; 16],
+        created_ms: u64,
+        config: WalConfig,
+        registry: RecordingRegistry,
+        max_file_bytes: u64,
     ) -> Result<Self, WalError> {
         let dir = dir.as_ref().to_path_buf();
         ensure_recording_dir(&dir)?;
@@ -249,9 +281,13 @@ impl WalWriter {
                         records_sha256: hash_segment_records(&bytes[..scan.valid_records_end]),
                     };
                     let encoded_footer = footer.encode();
-                    file.write_all(&encoded_footer)?;
-                    file.sync_data()?;
-                    Ok((None, Some((scan.valid_records_end + encoded_footer.len()) as u64)))
+                    let sealed_len = seal_unsealed_non_tail_file(
+                        &mut file,
+                        scan.valid_records_end,
+                        &encoded_footer,
+                        max_file_bytes,
+                    )?;
+                    Ok((None, Some(sealed_len)))
                 } else {
                     Ok((Some(file), None))
                 }
@@ -302,6 +338,7 @@ impl WalWriter {
             last_at_ms,
             non_ground_run: 0,
             non_ground_dropped: 0,
+            overflow_dropped: 0,
             encode_buf: Vec::new(),
         })
     }
@@ -361,6 +398,15 @@ impl WalWriter {
         at_ms: u64,
         keyframe: &KeyframeV2,
     ) -> Result<EvictionReport, WalError> {
+        self.start_segment_with_keyframe_capped(at_ms, keyframe, MAX_SEGMENT_FILE_BYTES)
+    }
+
+    pub(crate) fn start_segment_with_keyframe_capped(
+        &mut self,
+        at_ms: u64,
+        keyframe: &KeyframeV2,
+        max_file_bytes: u64,
+    ) -> Result<EvictionReport, WalError> {
         // Validate & encode keyframe BEFORE sealing the active segment or creating any file on disk.
         let effective_at_ms = at_ms.max(self.last_at_ms);
         let mut encoded_kf = Vec::new();
@@ -369,7 +415,7 @@ impl WalWriter {
         let seg_id = self.next_segment_id;
         let next_id = seg_id.checked_add(1).ok_or(WalError::LimitExceeded("segment id overflow"))?;
 
-        self.seal_active()?;
+        self.seal_active_capped(max_file_bytes)?;
 
         let at_ms = self.monotonic_ms(effective_at_ms);
         let path = self.dir.join(segment_filename(seg_id));
@@ -399,11 +445,38 @@ impl WalWriter {
         // The newly captured keyframe now reflects the authoritative live image set; clear staged pins.
         self.pending_blobs.clear();
         self.non_ground_run = 0;
-        self.non_ground_dropped = 0;
+        // Emit any unflushable gap byte counts carried over from a full previous segment right after record 0.
+        let _ = self.flush_pending_gaps(at_ms, max_file_bytes)?;
 
         // `evict_to_budget` sweeps unreferenced blobs both before checking budget and after evicting
         // any image-bearing segment, so images cleared within a single segment are always reclaimed.
         self.evict_to_budget()
+    }
+
+    fn flush_pending_gaps(&mut self, at_ms: u64, max_file_bytes: u64) -> Result<bool, WalError> {
+        if self.non_ground_dropped > 0 {
+            let dropped = self.non_ground_dropped;
+            if !self.append_record_capped(
+                at_ms,
+                &WalRecord::Gap { dropped_bytes: dropped, reason: GapReason::NonGroundCap },
+                max_file_bytes,
+            )? {
+                return Ok(false);
+            }
+            self.non_ground_dropped = 0;
+        }
+        if self.overflow_dropped > 0 {
+            let dropped = self.overflow_dropped;
+            if !self.append_record_capped(
+                at_ms,
+                &WalRecord::Gap { dropped_bytes: dropped, reason: GapReason::BacklogOverflow },
+                max_file_bytes,
+            )? {
+                return Ok(false);
+            }
+            self.overflow_dropped = 0;
+        }
+        Ok(true)
     }
 
     /// Appends raw PTY output bytes to the active segment, enforcing the non-ground escape run cap.
@@ -427,18 +500,11 @@ impl WalWriter {
         let at_ms = self.monotonic_ms(at_ms);
 
         if vt_at_ground {
-            if self.non_ground_dropped > 0 {
-                let dropped = self.non_ground_dropped;
-                if !self.append_record_capped(
-                    at_ms,
-                    &WalRecord::Gap { dropped_bytes: dropped, reason: GapReason::NonGroundCap },
-                    max_file_bytes,
-                )? {
-                    return Ok(RolloverHint::NeedKeyframe);
-                }
-                self.non_ground_dropped = 0;
-            }
             self.non_ground_run = 0;
+            if !self.flush_pending_gaps(at_ms, max_file_bytes)? {
+                self.overflow_dropped = self.overflow_dropped.saturating_add(bytes.len() as u64);
+                return Ok(RolloverHint::NeedKeyframe);
+            }
         } else {
             self.non_ground_run = self.non_ground_run.saturating_add(bytes.len() as u64);
             if self.non_ground_run > self.config.max_non_ground_bytes {
@@ -467,11 +533,8 @@ impl WalWriter {
                 let _ = self.append_record_capped(at_ms, &WalRecord::Output(chunk.to_vec()), max_file_bytes)?;
             }
             if hit_hard_cap {
-                let _ = self.append_record_capped(
-                    at_ms,
-                    &WalRecord::Gap { dropped_bytes: shed_bytes, reason: GapReason::BacklogOverflow },
-                    max_file_bytes,
-                )?;
+                self.overflow_dropped = self.overflow_dropped.saturating_add(shed_bytes);
+                let _ = self.flush_pending_gaps(at_ms, max_file_bytes)?;
                 return Ok(RolloverHint::NeedKeyframe);
             }
         }
@@ -496,7 +559,29 @@ impl WalWriter {
     /// Appends an explicit `Gap` marker to the active segment (returning [`RolloverHint::NeedKeyframe`]
     /// if the hard segment file cap prevents appending without a rollover).
     pub fn record_gap(&mut self, at_ms: u64, dropped_bytes: u64, reason: GapReason) -> Result<RolloverHint, WalError> {
-        self.record_control_capped(at_ms, &WalRecord::Gap { dropped_bytes, reason }, crate::MAX_SEGMENT_FILE_BYTES)
+        self.record_gap_capped(at_ms, dropped_bytes, reason, crate::MAX_SEGMENT_FILE_BYTES)
+    }
+
+    pub(crate) fn record_gap_capped(
+        &mut self,
+        at_ms: u64,
+        dropped_bytes: u64,
+        reason: GapReason,
+        max_file_bytes: u64,
+    ) -> Result<RolloverHint, WalError> {
+        let hint = self.record_control_capped(at_ms, &WalRecord::Gap { dropped_bytes, reason }, max_file_bytes)?;
+        if hint == RolloverHint::NeedKeyframe {
+            match reason {
+                GapReason::NonGroundCap => {
+                    self.non_ground_dropped = self.non_ground_dropped.saturating_add(dropped_bytes);
+                }
+                GapReason::BacklogOverflow => {
+                    self.overflow_dropped = self.overflow_dropped.saturating_add(dropped_bytes);
+                }
+                GapReason::DiskError => {}
+            }
+        }
+        Ok(hint)
     }
 
     pub(crate) fn record_control_capped(
@@ -513,19 +598,17 @@ impl WalWriter {
         Ok(if written { RolloverHint::Continue } else { RolloverHint::NeedKeyframe })
     }
 
-    /// Seals the currently active segment by flushing pending non-ground gaps, syncing data,
+    /// Seals the currently active segment by flushing pending gaps, syncing data,
     /// appending its 72-byte [`SegmentFooter`], and syncing again. Keeps `self.active` intact on
     /// I/O error so no segment is orphaned.
     pub fn seal_active(&mut self) -> Result<(), WalError> {
-        if self.non_ground_dropped > 0 && self.active.is_some() {
-            let dropped = self.non_ground_dropped;
+        self.seal_active_capped(crate::MAX_SEGMENT_FILE_BYTES)
+    }
+
+    pub(crate) fn seal_active_capped(&mut self, max_file_bytes: u64) -> Result<(), WalError> {
+        if self.active.is_some() {
             let at_ms = self.last_at_ms;
-            let _ = self.append_record_capped(
-                at_ms,
-                &WalRecord::Gap { dropped_bytes: dropped, reason: GapReason::NonGroundCap },
-                crate::MAX_SEGMENT_FILE_BYTES,
-            )?;
-            self.non_ground_dropped = 0;
+            let _ = self.flush_pending_gaps(at_ms, max_file_bytes)?;
         }
         self.non_ground_run = 0;
 
@@ -734,6 +817,7 @@ impl WalWorker {
     /// Spawns a background thread owning `writer` with bounded backlog shedding.
     pub fn spawn(writer: WalWriter) -> WalHandle {
         let max_backlog = writer.config().max_backlog_bytes;
+        let writer_state = Some(writer.claim.state());
         let shared = Arc::new((
             Mutex::new(QueueState { queue: VecDeque::new(), queued_bytes: 0, control_queued: 0, closed: false }),
             Condvar::new(),
@@ -753,7 +837,7 @@ impl WalWorker {
             run_worker_loop(writer, worker_shared, worker_failed, worker_rollover);
         });
 
-        WalHandle { shared, failed, done, rollover_needed, max_backlog, thread: Some(thread) }
+        WalHandle { shared, failed, done, rollover_needed, max_backlog, writer_state, thread: Some(thread) }
     }
 }
 
@@ -871,6 +955,7 @@ pub struct WalHandle {
     done: Arc<AtomicBool>,
     rollover_needed: Arc<AtomicBool>,
     max_backlog: usize,
+    writer_state: Option<Arc<WriterState>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -1166,8 +1251,21 @@ impl WalHandle {
     }
 
     /// Flushes pending work, shuts down the background worker thread, and joins it cleanly.
-    pub fn shutdown(mut self) -> Result<(), WalError> {
-        let flush_res = self.flush_barrier();
+    ///
+    /// If the flush barrier times out (e.g. hung disk), hands the worker thread off to the
+    /// detached [`WalReaper`] via [`Self::close_async`] instead of blocking indefinitely in `join`.
+    pub fn shutdown(self) -> Result<(), WalError> {
+        self.shutdown_timeout(Duration::from_secs(30))
+    }
+
+    /// Bounded variant of [`Self::shutdown`] waiting up to `timeout` for the flush barrier before
+    /// handing off to [`Self::close_async`].
+    pub fn shutdown_timeout(mut self, timeout: Duration) -> Result<(), WalError> {
+        let flush_res = self.flush_barrier_timeout(timeout);
+        if matches!(flush_res, Err(WalError::Timeout)) {
+            self.close_async();
+            return Err(WalError::Timeout);
+        }
         self.stop_thread();
         flush_res
     }
@@ -1179,7 +1277,14 @@ impl WalHandle {
     }
 
     /// Closes the worker queue without blocking and hands the worker thread to `reaper`.
+    ///
+    /// Transitions the writer's [`RecordingRegistry`] claim to `Finishing` before waking the worker
+    /// so immediate post-exit `Spawn` / `Rewind` callers wait boundedly for sealing instead of
+    /// failing spuriously with [`WalError::AlreadyClaimed`].
     pub fn close_async_into(mut self, reaper: &WalReaper) {
+        if let Some(ws) = &self.writer_state {
+            ws.mark_finishing();
+        }
         {
             let (lock, cv) = &*self.shared;
             let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1203,9 +1308,9 @@ impl WalHandle {
         let worker_done = Arc::clone(&done);
         let thread = thread::spawn(move || {
             let _done_guard = DoneGuard(worker_done);
-            let _ = release.recv();
+            let _ = release.recv_timeout(Duration::from_secs(2));
         });
-        Self { shared, failed, done, rollover_needed, max_backlog: 1024, thread: Some(thread) }
+        Self { shared, failed, done, rollover_needed, max_backlog: 1024, writer_state: None, thread: Some(thread) }
     }
 
     #[cfg(test)]
@@ -1222,7 +1327,7 @@ impl WalHandle {
             let _done_guard = DoneGuard(worker_done);
             panic!("simulated wal worker panic");
         });
-        Self { shared, failed, done, rollover_needed, max_backlog: 1024, thread: Some(thread) }
+        Self { shared, failed, done, rollover_needed, max_backlog: 1024, writer_state: None, thread: Some(thread) }
     }
 
     fn push_control(&self, cmd: WorkerCmd) -> bool {
@@ -1240,6 +1345,9 @@ impl WalHandle {
     }
 
     pub(crate) fn stop_thread(&mut self) {
+        if let Some(ws) = &self.writer_state {
+            ws.mark_finishing();
+        }
         {
             let (lock, cv) = &*self.shared;
             let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());

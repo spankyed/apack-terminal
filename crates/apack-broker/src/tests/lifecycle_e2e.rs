@@ -162,32 +162,121 @@ fn e2e_leases_kept_pinning_tier2_compression_foreground_verify_and_kill_escalati
         }
         assert!(!c2.list_sessions().unwrap().iter().any(|s| s.id == s_roll));
 
-        // Wait for the detached WAL reaper to finish flushing/sealing all rolled segments on disk.
+        // Immediately Rewind (no WAL polling loop: H3 `Stage::Finishing` settles the detached reaper)
+        // and confirm segment rollover (>= 2 segments) + sealed tail on disk!
+        let (rew_sid, _, _) = c2.rewind(rec_dir.to_string_lossy().into_owned(), Some(0)).unwrap();
         let reg_check = apack_wal::RecordingRegistry::new();
-        let wal_dl = std::time::Instant::now() + Duration::from_secs(5);
-        let mut seg_count = 0;
-        let mut tail_sealed = false;
-        while std::time::Instant::now() < wal_dl {
-            if let Ok(wal_check) = apack_wal::WalReader::open(&rec_dir, &reg_check) {
-                seg_count = wal_check.segments().len();
-                tail_sealed = wal_check.segments().last().is_some_and(|s| s.sealed);
-                if seg_count >= 2 && tail_sealed {
-                    break;
-                }
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        let wal_check = apack_wal::WalReader::open(&rec_dir, &reg_check).unwrap();
+        let seg_count = wal_check.segments().len();
+        let tail_sealed = wal_check.segments().last().is_some_and(|s| s.sealed);
         assert!(
             seg_count >= 2 && tail_sealed,
             "expected sealed WAL segment rollover (>=2 segments), found seg_count={seg_count} tail_sealed={tail_sealed}"
         );
-
-        let (rew_sid, _, _) = c2.rewind(rec_dir.to_string_lossy().into_owned(), Some(0)).unwrap();
+        drop(wal_check);
         assert!(matches!(
             c2.signal(rew_sid, SignalKind::Term, SignalScope::Group),
             Err(ClientError::Broker { code: ErrorCode::Malformed, .. })
         ));
         c2.kill(rew_sid).unwrap();
+
+        // H3 E2E regression: immediately after observing `BrokerMsg::Exited` on a recorded session
+        // (zero sleep, zero `list_sessions` poll), BOTH `Rewind { record_dir }` AND
+        // `Spawn { record_dir, restore_from }` must succeed cleanly with zero `AlreadyClaimed`!
+        let handoff_dir = tmp.path().join("wal-immediate-exit-handoff");
+        let handoff_str = handoff_dir.to_string_lossy().into_owned();
+        let handoff_spec = echo_command_spec("H3_IMMEDIATE_HANDOFF_OK", Some(handoff_str.clone()), None);
+        let (s_h3, _) = c2.spawn(handoff_spec).unwrap();
+        let h3_stream = NonZeroStreamId::new(41).unwrap();
+        let _ = c2
+            .attach(
+                s_h3,
+                h3_stream,
+                SubFlags::from_bits(SubFlags::VIEW | SubFlags::EVENTS).unwrap(),
+                None,
+                0,
+                FrameCredit { max_frames: 4, max_bytes: 256 * 1024 },
+            )
+            .unwrap();
+        assert_eq!(
+            c2.wait(s_h3, WaitCondition::Text(String::from("H3_IMMEDIATE_HANDOFF_OK")), 5_000).unwrap(),
+            WaitOutcome::Met
+        );
+        c2.kill(s_h3).unwrap();
+        let mut saw_exited = false;
+        for _ in 0..64 {
+            let f = c2.recv_frame().unwrap();
+            if matches!(f.msg, BrokerMsg::Exited { .. }) {
+                saw_exited = true;
+                break;
+            }
+        }
+        assert!(saw_exited, "expected BrokerMsg::Exited for recorded session");
+        // Immediately Rewind with zero sleep!
+        let (rew_h3, dur_h3, _) = c2.rewind(handoff_str, None).unwrap();
+        let _ = c2.seek(rew_h3, dur_h3).unwrap();
+        let rew_h3_stream = NonZeroStreamId::new(43).unwrap();
+        let _ = c2
+            .attach(
+                rew_h3,
+                rew_h3_stream,
+                SubFlags::from_bits(SubFlags::VIEW).unwrap(),
+                None,
+                0,
+                FrameCredit { max_frames: 4, max_bytes: 256 * 1024 },
+            )
+            .unwrap();
+        let search_h3 = c2
+            .stream_request(
+                rew_h3_stream,
+                &ClientMsg::SetSearch { query: String::from("H3_IMMEDIATE_HANDOFF_OK"), case_sensitive: true },
+            )
+            .unwrap();
+        assert!(
+            matches!(search_h3, BrokerMsg::SearchMatches { matches, .. } if !matches.is_empty()),
+            "immediate post-Exited Rewind must see recorded output"
+        );
+        c2.kill(rew_h3).unwrap();
+
+        // Immediately Spawn on an existing `record_dir` right after `Exited` (with NO intervening Rewind!)
+        let handoff_spawn_dir = tmp.path().join("wal-immediate-exit-spawn");
+        let handoff_spawn_str = handoff_spawn_dir.to_string_lossy().into_owned();
+        let s1_spec = echo_command_spec("H3_SPAWN_PRIOR", Some(handoff_spawn_str.clone()), None);
+        let (s_h3b, _) = c2.spawn(s1_spec).unwrap();
+        let h3b_stream = NonZeroStreamId::new(42).unwrap();
+        let _ = c2
+            .attach(
+                s_h3b,
+                h3b_stream,
+                SubFlags::from_bits(SubFlags::VIEW | SubFlags::EVENTS).unwrap(),
+                None,
+                0,
+                FrameCredit { max_frames: 4, max_bytes: 256 * 1024 },
+            )
+            .unwrap();
+        assert_eq!(
+            c2.wait(s_h3b, WaitCondition::Text(String::from("H3_SPAWN_PRIOR")), 5_000).unwrap(),
+            WaitOutcome::Met
+        );
+        c2.kill(s_h3b).unwrap();
+        let mut saw_exited2 = false;
+        for _ in 0..64 {
+            let f = c2.recv_frame().unwrap();
+            if matches!(f.msg, BrokerMsg::Exited { .. }) {
+                saw_exited2 = true;
+                break;
+            }
+        }
+        assert!(saw_exited2, "expected BrokerMsg::Exited before immediate Spawn");
+        // Use `restore_from: None` so `handle_spawn` exercises `claim_writer` directly without
+        // `discover_and_pin` settling `Finishing -> Done` beforehand.
+        let resume_spec = echo_command_spec("H3_RESUMED_OK", Some(handoff_spawn_str), None);
+        let (s_resumed, _) = c2.spawn(resume_spec).unwrap();
+        assert_eq!(
+            c2.wait(s_resumed, WaitCondition::Text(String::from("H3_RESUMED_OK")), 5_000).unwrap(),
+            WaitOutcome::Met
+        );
+        c2.kill(s_resumed).unwrap();
     }
 
     // 2b. Unix foreground verify (OSC 7501) + SIGKILL escalation + graceful SIGHUP + paused-PTY kill!
@@ -773,16 +862,6 @@ fn pr6_session_lifetime_conn_bound_rewind_and_unleased_disconnect_e2e() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(rec_client.list_sessions().unwrap().is_empty());
-    let rec_wait_reg = apack_wal::RecordingRegistry::new();
-    let rec_wait_dl = std::time::Instant::now() + Duration::from_secs(5);
-    while std::time::Instant::now() < rec_wait_dl {
-        if let Ok(r) = apack_wal::WalReader::open(&rec_dir, &rec_wait_reg)
-            && r.segments().last().is_some_and(|s| s.sealed)
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
 
     // 2. Two unleased clients connect:
     //    - `owner` opens a `Rewind` session (`ConnBound(owner)`), a live `LeaseBound` session,

@@ -45,7 +45,7 @@ pub mod writer;
 mod tests;
 
 pub use blobs::{WalBlob, blob_filename, hash_blob, parse_blob_filename, read_blob, sweep_unreferenced, write_blob};
-pub use directory::{PinGuard, RecordingRegistry, WriterClaim};
+pub use directory::{PinGuard, RecordingRegistry, WRITER_SETTLE_TIMEOUT, WriterClaim};
 pub use format::{
     EngineCheckpoint, FORMAT_VERSION, GapReason, KeyframeV2, MAX_ENGINE_SNAPSHOT_BYTES, MAX_KEYFRAME_HISTORY_ROWS,
     MAX_KEYFRAME_UNCOMPRESSED, MAX_RECORD_PAYLOAD, META_LEN, META_MAGIC, RECORD_HEADER_LEN, RECORD_TRAILER_LEN,
