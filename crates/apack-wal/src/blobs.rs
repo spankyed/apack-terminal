@@ -196,7 +196,8 @@ fn existing_blobs_dir(recording_dir: &Path) -> Result<Option<std::path::PathBuf>
             verify_private_dir_meta(&meta, WalError::InvalidFormat("blobs path is not a directory"))?;
             Ok(Some(blobs_dir))
         }
-        Err(_) => Ok(None),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(WalError::Io(err)),
     }
 }
 

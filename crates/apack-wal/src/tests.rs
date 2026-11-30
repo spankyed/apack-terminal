@@ -2105,3 +2105,216 @@ fn open_or_create_seals_unsealed_non_tail_segment_with_exact_byte_len() {
     assert_eq!(reader.segments().len(), 2);
     assert!(reader.segments()[0].sealed);
 }
+
+#[test]
+fn pr114_round3_wal_finishing_handoff_non_tail_cap_gap_carryover_and_hygiene() {
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    use crate::writer::seal_unsealed_non_tail_file;
+
+    let tmp = tempdir().unwrap();
+    let registry = RecordingRegistry::new();
+
+    // 1. H3: WriterStage::{Recording, Finishing, Done} bounded settle handoff in RecordingRegistry.
+    let dir_h3 = tmp.path().join("h3-handoff");
+    fs::create_dir(&dir_h3).unwrap();
+    let claim1 = registry.claim_writer(&dir_h3).unwrap();
+    // Live `Recording` claim rejects immediately with `AlreadyClaimed` (never blocks for timeout).
+    let t_live = Instant::now();
+    assert!(matches!(
+        registry.claim_writer_with_timeout(&dir_h3, Duration::from_secs(5)),
+        Err(WalError::AlreadyClaimed)
+    ));
+    assert!(t_live.elapsed() < Duration::from_millis(250));
+    // Live `Recording` claim lets `discover_and_pin` succeed immediately with `is_claimed == true`.
+    let live_disc = registry.discover_and_pin_with_timeout(&dir_h3, Duration::from_secs(5)).unwrap();
+    assert!(live_disc.is_claimed);
+    drop(live_disc);
+
+    // Transition to `Finishing`: hung writer times out cleanly on both `claim_writer` & `discover_and_pin`.
+    claim1.mark_finishing();
+    assert!(matches!(registry.claim_writer_with_timeout(&dir_h3, Duration::from_millis(25)), Err(WalError::Timeout)));
+    assert!(matches!(
+        registry.discover_and_pin_with_timeout(&dir_h3, Duration::from_millis(25)),
+        Err(WalError::Timeout)
+    ));
+
+    // When the `Finishing` claim releases on another thread, both `claim_writer` and `discover_and_pin`
+    // wake and succeed immediately without returning `AlreadyClaimed`.
+    let state1 = claim1.state();
+    assert!(format!("{state1:?}").contains("Finishing"));
+    let dropper = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(25));
+        drop(claim1);
+    });
+    let claim2 = registry.claim_writer_with_timeout(&dir_h3, Duration::from_secs(2)).unwrap();
+    dropper.join().unwrap();
+    // Calling `mark_finishing()` AFTER `Done` must NOT regress `Done -> Finishing`.
+    state1.mark_finishing();
+    assert!(format!("{state1:?}").contains("Done"));
+
+    // Verify `discover_and_pin` also wakes cleanly on `Finishing -> Done` and sees `is_claimed == false`.
+    claim2.mark_finishing();
+    let dropper2 = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(25));
+        drop(claim2);
+    });
+    let settled_disc = registry.discover_and_pin_with_timeout(&dir_h3, Duration::from_secs(2)).unwrap();
+    dropper2.join().unwrap();
+    assert!(!settled_disc.is_claimed);
+    drop(settled_disc);
+
+    // End-to-end async close (`WalHandle::close_async`) transitions to `Finishing`, so immediate
+    // `WalReader::open` and `WalWriter::open_or_create` with zero sleep settle cleanly & see sealed data!
+    let dir_async = tmp.path().join("h3-async-settle");
+    let w_async = WalWriter::open_or_create(&dir_async, [81; 16], 100, WalConfig::default(), registry.clone()).unwrap();
+    let h_async = WalWorker::spawn(w_async);
+    assert!(h_async.start_segment(100, sample_keyframe(None, None, None)));
+    assert!(h_async.write_output(110, b"immediate-rewind".to_vec(), true));
+    assert!(h_async.seal());
+    h_async.close_async();
+    // Immediate reader open (no sleep!): must wait for Finishing -> Done and observe sealed seg-0001!
+    let r_immed = WalReader::open(&dir_async, &registry).unwrap();
+    assert_eq!(r_immed.segments().len(), 1);
+    assert!(r_immed.segments()[0].sealed);
+    drop(r_immed);
+    // Repeat with immediate writer reopen (`Spawn { record_dir }`) right after `close_async`!
+    let w_async2 =
+        WalWriter::open_or_create(&dir_async, [81; 16], 100, WalConfig::default(), registry.clone()).unwrap();
+    let h_async2 = WalWorker::spawn(w_async2);
+    assert!(h_async2.write_output(120, b"second-run".to_vec(), true));
+    assert!(h_async2.seal());
+    h_async2.close_async();
+    let w_reopen =
+        WalWriter::open_or_create(&dir_async, [81; 16], 100, WalConfig::default(), registry.clone()).unwrap();
+    assert_eq!(w_reopen.segment_count(), 1);
+    drop(w_reopen);
+
+    // 2. M3: Non-tail unsealed segment sealing enforces `max_file_bytes` and rolls back on write error.
+    let dir_m3 = tmp.path().join("m3-non-tail-cap");
+    let mut wm3 = WalWriter::open_or_create(&dir_m3, [82; 16], 100, WalConfig::default(), registry.clone()).unwrap();
+    wm3.start_segment_with_keyframe(100, &sample_keyframe(None, None, None)).unwrap();
+    wm3.record_output(110, b"payload", true).unwrap();
+    drop(wm3);
+    let seg1_p = dir_m3.join(segment_filename(1));
+    let seg1_len = fs::metadata(&seg1_p).unwrap().len() as usize;
+    let mut seg2_raw = Vec::new();
+    encode_framed_record(200, &WalRecord::Keyframe(Box::new(sample_keyframe(None, None, None))), &mut seg2_raw)
+        .unwrap();
+    fs::write(dir_m3.join(segment_filename(2)), &seg2_raw).unwrap();
+    // 1 byte below `seg1_len + SEGMENT_FOOTER_LEN`: fails with `LimitExceeded` and leaves file untouched!
+    let over_cap = (seg1_len + SEGMENT_FOOTER_LEN - 1) as u64;
+    let err_m3 =
+        WalWriter::open_or_create_capped(&dir_m3, [82; 16], 100, WalConfig::default(), registry.clone(), over_cap);
+    assert!(matches!(err_m3, Err(WalError::LimitExceeded(_))));
+    assert_eq!(fs::metadata(&seg1_p).unwrap().len(), seg1_len as u64);
+    // Exact boundary `seg1_len + SEGMENT_FOOTER_LEN`: succeeds and seals cleanly!
+    let exact_cap = (seg1_len + SEGMENT_FOOTER_LEN) as u64;
+    let wm3_ok =
+        WalWriter::open_or_create_capped(&dir_m3, [82; 16], 100, WalConfig::default(), registry.clone(), exact_cap)
+            .unwrap();
+    assert_eq!(fs::metadata(&seg1_p).unwrap().len(), exact_cap);
+    drop(wm3_ok);
+    // Read-only File write failure in `seal_unsealed_non_tail_file` returns `WalError::Io` without growing file.
+    let ro_path = tmp.path().join("m3-ro.apks");
+    fs::write(&ro_path, b"12345678").unwrap();
+    let mut ro_file = fs::File::open(&ro_path).unwrap();
+    let footer_bytes = [0u8; SEGMENT_FOOTER_LEN];
+    assert!(matches!(seal_unsealed_non_tail_file(&mut ro_file, 8, &footer_bytes, 1024), Err(WalError::Io(_))));
+    assert_eq!(fs::metadata(&ro_path).unwrap().len(), 8);
+
+    // 3. M4: Unflushable Gap counts & output bytes are carried over across full-segment rollovers!
+    let dir_m4 = tmp.path().join("m4-gap-carry");
+    let cfg_m4 = WalConfig { max_non_ground_bytes: 4, ..WalConfig::default() };
+    let mut wm4 = WalWriter::open_or_create(&dir_m4, [83; 16], 100, cfg_m4, registry.clone()).unwrap();
+    let kf = sample_keyframe(None, None, None);
+    wm4.start_segment_with_keyframe(100, &kf).unwrap();
+    // Scenario 3a: non-ground drop + ground return when segment reserve is too full for Gap ->
+    // BOTH `NonGroundCap(12)` AND `BacklogOverflow(9)` ("lost-tail") carry into segment 2!
+    assert_eq!(wm4.record_output(110, &[b'x'; 12], false).unwrap(), RolloverHint::Continue);
+    let cur_a = wm4.active_segment_size().unwrap();
+    let tight_a = cur_a + (SEGMENT_FOOTER_LEN as u64) + 5;
+    assert_eq!(wm4.record_output_capped(120, b"lost-tail", true, tight_a).unwrap(), RolloverHint::NeedKeyframe);
+    // Also hit `record_gap_capped` when full for both `NonGroundCap` (+3) and `BacklogOverflow` (+7).
+    assert_eq!(wm4.record_gap_capped(121, 3, GapReason::NonGroundCap, tight_a).unwrap(), RolloverHint::NeedKeyframe);
+    assert_eq!(wm4.record_gap_capped(122, 7, GapReason::BacklogOverflow, tight_a).unwrap(), RolloverHint::NeedKeyframe);
+    // Seal segment 1 under the same tight cap (cannot flush gaps into seg 1) and open segment 2 with room!
+    wm4.seal_active_capped(tight_a).unwrap();
+    wm4.start_segment_with_keyframe(130, &kf).unwrap();
+    // Scenario 3b: `hit_hard_cap` when reserve cannot fit Gap -> carries `BacklogOverflow(5)` into segment 3!
+    let cur_b = wm4.active_segment_size().unwrap();
+    let tight_b = cur_b + (SEGMENT_FOOTER_LEN as u64) + 5;
+    assert_eq!(wm4.record_output_capped(140, b"shed5", true, tight_b).unwrap(), RolloverHint::NeedKeyframe);
+    wm4.seal_active_capped(tight_b).unwrap();
+    wm4.start_segment_with_keyframe(150, &kf).unwrap();
+    wm4.seal_active().unwrap();
+    drop(wm4);
+
+    let r_m4 = WalReader::open(&dir_m4, &registry).unwrap();
+    assert_eq!(r_m4.segments().len(), 3);
+    let s2 = r_m4.records_for_moment(130).unwrap().unwrap();
+    assert!(
+        s2.tail_records
+            .iter()
+            .any(|r| matches!(r.record, WalRecord::Gap { dropped_bytes: 15, reason: GapReason::NonGroundCap })),
+        "expected carried NonGroundCap(12+3=15) in seg 2, got {:?}",
+        s2.tail_records
+    );
+    assert!(
+        s2.tail_records
+            .iter()
+            .any(|r| matches!(r.record, WalRecord::Gap { dropped_bytes: 16, reason: GapReason::BacklogOverflow })),
+        "expected carried BacklogOverflow(9+7=16) in seg 2, got {:?}",
+        s2.tail_records
+    );
+    let s3 = r_m4.records_for_moment(150).unwrap().unwrap();
+    assert!(
+        s3.tail_records
+            .iter()
+            .any(|r| matches!(r.record, WalRecord::Gap { dropped_bytes: 5, reason: GapReason::BacklogOverflow })),
+        "expected carried BacklogOverflow(5) in seg 3, got {:?}",
+        s3.tail_records
+    );
+    drop(r_m4);
+
+    // 4. L5: `WalHandle::shutdown_timeout` hands off to `close_async` on `Timeout` instead of blocking in `join`.
+    let (tx_blk, rx_blk) = mpsc::channel();
+    let blocked = WalHandle::spawn_test_blocked(rx_blk);
+    let t_shut = Instant::now();
+    assert!(matches!(blocked.shutdown_timeout(Duration::from_millis(25)), Err(WalError::Timeout)));
+    assert!(t_shut.elapsed() < Duration::from_millis(300), "shutdown_timeout must not block in join on Timeout");
+    let _ = tx_blk.send(());
+
+    // 5. L6: `existing_blobs_dir` propagates non-`NotFound` I/O errors instead of returning `Ok(None)`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::blobs::blobs_total_bytes;
+
+        struct RestorePerm(std::path::PathBuf);
+        impl Drop for RestorePerm {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        let no_search = tmp.path().join("l6-no-search");
+        fs::create_dir(&no_search).unwrap();
+        fs::set_permissions(&no_search, fs::Permissions::from_mode(0o000)).unwrap();
+        let _restore = RestorePerm(no_search.clone());
+        if fs::symlink_metadata(no_search.join("blobs"))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+        {
+            assert!(matches!(
+                blobs_total_bytes(&no_search),
+                Err(WalError::Io(ref e)) if e.kind() == std::io::ErrorKind::PermissionDenied
+            ));
+            assert!(matches!(
+                sweep_unreferenced(&no_search, &HashSet::new()),
+                Err(WalError::Io(ref e)) if e.kind() == std::io::ErrorKind::PermissionDenied
+            ));
+        }
+    }
+}

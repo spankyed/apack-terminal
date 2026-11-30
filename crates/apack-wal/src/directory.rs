@@ -8,12 +8,13 @@
 //! - Coordinates segment discovery + pinning with budget eviction under one registry lock so
 //!   $O(1)$ eviction never unlinks an open segment or races Windows delete-pending handles.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::WalError;
 use crate::format::{META_LEN, RecordingMeta};
@@ -21,6 +22,10 @@ use crate::safe_fs::{
     create_private_dir, create_private_file, read_regular_file_bounded, sync_dir, verify_private_dir_meta,
     verify_real_dir,
 };
+
+/// Maximum duration [`RecordingRegistry::claim_writer`] and [`WalReader::open`] wait for a
+/// `Finishing` async-closing writer to flush, seal, and release its claim before timing out.
+pub const WRITER_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Canonical filename for recording metadata inside the recording directory.
 pub const META_FILENAME: &str = "meta.apkm";
@@ -165,9 +170,69 @@ pub fn discover_segments(dir: &Path) -> Result<Vec<(u64, PathBuf)>, WalError> {
     Ok(found)
 }
 
+/// Lifecycle stage of an in-process WAL writer holding a [`WriterClaim`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriterStage {
+    /// Active session still recording to the WAL directory.
+    Recording,
+    /// Session exited and handed its worker thread to async shutdown/reaper to flush and seal.
+    Finishing,
+    /// Worker finished and released its [`WriterClaim`].
+    Done,
+}
+
+/// Per-writer synchronization state enabling bounded settle waits during `Finishing -> Done`.
+pub(crate) struct WriterState {
+    stage: Mutex<WriterStage>,
+    moved: Condvar,
+}
+
+impl std::fmt::Debug for WriterState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WriterState").field("stage", &self.stage()).finish()
+    }
+}
+
+impl WriterState {
+    fn new() -> Arc<Self> {
+        Arc::new(Self { stage: Mutex::new(WriterStage::Recording), moved: Condvar::new() })
+    }
+
+    pub(crate) fn mark_finishing(&self) {
+        let mut held = self.stage.lock().unwrap_or_else(|e| e.into_inner());
+        if *held == WriterStage::Recording {
+            *held = WriterStage::Finishing;
+        }
+        self.moved.notify_all();
+    }
+
+    fn mark_done(&self) {
+        let mut held = self.stage.lock().unwrap_or_else(|e| e.into_inner());
+        *held = WriterStage::Done;
+        self.moved.notify_all();
+    }
+
+    fn stage(&self) -> WriterStage {
+        *self.stage.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wait_until_done(&self, deadline: Instant) -> bool {
+        let mut held = self.stage.lock().unwrap_or_else(|e| e.into_inner());
+        while *held != WriterStage::Done {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            let (woken, _) = self.moved.wait_timeout(held, left).unwrap_or_else(|e| e.into_inner());
+            held = woken;
+        }
+        true
+    }
+}
+
 #[derive(Default)]
 struct RegistryInner {
-    active_writers: HashSet<PathBuf>,
+    active_writers: HashMap<PathBuf, Arc<WriterState>>,
     pinned_segments: HashMap<(PathBuf, u64), usize>,
 }
 
@@ -197,28 +262,83 @@ impl RecordingRegistry {
     }
 
     /// Claims exclusive in-process write ownership over `dir`.
+    ///
+    /// Rejects live `Recording` claims immediately with [`WalError::AlreadyClaimed`]; if a prior
+    /// writer has transitioned to `Finishing` (async-closing/sealing in the background), waits up
+    /// to [`WRITER_SETTLE_TIMEOUT`] for it to release its claim before returning [`WalError::Timeout`].
     pub fn claim_writer(&self, dir: &Path) -> Result<WriterClaim, WalError> {
+        self.claim_writer_with_timeout(dir, WRITER_SETTLE_TIMEOUT)
+    }
+
+    pub(crate) fn claim_writer_with_timeout(&self, dir: &Path, timeout: Duration) -> Result<WriterClaim, WalError> {
         let canonical = fs::canonicalize(dir)?;
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if !inner.active_writers.insert(canonical.clone()) {
-            return Err(WalError::AlreadyClaimed);
+        let deadline = Instant::now() + timeout;
+        for _ in 0..16 {
+            let finishing = {
+                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                match inner.active_writers.get(&canonical) {
+                    Some(held) if held.stage() == WriterStage::Recording => {
+                        return Err(WalError::AlreadyClaimed);
+                    }
+                    Some(held) => Arc::clone(held),
+                    None => {
+                        let state = WriterState::new();
+                        inner.active_writers.insert(canonical.clone(), Arc::clone(&state));
+                        return Ok(WriterClaim { canonical, state, registry: self.clone() });
+                    }
+                }
+            };
+            if !finishing.wait_until_done(deadline) {
+                return Err(WalError::Timeout);
+            }
         }
-        Ok(WriterClaim { canonical, registry: self.clone() })
+        Err(WalError::Timeout)
     }
 
     /// Atomically discovers all segments in `dir`, notes whether an active writer currently holds
     /// `dir`, and pins them before any concurrent eviction can unlink them (eliminating both POSIX
     /// vanish races and Windows delete-pending sharing errors).
+    ///
+    /// If a prior writer on `dir` is currently `Finishing` (async-closing/sealing), waits up to
+    /// [`WRITER_SETTLE_TIMEOUT`] for it to finish sealing so immediate post-exit `Rewind` sees the
+    /// complete sealed recording instead of an unsealed tail.
     pub(crate) fn discover_and_pin(&self, dir: &Path) -> Result<PinnedDiscovery, WalError> {
+        self.discover_and_pin_with_timeout(dir, WRITER_SETTLE_TIMEOUT)
+    }
+
+    pub(crate) fn discover_and_pin_with_timeout(
+        &self,
+        dir: &Path,
+        timeout: Duration,
+    ) -> Result<PinnedDiscovery, WalError> {
         let canonical = fs::canonicalize(dir)?;
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let is_claimed = inner.active_writers.contains(&canonical);
-        let segments = discover_segments(dir)?;
-        let seg_ids: Vec<u64> = segments.iter().map(|(id, _)| *id).collect();
-        for &seg_id in &seg_ids {
-            *inner.pinned_segments.entry((canonical.clone(), seg_id)).or_insert(0) += 1;
+        let deadline = Instant::now() + timeout;
+        for _ in 0..16 {
+            let finishing = {
+                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(held) = inner.active_writers.get(&canonical)
+                    && held.stage() != WriterStage::Recording
+                {
+                    Arc::clone(held)
+                } else {
+                    let is_claimed = inner.active_writers.contains_key(&canonical);
+                    let segments = discover_segments(dir)?;
+                    let seg_ids: Vec<u64> = segments.iter().map(|(id, _)| *id).collect();
+                    for &seg_id in &seg_ids {
+                        *inner.pinned_segments.entry((canonical.clone(), seg_id)).or_insert(0) += 1;
+                    }
+                    return Ok(PinnedDiscovery {
+                        segments,
+                        is_claimed,
+                        pin: PinGuard { canonical, seg_ids, registry: self.clone() },
+                    });
+                }
+            };
+            if !finishing.wait_until_done(deadline) {
+                return Err(WalError::Timeout);
+            }
         }
-        Ok(PinnedDiscovery { segments, is_claimed, pin: PinGuard { canonical, seg_ids, registry: self.clone() } })
+        Err(WalError::Timeout)
     }
 
     /// Atomically checks whether `(canonical_dir, seg_id)` is pinned and, if unpinned, runs
@@ -260,7 +380,7 @@ impl RecordingRegistry {
             return false;
         };
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.active_writers.contains(&canonical)
+        inner.active_writers.contains_key(&canonical)
     }
 }
 
@@ -268,6 +388,7 @@ impl RecordingRegistry {
 #[derive(Debug)]
 pub struct WriterClaim {
     canonical: PathBuf,
+    state: Arc<WriterState>,
     registry: RecordingRegistry,
 }
 
@@ -276,12 +397,27 @@ impl WriterClaim {
     pub fn canonical_dir(&self) -> &Path {
         &self.canonical
     }
+
+    /// Transitions this claim from `Recording` to `Finishing` so concurrent callers opening this
+    /// directory wait boundedly for background flush/seal instead of failing with `AlreadyClaimed`.
+    pub fn mark_finishing(&self) {
+        self.state.mark_finishing();
+    }
+
+    pub(crate) fn state(&self) -> Arc<WriterState> {
+        Arc::clone(&self.state)
+    }
 }
 
 impl Drop for WriterClaim {
     fn drop(&mut self) {
-        let mut inner = self.registry.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.active_writers.remove(&self.canonical);
+        {
+            let mut inner = self.registry.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.active_writers.get(&self.canonical).is_some_and(|held| Arc::ptr_eq(held, &self.state)) {
+                inner.active_writers.remove(&self.canonical);
+            }
+        }
+        self.state.mark_done();
     }
 }
 
