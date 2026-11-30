@@ -857,16 +857,13 @@ describe('TerminalClient & BrokerSessionSource', () => {
     const sameSink = {
       onFrame: (f: FrameUpdate) => {
         replaySeen1.push(f.seq)
-        if (f.seq === 1) {
-          unsubSame = replay.subscribe(sameSink)
-          unsubSame()
-        }
+        if (f.seq === 1) unsubSame()
       },
       onSearchMatches: () => {},
       onSearchDelta: () => {},
     }
     const acksBeforeReplay = acks.length
-    replay.subscribe(sameSink, { manualAck: true })
+    replay.subscribe(sameSink, { manualAck: true, onSubscribed: (u) => { unsubSame = u } })
     expect(replaySeen1).toEqual([1])
     expect(acks.length).toBe(acksBeforeReplay)
     const unsubNext = replay.subscribe({
@@ -886,6 +883,7 @@ describe('TerminalClient & BrokerSessionSource', () => {
     const handoffA: number[] = []
     const handoffB: number[] = []
     const handoffC: number[] = []
+    let unsubHandoffA!: () => void
     let unsubHandoffB!: () => void
     const sinkA = {
       onFrame: (f: FrameUpdate) => {
@@ -896,17 +894,17 @@ describe('TerminalClient & BrokerSessionSource', () => {
             onSearchMatches: () => {},
             onSearchDelta: () => {},
           })
-          const removeA = handoff.subscribe(sinkA)
-          removeA()
+          unsubHandoffA()
         }
       },
       onSearchMatches: () => {},
       onSearchDelta: () => {},
     }
-    handoff.subscribe(sinkA, { manualAck: true })
+    handoff.subscribe(sinkA, { manualAck: true, onSubscribed: (u) => { unsubHandoffA = u } })
     expect(handoffA).toEqual([1])
     pipe.pushBroker(handoff.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(3, 'h3') })
-    expect(handoffB).toEqual([3])
+    // sinkB receives undelivered buffered frame 2 in order during handoff, then live frame 3!
+    expect(handoffB).toEqual([2, 3])
     const unsubHandoffC = handoff.subscribe({
       onFrame: (fc) => handoffC.push(fc.seq),
       onSearchMatches: () => {},
@@ -923,6 +921,7 @@ describe('TerminalClient & BrokerSessionSource', () => {
     pipe.pushBroker(autoHandoff.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(1, 'a1') })
     pipe.pushBroker(autoHandoff.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(2, 'a2') })
     const acksBeforeAuto = acks.length
+    let unsubAutoA!: () => void
     let unsubAutoB!: () => void
     const autoA = {
       onFrame: (f: FrameUpdate) => {
@@ -932,17 +931,165 @@ describe('TerminalClient & BrokerSessionSource', () => {
             onSearchMatches: () => {},
             onSearchDelta: () => {},
           })
-          const removeAutoA = autoHandoff.subscribe(autoA)
-          removeAutoA()
+          unsubAutoA()
         }
       },
       onSearchMatches: () => {},
       onSearchDelta: () => {},
     }
-    autoHandoff.subscribe(autoA)
+    autoHandoff.subscribe(autoA, { onSubscribed: (u) => { unsubAutoA = u } })
     expect(acks.length).toBe(acksBeforeAuto + 1)
     expect(acks.at(-1)).toMatchObject({ streamId: autoHandoff.streamId, seq: 2 })
     unsubAutoB()
+
+    // 7. H1: Unconditional post-subscribe auto-ack when `bufferedFrames` is empty and `lastSeq > lastAckedSeq`
+    //    (a) Auto-ack sinkA unsubscribes inside live onFrame(1) -> bufferedFrames stays empty; sinkB must ack 1!
+    const emptyBufAuto = await client.attachSession(207, { maxInFlightFrames: 1 })
+    let unsubEmptyA!: () => void
+    unsubEmptyA = emptyBufAuto.subscribe({
+      onFrame: () => { unsubEmptyA() },
+      onSearchMatches: () => {},
+      onSearchDelta: () => {},
+    })
+    const acksBeforeEmptyAuto = acks.length
+    pipe.pushBroker(emptyBufAuto.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(1, 'e1') })
+    expect(acks.length).toBe(acksBeforeEmptyAuto)
+    const unsubEmptyB = emptyBufAuto.subscribe({
+      onFrame: () => {},
+      onSearchMatches: () => {},
+      onSearchDelta: () => {},
+    })
+    expect(acks.length).toBe(acksBeforeEmptyAuto + 1)
+    expect(acks.at(-1)).toMatchObject({ streamId: emptyBufAuto.streamId, seq: 1 })
+    unsubEmptyB()
+
+    //    (b) Sole manualAck sink unsubscribes without acking live frame 1 -> auto-ack sinkB must ack 1!
+    const emptyBufManual = await client.attachSession(208, { maxInFlightFrames: 1 })
+    const unsubManualOnly = emptyBufManual.subscribe(
+      { onFrame: () => {}, onSearchMatches: () => {}, onSearchDelta: () => {} },
+      { manualAck: true },
+    )
+    const acksBeforeEmptyManual = acks.length
+    pipe.pushBroker(emptyBufManual.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(1, 'm1') })
+    unsubManualOnly()
+    expect(acks.length).toBe(acksBeforeEmptyManual)
+    const unsubAutoAfterManual = emptyBufManual.subscribe({
+      onFrame: () => {},
+      onSearchMatches: () => {},
+      onSearchDelta: () => {},
+    })
+    expect(acks.length).toBe(acksBeforeEmptyManual + 1)
+    expect(acks.at(-1)).toMatchObject({ streamId: emptyBufManual.streamId, seq: 1 })
+    unsubAutoAfterManual()
+
+    // 8. L2: Sibling sink unsubscribed during markClosed() / exited (!hasRawOutput) fan-out must NOT fire
+    const fanOutClose = await client.attachSession(209)
+    const fanEvents: string[] = []
+    let unsubFanB!: () => void
+    fanOutClose.subscribe({
+      onFrame: () => {},
+      onSearchMatches: () => {},
+      onSearchDelta: () => {},
+      onEvent: (ev) => {
+        fanEvents.push(`A:${ev.kind}`)
+        unsubFanB()
+      },
+    })
+    unsubFanB = fanOutClose.subscribe({
+      onFrame: () => {},
+      onSearchMatches: () => {},
+      onSearchDelta: () => {},
+      onEvent: (ev) => { fanEvents.push(`B:${ev.kind}`) },
+    })
+    pipe.pushBroker(fanOutClose.streamId, PUSH_REQ_ID, { kind: 'exited', exitCode: 0, signal: null })
+    expect(fanEvents).toEqual(['A:exited'])
+
+    // 9. Re-entrant unsub1() + subscribe(sink2) during multi-frame live replay MUST deliver f2 to sink2 (no drop/credit stall)
+    const liveReenter = await client.attachSession(210, { maxInFlightFrames: 2 })
+    pipe.pushBroker(liveReenter.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(1, 'lr1') })
+    pipe.pushBroker(liveReenter.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(2, 'lr2') })
+    const lr1Seen: number[] = []
+    const lr2Seen: number[] = []
+    let unsubLr1!: () => void
+    let unsubLr2!: () => void
+    liveReenter.subscribe(
+      {
+        onFrame: (f) => {
+          lr1Seen.push(f.seq)
+          liveReenter.ackFrame(f.seq)
+          unsubLr1()
+          unsubLr2 = liveReenter.subscribe(
+            {
+              onFrame: (f2) => {
+                lr2Seen.push(f2.seq)
+                liveReenter.ackFrame(f2.seq)
+              },
+              onSearchMatches: () => {},
+              onSearchDelta: () => {},
+            },
+            { manualAck: true },
+          )
+        },
+        onSearchMatches: () => {},
+        onSearchDelta: () => {},
+      },
+      { manualAck: true, onSubscribed: (u) => { unsubLr1 = u } },
+    )
+    expect(lr1Seen).toEqual([1])
+    expect(lr2Seen).toEqual([2])
+    expect(acks.at(-1)).toMatchObject({ streamId: liveReenter.streamId, seq: 2 })
+    unsubLr2()
+
+    // 10. Re-entrant unsub1() + subscribe(sink2) during multi-frame disposed replay delivers f2 BEFORE exited,
+    //     and source.dispose() inside onFrame(f1) never resurrects f2
+    const dispReenter = await client.attachSession(211)
+    pipe.pushBroker(dispReenter.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(1, 'dr1') })
+    pipe.pushBroker(dispReenter.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(2, 'dr2') })
+    pipe.pushBroker(dispReenter.streamId, PUSH_REQ_ID, { kind: 'exited', exitCode: 5, signal: null })
+    const dr2Trace: string[] = []
+    let unsubDr1!: () => void
+    dispReenter.subscribe(
+      {
+        onFrame: () => {
+          unsubDr1()
+          dispReenter.subscribe({
+            onFrame: (f2) => dr2Trace.push(`frame:${f2.seq}`),
+            onSearchMatches: () => {},
+            onSearchDelta: () => {},
+            onEvent: (ev) => dr2Trace.push(`event:${ev.kind}`),
+          })
+        },
+        onSearchMatches: () => {},
+        onSearchDelta: () => {},
+        onEvent: (ev) => dr2Trace.push(`s1:${ev.kind}`),
+      },
+      { onSubscribed: (u) => { unsubDr1 = u } },
+    )
+    expect(dr2Trace).toEqual(['frame:2', 'event:exited'])
+
+    const dispKill = await client.attachSession(212)
+    pipe.pushBroker(dispKill.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(1, 'dk1') })
+    pipe.pushBroker(dispKill.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(2, 'dk2') })
+    pipe.pushBroker(dispKill.streamId, PUSH_REQ_ID, { kind: 'exited', exitCode: 0, signal: null })
+    let unsubDk1!: () => void
+    dispKill.subscribe(
+      {
+        onFrame: () => {
+          unsubDk1()
+          dispKill.dispose()
+        },
+        onSearchMatches: () => {},
+        onSearchDelta: () => {},
+      },
+      { onSubscribed: (u) => { unsubDk1 = u } },
+    )
+    const dk2Seen: number[] = []
+    dispKill.subscribe({
+      onFrame: (f) => dk2Seen.push(f.seq),
+      onSearchMatches: () => {},
+      onSearchDelta: () => {},
+    })
+    expect(dk2Seen).toEqual([])
 
     client.close()
   })

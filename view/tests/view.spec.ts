@@ -594,4 +594,233 @@ describe('TerminalView v2 core lifecycle', () => {
     expect(remountedSel.rows[0]?.glyphs.map((g) => g.text).join('')).toBe('epoch2')
     selUnmountView.dispose()
   })
+
+  it('guards H2 reparenting during replay, H3 unmount in mount/onFit, M1 multi-frame replay unmount, and L1 following resync', async () => {
+    // Shared mini replay source mirroring BrokerSessionSource's multi-sink Set + onSubscribed + re-buffer semantics
+    class ReplaySource extends FakeSource {
+      readonly activeSinks = new Set<NonNullable<FakeSource['sink']>>()
+      buffered: Array<ReturnType<typeof frame>> = []
+      pendingEnded: Parameters<NonNullable<NonNullable<FakeSource['sink']>['onEvent']>>[0] | null = null
+      override subscribe(
+        sink: NonNullable<FakeSource['sink']>,
+        options?: { readonly manualAck?: boolean; readonly onSubscribed?: (unsubscribe: () => void) => void },
+      ): () => void {
+        this.activeSinks.add(sink)
+        this.sink = sink
+        this.subscribed += 1
+        const unsub = () => {
+          this.activeSinks.delete(sink)
+          if (this.sink === sink) this.sink = null
+        }
+        options?.onSubscribed?.(unsub)
+        while (this.activeSinks.has(sink) && this.buffered.length > 0) {
+          sink.onFrame(this.buffered.shift()!)
+        }
+        if (this.pendingEnded !== null && this.activeSinks.has(sink)) {
+          sink.onEvent?.(this.pendingEnded)
+        }
+        return unsub
+      }
+      override send(f: ReturnType<typeof frame>): void {
+        this.epoch = f.epoch
+        for (const s of [...this.activeSinks]) {
+          if (this.activeSinks.has(s)) s.onFrame(f)
+        }
+      }
+    }
+
+    // 1. H2: Re-entrant unmount() + mount(host2) inside synchronous subscribe() replay must NOT leak a duplicate sink
+    const reparentSrc = new ReplaySource()
+    let reparentView!: ReturnType<typeof mountedView>['view']
+    const host2 = document.createElement('div')
+    document.body.appendChild(host2)
+    let reparentOnce = false
+    const reparentMount = mountedView(
+      {
+        onCommands: () => {
+          if (reparentOnce) {
+            reparentOnce = false
+            reparentView.unmount()
+            reparentView.mount(host2)
+          }
+        },
+      },
+      reparentSrc,
+    )
+    reparentView = reparentMount.view
+    reparentSrc.send(frame({ seq: 1, epoch: 1, rows: [row(0, 'reparent-1')] }))
+    reparentMount.painted()
+    reparentView.unmount()
+    reparentSrc.buffered.push(
+      frame({ seq: 2, epoch: 2, imagesGen: 2, rows: [row(0, 'reparent-2')] }),
+      frame({ seq: 3, epoch: 2, imagesGen: 3, rows: [row(0, 'reparent-3')] }),
+    )
+    const cmdsBeforeReparent = reparentSrc.commandsAsked
+    const imgsBeforeReparent = reparentSrc.imagesAsked
+    reparentOnce = true
+    reparentView.mount(reparentMount.host)
+    expect(reparentOnce).toBe(false)
+    expect(reparentSrc.activeSinks.size).toBe(1)
+    // Outer take(f2) must abort via listenGen without duplicating fetchCommands() or clobbering f3's imagesGen=3!
+    expect(reparentSrc.commandsAsked).toBe(cmdsBeforeReparent + 1)
+    expect(reparentSrc.imagesAsked).toBe(imgsBeforeReparent + 1)
+    const afterReparentScene = reparentMount.painted()
+    expect(afterReparentScene.rows[0]?.glyphs.map((g) => g.text).join('')).toBe('reparent-3')
+    const paintsBeforeLive = reparentMount.painter.scenes.length
+    reparentSrc.send(frame({ seq: 4, epoch: 2, imagesGen: 3, rows: [row(0, 'live-after-reparent')] }))
+    const liveScene = reparentMount.painted()
+    expect(reparentMount.painter.scenes.length).toBe(paintsBeforeLive + 1)
+    expect(liveScene.rows[0]?.glyphs.map((g) => g.text).join('')).toBe('live-after-reparent')
+    reparentView.dispose()
+    expect(reparentSrc.activeSinks.size).toBe(0)
+
+    // 2. H3: onFit calling view.unmount() inside mount() must NOT proceed into resume()
+    const fitUnmountSrc = new ReplaySource()
+    let fitUnmountView!: ReturnType<typeof mountedView>['view']
+    let unmountInFit = false
+    const fitUnmountMount = mountedView(
+      {
+        onFit: () => {
+          if (unmountInFit) {
+            unmountInFit = false
+            fitUnmountView.unmount()
+          }
+        },
+      },
+      fitUnmountSrc,
+    )
+    fitUnmountView = fitUnmountMount.view
+    fitUnmountView.unmount()
+    expect(fitUnmountSrc.activeSinks.size).toBe(0)
+    Object.defineProperty(fitUnmountMount.host, 'clientWidth', { value: 240, configurable: true })
+    Object.defineProperty(fitUnmountMount.host, 'clientHeight', { value: 120, configurable: true })
+    const cmdsBeforeFit = fitUnmountSrc.commandsAsked
+    unmountInFit = true
+    fitUnmountView.mount(fitUnmountMount.host)
+    expect(unmountInFit).toBe(false)
+    expect(fitUnmountSrc.activeSinks.size).toBe(0)
+    expect(fitUnmountSrc.commandsAsked).toBe(cmdsBeforeFit)
+    expect(framesWaiting()).toBe(0)
+    fitUnmountView.dispose()
+
+    // 3. M1: Re-entrant unmount() on f1 during multi-frame [f1, f2] + endedEvent replay re-buffers f2,
+    //    suppresses onEnded/onEvent/onCommands while unmounted, and delivers f2 + endedEvent cleanly on remount
+    const multiSrc = new ReplaySource()
+    let resolvePendingCmds!: (list: CommandRecord[]) => void
+    const liveCmd: CommandRecord = {
+      id: 99,
+      command: 'late-cmd',
+      cwd: null,
+      startedMs: 1,
+      finishedMs: null,
+      outcome: { kind: 'running' },
+      promptLine: 0,
+      outputLine: null,
+      endLine: null,
+    }
+    const endedSeen: string[] = []
+    const eventsSeen: string[] = []
+    let commandsCallbacks = 0
+    let multiView!: ReturnType<typeof mountedView>['view']
+    let unmountOnEpoch2 = false
+    const multiMount = mountedView(
+      {
+        onCommands: () => {
+          commandsCallbacks += 1
+          if (unmountOnEpoch2) {
+            unmountOnEpoch2 = false
+            multiView.unmount()
+          }
+        },
+        onEnded: (r) => endedSeen.push(r ?? ''),
+        onEvent: (ev) => eventsSeen.push(ev.kind),
+      },
+      multiSrc,
+    )
+    multiView = multiMount.view
+    multiSrc.commands = () =>
+      new Promise<CommandRecord[]>((resolve) => {
+        resolvePendingCmds = resolve
+      })
+    multiSrc.send(frame({ seq: 1, epoch: 1, rows: [row(0, 'ep1')] }))
+    multiMount.painted()
+    // Kick off an in-flight commands() RPC, then unmount before it resolves
+    multiView.unmount()
+    const callbacksBeforeResolve = commandsCallbacks
+    resolvePendingCmds([liveCmd])
+    await settled()
+    expect(commandsCallbacks).toBe(callbacksBeforeResolve)
+
+    // Queue [f2 (epoch 2), f3 (epoch 2)] + exited; unmount during f2 replay
+    multiSrc.buffered.push(
+      frame({ seq: 2, epoch: 2, rows: [row(0, 'ep2-first')] }),
+      frame({ seq: 3, epoch: 2, rows: [row(0, 'ep2-second')] }),
+    )
+    multiSrc.pendingEnded = { kind: 'exited', exitCode: 7, signal: null }
+    unmountOnEpoch2 = true
+    multiView.mount(multiMount.host)
+    expect(unmountOnEpoch2).toBe(false)
+    expect(multiSrc.acknowledged).toContain(2)
+    expect(multiSrc.buffered.map((f) => f.seq)).toEqual([3])
+    expect(endedSeen).toEqual([])
+    expect(eventsSeen).toEqual([])
+
+    // Remount delivers re-buffered f3 and pending exited event cleanly
+    multiView.mount(multiMount.host)
+    const afterRemount = multiMount.painted()
+    expect(afterRemount.rows[0]?.glyphs.map((g) => g.text).join('')).toBe('ep2-second')
+    expect(endedSeen).toEqual(['exited (7)'])
+    expect(eventsSeen).toEqual(['exited'])
+    multiView.dispose()
+
+    // 4. L1: Scrolled-back view unmounted inside epoch-reset callback resyncs `onFollowingChange(true)` on remount
+    const followSrc = new FakeSource()
+    const followingUpdates: boolean[] = []
+    let followView!: ReturnType<typeof mountedView>['view']
+    let unmountOnFollowSel = false
+    const followMount = mountedView(
+      {
+        onFollowingChange: (f) => followingUpdates.push(f),
+        onSelectionChange: (sel) => {
+          if (!sel && unmountOnFollowSel) {
+            unmountOnFollowSel = false
+            followView.unmount()
+          }
+        },
+      },
+      followSrc,
+    )
+    followView = followMount.view
+    followSrc.send(
+      frame({
+        seq: 1,
+        epoch: 1,
+        size: { cols: 20, rows: 4 },
+        firstActiveLine: 20,
+        scrollbackLines: 20,
+        rows: [row(20, 'active')],
+      }),
+    )
+    followMount.painted()
+    followView.scrollTo(5)
+    expect(followingUpdates).toEqual([false])
+    followMount.point('pointerdown', 0, 0, { button: 0, pointerId: 1, at: 10 })
+    followMount.point('pointermove', 3, 0, { button: 0, pointerId: 1, at: 20 })
+    followMount.point('pointerup', 3, 0, { button: 0, pointerId: 1, at: 30 })
+    unmountOnFollowSel = true
+    followSrc.send(
+      frame({
+        seq: 2,
+        epoch: 2,
+        size: { cols: 20, rows: 4 },
+        firstActiveLine: 0,
+        scrollbackLines: 0,
+        rows: [row(0, 'reset-following')],
+      }),
+    )
+    expect(unmountOnFollowSel).toBe(false)
+    followView.mount(followMount.host)
+    expect(followingUpdates).toEqual([false, true])
+    followView.dispose()
+  })
 })

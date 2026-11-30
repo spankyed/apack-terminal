@@ -123,6 +123,7 @@ export class PointerController {
 
   releaseOnUnmount(): void {
     this.cachedBox = null
+    this.resetHover()
     this.thumbRelease?.()
     const pressed = this.pressed
     this.pressed = null
@@ -440,6 +441,8 @@ export class PointerController {
       && before.line === at.line
       && before.link.from === link.from
       && before.link.to === link.to
+      && before.link.target === link.target
+      && before.link.kind === link.kind
     if (same || (!before && !link)) return
     const row = at ? this.host.store.row(at.line) : undefined
     this.hovered =

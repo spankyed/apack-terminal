@@ -693,21 +693,25 @@ export class BrokerSessionSource implements TerminalSource {
     return { maxFrames: boundedFrames, maxBytes: this.maxBytes }
   }
 
-  private disposeLocal(clearBuffered: boolean): SourceSink[] {
-    if (this.disposed) return []
+  private fanOutTerminalEvent(event: SessionEvent): void {
+    if (this.disposed) return
     this.disposed = true
     const currentSinks = [...this.sinks]
-    this.sinks.clear()
-    this.manualAckSinks.clear()
-    if (clearBuffered) this.bufferedFrames.length = 0
-    return currentSinks
+    try {
+      for (const sink of currentSinks) {
+        if (!this.sinks.has(sink)) continue
+        sink.onEvent?.(event)
+      }
+    } finally {
+      this.sinks.clear()
+      this.manualAckSinks.clear()
+    }
   }
 
   private markClosed(reason: string): void {
     const event: SessionEvent = { kind: 'streamClosed', reason }
     if (this.endedEvent === null) this.endedEvent = event
-    const currentSinks = this.disposeLocal(false)
-    for (const sink of currentSinks) sink.onEvent?.(event)
+    this.fanOutTerminalEvent(event)
   }
 
   handler(hasRawOutput: boolean): AttachedStream {
@@ -800,11 +804,15 @@ export class BrokerSessionSource implements TerminalSource {
         // Without SUB_RAW_OUTPUT, `exited` is the final frame on this stream (no trailing
         // `streamClosed` follows): dispose locally while retaining any unconsumed final frame
         // and `endedEvent` for late `subscribe()` callers, without emitting a synthetic `streamClosed`.
-        this.endedEvent = msg as SessionEvent
-        const currentSinks = hasRawOutput ? [...this.sinks] : this.disposeLocal(false)
-        for (const sink of currentSinks) {
-          if (hasRawOutput && (this.disposed || !this.sinks.has(sink))) continue
-          sink.onEvent?.(msg as SessionEvent)
+        const event = msg as SessionEvent
+        this.endedEvent = event
+        if (hasRawOutput) {
+          for (const sink of [...this.sinks]) {
+            if (this.disposed || !this.sinks.has(sink)) continue
+            sink.onEvent?.(event)
+          }
+        } else {
+          this.fanOutTerminalEvent(event)
         }
         break
       }
@@ -821,39 +829,24 @@ export class BrokerSessionSource implements TerminalSource {
     }
   }
 
-  subscribe(sink: SourceSink, options?: { readonly manualAck?: boolean }): () => void {
+  subscribe(
+    sink: SourceSink,
+    options?: { readonly manualAck?: boolean; readonly onSubscribed?: (unsubscribe: () => void) => void },
+  ): () => void {
     const pendingEnded = this.endedEvent
     if (this.disposed) {
-      if (this.bufferedFrames.length > 0) {
-        const frames = this.bufferedFrames.splice(0, this.bufferedFrames.length)
-        for (const f of frames) sink.onFrame(f)
+      let active = true
+      const unsubDisposed = () => {
+        active = false
       }
-      if (pendingEnded !== null) sink.onEvent?.(pendingEnded)
-      return () => {}
-    }
-    this.sinks.add(sink)
-    if (options?.manualAck) this.manualAckSinks.add(sink)
-    if (this.bufferedFrames.length > 0) {
-      const frames = this.bufferedFrames.splice(0, this.bufferedFrames.length)
-      for (let i = 0; i < frames.length; i += 1) {
-        if (this.disposed || !this.sinks.has(sink)) {
-          if (!this.disposed && this.sinks.size === 0) {
-            const newlyBuffered = this.bufferedFrames.splice(0, this.bufferedFrames.length)
-            for (let j = i; j < frames.length; j += 1) this.pushBufferedFrame(frames[j]!)
-            for (const newer of newlyBuffered) this.pushBufferedFrame(newer)
-          }
-          break
-        }
-        sink.onFrame(frames[i]!)
+      options?.onSubscribed?.(unsubDisposed)
+      while (active && this.bufferedFrames.length > 0) {
+        sink.onFrame(this.bufferedFrames.shift()!)
       }
-      if (!this.disposed && this.sinks.size > 0 && this.manualAckSinks.size === 0 && this.lastSeq > this.lastAckedSeq) {
-        this.ackFrame(this.lastSeq)
-      }
+      if (pendingEnded !== null && active) sink.onEvent?.(pendingEnded)
+      return unsubDisposed
     }
-    if (pendingEnded !== null && !this.disposed && this.sinks.has(sink)) {
-      sink.onEvent?.(pendingEnded)
-    }
-    return () => {
+    const unsub = () => {
       this.sinks.delete(sink)
       const wasManual = this.manualAckSinks.delete(sink)
       if (
@@ -866,6 +859,19 @@ export class BrokerSessionSource implements TerminalSource {
         this.ackFrame(this.lastSeq)
       }
     }
+    this.sinks.add(sink)
+    if (options?.manualAck) this.manualAckSinks.add(sink)
+    options?.onSubscribed?.(unsub)
+    while (!this.disposed && this.sinks.has(sink) && this.bufferedFrames.length > 0) {
+      sink.onFrame(this.bufferedFrames.shift()!)
+    }
+    if (!this.disposed && this.sinks.size > 0 && this.manualAckSinks.size === 0 && this.lastSeq > this.lastAckedSeq) {
+      this.ackFrame(this.lastSeq)
+    }
+    if (pendingEnded !== null && !this.disposed && this.sinks.has(sink)) {
+      sink.onEvent?.(pendingEnded)
+    }
+    return unsub
   }
 
   ackFrame(seq: number): void {

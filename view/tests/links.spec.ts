@@ -110,6 +110,16 @@ describe('links (OSC 8 declared & URL/custom detectors on PackedRow)', () => {
       'mailto:   ',
       'https://example.com/\u009b31m',
       '\uFEFFhttps://example.com',
+      'mailto:\u200B',
+      'https://example.com/\u202Emoc.knab',
+      'https://example.com\u200B',
+      'https://example.com/\u2066spoof\u2069',
+      'https:///etc/passwd',
+      'https://\\evil.com',
+      'mailto:/foo',
+      'mailto:\\foo',
+      'mailto:\\\\evil.com\\share',
+      'mailto:?subject=hi',
     ]) {
       const bad = packRow({
         line: 3,
@@ -147,6 +157,26 @@ describe('links (OSC 8 declared & URL/custom detectors on PackedRow)', () => {
       { line: 4, from: 0, to: 4 },
       { line: 5, from: 0, to: 3 },
     ])
+
+    // L3: linkRuns caps upward & downward wrapped-row traversal to JOINED_ROWS (16) per side
+    const wrappedRows = new Map<number, ReturnType<typeof packRow>>()
+    for (let i = 0; i < 45; i += 1) {
+      wrappedRows.set(
+        i,
+        packRow({
+          line: i,
+          flags: i < 44 ? RowFlag.WRAPPED : 0,
+          links: ['', 'https://wrapped.example.dev'],
+          runs: [{ colStart: 0, colLen: 10, text: '0123456789', linkIdx: 1 }],
+        }),
+      )
+    }
+    const midRow = wrappedRows.get(22)!
+    const midLink = linkAt(midRow, 5, [urls], (l) => wrappedRows.get(l))!
+    const runs = linkRuns(midLink, midRow, 5, (l) => wrappedRows.get(l))
+    expect(runs).toHaveLength(33) // 16 above + own + 16 below
+    expect(runs[0]!.line).toBe(6)
+    expect(runs.at(-1)!.line).toBe(38)
   })
 
   it('supports custom host detectors', () => {

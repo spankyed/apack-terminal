@@ -27,19 +27,22 @@ export interface Detector {
 /** Explicit allow-list of URI schemes permitted for declared OSC 8 hyperlinks */
 const ALLOWED_SCHEME = /^(?:https?:\/\/|mailto:)/i
 
-/** C0 controls, DEL, and C1 controls that must never appear in a declared hyperlink target */
-const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/
+/** Reject malformed extra leading slashes/backslashes in http(s) authority (e.g. `https:///etc/passwd`) */
+const BAD_HTTP_AUTHORITY = /^https?:\/\/[/\\]/i
+
+/** C0/DEL/C1 controls, bidi overrides/isolates, and zero-width invisible chars forbidden in OSC 8 targets */
+const FORBIDDEN_TARGET_CHARS = /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/
 
 /**
  * Validates and normalizes a declared OSC 8 hyperlink target, returning the ASCII-space-trimmed
  * target when it uses an allowed scheme (`http:`, `https:`, `mailto:`) with a non-empty host or
- * mailto path and zero control characters or whitespace, or `null` otherwise.
+ * mailto recipient and zero control, bidi, zero-width, or whitespace characters, or `null` otherwise.
  */
 function safeDeclaredTarget(target: string): string | null {
-  if (CONTROL_CHARS.test(target)) return null
+  if (FORBIDDEN_TARGET_CHARS.test(target)) return null
   const trimmed = target.replace(/^ +| +$/g, '')
-  if (trimmed.length === 0 || /\s/.test(trimmed) || trimmed.includes('\uFEFF')) return null
-  if (!ALLOWED_SCHEME.test(trimmed)) return null
+  if (trimmed.length === 0 || /\s/.test(trimmed)) return null
+  if (!ALLOWED_SCHEME.test(trimmed) || BAD_HTTP_AUTHORITY.test(trimmed)) return null
   let parsed: URL
   try {
     parsed = new URL(trimmed)
@@ -50,7 +53,8 @@ function safeDeclaredTarget(target: string): string | null {
     return parsed.hostname.length > 0 ? trimmed : null
   }
   if (parsed.protocol === 'mailto:') {
-    return parsed.pathname.trim().length > 0 ? trimmed : null
+    const recipient = parsed.pathname.trim()
+    return recipient.length > 0 && !/^[/\\]/.test(recipient) ? trimmed : null
   }
   return null
 }
@@ -323,7 +327,7 @@ export function linkRuns(
   const above: LinkRun[] = []
   let top = row
   let start = first
-  while (start === 0 && top.runs.length > 0 && (top.runs[0]! & 0xffff) === 0) {
+  while (above.length < JOINED_ROWS && start === 0 && top.runs.length > 0 && (top.runs[0]! & 0xffff) === 0) {
     const previous = rowAt(top.line - 1)
     if (!previous || !isWrapped(previous) || previous.runs.length === 0) break
     const end = previous.runs.length - 4
@@ -340,7 +344,7 @@ export function linkRuns(
   const below: LinkRun[] = []
   let bottom = row
   let stop = last
-  while (stop === bottom.runs.length - 4 && isWrapped(bottom)) {
+  while (below.length < JOINED_ROWS && stop === bottom.runs.length - 4 && isWrapped(bottom)) {
     const next = rowAt(bottom.line + 1)
     if (!next || next.runs.length === 0 || (next.runs[0]! & 0xffff) !== 0 || runTarget(next, 0) !== target) break
     let end = 0
