@@ -208,6 +208,9 @@ impl VtEngine for GhosttyEngine {
         };
         let lo_col = span.start.col.min(span.end.col);
         let hi_col = span.start.col.max(span.end.col).min(self.size.cols.get().saturating_sub(1));
+        if lo_col > hi_col {
+            return String::new();
+        }
         let mut out = String::new();
         for (i, line) in (start_line..=end_line).enumerate() {
             if out.len() >= max_bytes {

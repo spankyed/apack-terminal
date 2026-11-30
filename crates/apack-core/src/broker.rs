@@ -409,13 +409,18 @@ impl BrokerCore {
             .flatten()
     }
 
-    /// Returns `true` if `conn` currently has an active stream attached to `session`
-    /// (requiring `SubFlags::RAW_OUTPUT` when `require_raw_output` is `true`).
-    pub fn conn_has_session_stream(&self, conn: ConnId, session: SessionId, require_raw_output: bool) -> bool {
-        self.conns.get(&conn).is_some_and(|c| {
+    /// Counts confirmed streams on `conn` currently attached to `session` (requiring
+    /// `SubFlags::RAW_OUTPUT` when `require_raw_output` is `true`) so reactor eviction scales with fan-out.
+    pub fn conn_session_stream_count(&self, conn: ConnId, session: SessionId, require_raw_output: bool) -> usize {
+        self.conns.get(&conn).map_or(0, |c| {
             c.streams
                 .values()
-                .any(|st| st.session == session && (!require_raw_output || st.flags.contains(SubFlags::RAW_OUTPUT)))
+                .filter(|st| {
+                    st.attach_confirmed
+                        && st.session == session
+                        && (!require_raw_output || st.flags.contains(SubFlags::RAW_OUTPUT))
+                })
+                .count()
         })
     }
 

@@ -365,7 +365,6 @@ where
                     };
                     let mut tx: &Stream = &current;
                     let _ = tx.write_all(&FIN_FRAME);
-                    let _ = tx.flush();
                     return Ok(());
                 }
                 Ok(n) => {

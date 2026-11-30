@@ -1993,4 +1993,8 @@ fn pr114_round3_deccolm_reconcile_row_col_bounds_and_event_coalescing() {
     let partial_oob = CellSpan { start: CellPos { line: 2, col: 1 }, end: CellPos { line: 10, col: 3 } };
     assert_eq!(vt_clamp.text_of_rect(partial_oob, 1024), "ow2\now3");
     assert_eq!(vt_clamp.text_of_batched(partial_oob, 1024, 64), "ow2\nrow3");
+    let oob_cols = CellSpan { start: CellPos { line: 0, col: 25 }, end: CellPos { line: 3, col: 30 } };
+    assert_eq!(vt_clamp.text_of_rect(oob_cols, 1024), "");
+    let single_col = CellSpan { start: CellPos { line: 0, col: 1 }, end: CellPos { line: 1, col: 1 } };
+    assert_eq!(vt_clamp.text_of_rect(single_col, 1024), "o\no");
 }
