@@ -8,14 +8,8 @@ import { fontOf, type Font, type Painter } from './painter.ts'
 import { RowStore } from './row-store.ts'
 import { Selection } from './selection.ts'
 import {
-  Modifier,
-  type CellSpan,
-  type CommandRecord,
-  type CursorShape,
-  type FrameUpdate,
-  type PaletteOverrides,
-  type SessionEvent,
-  type TerminalSource,
+  Modifier, type CellSpan, type CommandRecord, type CursorShape,
+  type FrameUpdate, type PaletteOverrides, type SessionEvent, type TerminalSource,
 } from './source.ts'
 import { Viewport } from './viewport.ts'
 import { CommandFoldController } from './view-commands.ts'
@@ -24,13 +18,8 @@ import { PointerController } from './view-pointer.ts'
 import { ViewRenderer } from './view-render.ts'
 import { SearchController } from './view-search.ts'
 import {
-  BLINK_MS,
-  MATCH_HIGHLIGHTS,
-  MIRROR_DEBOUNCE_MS,
-  hex,
-  type Fold,
-  type LinkPreview,
-  type ViewOptions,
+  BLINK_MS, MATCH_HIGHLIGHTS, MIRROR_DEBOUNCE_MS, hex,
+  type Fold, type LinkPreview, type ViewOptions,
 } from './view-types.ts'
 
 export { BLINK_MS, MATCH_HIGHLIGHTS, MIRROR_DEBOUNCE_MS, type Fold, type LinkPreview, type ViewOptions }
@@ -83,6 +72,7 @@ export class TerminalView {
   private listening = false
   private visible = true
   private ended = false
+  private commandsSeq = 0
   private scheduled: number | null = null
 
   private readonly blink: BlinkController
@@ -574,6 +564,7 @@ export class TerminalView {
     switch (event.kind) {
       case 'commandStarted':
       case 'commandFinished':
+        this.commandsSeq += 1
         this.commandFolds.upsertCommand(event.record)
         this.schedule()
         break
@@ -592,20 +583,23 @@ export class TerminalView {
       default:
         break
     }
+    if (this.disposed) return
     this.options.onEvent?.(event)
   }
 
   private fetchCommands(): void {
     if (this.disposed || this.ended) return
     const epoch = this.store.epoch
+    const seq = ++this.commandsSeq
     void this.source.commands().then((commands) => {
-      if (this.disposed || (epoch >= 0 && epoch !== this.store.epoch)) return
+      if (this.disposed || seq !== this.commandsSeq || (epoch >= 0 && epoch !== this.store.epoch)) return
       this.commandFolds.setCommands(commands)
       this.schedule()
     }, () => {})
   }
 
   private take(frame: FrameUpdate): void {
+    if (this.disposed || !this.listening) return
     const moved = frame.epoch !== this.store.epoch
     const after = moved ? this.viewport.acrossReset() : undefined
     const near = moved || this.viewport.following ? frame.firstActiveLine : this.viewport.top
@@ -616,11 +610,15 @@ export class TerminalView {
     this.viewport.settle()
 
     if (reset) {
+      this.commandsSeq += 1
       this.renderer.resetForEpoch()
       this.selection.reset()
+      if (this.disposed || !this.listening) return
       this.pointer.resetHover()
       this.commandFolds.setCommands([])
+      if (this.disposed || !this.listening) return
       this.search.resetForEpoch()
+      if (this.disposed || !this.listening) return
       this.fetchCommands()
     } else {
       for (const line of changed) this.renderer.deleteDrawing(line)
@@ -641,11 +639,13 @@ export class TerminalView {
       this.columns = frame.size.cols
       this.rows = frame.size.rows
       if (this.display.size()) this.fit()
+      if (this.disposed || !this.listening) return
       this.pointer.refreshBox()
     }
 
     this.blink.resetCursor()
     this.followingMayHaveChanged()
+    if (this.disposed || !this.listening) return
     this.schedule()
   }
 

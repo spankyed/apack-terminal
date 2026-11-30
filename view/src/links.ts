@@ -27,16 +27,32 @@ export interface Detector {
 /** Explicit allow-list of URI schemes permitted for declared OSC 8 hyperlinks */
 const ALLOWED_SCHEME = /^(?:https?:\/\/|mailto:)/i
 
-/** ASCII C0 controls and DEL that must never appear in a declared hyperlink target */
-const ASCII_CONTROL = /[\u0000-\u001f\u007f]/
+/** C0 controls, DEL, and C1 controls that must never appear in a declared hyperlink target */
+const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/
 
 /**
- * Whether a declared link target uses an allowed scheme without embedded ASCII control characters
- * or internal whitespace inside the scheme/authority.
+ * Validates and normalizes a declared OSC 8 hyperlink target, returning the ASCII-space-trimmed
+ * target when it uses an allowed scheme (`http:`, `https:`, `mailto:`) with a non-empty host or
+ * mailto path and zero control characters or whitespace, or `null` otherwise.
  */
-function isSafeTarget(target: string): boolean {
-  if (ASCII_CONTROL.test(target)) return false
-  return ALLOWED_SCHEME.test(target.trim())
+function safeDeclaredTarget(target: string): string | null {
+  if (CONTROL_CHARS.test(target)) return null
+  const trimmed = target.replace(/^ +| +$/g, '')
+  if (trimmed.length === 0 || /\s/.test(trimmed) || trimmed.includes('\uFEFF')) return null
+  if (!ALLOWED_SCHEME.test(trimmed)) return null
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    return null
+  }
+  if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+    return parsed.hostname.length > 0 ? trimmed : null
+  }
+  if (parsed.protocol === 'mailto:') {
+    return parsed.pathname.trim().length > 0 ? trimmed : null
+  }
+  return null
 }
 
 /**
@@ -179,7 +195,8 @@ export function linkAt(
   // 1. Declared OSC 8 link takes precedence
   const target = runTarget(row, rIdx)
   if (target !== undefined && target !== '') {
-    if (!isSafeTarget(target)) return null
+    const safeTarget = safeDeclaredTarget(target)
+    if (safeTarget === null) return null
     let first = rIdx
     let last = rIdx
     while (first >= 4 && runTarget(row, first - 4) === target && runsContiguous(row, first - 4, first)) {
@@ -191,7 +208,7 @@ export function linkAt(
     const firstWord = row.runs[first]!
     const lastWord = row.runs[last]!
     return {
-      target,
+      target: safeTarget,
       kind: 'declared',
       from: firstWord & 0xffff,
       to: (lastWord & 0xffff) + (lastWord >>> 16),
@@ -292,7 +309,8 @@ export function linkRuns(
   const at = runIndexAt(row, column)
   if (at === -1) return [own]
 
-  const target = link.target
+  const target = runTarget(row, at)
+  if (target === undefined || target === '') return [own]
   let first = at
   let last = at
   while (first >= 4 && runTarget(row, first - 4) === target && runsContiguous(row, first - 4, first)) {

@@ -538,7 +538,9 @@ export class TerminalClient {
     const streamId = this.allocStreamId()
     const flags = options.flags ?? (SubFlags.VIEW | SubFlags.EVENTS)
     const rawMaxFrames = options.maxInFlightFrames ?? options.initialFrameCredit?.maxFrames ?? DEFAULT_MAX_FRAMES
-    const maxFrames = Number.isFinite(rawMaxFrames) ? Math.max(0, Math.floor(rawMaxFrames)) : DEFAULT_MAX_FRAMES
+    const maxFrames = Number.isFinite(rawMaxFrames)
+      ? Math.min(0xffff, Math.max(0, Math.floor(rawMaxFrames)))
+      : DEFAULT_MAX_FRAMES
     const maxBytes = options.maxInFlightBytes ?? options.initialFrameCredit?.maxBytes ?? DEFAULT_MAX_BYTES
     const visible = options.initialViewport?.visible ?? true
     const initialMaxFrames = visible ? Math.min(maxFrames, MAX_BUFFERED_FRAMES) : 0
@@ -716,6 +718,24 @@ export class BrokerSessionSource implements TerminalSource {
     }
   }
 
+  private pushBufferedFrame(frame: FrameUpdate): void {
+    const last = this.bufferedFrames.at(-1)
+    if (frame.fullSync || (last !== undefined && last.epoch !== frame.epoch)) {
+      this.bufferedFrames.length = 0
+      this.bufferedFrames.push(frame)
+    } else if (this.bufferedFrames.length >= MAX_BUFFERED_FRAMES) {
+      let merged = this.bufferedFrames[0]!
+      for (let i = 1; i < this.bufferedFrames.length; i += 1) {
+        merged = coalesceFrameUpdate(merged, this.bufferedFrames[i]!)
+      }
+      merged = coalesceFrameUpdate(merged, frame)
+      this.bufferedFrames.length = 0
+      this.bufferedFrames.push(merged)
+    } else {
+      this.bufferedFrames.push(frame)
+    }
+  }
+
   private handleStreamMessage(msg: BrokerMsg, hasRawOutput: boolean): void {
     switch (msg.kind) {
       case 'frame': {
@@ -729,38 +749,29 @@ export class BrokerSessionSource implements TerminalSource {
         if (this.sinks.size === 0) {
           // Coalesce & cap buffered frames while unsubscribed without dropping delta rows;
           // hold ack until a sink subscribes.
-          const last = this.bufferedFrames.at(-1)
-          if (msg.frame.fullSync || (last !== undefined && last.epoch !== msg.frame.epoch)) {
-            this.bufferedFrames.length = 0
-            this.bufferedFrames.push(msg.frame)
-          } else if (this.bufferedFrames.length >= MAX_BUFFERED_FRAMES) {
-            let merged = this.bufferedFrames[0]!
-            for (let i = 1; i < this.bufferedFrames.length; i += 1) {
-              merged = coalesceFrameUpdate(merged, this.bufferedFrames[i]!)
-            }
-            merged = coalesceFrameUpdate(merged, msg.frame)
-            this.bufferedFrames.length = 0
-            this.bufferedFrames.push(merged)
-          } else {
-            this.bufferedFrames.push(msg.frame)
-          }
+          this.pushBufferedFrame(msg.frame)
         } else {
-          for (const sink of this.sinks) sink.onFrame(msg.frame)
+          for (const sink of [...this.sinks]) {
+            if (this.disposed || !this.sinks.has(sink)) continue
+            sink.onFrame(msg.frame)
+          }
           // When a view subscribes with `manualAck`, it calls `ackFrame(seq)` after painting so
           // frame credit paces cleanly to actual render speed. Otherwise auto-ack immediately.
-          if (this.manualAckSinks.size === 0) {
+          if (!this.disposed && this.sinks.size > 0 && this.manualAckSinks.size === 0 && msg.frame.seq > this.lastAckedSeq) {
             this.ackFrame(msg.frame.seq)
           }
         }
         break
       }
       case 'searchMatches':
-        for (const sink of this.sinks) {
+        for (const sink of [...this.sinks]) {
+          if (this.disposed || !this.sinks.has(sink)) continue
           sink.onSearchMatches({ epoch: msg.epoch, matches: msg.matches, truncated: msg.truncated })
         }
         break
       case 'searchDelta':
-        for (const sink of this.sinks) {
+        for (const sink of [...this.sinks]) {
+          if (this.disposed || !this.sinks.has(sink)) continue
           sink.onSearchDelta({
             epoch: msg.epoch,
             fromLine: msg.fromLine,
@@ -780,7 +791,10 @@ export class BrokerSessionSource implements TerminalSource {
       case 'commandStarted':
       case 'commandFinished':
       case 'cwdChanged':
-        for (const sink of this.sinks) sink.onEvent?.(msg as SessionEvent)
+        for (const sink of [...this.sinks]) {
+          if (this.disposed || !this.sinks.has(sink)) continue
+          sink.onEvent?.(msg as SessionEvent)
+        }
         break
       case 'exited': {
         // Without SUB_RAW_OUTPUT, `exited` is the final frame on this stream (no trailing
@@ -788,7 +802,10 @@ export class BrokerSessionSource implements TerminalSource {
         // and `endedEvent` for late `subscribe()` callers, without emitting a synthetic `streamClosed`.
         this.endedEvent = msg as SessionEvent
         const currentSinks = hasRawOutput ? [...this.sinks] : this.disposeLocal(false)
-        for (const sink of currentSinks) sink.onEvent?.(msg as SessionEvent)
+        for (const sink of currentSinks) {
+          if (hasRawOutput && (this.disposed || !this.sinks.has(sink))) continue
+          sink.onEvent?.(msg as SessionEvent)
+        }
         break
       }
       case 'streamClosed':
@@ -818,9 +835,16 @@ export class BrokerSessionSource implements TerminalSource {
     if (options?.manualAck) this.manualAckSinks.add(sink)
     if (this.bufferedFrames.length > 0) {
       const frames = this.bufferedFrames.splice(0, this.bufferedFrames.length)
-      for (const f of frames) {
-        if (this.disposed || !this.sinks.has(sink)) break
-        sink.onFrame(f)
+      for (let i = 0; i < frames.length; i += 1) {
+        if (this.disposed || !this.sinks.has(sink)) {
+          if (!this.disposed && this.sinks.size === 0) {
+            const newlyBuffered = this.bufferedFrames.splice(0, this.bufferedFrames.length)
+            for (let j = i; j < frames.length; j += 1) this.pushBufferedFrame(frames[j]!)
+            for (const newer of newlyBuffered) this.pushBufferedFrame(newer)
+          }
+          break
+        }
+        sink.onFrame(frames[i]!)
       }
       if (!this.disposed && this.sinks.has(sink) && this.manualAckSinks.size === 0 && this.lastSeq > this.lastAckedSeq) {
         this.ackFrame(this.lastSeq)
@@ -832,7 +856,13 @@ export class BrokerSessionSource implements TerminalSource {
     return () => {
       this.sinks.delete(sink)
       const wasManual = this.manualAckSinks.delete(sink)
-      if (wasManual && this.manualAckSinks.size === 0 && this.lastSeq > this.lastAckedSeq) {
+      if (
+        !this.disposed &&
+        wasManual &&
+        this.sinks.size > 0 &&
+        this.manualAckSinks.size === 0 &&
+        this.lastSeq > this.lastAckedSeq
+      ) {
         this.ackFrame(this.lastSeq)
       }
     }

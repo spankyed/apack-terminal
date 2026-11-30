@@ -152,4 +152,49 @@ describe('0 ms local selection & text queries over cached RowStore', () => {
       end: { line: 0, col: 3 },
     })
   })
+
+  it('returns null for doubted rows so selection and copy fall back to authoritative broker RPCs (M5)', () => {
+    const store = new RowStore()
+    // Seed a pictured history row at line 0 and active rows at 1..2
+    store.apply(
+      frame({
+        seq: 1,
+        epoch: 1,
+        imagesGen: 1,
+        firstActiveLine: 1,
+        scrollbackLines: 1,
+        size: { cols: 10, rows: 2 },
+        rows: [row(1, 'active1'), row(2, 'active2')],
+      }),
+    )
+    store.absorb(1, 0, 1, [
+      row(0, 'pictured', {
+        pieces: [{ blob: new Uint8Array(32).fill(1), colStart: 0, colLen: 2, srcRect: [0, 0, 8, 8], dstPx: [8, 8] }],
+      }),
+    ])
+    expect(store.isDoubted(0)).toBe(false)
+    expect(localLineAt(store, 0)).toEqual({ start: { line: 0, col: 0 }, end: { line: 0, col: 9 } })
+    expect(localTextOf(store, { start: { line: 0, col: 0 }, end: { line: 0, col: 7 } })).toBe('pictured')
+
+    // Bump imagesGen -> RowStore marks pictured history row 0 as doubted!
+    store.apply(
+      frame({
+        seq: 2,
+        epoch: 1,
+        imagesGen: 2,
+        firstActiveLine: 1,
+        scrollbackLines: 1,
+        size: { cols: 10, rows: 2 },
+        rows: [row(1, 'active1'), row(2, 'active2')],
+      }),
+    )
+    expect(store.isDoubted(0)).toBe(true)
+    expect(localLineAt(store, 0)).toBeNull()
+    expect(localWordAt(store, { line: 0, col: 2 }, DEFAULT_WORD_DELIMITERS)).toBeNull()
+    expect(localTextOf(store, { start: { line: 0, col: 0 }, end: { line: 0, col: 7 } })).toBeNull()
+    expect(localTextOfRect(store, { start: { line: 0, col: 0 }, end: { line: 0, col: 7 } })).toBeNull()
+    // Non-doubted active row 2 (whose predecessor row 1 is also non-doubted & non-wrapped) resolves locally without RPC!
+    expect(store.isDoubted(2)).toBe(false)
+    expect(localLineAt(store, 2)).toEqual({ start: { line: 2, col: 0 }, end: { line: 2, col: 9 } })
+  })
 })

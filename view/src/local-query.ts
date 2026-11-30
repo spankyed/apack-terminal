@@ -63,6 +63,7 @@ const EMPTY_ROW: PackedRow = {
  * as empty non-wrapped rows so `fullSync` blank active lines never force a broker RPC fallback.
  */
 function resolveLocalRow(store: RowStore, line: number): PackedRow | undefined {
+  if (store.isDoubted(line)) return undefined
   const found = store.row(line)
   if (found !== undefined) return found
   if (line >= store.firstActive && line < store.end) return EMPTY_ROW

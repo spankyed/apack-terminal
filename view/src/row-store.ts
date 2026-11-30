@@ -69,6 +69,11 @@ export class RowStore {
     return page.slots[line - page.baseLine]
   }
 
+  /** Whether `line` was marked doubted after a scrollback/image shift and needs broker verification. */
+  isDoubted(line: number): boolean {
+    return this.doubted.has(line)
+  }
+
   private setRow(row: PackedRow): void {
     const line = row.line
     const pageIdx = Math.floor(line / PAGE_LINES)

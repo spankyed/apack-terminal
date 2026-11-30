@@ -493,6 +493,11 @@ export class PointerController {
       window.removeEventListener('pointercancel', up)
       this.host.thumb.removeEventListener('lostpointercapture', up)
       this.thumbRelease = null
+      try {
+        this.host.thumb.releasePointerCapture?.(pointerId)
+      } catch {
+        // Ignore when capture was already released or not active (e.g. synthetic events / lostpointercapture).
+      }
     }
     window.addEventListener('pointermove', move)
     window.addEventListener('pointerup', up)

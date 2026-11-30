@@ -230,13 +230,23 @@ mod tests {
             panic!("JobGuard::attach_handle must reject INVALID_HANDLE_VALUE");
         }
 
-        let mut child = std::process::Command::new("cmd.exe")
-            .args(["/C", "ping -n 30 127.0.0.1 >nul"])
-            .spawn()
-            .expect("spawn child");
-        let child_pid = child.id();
+        struct ReapGuard(std::process::Child);
+        impl Drop for ReapGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
 
-        let guard = JobGuard::attach_handle(child.as_handle()).expect("attach job via pinned handle");
+        let mut child = ReapGuard(
+            std::process::Command::new("cmd.exe")
+                .args(["/C", "ping -n 30 127.0.0.1 >nul"])
+                .spawn()
+                .expect("spawn child"),
+        );
+        let child_pid = child.0.id();
+
+        let guard = JobGuard::attach_handle(child.0.as_handle()).expect("attach job via pinned handle");
         // Give `cmd.exe` a brief moment to spawn `ping.exe` so the Job Object has >= 2 processes,
         // exercising the `ERROR_MORE_DATA` growth path when queried with `initial_capacity = 1`.
         std::thread::sleep(std::time::Duration::from_millis(200));
@@ -251,7 +261,7 @@ mod tests {
         let drop_started = std::time::Instant::now();
         drop(guard);
         let exited = loop {
-            if child.try_wait().expect("try_wait").is_some() {
+            if child.0.try_wait().expect("try_wait").is_some() {
                 break true;
             }
             if drop_started.elapsed() >= std::time::Duration::from_secs(3) {
@@ -259,11 +269,8 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         };
-        if !exited {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("child outlived JobGuard drop instead of being killed by KILL_ON_JOB_CLOSE");
-        }
+        assert!(exited, "child outlived JobGuard drop instead of being killed by KILL_ON_JOB_CLOSE");
+        drop(child);
 
         // Also exercise `JobGuard::attach(pid)` and `attach_child_job` directly (handle path,
         // null/INVALID_HANDLE_VALUE non-fallback, and `None` handle fallback to `JobGuard::attach`).
@@ -296,28 +303,34 @@ mod tests {
         assert!(attach_child_job(&FakeChild(None), 0).is_none());
         assert!(attach_child_job(&FakeChild(None), 1).is_none());
 
-        let mut child2 = std::process::Command::new("cmd.exe")
-            .args(["/C", "ping -n 30 127.0.0.1 >nul"])
-            .spawn()
-            .expect("spawn child2");
-        assert!(attach_child_job(&FakeChild(Some(0)), child2.id()).is_none());
-        if let Some(guard) = attach_child_job(&FakeChild(Some(INVALID_HANDLE_VALUE as usize)), child2.id()) {
+        let mut child2 = ReapGuard(
+            std::process::Command::new("cmd.exe")
+                .args(["/C", "ping -n 30 127.0.0.1 >nul"])
+                .spawn()
+                .expect("spawn child2"),
+        );
+        assert!(attach_child_job(&FakeChild(Some(0)), child2.0.id()).is_none());
+        if let Some(guard) = attach_child_job(&FakeChild(Some(INVALID_HANDLE_VALUE as usize)), child2.0.id()) {
             std::mem::forget(guard);
             panic!("attach_child_job must reject INVALID_HANDLE_VALUE");
         }
         let guard2 =
-            attach_child_job(&FakeChild(Some(child2.as_raw_handle() as usize)), 0).expect("attach via child handle");
-        assert!(guard2.owns(child2.id()).expect("owns child2"));
+            attach_child_job(&FakeChild(Some(child2.0.as_raw_handle() as usize)), 0).expect("attach via child handle");
+        assert!(guard2.owns(child2.0.id()).expect("owns child2"));
         drop(guard2);
-        let _ = child2.wait();
+        let _ = child2.0.wait();
+        drop(child2);
 
-        let mut child3 = std::process::Command::new("cmd.exe")
-            .args(["/C", "ping -n 30 127.0.0.1 >nul"])
-            .spawn()
-            .expect("spawn child3");
-        let guard3 = attach_child_job(&FakeChild(None), child3.id()).expect("fallback attach via pid");
-        assert!(guard3.owns(child3.id()).expect("owns child3"));
+        let mut child3 = ReapGuard(
+            std::process::Command::new("cmd.exe")
+                .args(["/C", "ping -n 30 127.0.0.1 >nul"])
+                .spawn()
+                .expect("spawn child3"),
+        );
+        let guard3 = attach_child_job(&FakeChild(None), child3.0.id()).expect("fallback attach via pid");
+        assert!(guard3.owns(child3.0.id()).expect("owns child3"));
         drop(guard3);
-        let _ = child3.wait();
+        let _ = child3.0.wait();
+        drop(child3);
     }
 }

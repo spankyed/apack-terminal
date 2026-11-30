@@ -181,6 +181,7 @@ export class ViewRenderer {
   private wantPictures(first: number, count: number): void {
     if (this.host.isEnded() || !this.host.isListening() || count <= 0) return
     for (const placement of this.placements) {
+      if (!Number.isFinite(placement.line) || !Number.isFinite(placement.cellSpan[1])) continue
       const pRows = Math.max(1, placement.cellSpan[1])
       if (placement.line + pRows <= first - count || placement.line >= first + count * 2) continue
       void this.host.imageCache.ensure(this.host.source, placement.blob, this.schedulePaint)
@@ -239,7 +240,10 @@ export class ViewRenderer {
 
     // 2. Anchored placements from `source.images()`
     for (const placement of this.placements) {
+      if (!Number.isFinite(placement.line) || !Number.isFinite(placement.col)) continue
       const [spanCols, spanRows] = placement.cellSpan
+      if (!Number.isFinite(spanCols) || !Number.isFinite(spanRows)) continue
+      if (!Number.isFinite(placement.zIndex)) continue
       const pRows = Math.max(1, spanRows)
       if (placement.line + pRows <= first || placement.line >= first + span) continue
       if (this.host.commands.hiddenIn(placement.line)) continue
