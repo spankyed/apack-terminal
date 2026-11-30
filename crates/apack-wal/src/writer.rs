@@ -1005,6 +1005,12 @@ impl WalHandle {
         self.failed.load(Ordering::Acquire)
     }
 
+    /// Returns `true` if the background writer currently has an unconsumed
+    /// [`RolloverHint::NeedKeyframe`] without clearing the flag.
+    pub fn rollover_needed(&self) -> bool {
+        self.rollover_needed.load(Ordering::Acquire)
+    }
+
     /// Returns `true` once when the background writer reports [`RolloverHint::NeedKeyframe`],
     /// atomically clearing the flag so the caller can capture and submit a fresh keyframe.
     pub fn take_rollover_needed(&self) -> bool {

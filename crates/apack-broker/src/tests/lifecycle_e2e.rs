@@ -153,6 +153,27 @@ fn e2e_leases_kept_pinning_tier2_compression_foreground_verify_and_kill_escalati
         }
         assert!(compressed_ok, "expected scrollback_bytes > 0 after rollover output & idle compression");
 
+        // Wait for the asynchronous WAL worker + shard idle tick to roll over segment 0 -> segment 1
+        // on disk while the session is idle (proving post-burst idle rollover works without extra PTY output).
+        let mut rolled_over_live = false;
+        let roll_dl = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < roll_dl {
+            let apks_count = std::fs::read_dir(&rec_dir)
+                .ok()
+                .map(|rd| {
+                    rd.filter_map(Result::ok)
+                        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("apks"))
+                        .count()
+                })
+                .unwrap_or(0);
+            if apks_count >= 2 {
+                rolled_over_live = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(rolled_over_live, "expected WAL segment rollover (>=2 .apks files) while idle after burst");
+
         c2.kill(s_roll).unwrap();
         for _ in 0..150 {
             if !c2.list_sessions().unwrap().iter().any(|s| s.id == s_roll) {
