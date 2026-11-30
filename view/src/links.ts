@@ -309,7 +309,8 @@ export function linkRuns(
   const at = runIndexAt(row, column)
   if (at === -1) return [own]
 
-  const target = link.target
+  const target = runTarget(row, at)
+  if (target === undefined || target === '') return [own]
   let first = at
   let last = at
   while (first >= 4 && runTarget(row, first - 4) === target && runsContiguous(row, first - 4, first)) {

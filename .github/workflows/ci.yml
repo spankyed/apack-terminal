@@ -46,7 +46,7 @@ jobs:
             *) base= ;;
           esac
           changed=$([ -n "$base" ] && git diff --name-only "$base" HEAD || true)
-          if [ -n "$base" ] && ! printf '%s\n' "$changed" | grep -qx 'view/README\.md' && ! printf '%s\n' "$changed" | grep -qvE '^docs/|\.md$'; then
+          if [ -n "$base" ] && [ -n "$changed" ] && ! grep -qx 'view/README\.md' <<< "$changed" && ! grep -qvE '^docs/|\.md$' <<< "$changed"; then
             echo "code=false" >> "$GITHUB_OUTPUT"
           else
             echo "code=true" >> "$GITHUB_OUTPUT"

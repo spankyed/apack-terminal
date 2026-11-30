@@ -119,18 +119,34 @@ describe('links (OSC 8 declared & URL/custom detectors on PackedRow)', () => {
       expect(linkAt(bad, 1, [urls]), `should reject ${target}`).toBeNull()
     }
 
-    // Valid ASCII-space-padded OSC 8 target returns the validated trimmed target
-    const padded = packRow({
+    // Valid ASCII-space-padded OSC 8 target returns the validated trimmed target AND joins multi-run/wrapped linkRuns
+    const paddedTop = packRow({
       line: 4,
+      flags: RowFlag.WRAPPED,
       links: ['', '  https://example.com/path?a=1  '],
-      runs: [{ colStart: 0, colLen: 4, text: 'good', linkIdx: 1 }],
+      runs: [
+        { colStart: 0, colLen: 2, text: 'go', linkIdx: 1 },
+        { colStart: 2, colLen: 2, text: 'od', linkIdx: 1 },
+      ],
     })
-    expect(linkAt(padded, 1, [urls])).toEqual({
+    const paddedBottom = packRow({
+      line: 5,
+      links: ['', '  https://example.com/path?a=1  '],
+      runs: [{ colStart: 0, colLen: 3, text: 'end', linkIdx: 1 }],
+    })
+    const paddedLink = linkAt(paddedTop, 1, [urls])
+    expect(paddedLink).toEqual({
       target: 'https://example.com/path?a=1',
       kind: 'declared',
       from: 0,
       to: 4,
     })
+    expect(
+      linkRuns(paddedLink!, paddedTop, 1, (l) => (l === 4 ? paddedTop : l === 5 ? paddedBottom : undefined)),
+    ).toEqual([
+      { line: 4, from: 0, to: 4 },
+      { line: 5, from: 0, to: 3 },
+    ])
   })
 
   it('supports custom host detectors', () => {

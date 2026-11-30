@@ -192,6 +192,7 @@ describe('0 ms local selection & text queries over cached RowStore', () => {
     expect(localLineAt(store, 0)).toBeNull()
     expect(localWordAt(store, { line: 0, col: 2 }, DEFAULT_WORD_DELIMITERS)).toBeNull()
     expect(localTextOf(store, { start: { line: 0, col: 0 }, end: { line: 0, col: 7 } })).toBeNull()
+    expect(localTextOfRect(store, { start: { line: 0, col: 0 }, end: { line: 0, col: 7 } })).toBeNull()
     // Non-doubted active row 2 (whose predecessor row 1 is also non-doubted & non-wrapped) resolves locally without RPC!
     expect(store.isDoubted(2)).toBe(false)
     expect(localLineAt(store, 2)).toEqual({ start: { line: 2, col: 0 }, end: { line: 2, col: 9 } })

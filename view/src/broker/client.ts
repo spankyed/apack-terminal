@@ -718,6 +718,24 @@ export class BrokerSessionSource implements TerminalSource {
     }
   }
 
+  private pushBufferedFrame(frame: FrameUpdate): void {
+    const last = this.bufferedFrames.at(-1)
+    if (frame.fullSync || (last !== undefined && last.epoch !== frame.epoch)) {
+      this.bufferedFrames.length = 0
+      this.bufferedFrames.push(frame)
+    } else if (this.bufferedFrames.length >= MAX_BUFFERED_FRAMES) {
+      let merged = this.bufferedFrames[0]!
+      for (let i = 1; i < this.bufferedFrames.length; i += 1) {
+        merged = coalesceFrameUpdate(merged, this.bufferedFrames[i]!)
+      }
+      merged = coalesceFrameUpdate(merged, frame)
+      this.bufferedFrames.length = 0
+      this.bufferedFrames.push(merged)
+    } else {
+      this.bufferedFrames.push(frame)
+    }
+  }
+
   private handleStreamMessage(msg: BrokerMsg, hasRawOutput: boolean): void {
     switch (msg.kind) {
       case 'frame': {
@@ -731,21 +749,7 @@ export class BrokerSessionSource implements TerminalSource {
         if (this.sinks.size === 0) {
           // Coalesce & cap buffered frames while unsubscribed without dropping delta rows;
           // hold ack until a sink subscribes.
-          const last = this.bufferedFrames.at(-1)
-          if (msg.frame.fullSync || (last !== undefined && last.epoch !== msg.frame.epoch)) {
-            this.bufferedFrames.length = 0
-            this.bufferedFrames.push(msg.frame)
-          } else if (this.bufferedFrames.length >= MAX_BUFFERED_FRAMES) {
-            let merged = this.bufferedFrames[0]!
-            for (let i = 1; i < this.bufferedFrames.length; i += 1) {
-              merged = coalesceFrameUpdate(merged, this.bufferedFrames[i]!)
-            }
-            merged = coalesceFrameUpdate(merged, msg.frame)
-            this.bufferedFrames.length = 0
-            this.bufferedFrames.push(merged)
-          } else {
-            this.bufferedFrames.push(msg.frame)
-          }
+          this.pushBufferedFrame(msg.frame)
         } else {
           for (const sink of [...this.sinks]) {
             if (this.disposed || !this.sinks.has(sink)) continue
@@ -753,7 +757,7 @@ export class BrokerSessionSource implements TerminalSource {
           }
           // When a view subscribes with `manualAck`, it calls `ackFrame(seq)` after painting so
           // frame credit paces cleanly to actual render speed. Otherwise auto-ack immediately.
-          if (!this.disposed && this.sinks.size > 0 && this.manualAckSinks.size === 0) {
+          if (!this.disposed && this.sinks.size > 0 && this.manualAckSinks.size === 0 && msg.frame.seq > this.lastAckedSeq) {
             this.ackFrame(msg.frame.seq)
           }
         }
@@ -833,7 +837,11 @@ export class BrokerSessionSource implements TerminalSource {
       const frames = this.bufferedFrames.splice(0, this.bufferedFrames.length)
       for (let i = 0; i < frames.length; i += 1) {
         if (this.disposed || !this.sinks.has(sink)) {
-          if (!this.disposed) this.bufferedFrames.unshift(...frames.slice(i))
+          if (!this.disposed && this.sinks.size === 0) {
+            const newlyBuffered = this.bufferedFrames.splice(0, this.bufferedFrames.length)
+            for (let j = i; j < frames.length; j += 1) this.pushBufferedFrame(frames[j]!)
+            for (const newer of newlyBuffered) this.pushBufferedFrame(newer)
+          }
           break
         }
         sink.onFrame(frames[i]!)

@@ -478,5 +478,66 @@ describe('TerminalView v2 core lifecycle', () => {
     window.dispatchEvent(Object.assign(new MouseEvent('pointerup', { button: 0, clientY: 10 }), { pointerId: 7 }))
     expect(releasedIds).toEqual([7])
     thumbMount.view.dispose()
+
+    // 5. H4: Disposing/unmounting inside `onCommands` or `onFound` during epoch reset aborts take()
+    //    before `fetchCommands()` / `syncFrameImages()` / `schedule()`!
+    const cmdDispSrc = new FakeSource()
+    let cmdDispView!: ReturnType<typeof mountedView>['view']
+    let disposeOnNextCmds = false
+    const cmdDispMount = mountedView(
+      {
+        onCommands: () => {
+          if (disposeOnNextCmds) {
+            disposeOnNextCmds = false
+            cmdDispView.dispose()
+          }
+        },
+      },
+      cmdDispSrc,
+    )
+    cmdDispView = cmdDispMount.view
+    cmdDispSrc.send(frame({ seq: 1, epoch: 1, rows: [row(0, 'r1')] }))
+    cmdDispMount.painted()
+    cmdDispSrc.pushEvent({ kind: 'commandStarted', record: liveCmd })
+    const cmdDispAsked = cmdDispSrc.commandsAsked
+    const cmdDispImgs = cmdDispSrc.imagesAsked
+    disposeOnNextCmds = true
+    cmdDispSrc.send(frame({ seq: 2, epoch: 2, imagesGen: 2, rows: [row(0, 'r2')] }))
+    expect(disposeOnNextCmds).toBe(false)
+    expect(cmdDispSrc.commandsAsked).toBe(cmdDispAsked)
+    expect(cmdDispSrc.imagesAsked).toBe(cmdDispImgs)
+    expect(framesWaiting()).toBe(0)
+
+    const foundDispSrc = new FakeSource()
+    let foundDispView!: ReturnType<typeof mountedView>['view']
+    let unmountOnNextFound = false
+    const foundDispMount = mountedView(
+      {
+        onFound: () => {
+          if (unmountOnNextFound) {
+            unmountOnNextFound = false
+            foundDispView.unmount()
+          }
+        },
+      },
+      foundDispSrc,
+    )
+    foundDispView = foundDispMount.view
+    foundDispSrc.searchResult = {
+      epoch: 1,
+      matches: [{ start: { line: 0, col: 0 }, end: { line: 0, col: 5 } }],
+      truncated: false,
+    }
+    foundDispSrc.send(frame({ seq: 1, epoch: 1, rows: [row(0, 'needle')] }))
+    foundDispMount.painted()
+    await foundDispView.find('needle')
+    foundDispMount.painted()
+    const foundAsked = foundDispSrc.commandsAsked
+    unmountOnNextFound = true
+    foundDispSrc.send(frame({ seq: 2, epoch: 2, rows: [row(0, 'reset')] }))
+    expect(unmountOnNextFound).toBe(false)
+    expect(foundDispSrc.commandsAsked).toBe(foundAsked)
+    expect(framesWaiting()).toBe(0)
+    foundDispView.dispose()
   })
 })

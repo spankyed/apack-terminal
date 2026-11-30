@@ -616,7 +616,9 @@ export class TerminalView {
       if (this.disposed || !this.listening) return
       this.pointer.resetHover()
       this.commandFolds.setCommands([])
+      if (this.disposed || !this.listening) return
       this.search.resetForEpoch()
+      if (this.disposed || !this.listening) return
       this.fetchCommands()
     } else {
       for (const line of changed) this.renderer.deleteDrawing(line)

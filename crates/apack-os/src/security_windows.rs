@@ -120,10 +120,11 @@ mod tests {
         let sddl = sd
             .serialize(OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, |s| s.to_string_lossy())
             .expect("serialize owner-only descriptor");
-        assert!(sddl.starts_with("O:"), "expected explicit owner in SDDL, got {sddl}");
-        assert!(sddl.contains("D:P("), "expected protected owner-only DACL in SDDL, got {sddl}");
-        assert!(sddl.contains(&text), "expected current user SID {text} in SDDL, got {sddl}");
-        assert!(sddl.contains("SY"), "expected SYSTEM ACE in SDDL, got {sddl}");
-        assert!(!sddl.contains("WD"), "must never grant Everyone (WD): {sddl}");
+        let (owner, dacl) =
+            sddl.split_once("D:P(").unwrap_or_else(|| panic!("expected protected owner-only DACL in SDDL, got {sddl}"));
+        let owner_sid =
+            owner.strip_prefix("O:").unwrap_or_else(|| panic!("expected explicit owner in SDDL, got {sddl}"));
+        assert!(!owner_sid.is_empty(), "expected non-empty owner SID in SDDL, got {sddl}");
+        assert_eq!(dacl, format!("A;;GA;;;{owner_sid})(A;;GA;;;SY)"), "unexpected DACL in SDDL: {sddl}");
     }
 }

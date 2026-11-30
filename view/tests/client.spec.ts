@@ -878,6 +878,45 @@ describe('TerminalClient & BrokerSessionSource', () => {
     expect(acks.length).toBe(acksBeforeReplay + 1)
     unsubNext()
 
+    // 5. H4: Replacement sinkB subscribing before sinkA unsubscribes during replay MUST NOT leak
+    //    stale frames into bufferedFrames for a later sinkC!
+    const handoff = await client.attachSession(205)
+    pipe.pushBroker(handoff.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(1, 'h1') })
+    pipe.pushBroker(handoff.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(2, 'h2') })
+    const handoffA: number[] = []
+    const handoffB: number[] = []
+    const handoffC: number[] = []
+    let unsubHandoffB!: () => void
+    const sinkA = {
+      onFrame: (f: FrameUpdate) => {
+        handoffA.push(f.seq)
+        if (f.seq === 1) {
+          unsubHandoffB = handoff.subscribe({
+            onFrame: (fb) => handoffB.push(fb.seq),
+            onSearchMatches: () => {},
+            onSearchDelta: () => {},
+          })
+          const removeA = handoff.subscribe(sinkA)
+          removeA()
+        }
+      },
+      onSearchMatches: () => {},
+      onSearchDelta: () => {},
+    }
+    handoff.subscribe(sinkA, { manualAck: true })
+    expect(handoffA).toEqual([1])
+    pipe.pushBroker(handoff.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(3, 'h3') })
+    expect(handoffB).toEqual([3])
+    const unsubHandoffC = handoff.subscribe({
+      onFrame: (fc) => handoffC.push(fc.seq),
+      onSearchMatches: () => {},
+      onSearchDelta: () => {},
+    })
+    // sinkC MUST NOT receive stale frame 2 from bufferedFrames!
+    expect(handoffC).toEqual([])
+    unsubHandoffB()
+    unsubHandoffC()
+
     client.close()
   })
 })
