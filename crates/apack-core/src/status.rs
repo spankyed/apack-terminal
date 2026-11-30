@@ -473,6 +473,13 @@ impl StatusTable {
             self.records.remove(&id);
             effects.push(StatusEffect::Cleared { id });
         }
+        // Freeze inherited `app` onto retained terminal (`Done`/`Error`) records so removing their
+        // active ancestor never causes a subsequent `refresh_descendant_apps` pass to clear `app`.
+        for entry in self.records.values_mut() {
+            if entry.own_app.is_none() {
+                entry.own_app = entry.record.app.clone();
+            }
+        }
     }
 
     /// Clears active/in-progress statuses (`Idle`, `Working`, `Blocked`) when a session exits
@@ -694,5 +701,43 @@ mod tests {
         fx.clear();
         t2.ingest_update(report(None), WallMs::from_millis(21), &mut fx);
         assert!(fx.is_empty(), "app-less entry must deduplicate identical repeat");
+
+        // L12: clear_active_on_command_finished freezes inherited `app` onto retained Done/Error records.
+        let mut t3 = StatusTable::new();
+        t3.ingest_update(report(Some("codex")), WallMs::from_millis(30), &mut fx);
+        t3.ingest_update(
+            ProgramStatusUpdate::Set {
+                id: String::from("sub"),
+                state: StatusState::Done,
+                kind: None,
+                progress: None,
+                app: None,
+                title: Some(String::from("finished")),
+                message: None,
+            },
+            WallMs::from_millis(31),
+            &mut fx,
+        );
+        assert_eq!(t3.get("sub").unwrap().app.as_deref(), Some("codex"));
+        fx.clear();
+        t3.clear_active_on_command_finished(&mut fx);
+        assert!(t3.get("").is_none());
+        assert_eq!(t3.get("sub").unwrap().app.as_deref(), Some("codex"));
+        // Trigger refresh_descendant_apps via a new sibling update: retained `sub` MUST keep `codex`!
+        t3.ingest_update(
+            ProgramStatusUpdate::Set {
+                id: String::from("other"),
+                state: StatusState::Working,
+                kind: None,
+                progress: None,
+                app: Some(String::from("other-app")),
+                title: None,
+                message: None,
+            },
+            WallMs::from_millis(32),
+            &mut fx,
+        );
+        t3.ingest_update(ProgramStatusUpdate::Clear { id: String::from("other") }, WallMs::from_millis(33), &mut fx);
+        assert_eq!(t3.get("sub").unwrap().app.as_deref(), Some("codex"));
     }
 }

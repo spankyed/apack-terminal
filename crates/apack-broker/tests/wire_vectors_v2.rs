@@ -1157,7 +1157,7 @@ fn golden_wire_vectors_v2_match_committed_file() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf();
     let path = root.join("node").join("wire-vectors-v2.json");
 
-    if std::env::var_os("UPDATE_VECTORS").is_some() {
+    if std::env::var_os("UPDATE_VECTORS").as_deref() == Some(std::ffi::OsStr::new("1")) {
         std::fs::write(&path, &generated).expect("write node/wire-vectors-v2.json");
         return;
     }

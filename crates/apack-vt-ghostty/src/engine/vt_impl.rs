@@ -544,8 +544,11 @@ impl GhosttyEngine {
         let step = cols_aware_batch_rows(self.size.cols.get(), batch_lines);
         let max_batch_rows = step.saturating_mul(2).min(MAX_FORMAT_BATCH_ROWS);
         let max_col = self.size.cols.get().saturating_sub(1);
-        let start_col = if start_line == span.start.line { span.start.col } else { 0 };
-        let end_col = if end_line == span.end.line { span.end.col } else { max_col };
+        let start_col = if start_line == span.start.line { span.start.col.min(max_col) } else { 0 };
+        let end_col = if end_line == span.end.line { span.end.col.min(max_col) } else { max_col };
+        if start_line == end_line && start_col > end_col {
+            return String::new();
+        }
         let mut out = String::new();
         let mut cur_line = start_line;
         let mut prev_wrapped = false;

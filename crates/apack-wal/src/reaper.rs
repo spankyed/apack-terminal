@@ -144,7 +144,7 @@ impl WalReaper {
             if empty {
                 return true;
             }
-            let rem = deadline.map_or(Duration::ZERO, |dl| dl.saturating_duration_since(Instant::now()));
+            let rem = deadline.map_or(DRAIN_POLL_INTERVAL, |dl| dl.saturating_duration_since(Instant::now()));
             if rem.is_zero() {
                 return false;
             }

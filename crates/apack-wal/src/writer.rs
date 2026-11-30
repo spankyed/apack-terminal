@@ -35,7 +35,7 @@ use crate::format::{
 };
 use crate::reader::read_sealed_header_and_footer;
 use crate::reaper::{WalReaper, global_reaper};
-use crate::safe_fs::{create_private_file, open_regular_rw, read_regular_file_bounded, sync_dir};
+use crate::safe_fs::{check_file_size, create_private_file, open_regular_rw, read_regular_file_bounded, sync_dir};
 use crate::{
     DEFAULT_BUDGET_BYTES, DEFAULT_MAX_BACKLOG_BYTES, DEFAULT_MAX_NON_GROUND_BYTES, DEFAULT_SEGMENT_TARGET_BYTES,
     MAX_SEGMENT_FILE_BYTES, MIN_SEGMENT_TARGET_BYTES, WalError,
@@ -211,6 +211,7 @@ impl WalWriter {
                 && let Some((first, footer, file_len)) = read_sealed_header_and_footer(&path)?
                 && let WalRecord::Keyframe(kf) = first.record
             {
+                check_file_size(file_len, max_file_bytes, "WAL segment file")?;
                 last_at_ms = last_at_ms.max(footer.last_ms);
                 closed.push(ClosedSegment {
                     id: seg_id,
@@ -261,6 +262,11 @@ impl WalWriter {
             last_at_ms = last_at_ms.max(seg_last_ms);
             let record_count = u32::try_from(scan.records.len()).unwrap_or(u32::MAX);
 
+            // Enforce the footer-inclusive segment cap BEFORE opening RW or truncating torn tails.
+            if (scan.valid_records_end as u64).saturating_add(crate::SEGMENT_FOOTER_LEN as u64) > max_file_bytes {
+                return Err(WalError::LimitExceeded("WAL segment file"));
+            }
+
             // Atomically check pin state and truncate/seal under the registry mutex so no
             // concurrent `WalReader::open` (`discover_and_pin`) can observe a half-mutated segment.
             let mutated = registry.try_mutate_if_unpinned(&canonical, seg_id, || {
@@ -269,7 +275,7 @@ impl WalWriter {
                     file.set_len(scan.valid_records_end as u64)?;
                     file.sync_data()?;
                 }
-                file.seek(SeekFrom::End(0))?;
+                file.seek(SeekFrom::Start(scan.valid_records_end as u64))?;
 
                 if !is_last {
                     // Earlier unsealed segment: seal it now so `closed` holds only properly sealed segments.
@@ -289,10 +295,6 @@ impl WalWriter {
                     )?;
                     Ok((None, Some(sealed_len)))
                 } else {
-                    if (scan.valid_records_end as u64).saturating_add(crate::SEGMENT_FOOTER_LEN as u64) > max_file_bytes
-                    {
-                        return Err(WalError::LimitExceeded("WAL segment file"));
-                    }
                     Ok((Some(file), None))
                 }
             })?;
@@ -1001,6 +1003,15 @@ fn push_backlog_gap_locked(state: &mut QueueState, at_ms: u64, dropped_bytes: u6
     }
 }
 
+pub(crate) const fn can_admit_segment_locked(
+    closed: bool,
+    control_queued: usize,
+    queued_bytes: usize,
+    max_backlog: usize,
+) -> bool {
+    !closed && control_queued < MAX_CONTROL_QUEUE_LEN && queued_bytes <= max_backlog
+}
+
 impl WalHandle {
     /// Returns the configured maximum async backlog byte cap for this handle.
     pub fn max_backlog_bytes(&self) -> usize {
@@ -1024,22 +1035,21 @@ impl WalHandle {
         self.rollover_needed.swap(false, Ordering::AcqRel)
     }
 
-    /// Lightweight O(1) preflight matching [`Self::start_segment`] admission rules so callers
-    /// skip expensive keyframe extraction when the async worker is failed, closed, or backlogged.
+    /// Lightweight O(1) preflight matching [`Self::start_segment`] admission rules 1:1 so callers
+    /// never waste `capture_keyframe()` work under partial backlog.
     pub fn can_accept_segment(&self) -> bool {
         if self.is_failed() {
             return false;
         }
         let (lock, _) = &*self.shared;
         let state = lock.lock().unwrap_or_else(|e| e.into_inner());
-        !state.closed
-            && state.control_queued < MAX_CONTROL_QUEUE_LEN
-            && (state.queued_bytes == 0 || state.queued_bytes < self.max_backlog)
+        can_admit_segment_locked(state.closed, state.control_queued, state.queued_bytes, self.max_backlog)
     }
 
-    /// Enqueues a new segment starting with `keyframe`, bounded by BOTH [`MAX_CONTROL_QUEUE_LEN`]
-    /// and `max_backlog_bytes` (admitting a single keyframe when the queue is empty so rollovers
-    /// never deadlock, while preventing zero-cost rollover cascades from exhausting RAM).
+    /// Enqueues a new segment starting with `keyframe` using strictly monotonic admission
+    /// (`!closed && control_queued < MAX_CONTROL_QUEUE_LEN && queued_bytes <= max_backlog`),
+    /// matching [`Self::can_accept_segment`] 1:1 and charging `queued_bytes` so total peak memory
+    /// stays bounded by `max_backlog + max_keyframe_bytes`.
     pub fn start_segment(&self, at_ms: u64, keyframe: KeyframeV2) -> bool {
         if self.is_failed() {
             return false;
@@ -1047,12 +1057,10 @@ impl WalHandle {
         let cost = keyframe.estimated_memory_bytes().max(1);
         let (lock, cv) = &*self.shared;
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if state.closed || state.control_queued >= MAX_CONTROL_QUEUE_LEN {
+        if !can_admit_segment_locked(state.closed, state.control_queued, state.queued_bytes, self.max_backlog) {
             return false;
         }
-        if !try_reserve_blob_backlog(&mut state.queued_bytes, cost, self.max_backlog) {
-            return false;
-        }
+        state.queued_bytes = state.queued_bytes.saturating_add(cost);
         state.control_queued += 1;
         state.queue.push_back((cost, WorkerCmd::StartSegment { at_ms, keyframe: Box::new(keyframe) }));
         cv.notify_one();

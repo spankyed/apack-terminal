@@ -28,8 +28,7 @@ use crate::{
     MAX_STREAMS_PER_CONN,
 };
 
-/// Maximum wire-encoded size of any single protocol frame (14-byte header + 8 MiB payload).
-/// Maximum encoded wire size of a single broker frame (`FRAME_HEADER_LEN + MAX_FRAME_PAYLOAD`).
+/// Maximum wire-encoded size of any single protocol frame (`FRAME_HEADER_LEN + MAX_FRAME_PAYLOAD`).
 pub const MAX_WIRE_FRAME_BYTES: usize = apack_proto::FRAME_HEADER_LEN + apack_proto::MAX_FRAME_PAYLOAD;
 
 /// Client name reported by `apack-terminal inspect` so read-only diagnostic probes do not flip

@@ -361,4 +361,35 @@ fn session_machine_direct_rpcs_and_wait_outcomes() {
         view.rows.iter().any(|r| r.contains("SIM_FINAL_SYNC")),
         "final frame held under DEC 2026 sync hold must flush before Exited on !RAW_OUTPUT stream"
     );
+
+    // L13: Even when pacer credit is exhausted (`auto_ack = false`), `exit_session` flushes the
+    // final frame via `publish_final_frame` (non-droppable P2 Event lane) ahead of `Exited`.
+    let mut world2 = SimWorld::new(42);
+    let sid2 = SessionId::new(2).unwrap();
+    world2.add_session(sid2, GridSize::new(40, 6).unwrap(), ResizePolicy::LatestActive, MarksMode::Claimed);
+    let conn2 = ConnId::new(2).unwrap();
+    world2.connect_client(conn2);
+    world2.set_auto_ack(false);
+    let st2 = NonZeroStreamId::new(2).unwrap();
+    world2.send_client_msg(
+        conn2,
+        StreamId::CONTROL,
+        RequestId::from_raw(2),
+        &ClientMsg::Attach {
+            session: sid2,
+            stream_id: st2,
+            flags: SubFlags::from_bits(SubFlags::VIEW | SubFlags::EVENTS).unwrap(),
+            initial_viewport: None,
+            initial_output_credit: 0,
+            initial_frame_credit: FrameCredit { max_frames: 1, max_bytes: 262_144 },
+        },
+    );
+    world2.feed_pty(sid2, b"FIRST_CONSUMES_CREDIT\r\n");
+    world2.feed_pty(sid2, b"FINAL_WHILE_PACER_STALLED");
+    world2.exit_session(sid2, Some(0), None);
+    let view2 = world2.client_view(conn2, st2).expect("client view2");
+    assert!(
+        view2.rows.iter().any(|r| r.contains("FINAL_WHILE_PACER_STALLED")),
+        "exit_session must route final frame through publish_final_frame even with 0 pacer credit"
+    );
 }

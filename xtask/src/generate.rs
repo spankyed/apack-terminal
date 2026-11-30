@@ -57,6 +57,7 @@ pub fn check(root: &Path) -> Result<(), String> {
     }
     match Command::new(env!("CARGO"))
         .args(["test", "--locked", "-p", "apack-broker", "--test", "wire_vectors_v2"])
+        .env_remove("UPDATE_VECTORS")
         .current_dir(root)
         .output()
     {

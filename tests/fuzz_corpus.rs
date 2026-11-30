@@ -195,6 +195,55 @@ fn committed_seeds_exercise_deep_parser_branches() {
     assert!(restored_count >= 5, "expected at least 5 v2_vt seeds to export+restore cleanly, got {restored_count}");
 }
 
+#[test]
+fn restore_snapshot_rejects_corrupted_and_mutated_bytes_safely() {
+    use std::num::NonZeroU16;
+    use std::sync::{Arc, Mutex};
+
+    use apack_core::vt::VtEngine;
+    use apack_proto::types::{CellPx, GridSize};
+    use apack_vt_ghostty::{GhosttyConfig, GhosttyEngine, ImageStore};
+
+    let mut vt = GhosttyEngine::new(GhosttyConfig {
+        size: GridSize { cols: NonZeroU16::new(40).unwrap(), rows: NonZeroU16::new(12).unwrap() },
+        cell_px: CellPx { width: 8, height: 16 },
+        scrollback_lines: 64,
+        allow_images: true,
+        terminfo_name: String::from("xterm-256color"),
+        image_store: Some(Arc::new(Mutex::new(ImageStore::new(1 << 20)))),
+    })
+    .expect("construct GhosttyEngine");
+    let mut ev = Vec::new();
+    vt.feed(b"\x1b[31mhello world\x1b[0m\r\nsecond line\r\n", &mut ev);
+    let valid_snap = vt.export_snapshot(64 * 1024).expect("export valid snapshot");
+    assert!(valid_snap.len() >= 16);
+
+    // 1. Empty, tiny, all-zero, and all-0xFF untrusted inputs must never panic or UB.
+    for malformed in [&[][..], &[0u8; 4][..], &[0xFFu8; 64][..], b"APACK_CORRUPT_HEADER_1234567890"] {
+        assert!(vt.restore_snapshot(malformed).is_err(), "malformed snapshot must return Err");
+    }
+
+    // 2. Prefix truncations across the valid binary snapshot.
+    for &cut in &[1usize, 4, 8, 16, valid_snap.len() / 2, valid_snap.len().saturating_sub(1)] {
+        let _ = vt.restore_snapshot(&valid_snap[..cut]);
+    }
+
+    // 3. Deterministic single-byte bit-flips and 0xFF length-bomb mutations across the snapshot.
+    let stride = (valid_snap.len() / 24).max(1);
+    for idx in (0..valid_snap.len()).step_by(stride) {
+        let mut flipped = valid_snap.clone();
+        flipped[idx] ^= 0xFF;
+        let _ = vt.restore_snapshot(&flipped);
+    }
+    let mut trailing = valid_snap.clone();
+    trailing.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0xFF, 0xFF, 0xFF, 0xFF]);
+    let _ = vt.restore_snapshot(&trailing);
+
+    // 4. Engine remains completely usable and restores the clean valid snapshot afterward.
+    vt.restore_snapshot(&valid_snap).expect("valid snapshot still restores cleanly after adversarial inputs");
+    vt.feed(b"still alive\r\n", &mut ev);
+}
+
 /// Regenerates the compact deterministic seed corpora under `fuzz/seeds/<target>/`.
 ///
 /// Run manually with:

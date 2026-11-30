@@ -256,6 +256,7 @@ impl MarksTracker {
     pub fn on_session_exit(&mut self, now: WallMs, effects: &mut Vec<MarkEffect>) {
         self.at_prompt = false;
         self.active_vouched_seq = None;
+        self.pending_command = None;
         let Some(idx) = self.active_index.take() else {
             return;
         };
@@ -466,6 +467,7 @@ impl MarksTracker {
                 effects.push(MarkEffect::CommandStarted(record));
             }
             "D" => {
+                self.pending_command = None;
                 let status_str = arg.map(|s| s.split(';').next().unwrap_or(s));
                 let parsed_code = status_str.and_then(parse_exit_status);
                 if let Some(idx) = self.active_index.take()
@@ -547,5 +549,34 @@ const fn hex_nibble(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unkeyed_d_and_session_exit_clear_stale_pending_command() {
+        let mut tracker = MarksTracker::new(MarksMode::Claimed);
+        let mut fx = Vec::new();
+        tracker.on_osc633("E;stale-cmd", 0, WallMs::from_millis(1), &mut fx);
+        tracker.on_osc633("D;0", 0, WallMs::from_millis(2), &mut fx);
+        fx.clear();
+        tracker.on_osc633("C", 1, WallMs::from_millis(3), &mut fx);
+        assert!(
+            matches!(fx.as_slice(), [MarkEffect::CommandStarted(rec)] if rec.command.is_none()),
+            "unkeyed D must clear pending_command before next C: {fx:?}"
+        );
+
+        fx.clear();
+        tracker.on_osc633("E;before-exit", 2, WallMs::from_millis(4), &mut fx);
+        tracker.on_session_exit(WallMs::from_millis(5), &mut fx);
+        fx.clear();
+        tracker.on_osc633("C", 3, WallMs::from_millis(6), &mut fx);
+        assert!(
+            matches!(fx.as_slice(), [MarkEffect::CommandStarted(rec)] if rec.command.is_none()),
+            "on_session_exit must clear pending_command: {fx:?}"
+        );
     }
 }

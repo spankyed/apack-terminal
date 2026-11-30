@@ -375,6 +375,11 @@ impl SimWorld {
         self.pump_all_outbound();
     }
 
+    /// Enables or disables automatic client `FrameAck` responses (used by backpressure tests).
+    pub fn set_auto_ack(&mut self, enabled: bool) {
+        self.auto_ack = enabled;
+    }
+
     /// Flushes any delayed client `FrameAck`s accumulated while `auto_ack == false`.
     pub fn flush_pending_acks(&mut self) {
         let pending = core::mem::take(&mut self.pending_acks);
@@ -701,6 +706,30 @@ impl SimWorld {
         }
     }
 
+    fn flush_final_views(&mut self, sid: SessionId) {
+        let subs = self.sessions.get(&sid).map_or_else(Vec::new, SessionMachine::view_subscribers);
+        for (key, att) in subs {
+            let (conn, stream_id) = key;
+            let now = self.now;
+            let broker = &mut self.broker;
+            let mut b_actions = Vec::new();
+            if let Some(sess) = self.sessions.get_mut(&sid) {
+                sess.mark_view_full_sync(key);
+                let _ = sess.try_publish_view(key, |mut frame| {
+                    let Some(next_seq) = broker.peek_next_frame_seq(conn, stream_id, att) else {
+                        return false;
+                    };
+                    frame.full_sync = true;
+                    frame.scroll_delta = 0;
+                    frame.seq = next_seq;
+                    broker.publish_final_frame(conn, stream_id, att, frame, now, &mut b_actions);
+                    true
+                });
+            }
+            self.process_broker_actions(b_actions);
+        }
+    }
+
     fn process_session_effects(&mut self, sid: SessionId, effects: Vec<SessionEffect>) {
         let mut views_dirty = false;
         for ef in effects {
@@ -708,7 +737,7 @@ impl SimWorld {
                 SessionEffect::Send { conn, stream_id, attachment, req_id, priority, msg } => {
                     if let (BrokerMsg::Exited { .. }, true) = (&msg, views_dirty) {
                         views_dirty = false;
-                        self.flush_dirty_views(sid);
+                        self.flush_final_views(sid);
                     }
                     if let Some(att) = attachment {
                         let Some(nz) = NonZeroStreamId::new(stream_id.raw()) else {
