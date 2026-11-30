@@ -32,7 +32,6 @@ use crate::{fill_random, now_unix_ms};
 use super::protocol::ShardCmdPermit;
 use super::replay::{
     build_keyframe_engine, build_machine_from_slice, hydrate_slice_blobs, maybe_rollover_wal, restore_machine_from_dir,
-    restore_machine_from_slice,
 };
 use super::{DEFAULT_SCROLLBACK_LINES, LivePty, LiveSession, ReactorEvent, ShardRunner};
 
@@ -489,7 +488,7 @@ impl ShardRunner {
                 }
             };
 
-            restore_machine_from_slice(&mut sess.machine, fresh_engine, &slice, None, true, &mut effects);
+            sess.install_restored_engine(fresh_engine, &slice, None, true, &mut effects);
             let actual = target_ms.saturating_sub(first_ms);
             sess.rewind_at_ms = actual;
             actual

@@ -332,6 +332,7 @@ fn all_broker_messages() -> Vec<BrokerMsg> {
             Some(BlockedKind::Permission),
             Confirmed::Matched,
         ))),
+        BrokerMsg::ProgramStatusCleared { id: "build-1".to_owned() },
         BrokerMsg::CommandStarted(Box::new(sample_command(CommandOutcome::Running))),
         BrokerMsg::CommandFinished(Box::new(sample_command(CommandOutcome::Exited(VouchedExitCode::from_vouched(1))))),
         BrokerMsg::CwdChanged { cwd: "/workspace".to_owned() },
@@ -1692,4 +1693,36 @@ fn packed_row_text_cap_links_resume_token_and_image_placement_validation() {
         ClientMsg::decode(msg_type::SPAWN, w.as_slice()),
         Err(WireError::LimitExceeded("spawn scrollback_limit"))
     );
+}
+
+#[test]
+fn clamp_linear_span_enforces_inversion_and_oob_boundaries() {
+    let span = |sl, sc, el, ec| CellSpan { start: CellPos { line: sl, col: sc }, end: CellPos { line: el, col: ec } };
+    // Degenerate bounds or inverted spans rejected before clamping.
+    assert_eq!(span(0, 0, 0, 0).clamp_linear(0, 5, 0), None);
+    assert_eq!(span(0, 0, 0, 0).clamp_linear(6, 5, 4), None);
+    assert_eq!(span(2, 0, 1, 3).clamp_linear(0, 5, 4), None);
+    assert_eq!(span(0, 30, 0, 25).clamp_linear(0, 5, 4), None);
+    assert_eq!(span(0, 3, 0, 1).clamp_linear(0, 5, 4), None);
+
+    // Same-line strictly right-of-grid span returns None (never pulls in max_col).
+    assert_eq!(span(0, 4, 0, 10).clamp_linear(0, 5, 4), None);
+    assert_eq!(span(0, 25, 0, 30).clamp_linear(0, 5, 4), None);
+    assert_eq!(span(u64::MAX, 10, u64::MAX, 20).clamp_linear(0, u64::MAX, 4), None);
+
+    // Multi-line span starting strictly past max_col advances to next line col 0.
+    assert_eq!(span(0, 4, 1, 2).clamp_linear(0, 5, 4), Some(span(1, 0, 1, 2)));
+    assert_eq!(span(0, 25, 2, 99).clamp_linear(0, 5, 4), Some(span(1, 0, 2, 3)));
+    // Advancing past end_line yields None.
+    assert_eq!(span(5, 4, 10, 2).clamp_linear(0, 5, 4), None);
+
+    // Line clamping resets start_col to 0 when start_line < oldest, and end_col to max_col when end_line > last_valid.
+    assert_eq!(span(0, 99, 3, 2).clamp_linear(2, 5, 4), Some(span(2, 0, 3, 2)));
+    assert_eq!(span(2, 3, 9, 0).clamp_linear(2, 5, 4), Some(span(2, 3, 5, 3)));
+    // Exact boundary at max_col stays inclusive, single-line window (`oldest == last_valid`),
+    // and multi-line non-inverted span with `start.col > end.col`.
+    assert_eq!(span(1, 3, 1, 3).clamp_linear(0, 5, 4), Some(span(1, 3, 1, 3)));
+    assert_eq!(span(1, 1, 1, 99).clamp_linear(0, 5, 4), Some(span(1, 1, 1, 3)));
+    assert_eq!(span(5, 1, 5, 2).clamp_linear(5, 5, 4), Some(span(5, 1, 5, 2)));
+    assert_eq!(span(1, 3, 2, 1).clamp_linear(0, 5, 4), Some(span(1, 3, 2, 1)));
 }

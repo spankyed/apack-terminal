@@ -322,11 +322,17 @@ impl VtEngine for StubVt {
             return false;
         }
         if needle == "__EXACT_LIMIT__" && from_line < to_line {
-            for _ in 0..MAX_SEARCH_MATCHES {
-                out.push(CellSpan {
-                    start: CellPos { line: from_line, col: 0 },
-                    end: CellPos { line: from_line, col: 0 },
-                });
+            // Anchor matches on the last line of `[from_line, to_line)` (row 2 at line 3 in
+            // `session_security_hardening_and_audit_fixes`) so initial SetSearch and dirty delta
+            // replace the same line and stay at exact cumulative MAX_SEARCH_MATCHES.
+            let target = self.first_active_line + 2;
+            if from_line <= target && target < to_line {
+                for _ in 0..MAX_SEARCH_MATCHES {
+                    out.push(CellSpan {
+                        start: CellPos { line: target, col: 0 },
+                        end: CellPos { line: target, col: 0 },
+                    });
+                }
             }
             return false;
         }
@@ -1892,7 +1898,14 @@ fn session_security_hardening_and_audit_fixes() {
     s_sf.on_pty_output(b"DIRTY_ROW2", ts(900), wall(900), &mut fx);
     fx.clear();
     s_sf.poll_timers(ts(900 + SEARCH_COALESCE_MS), &mut fx);
-    assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { msg: BrokerMsg::SearchDelta { added, truncated: true, .. }, .. } if added.len() == MAX_SEARCH_MATCHES)));
+    assert!(
+        fx.iter().any(|e| matches!(
+            e,
+            SessionEffect::Send { msg: BrokerMsg::SearchMatches { matches, truncated: true, .. }, .. }
+                if matches.len() == MAX_SEARCH_MATCHES
+        )),
+        "overflowing SearchDelta must promote to authoritative truncated SearchMatches: {fx:?}"
+    );
 
     // Dirty row 0 evicted before SearchFlush -> clamped_from == clamped_to -> only eviction delta emitted, no empty dirty delta!
     s_sf.on_pty_output(b"DIRTY_ROW0", ts(1200), wall(1200), &mut fx); // dirty_range = [1, 2)
@@ -1994,12 +2007,13 @@ fn session_security_hardening_and_audit_fixes() {
         CellSpan { start: CellPos { line: 0, col: 10 }, end: CellPos { line: 10, col: 10 } },
         "2:0:5:39",
     );
-    // Col > max_col clamped to 39
+    // End col > max_col clamped to 39 while in-bounds start stays intact; strictly right-of-grid start -> ""
     check_text_of(
         &mut s_cl,
-        CellSpan { start: CellPos { line: 3, col: 99 }, end: CellPos { line: 3, col: 99 } },
-        "3:39:3:39",
+        CellSpan { start: CellPos { line: 3, col: 5 }, end: CellPos { line: 3, col: 99 } },
+        "3:5:3:39",
     );
+    check_text_of(&mut s_cl, CellSpan { start: CellPos { line: 3, col: 99 }, end: CellPos { line: 3, col: 99 } }, "");
     // Inverted multi-line span (4..3) -> ""
     check_text_of(&mut s_cl, CellSpan { start: CellPos { line: 4, col: 0 }, end: CellPos { line: 3, col: 5 } }, "");
     // Inverted single-line span (3:10..3:5) -> ""
@@ -3562,5 +3576,263 @@ fn pr114_round3_unkeyed_osc133a_finalizes_running_command_and_wakes_idle() {
             msg: BrokerMsg::Waited { outcome: WaitOutcome::Met },
             ..
         } if *req_id == RequestId::from_raw(55)
+    )));
+}
+
+#[test]
+fn pr114_round6_cumulative_search_cap_and_text_of_oob() {
+    use alloc::collections::BTreeMap;
+    // 1. M3: Cumulative SearchWatch enforcement across incremental deltas, scrollback eviction,
+    //    overflow promotion to authoritative SearchMatches, and post-clear full resync.
+    struct DenseSearchVt {
+        size: GridSize,
+        oldest: u64,
+        total: u64,
+        /// Lines containing matches, with count of matches on each line.
+        per_line: BTreeMap<u64, usize>,
+        dirty: DirtyViewport,
+        last_text_span: Option<CellSpan>,
+    }
+
+    impl VtEngine for DenseSearchVt {
+        fn feed(&mut self, bytes: &[u8], _events: &mut Vec<VtEvent>) {
+            let cmd = core::str::from_utf8(bytes).unwrap_or("");
+            if let Some(rest) = cmd.strip_prefix("ADD:") {
+                let mut parts = rest.split(':');
+                let from: u64 = parts.next().unwrap().parse().unwrap();
+                let to: u64 = parts.next().unwrap().parse().unwrap();
+                let count: usize = parts.next().unwrap().parse().unwrap();
+                for line in from..to {
+                    if count == 0 {
+                        self.per_line.remove(&line);
+                    } else {
+                        self.per_line.insert(line, count);
+                    }
+                }
+                self.total = self.total.max(to);
+                let first_active = self.total.saturating_sub(u64::from(self.size.rows.get()));
+                self.dirty.full_dirty = false;
+                self.dirty.dirty_rows = (from..to)
+                    .filter_map(|l| l.checked_sub(first_active).and_then(|d| u16::try_from(d).ok()))
+                    .filter(|&r| r < self.size.rows.get())
+                    .collect();
+                if self.dirty.dirty_rows.is_empty() && from < to {
+                    self.dirty.full_dirty = true;
+                }
+            } else if let Some(rest) = cmd.strip_prefix("EVICT:") {
+                let new_oldest: u64 = rest.parse().unwrap();
+                self.oldest = new_oldest;
+                self.per_line = self.per_line.split_off(&new_oldest);
+                self.dirty.full_dirty = false;
+                self.dirty.dirty_rows.clear();
+            }
+        }
+
+        fn resize(&mut self, size: GridSize, _cell_px: CellPx, _events: &mut Vec<VtEvent>) -> bool {
+            self.size = size;
+            true
+        }
+
+        fn meta(&self) -> VtSnapshotMeta {
+            let rows = u64::from(self.size.rows.get());
+            let first_active = self.total.saturating_sub(rows);
+            let scrollback = first_active.saturating_sub(self.oldest);
+            VtSnapshotMeta {
+                epoch: 1,
+                size: self.size,
+                first_active_line: first_active,
+                scrollback_lines: scrollback,
+                cursor: CursorState { col: 0, row: 0, shape: CursorShape::Block, blinking: false, hidden: false },
+                modes: ViewModes::default(),
+                images_gen: 0,
+            }
+        }
+
+        fn generations(&self) -> VtGenerations {
+            VtGenerations::default()
+        }
+
+        fn palette_overrides(&self) -> PaletteOverrides {
+            PaletteOverrides::default()
+        }
+
+        fn take_dirty_viewport(&mut self) -> DirtyViewport {
+            core::mem::take(&mut self.dirty)
+        }
+
+        fn extract_viewport_rows(&self, _rows: &[u16], _out: &mut Vec<PackedRow>) {}
+        fn extract_history_rows(&self, _from: u64, _count: u32, _max_bytes: usize, _out: &mut Vec<PackedRow>) {}
+        fn images(&self) -> Vec<ImagePlacement> {
+            Vec::new()
+        }
+        fn text_of(&self, span: CellSpan, _max_bytes: usize) -> String {
+            let _ = self.last_text_span;
+            alloc::format!("{}:{}-{}:{}", span.start.line, span.start.col, span.end.line, span.end.col)
+        }
+        fn text_of_rect(&self, _span: CellSpan, _max_bytes: usize) -> String {
+            String::new()
+        }
+        fn word_at(&self, _pos: CellPos, _delimiters: &str) -> Option<CellSpan> {
+            None
+        }
+        fn line_at(&self, line: u64) -> Option<CellSpan> {
+            (line >= self.oldest && line < self.total).then_some(CellSpan {
+                start: CellPos { line, col: 0 },
+                end: CellPos { line, col: self.size.cols.get() - 1 },
+            })
+        }
+        fn search_lines(
+            &self,
+            from_line: u64,
+            to_line: u64,
+            _needle: &str,
+            _case_sensitive: bool,
+            limit: usize,
+            out: &mut Vec<CellSpan>,
+        ) -> bool {
+            for (&line, &cnt) in self.per_line.range(from_line..to_line) {
+                for c in 0..cnt {
+                    if out.len() >= limit {
+                        return true;
+                    }
+                    out.push(CellSpan { start: CellPos { line, col: c as u16 }, end: CellPos { line, col: c as u16 } });
+                }
+            }
+            false
+        }
+        fn encode_key(&mut self, _key: &KeyInput, _out: &mut Vec<u8>) {}
+        fn encode_pointer(&mut self, _pointer: &PointerInput, _held: &mut u8, _out: &mut Vec<u8>) {}
+        fn encode_focus(&mut self, _focused: bool, _out: &mut Vec<u8>) {}
+        fn encode_paste(&mut self, _text: &str, _allow_unsafe: bool) -> PasteEncode {
+            PasteEncode::Bytes(Vec::new())
+        }
+        fn set_cursor_defaults(&mut self, _shape: CursorShape, _blinking: bool) {}
+        fn compress_step(&mut self, _budget_pages: usize) -> CompressStep {
+            CompressStep::Done
+        }
+        fn scrollback_bytes(&self) -> u64 {
+            0
+        }
+        fn ensure_min_epoch(&mut self, _min_epoch: u64) {}
+    }
+
+    let mut per_line = BTreeMap::new();
+    for line in 0..1500u64 {
+        per_line.insert(line, 1);
+    }
+    let vt = DenseSearchVt {
+        size: GridSize::new(80, 10).unwrap(),
+        oldest: 0,
+        total: 1500,
+        per_line,
+        dirty: DirtyViewport::default(),
+        last_text_span: None,
+    };
+    let mut sess = SessionMachine::new(sid(88), vt, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
+    let k = (conn(1), nz_stream(1));
+    let mut fx = Vec::new();
+    sess.attach_stream(k, att_for(k), SubFlags::from_bits(SubFlags::VIEW | SubFlags::EVENTS).unwrap(), None, &mut fx);
+
+    // Initial SetSearch: 1500 matches, not truncated.
+    fx.clear();
+    sess.handle_stream_msg(
+        k,
+        att_for(k),
+        RequestId::from_raw(1),
+        ClientMsg::SetSearch { query: "needle".into(), case_sensitive: true },
+        &mut fx,
+    );
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        SessionEffect::Send { msg: BrokerMsg::SearchMatches { matches, truncated: false, .. }, .. }
+            if matches.len() == 1500
+    )));
+
+    // Evict 100 oldest lines -> 1400 remaining, emits eviction delta.
+    fx.clear();
+    sess.on_pty_output(b"EVICT:100", ts(10), wall(10), &mut fx);
+    sess.poll_timers(ts(10 + SEARCH_COALESCE_MS), &mut fx);
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        SessionEffect::Send { msg: BrokerMsg::SearchDelta { from_line: 0, to_line: 100, added, truncated: false, .. }, .. }
+            if added.is_empty()
+    )));
+
+    // Add 600 matches on 1500..1506 (100 per line) -> cumulative 2000 == MAX_SEARCH_MATCHES -> stays SearchDelta!
+    // (Scrolling from first_active=1490 to 1496 also includes lines 1490..1500 = 10 existing matches in `added`.)
+    fx.clear();
+    sess.on_pty_output(b"ADD:1500:1506:100", ts(200), wall(200), &mut fx);
+    sess.poll_timers(ts(200 + SEARCH_COALESCE_MS), &mut fx);
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        SessionEffect::Send { msg: BrokerMsg::SearchDelta { from_line: 1490, to_line: 1506, added, truncated: false, .. }, .. }
+            if added.len() == 610
+    )));
+
+    // Clear delta-added line 1500 (removing 100 matches -> 1900) and add 100 matches on line 1506:
+    // cumulative stays 2000 == MAX_SEARCH_MATCHES -> MUST remain SearchDelta (proves delta line_counts += 1).
+    fx.clear();
+    sess.on_pty_output(b"ADD:1500:1501:0", ts(260), wall(260), &mut fx);
+    sess.poll_timers(ts(260 + SEARCH_COALESCE_MS), &mut fx);
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        SessionEffect::Send { msg: BrokerMsg::SearchDelta { from_line: 1500, to_line: 1501, added, truncated: false, .. }, .. }
+            if added.is_empty()
+    )));
+    fx.clear();
+    sess.on_pty_output(b"ADD:1506:1507:100", ts(320), wall(320), &mut fx);
+    sess.poll_timers(ts(320 + SEARCH_COALESCE_MS), &mut fx);
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        SessionEffect::Send { msg: BrokerMsg::SearchDelta { added, truncated: false, .. }, .. }
+            if added.len() >= 100
+    )));
+
+    // Add 1 more match on line 1507 -> cumulative 2001 > MAX_SEARCH_MATCHES -> promotes to SearchMatches(truncated=true)!
+    fx.clear();
+    sess.on_pty_output(b"ADD:1507:1508:1", ts(400), wall(400), &mut fx);
+    sess.poll_timers(ts(400 + SEARCH_COALESCE_MS), &mut fx);
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        SessionEffect::Send { msg: BrokerMsg::SearchMatches { matches, truncated: true, .. }, .. }
+            if matches.len() == MAX_SEARCH_MATCHES
+    )));
+
+    // Clear line 1507 while was_truncated == true -> full refresh has EXACTLY MAX_SEARCH_MATCHES (2000),
+    // which must report truncated == false!
+    fx.clear();
+    sess.on_pty_output(b"ADD:1507:1508:0", ts(500), wall(500), &mut fx);
+    sess.poll_timers(ts(500 + SEARCH_COALESCE_MS), &mut fx);
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        SessionEffect::Send { msg: BrokerMsg::SearchMatches { matches, truncated: false, .. }, .. }
+            if matches.len() == MAX_SEARCH_MATCHES
+    )));
+
+    // Clearing newer lines 1500..1508 returns all 1400 surviving older matches on lines 100..1500!
+    fx.clear();
+    sess.on_pty_output(b"ADD:1500:1508:0", ts(600), wall(600), &mut fx);
+    sess.poll_timers(ts(600 + SEARCH_COALESCE_MS), &mut fx);
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        SessionEffect::Send { msg: BrokerMsg::SearchDelta { added, truncated: false, .. }, .. }
+            if added.is_empty()
+    )));
+
+    // 2. L3: TextOf with strictly right-of-grid same-line span returns "" (never pulls in max_col).
+    fx.clear();
+    sess.handle_stream_msg(
+        k,
+        att_for(k),
+        RequestId::from_raw(2),
+        ClientMsg::TextOf {
+            epoch: 1,
+            span: CellSpan { start: CellPos { line: 100, col: 200 }, end: CellPos { line: 100, col: 205 } },
+        },
+        &mut fx,
+    );
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        SessionEffect::Send { msg: BrokerMsg::TextReply { text }, .. } if text.is_empty()
     )));
 }

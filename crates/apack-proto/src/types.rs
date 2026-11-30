@@ -1218,6 +1218,38 @@ pub struct CellSpan {
 }
 
 impl CellSpan {
+    /// Clamps a linear inclusive span to `[oldest, last_valid] × [0, cols - 1]`.
+    ///
+    /// Rejects inverted spans (`end < start`) before clamping, and advances `start` to the
+    /// beginning of the next line when `start.col >= cols` on an in-range start line so
+    /// right-of-grid coordinates never pull in the rightmost cell of `start.line`.
+    pub fn clamp_linear(self, oldest: u64, last_valid: u64, cols: u16) -> Option<Self> {
+        if cols == 0 {
+            return None;
+        }
+        let max_col = cols - 1;
+        let mut start_line = self.start.line.max(oldest);
+        let end_line = self.end.line.min(last_valid);
+        let start_col = if start_line == self.start.line {
+            if self.start.col > max_col {
+                start_line = start_line.checked_add(1)?;
+                0
+            } else {
+                self.start.col
+            }
+        } else {
+            0
+        };
+        let end_col = if end_line == self.end.line { self.end.col.min(max_col) } else { max_col };
+        if start_line > end_line || (start_line == end_line && start_col > end_col) {
+            return None;
+        }
+        Some(Self {
+            start: CellPos { line: start_line, col: start_col },
+            end: CellPos { line: end_line, col: end_col },
+        })
+    }
+
     pub(crate) fn encode(self, w: &mut Writer) {
         self.start.encode(w);
         self.end.encode(w);

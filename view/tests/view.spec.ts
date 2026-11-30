@@ -945,4 +945,61 @@ describe('TerminalView v2 core lifecycle', () => {
     await settled()
     expect(pasteErrors).toEqual([])
   })
+
+  it('completes full dispose() cleanup even if TerminalSource throws during teardown and aligns MATCH_HIGHLIGHTS with MAX_SEARCH_MATCHES (M2, M3)', async () => {
+    const { MATCH_HIGHLIGHTS } = await import('../src/index.ts')
+    const { MAX_SEARCH_MATCHES } = await import('../src/wire/constants.ts')
+    expect(MATCH_HIGHLIGHTS).toBe(MAX_SEARCH_MATCHES)
+
+    // M2: Throwing sendFocus / ackFrame on a custom TerminalSource must never abort dispose()
+    const throwingSrc = new FakeSource()
+    let painterDisposed = false
+    const mounted = mountedView({}, throwingSrc)
+    const origDispose = mounted.painter.dispose.bind(mounted.painter)
+    mounted.painter.dispose = () => {
+      painterDisposed = true
+      origDispose()
+    }
+    throwingSrc.send(frame({ seq: 1, epoch: 1, rows: [row(0, 'live')] }))
+    mounted.view.setFocused(true)
+    throwingSrc.sendFocus = () => {
+      throw new Error('custom sendFocus failure')
+    }
+    throwingSrc.ackFrame = () => {
+      throw new Error('custom ackFrame failure')
+    }
+    expect(() => mounted.view.dispose()).toThrow(/custom (sendFocus|ackFrame) failure/)
+    expect(mounted.view.element.parentElement).toBeNull()
+    expect(painterDisposed).toBe(true)
+
+    // M3: View retains up to MAX_SEARCH_MATCHES (2000) without silently losing matches 1..1500
+    // when newer lines 1500..1999 are later cleared via SearchDelta.
+    const searchSrc = new FakeSource()
+    const foundUpdates: Array<{ current: number; total: number; more: boolean }> = []
+    const sm = mountedView({ onFound: (f) => foundUpdates.push(f) }, searchSrc)
+    searchSrc.send(frame({ seq: 1, epoch: 1, rows: [row(0, 'needle')] }))
+    sm.painted()
+    const initialMatches = Array.from({ length: 1500 }, (_, line) => ({
+      start: { line, col: 0 },
+      end: { line, col: 5 },
+    }))
+    searchSrc.setSearch = async () => ({ epoch: 1, matches: initialMatches, truncated: false })
+    await sm.view.find('needle')
+    expect(sm.view.found.total).toBe(1500)
+    expect(sm.view.found.more).toBe(false)
+
+    // Add 500 newer matches (total = 2000 == MATCH_HIGHLIGHTS), then clear lines 1500..2000
+    const newerMatches = Array.from({ length: 500 }, (_, i) => ({
+      start: { line: 1500 + i, col: 0 },
+      end: { line: 1500 + i, col: 5 },
+    }))
+    searchSrc.pushSearchDelta({ epoch: 1, fromLine: 1500, toLine: 2000, added: newerMatches, truncated: false })
+    expect(sm.view.found.total).toBe(2000)
+    expect(sm.view.found.more).toBe(false)
+
+    searchSrc.pushSearchDelta({ epoch: 1, fromLine: 1500, toLine: 2000, added: [], truncated: false })
+    expect(sm.view.found.total).toBe(1500)
+    expect(sm.view.found.more).toBe(false)
+    sm.view.dispose()
+  })
 })

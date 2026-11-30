@@ -756,7 +756,11 @@ impl SimWorld {
             }
         }
         if views_dirty {
-            self.flush_dirty_views(sid);
+            if self.sessions.get(&sid).is_some_and(|s| !s.is_alive()) {
+                self.flush_final_views(sid);
+            } else {
+                self.flush_dirty_views(sid);
+            }
         }
     }
 

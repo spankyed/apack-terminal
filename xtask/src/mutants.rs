@@ -166,10 +166,116 @@ pub fn windows_only_files(root: &Path) -> Result<Vec<String>, String> {
     Ok(files)
 }
 
+/// Linux-only epoll poller excluded from mutation runs on non-Linux Unix hosts (e.g. macOS).
+pub const LINUX_ONLY_EPOLL: &str = "crates/apack-os/src/pty_poller_epoll.rs";
+
+/// Platform-scoped `cargo mutants` filter arguments paired with `--in-diff`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MutantScope {
+    /// No changed Rust files are mutatable on this host OS (e.g., Unix-only diff on Windows).
+    None,
+    /// CLI filter flags (`--file <f>` on Windows, `--exclude <f>` on Unix).
+    Args(Vec<String>),
+}
+
+/// Computes the platform-appropriate `cargo mutants` scoping flags for a diff, mirroring
+/// `.github/workflows/mutants.yml`:
+/// - On Windows, scope strictly to changed `.cargo/windows-only` files via `--file` so
+///   uncompiled `#[cfg(unix)]` code never produces false-positive missed mutants.
+/// - On Linux, exclude `.cargo/windows-only`.
+/// - On other Unix hosts (e.g. macOS), also exclude [`LINUX_ONLY_EPOLL`].
+pub fn scope_for_platform(os: &str, changed_files: &[String], windows_only: &[String]) -> MutantScope {
+    if os == "windows" {
+        let mut matched: Vec<String> = Vec::new();
+        for file in changed_files {
+            let norm = file.replace('\\', "/");
+            if windows_only.iter().any(|w| w == &norm) && !matched.contains(&norm) {
+                matched.push(norm);
+            }
+        }
+        if matched.is_empty() {
+            return MutantScope::None;
+        }
+        let mut args = Vec::with_capacity(matched.len() * 2);
+        for file in matched {
+            args.push("--file".to_owned());
+            args.push(file);
+        }
+        return MutantScope::Args(args);
+    }
+    let mut args = Vec::with_capacity((windows_only.len() + 1) * 2);
+    for file in windows_only {
+        args.push("--exclude".to_owned());
+        args.push(file.clone());
+    }
+    if os != "linux" {
+        args.push("--exclude".to_owned());
+        args.push(LINUX_ONLY_EPOLL.to_owned());
+    }
+    MutantScope::Args(args)
+}
+
 /// Fails naming every exclusion that excludes nothing, and every Windows-only file that is not there.
 pub fn check_exclusions(root: &Path) -> Result<(), String> {
     let config = std::fs::read_to_string(root.join(CONFIG)).map_err(|error| format!("{CONFIG}: {error}"))?;
     windows_only_files(root)?;
     let unfiltered = listed(root, MATCHES_NOTHING)?;
     verdict(&exclusions(&config)?, |pattern| Ok(chosen(&listed(root, pattern)?, &unfiltered)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scope_for_platform_windows_linux_macos() {
+        let win_only = vec![
+            "crates/apack-os/src/pty_windows.rs".to_owned(),
+            "crates/apack-os/src/transport_windows.rs".to_owned(),
+        ];
+
+        // Windows: Unix-only / mixed diff yields MutantScope::None (no false-positive Unix survivors).
+        let unix_only = vec![
+            "crates/apack-os/src/pty_poller.rs".to_owned(),
+            "crates/apack-os/src/image_sources/posix.rs".to_owned(),
+            "crates/apack-core/src/session.rs".to_owned(),
+        ];
+        assert_eq!(scope_for_platform("windows", &unix_only, &win_only), MutantScope::None);
+
+        // Windows: mixed diff touching a windows-only file scopes strictly to that file via --file,
+        // normalizing backslashes and deduplicating.
+        let mixed = vec![
+            "crates/apack-os/src/pty_poller.rs".to_owned(),
+            r"crates\apack-os\src\transport_windows.rs".to_owned(),
+            "crates/apack-os/src/transport_windows.rs".to_owned(),
+        ];
+        assert_eq!(
+            scope_for_platform("windows", &mixed, &win_only),
+            MutantScope::Args(vec!["--file".to_owned(), "crates/apack-os/src/transport_windows.rs".to_owned()])
+        );
+
+        // Linux: excludes .cargo/windows-only (keeps epoll poller in scope).
+        assert_eq!(
+            scope_for_platform("linux", &mixed, &win_only),
+            MutantScope::Args(vec![
+                "--exclude".to_owned(),
+                "crates/apack-os/src/pty_windows.rs".to_owned(),
+                "--exclude".to_owned(),
+                "crates/apack-os/src/transport_windows.rs".to_owned(),
+            ])
+        );
+
+        // macOS / other Unix: excludes .cargo/windows-only AND Linux-only epoll poller.
+        assert_eq!(
+            scope_for_platform("macos", &mixed, &win_only),
+            MutantScope::Args(vec![
+                "--exclude".to_owned(),
+                "crates/apack-os/src/pty_windows.rs".to_owned(),
+                "--exclude".to_owned(),
+                "crates/apack-os/src/transport_windows.rs".to_owned(),
+                "--exclude".to_owned(),
+                LINUX_ONLY_EPOLL.to_owned(),
+            ])
+        );
+    }
 }

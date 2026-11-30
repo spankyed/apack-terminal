@@ -12,6 +12,7 @@ import {
   type PackedRow,
   type SessionEvent,
 } from './source.ts'
+import { MAX_SEARCH_MATCHES } from './wire/constants.ts'
 import { cellsOfCodePoint } from './width.ts'
 
 /**
@@ -29,8 +30,8 @@ export interface Fold {
 /** How long the cursor is shown, and then hidden, while it blinks (ms). */
 export const BLINK_MS = 530
 
-/** Maximum search matches retained & highlighted in the view. */
-export const MATCH_HIGHLIGHTS = 1000
+/** Maximum search matches retained & highlighted in the view (authoritative wire cap). */
+export const MATCH_HIGHLIGHTS = MAX_SEARCH_MATCHES
 
 /** Debounce interval (ms) for coalescing updates to the hidden `[data-terminal-text]` DOM mirror. */
 export const MIRROR_DEBOUNCE_MS = 200

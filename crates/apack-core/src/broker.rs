@@ -1965,22 +1965,22 @@ pub fn estimate_frame_encoded_bytes(frame: &FrameUpdate) -> usize {
     FRAME_HEADER_LEN + w.as_slice().len()
 }
 
-/// Fast zero-allocation approximate wire size of `frame` for charging reactor-parked stalled frames
-/// against [`MemoryBudget`] without serializing the full payload while the pacer is closed.
+/// Fast zero-allocation conservative wire size estimate of `frame` for charging reactor-parked
+/// stalled frames against [`MemoryBudget`] without serializing the full payload while paused.
 pub fn estimate_frame_approx_bytes(frame: &FrameUpdate) -> usize {
     let mut total = FRAME_HEADER_LEN + 64;
     for row in &frame.rows {
-        let links_bytes: usize = row.links.iter().map(|s| s.len().saturating_add(4)).sum();
+        let links_bytes: usize = row.links.iter().map(|s| s.len().saturating_add(5)).sum();
         total = total
-            .saturating_add(32)
+            .saturating_add(36)
             .saturating_add(row.text.len())
-            .saturating_add(row.runs.len().saturating_mul(12))
-            .saturating_add(row.styles.len().saturating_mul(16))
+            .saturating_add(row.runs.len().saturating_mul(16))
+            .saturating_add(row.styles.len().saturating_mul(20))
             .saturating_add(links_bytes)
-            .saturating_add(row.pieces.len().saturating_mul(32));
+            .saturating_add(row.pieces.len().saturating_mul(66));
     }
-    if frame.palette.is_some() {
-        total = total.saturating_add(1024);
+    if let Some(palette) = &frame.palette {
+        total = total.saturating_add(palette.palette.len().saturating_mul(4).saturating_add(16));
     }
     total
 }

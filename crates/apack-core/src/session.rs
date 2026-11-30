@@ -206,6 +206,94 @@ struct SearchWatch {
     needs_full_refresh: bool,
     was_truncated: bool,
     dirty_range: Option<(u64, u64)>,
+    /// Per-line match counts keyed by `span.start.line` while `!was_truncated` (at most
+    /// `MAX_SEARCH_MATCHES` entries). Cleared whenever `was_truncated == true`.
+    line_counts: BTreeMap<u64, u32>,
+    total_matches: usize,
+}
+
+impl SearchWatch {
+    fn new(
+        query: String,
+        case_sensitive: bool,
+        epoch: u64,
+        last_oldest_line: u64,
+        matches: &[CellSpan],
+        truncated: bool,
+    ) -> Self {
+        let mut watch = Self {
+            query,
+            case_sensitive,
+            epoch,
+            last_oldest_line,
+            needs_full_refresh: false,
+            was_truncated: false,
+            dirty_range: None,
+            line_counts: BTreeMap::new(),
+            total_matches: 0,
+        };
+        watch.reset_counts_from(matches, truncated);
+        watch
+    }
+
+    fn reset_counts_from(&mut self, matches: &[CellSpan], truncated: bool) {
+        self.was_truncated = truncated;
+        self.line_counts.clear();
+        self.total_matches = 0;
+        if truncated {
+            return;
+        }
+        for span in matches {
+            *self.line_counts.entry(span.start.line).or_insert(0) += 1;
+            self.total_matches += 1;
+        }
+    }
+
+    fn evict_before(&mut self, oldest: u64) {
+        if self.was_truncated {
+            return;
+        }
+        let kept = self.line_counts.split_off(&oldest);
+        let evicted: usize = self.line_counts.values().map(|&c| c as usize).sum();
+        self.line_counts = kept;
+        self.total_matches = self.total_matches.saturating_sub(evicted);
+    }
+
+    /// Applies a logical-line-aligned `[from, to)` delta to cumulative counts.
+    /// Returns `true` if total matches remain `<= MAX_SEARCH_MATCHES`; returns `false` if the
+    /// cap is exceeded and the caller must promote to an authoritative full `SearchMatches`.
+    fn try_apply_delta(&mut self, from: u64, to: u64, added: &[CellSpan], delta_truncated: bool) -> bool {
+        if delta_truncated {
+            self.was_truncated = true;
+            self.line_counts.clear();
+            self.total_matches = 0;
+            return false;
+        }
+        let mut removed = 0usize;
+        let old_keys: Vec<u64> = self
+            .line_counts
+            .range(from..to)
+            .map(|(&line, &count)| {
+                removed = removed.saturating_add(count as usize);
+                line
+            })
+            .collect();
+        let next_total = self.total_matches.saturating_sub(removed).saturating_add(added.len());
+        if next_total > MAX_SEARCH_MATCHES {
+            self.was_truncated = true;
+            self.line_counts.clear();
+            self.total_matches = 0;
+            return false;
+        }
+        for key in old_keys {
+            self.line_counts.remove(&key);
+        }
+        for span in added {
+            *self.line_counts.entry(span.start.line).or_insert(0) += 1;
+        }
+        self.total_matches = next_total;
+        true
+    }
 }
 
 #[derive(Debug)]
@@ -1317,21 +1405,14 @@ impl<V: VtEngine> SessionMachine<V> {
                 let oldest = meta.oldest_line();
                 let total_lines = meta.total_lines();
                 let mut matches = Vec::new();
-                let truncated =
+                let mut truncated =
                     self.vt.search_lines(oldest, total_lines, &query, case_sensitive, MAX_SEARCH_MATCHES, &mut matches);
-                matches.truncate(MAX_SEARCH_MATCHES);
-                self.searches.insert(
-                    key,
-                    SearchWatch {
-                        query,
-                        case_sensitive,
-                        epoch: meta.epoch,
-                        last_oldest_line: oldest,
-                        needs_full_refresh: false,
-                        was_truncated: truncated,
-                        dirty_range: None,
-                    },
-                );
+                if matches.len() > MAX_SEARCH_MATCHES {
+                    matches.truncate(MAX_SEARCH_MATCHES);
+                    truncated = true;
+                }
+                self.searches
+                    .insert(key, SearchWatch::new(query, case_sensitive, meta.epoch, oldest, &matches, truncated));
                 effects.push(SessionEffect::Send {
                     conn,
                     stream_id: wire_stream,
@@ -1701,13 +1782,14 @@ impl<V: VtEngine> SessionMachine<V> {
             }
         }
         for (&(conn, stream_id), watch) in &mut self.searches {
+            let att = self.subscribers.get(&(conn, stream_id)).map(|&(a, _)| a);
             if watch.needs_full_refresh || watch.epoch != meta.epoch {
                 watch.epoch = meta.epoch;
                 watch.last_oldest_line = oldest;
                 watch.needs_full_refresh = false;
                 watch.dirty_range = None;
                 let mut matches = Vec::new();
-                let truncated = self.vt.search_lines(
+                let mut truncated = self.vt.search_lines(
                     oldest,
                     total_lines,
                     &watch.query,
@@ -1715,9 +1797,11 @@ impl<V: VtEngine> SessionMachine<V> {
                     MAX_SEARCH_MATCHES,
                     &mut matches,
                 );
-                matches.truncate(MAX_SEARCH_MATCHES);
-                watch.was_truncated = truncated;
-                let att = self.subscribers.get(&(conn, stream_id)).map(|&(a, _)| a);
+                if matches.len() > MAX_SEARCH_MATCHES {
+                    matches.truncate(MAX_SEARCH_MATCHES);
+                    truncated = true;
+                }
+                watch.reset_counts_from(&matches, truncated);
                 effects.push(SessionEffect::Send {
                     conn,
                     stream_id: stream_id.as_stream_id(),
@@ -1728,25 +1812,14 @@ impl<V: VtEngine> SessionMachine<V> {
                 });
                 continue;
             }
-            let att = self.subscribers.get(&(conn, stream_id)).map(|&(a, _)| a);
-            if oldest > watch.last_oldest_line {
+            let eviction = if oldest > watch.last_oldest_line {
                 let evicted_from = watch.last_oldest_line;
                 watch.last_oldest_line = oldest;
-                effects.push(SessionEffect::Send {
-                    conn,
-                    stream_id: stream_id.as_stream_id(),
-                    attachment: att,
-                    req_id: RequestId::PUSH,
-                    priority: OutboundPriority::Bulk,
-                    msg: BrokerMsg::SearchDelta {
-                        epoch: meta.epoch,
-                        from_line: evicted_from,
-                        to_line: oldest,
-                        added: Vec::new(),
-                        truncated: false,
-                    },
-                });
-            }
+                watch.evict_before(oldest);
+                Some(evicted_from)
+            } else {
+                None
+            };
             if watch.dirty_range.take().is_some() {
                 let (clamped_from, clamped_to) = expanded_ranges
                     .iter()
@@ -1767,8 +1840,43 @@ impl<V: VtEngine> SessionMachine<V> {
                     added.truncate(MAX_SEARCH_MATCHES);
                     truncated = true;
                 }
-                if truncated {
-                    watch.was_truncated = true;
+                if !watch.try_apply_delta(clamped_from, clamped_to, &added, truncated) {
+                    let mut matches = Vec::new();
+                    let _ = self.vt.search_lines(
+                        oldest,
+                        total_lines,
+                        &watch.query,
+                        watch.case_sensitive,
+                        MAX_SEARCH_MATCHES,
+                        &mut matches,
+                    );
+                    matches.truncate(MAX_SEARCH_MATCHES);
+                    watch.reset_counts_from(&matches, true);
+                    effects.push(SessionEffect::Send {
+                        conn,
+                        stream_id: stream_id.as_stream_id(),
+                        attachment: att,
+                        req_id: RequestId::PUSH,
+                        priority: OutboundPriority::Bulk,
+                        msg: BrokerMsg::SearchMatches { epoch: meta.epoch, matches, truncated: true },
+                    });
+                    continue;
+                }
+                if let Some(evicted_from) = eviction {
+                    effects.push(SessionEffect::Send {
+                        conn,
+                        stream_id: stream_id.as_stream_id(),
+                        attachment: att,
+                        req_id: RequestId::PUSH,
+                        priority: OutboundPriority::Bulk,
+                        msg: BrokerMsg::SearchDelta {
+                            epoch: meta.epoch,
+                            from_line: evicted_from,
+                            to_line: oldest,
+                            added: Vec::new(),
+                            truncated: false,
+                        },
+                    });
                 }
                 effects.push(SessionEffect::Send {
                     conn,
@@ -1781,7 +1889,22 @@ impl<V: VtEngine> SessionMachine<V> {
                         from_line: clamped_from,
                         to_line: clamped_to,
                         added,
-                        truncated,
+                        truncated: false,
+                    },
+                });
+            } else if let Some(evicted_from) = eviction {
+                effects.push(SessionEffect::Send {
+                    conn,
+                    stream_id: stream_id.as_stream_id(),
+                    attachment: att,
+                    req_id: RequestId::PUSH,
+                    priority: OutboundPriority::Bulk,
+                    msg: BrokerMsg::SearchDelta {
+                        epoch: meta.epoch,
+                        from_line: evicted_from,
+                        to_line: oldest,
+                        added: Vec::new(),
+                        truncated: false,
                     },
                 });
             }
@@ -2009,18 +2132,7 @@ pub(crate) fn truncate_rows_to_budget(rows: &mut Vec<PackedRow>, max_rows_bytes:
 fn clamp_span(span: CellSpan, meta: &VtSnapshotMeta) -> Option<CellSpan> {
     let oldest = meta.oldest_line();
     let max_line = meta.total_lines().checked_sub(1)?;
-    let max_col = meta.size.cols.get() - 1;
-    let start_line = span.start.line.max(oldest);
-    let end_line = span.end.line.min(max_line);
-    let start_col = if start_line == span.start.line { span.start.col.min(max_col) } else { 0 };
-    let end_col = if end_line == span.end.line { span.end.col.min(max_col) } else { max_col };
-    if start_line > end_line || (start_line == end_line && start_col > end_col) {
-        return None;
-    }
-    Some(CellSpan {
-        start: CellPos { line: start_line, col: start_col },
-        end: CellPos { line: end_line, col: end_col },
-    })
+    span.clamp_linear(oldest, max_line, meta.size.cols.get())
 }
 
 fn compute_dirty_abs_range(

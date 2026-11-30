@@ -18,7 +18,7 @@ deterministically through kernel-enforced ownership when the app exits.
 | `crates/apack-os/` | OS boundary: PTYs/ConPTY, `KillTarget` process-tree control, Windows Job Objects, `PtyPoller`, ACL-enforced sockets/pipes |
 | `crates/apack-wal/` | zero-`unsafe` immutable segmented WAL (`meta.apkm`, `seg-*.apks`, `blobs/`), dual-layer `KeyframeV2`, $O(1)$ eviction |
 | `crates/apack-broker/` | sharded I/O runtime (`K = min(cores, 8)` shards, `PtyPoller` on Unix / `ConPtyBridge` on Windows), `proxy`, `inspect`, v2 Rust client |
-| `xtask/` | repository tasks (`pre-push`, `generate`, `check-generated`, `check-safety`, `notices`, `check-exclusions`, `vt-prebuilt`) |
+| `xtask/` | repository tasks (`pre-push`, `generate`, `check-generated`, `check-safety`, `check-cfg-hygiene`, `check-versions`, `check-windows`, `notices`, `check-notices`, `check-exclusions`, `clear-mutants`, `fuzz-smoke`, `bench`, `vt-prebuilt`) |
 | [`node/`](node) | the `@apackdev/terminal` npm package: `brokerBinary()` runtime locator and golden `wire-vectors-v2.json` |
 | [`view/`](view) | the `@apackdev/terminal-view` npm package: Canvas 2D + WebGL2 atlas renderer and v2 binary client ([its README](view/README.md)) |
 
@@ -102,9 +102,12 @@ cargo xtask pre-push                         # every CI check + mutation testing
 cargo nextest run --workspace                # full Rust test suite (each test in its own process)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
-cargo xtask generate                         # regenerate node/wire-vectors-v2.json
-cargo xtask check-generated                  # verify wire vectors match Rust encoder
+cargo xtask generate                         # regenerate view/src/wire/{constants,types,messages}.ts & node/wire-vectors-v2.json
+cargo xtask check-generated                  # verify generated TS wire files and wire vectors match Rust encoder
 cargo xtask check-safety                     # verify every unsafe site has a SAFETY justification
+cargo xtask check-cfg-hygiene                # verify mutable Windows-only code stays in .cargo/windows-only
+cargo xtask check-versions                   # verify crate and npm package versions stay in lockstep
+cargo xtask check-windows                    # cross-check Windows target compilation
 cargo xtask check-notices                    # verify THIRD-PARTY-NOTICES and Rust stdlib notices
 cargo xtask check-exclusions                 # verify every .cargo/mutants.toml exclusion is live
 npm --prefix view test                       # view suite (also: run typecheck, run build)

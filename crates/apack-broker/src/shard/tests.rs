@@ -2042,4 +2042,48 @@ mod image_source_shard_tests {
             assert!(tf_reader.read_blob(blob, apack_proto::types::ImageEncoding::Png).is_ok());
         }
     }
+
+    #[test]
+    fn pr114_round6_install_restored_engine_resets_idle_compression() {
+        use apack_wal::{WalConfig, WalReader, WalWriter};
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut runner, _rx) = make_test_runner();
+        let sid = SessionId::new(99).unwrap();
+        insert_image_session(&mut runner, sid, false);
+
+        // Record a minimal sealed WAL segment so we have a real SeekSlice to install.
+        let rec_dir = tmp.path().join("seek-reset-idle");
+        let mut writer = WalWriter::open_or_create(
+            &rec_dir,
+            [0x67; 16],
+            100,
+            WalConfig::default(),
+            runner.shared.wal_registry.clone(),
+        )
+        .unwrap();
+        let kf = crate::shard::replay::capture_keyframe(&runner.sessions[&sid].machine, &runner.shared.engine_abi_hash);
+        writer.start_segment_with_keyframe(100, &kf).unwrap();
+        writer.seal_active().unwrap();
+        drop(writer);
+
+        let reader = WalReader::open(&rec_dir, &runner.shared.wal_registry).unwrap();
+        let slice = reader.latest_segment_records().unwrap().unwrap();
+        let fresh_engine = crate::shard::replay::build_keyframe_engine(
+            &slice,
+            &runner.shared.engine_abi_hash,
+            &runner.shared.image_store,
+            crate::shard::DEFAULT_SCROLLBACK_LINES,
+        )
+        .unwrap();
+
+        let sess = runner.sessions.get_mut(&sid).unwrap();
+        sess.compressed_idle = true;
+        let stale = Instant::now() - Duration::from_secs(60);
+        sess.last_activity = stale;
+
+        let mut fx = Vec::new();
+        sess.install_restored_engine(fresh_engine, &slice, None, true, &mut fx);
+        assert!(!sess.compressed_idle, "installing a fresh restored engine must reset compressed_idle");
+        assert!(sess.last_activity > stale, "installing a fresh restored engine must refresh last_activity");
+    }
 }

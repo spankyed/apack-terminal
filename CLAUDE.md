@@ -16,11 +16,11 @@ anything, and the document that owns the area you are changing — [`protocol.md
 | `crates/apack-vt-ghostty/` | `libghostty-vt` (`ghostty-vt-rs-sys 0.3.0`) adapter: single-pass `PackedRow` extraction, global 256 MiB content-addressed `ImageStore`, zero file/SHM reads, Kitty graphics placeholders, bounded binary snapshots |
 | `crates/apack-os/` | OS boundary: `KillTarget` + POSIX signal guard (`signal.rs`), process trees (`tree.rs`, `tree_windows.rs`), PTYs/ConPTY (`pty.rs`, `pty_windows.rs`), `PtyPoller` (`pty_poller.rs`, `pty_poller_epoll.rs`), ACL-hardened sockets/pipes & single-instance lock (`transport.rs`, `transport_windows.rs`, `security.rs`, `security_windows.rs`), `image_sources/`. All 7 Windows-only files are listed in `.cargo/windows-only` |
 | `crates/apack-wal/` | `#![forbid(unsafe_code)]`: immutable segmented WAL (`meta.apkm`, `seg-*.apks`, `blobs/`), Castagnoli CRC32C framing, dual-layer `KeyframeV2`, $O(1)$ budget eviction, crash-safe tail truncation, async writer worker |
-| `crates/apack-broker/` | sharded I/O runtime (`runtime.rs`, `transport_loop.rs`, `transport_windows.rs`, `shard.rs`, `shard_windows.rs`), CLI config (`config.rs`), multiplexed `proxy` (`proxy.rs`), live `inspect` (`inspect.rs`), typed Rust client (`client.rs`), golden vector test (`tests/wire_vectors_v2.rs`) |
+| `crates/apack-broker/` | sharded I/O runtime (`runtime.rs`, `transport_loop.rs`, `transport_windows.rs`, `shard/`, `shard_windows.rs`), CLI config (`config.rs`), multiplexed `proxy` (`proxy.rs`), live `inspect` (`inspect.rs`), typed Rust client (`client.rs`), golden vector test (`tests/wire_vectors_v2.rs`) |
 | `node/` | `@apackdev/terminal` npm package: `brokerBinary()` locator (`index.js`, `index.d.ts`), **generated** `node/wire-vectors-v2.json`, and release packing/smoke scripts (`node/release/`) |
-| `view/` | `@apackdev/terminal-view` npm package: v2 binary wire codec (`src/wire/`), multiplexed `TerminalClient` & `BrokerSessionSource` (`src/broker/client.ts`), `RowStore`, `Viewport`, `Input`, `Selection`, `links.ts`, `CanvasPainter`, `WebGL2AtlasPainter`, `ShelfPacker`, `createPainter` |
-| `xtask/` | workspace tasks (`pre-push`, `generate`, `check-generated`, `check-safety`, `notices`, `check-notices`, `check-exclusions`, `clear-mutants`, `vt-prebuilt`) |
-| `fuzz/` | standalone libFuzzer workspace (`v2_wire`, `v2_wal`, `v2_vt`) run nightly by `.github/workflows/fuzz.yml` |
+| `view/` | `@apackdev/terminal-view` npm package: v2 binary wire codec (`src/wire/`, where `constants.ts`, `types.ts`, and `messages.ts` are **generated** by `cargo xtask generate`), multiplexed `TerminalClient` & `BrokerSessionSource` (`src/broker/client.ts`), `RowStore`, `Viewport`, `Input`, `Selection`, `links.ts`, `CanvasPainter`, `WebGL2AtlasPainter`, `ShelfPacker`, `createPainter` |
+| `xtask/` | workspace tasks (`pre-push`, `generate`, `check-generated`, `check-safety`, `check-cfg-hygiene`, `check-versions`, `check-windows`, `notices`, `check-notices`, `check-exclusions`, `clear-mutants`, `fuzz-smoke`, `bench`, `vt-prebuilt`) |
+| `fuzz/` | standalone libFuzzer workspace (`v2_wire`, `v2_wal`, `v2_vt`, `v2_kitty_apc`) run on PRs/pushes via `fuzz-smoke` in `.github/workflows/ci.yml` and nightly by `.github/workflows/fuzz.yml` |
 | `windows/conpty/`, `crates/apack-os/build.rs` | bundled Microsoft ConPTY (`conpty.dll`, `OpenConsole.exe`) copied beside Windows binaries & test executables by `crates/apack-os/build.rs` |
 | `about.toml`, `about.hbs`, `licenses/` | third-party license config and verbatim non-crate notices used by `cargo xtask notices` |
 | `THIRD-PARTY-NOTICES`, `COPYRIGHT-rust-library.html` | **generated** by `cargo xtask notices`; shipped beside every platform binary in `binaries.yml` |
@@ -39,7 +39,7 @@ must be preserved across any change to `crates/apack-os`:
   wraps a strictly positive `NonZeroI32` (`SignalTarget::new`), and `apack_os::signal::KillTarget` wraps a
   private `i32` constructed only through `KillTarget::at` / `kill_target` (neither implements `Default`) — so
   mutants returning `Ok(Default::default())` fail to compile.
-- **The OS kill guard (`kill_target` / `send_signal`) is excluded in `.cargo/mutants.toml`** with an explicit
+- **The OS kill guard (`KillTarget::at` in `crates/apack-os/src/signal.rs`) is excluded in `.cargo/mutants.toml`** with an explicit
   comment so a mutant cannot strip the guard.
 - **Integration brokers run in isolated sessions (`setsid`)**, so no group signal can escape to the test runner.
 
@@ -48,22 +48,27 @@ cargo xtask pre-push                                     # full pre-push gate + 
 cargo nextest run --workspace                            # full Rust suite (isolated processes)
 cargo clippy --workspace --all-targets -- -D warnings    # zero warnings across all targets
 cargo fmt --all --check                                  # formatting pinned by rustfmt.toml
-cargo xtask generate                                     # regenerate node/wire-vectors-v2.json
-cargo xtask check-generated                              # fail if wire vectors drifted
+cargo xtask generate                                     # regenerate TS wire files & node/wire-vectors-v2.json
+cargo xtask check-generated                              # fail if generated TS wire files or wire vectors drifted
 cargo xtask check-safety                                 # fail if any unsafe lacks a SAFETY comment
+cargo xtask check-cfg-hygiene                            # fail if mutable Windows-only code leaks outside .cargo/windows-only
+cargo xtask check-versions                               # fail if crate/npm package versions drift from lockstep
+cargo xtask check-windows                                # cross-check Windows target compilation
 cargo xtask notices                                      # regenerate THIRD-PARTY-NOTICES & stdlib HTML
 cargo xtask check-notices                                # fail if notices drifted
 cargo xtask check-exclusions                             # fail if any mutants exclusion matches nothing
 cargo xtask clear-mutants                                # clean temp dirs from aborted mutant runs
+cargo xtask fuzz-smoke                                   # run short ASan libFuzzer smoke across all 4 fuzz targets
 npm --prefix view test                                   # view unit & golden wire vector suite
 npm --prefix view run typecheck && npm --prefix view run build
 npm --prefix node test                                   # @apackdev/terminal & release packing tests
 ```
 
-- **Changed the v2 wire protocol?** Update `crates/apack-proto` AND `view/src/wire/` in the same
-  commit, run `cargo xtask generate`, and commit the updated `node/wire-vectors-v2.json`. Both Rust
-  (`crates/apack-broker/tests/wire_vectors_v2.rs`) and TypeScript (`view/tests/wire-vectors.spec.ts`) verify
-  every vector in that file.
+- **Changed the v2 wire protocol?** Update `crates/apack-proto` (and `xtask/src/wire_codegen.rs` for schema/constant
+  changes), run `cargo xtask generate` to regenerate `view/src/wire/{constants,types,messages}.ts` and
+  `node/wire-vectors-v2.json` (never edit those three generated TS files by hand), and commit all generated
+  outputs together. Both Rust (`crates/apack-broker/tests/wire_vectors_v2.rs`) and TypeScript
+  (`view/tests/wire-vectors.spec.ts`) verify every vector in `node/wire-vectors-v2.json`.
 - **Changed a dependency, `rust-toolchain.toml`, or `ghostty-vt-rs-sys`?** Run `cargo xtask notices` and
   commit `THIRD-PARTY-NOTICES` and `COPYRIGHT-rust-library.html`.
 - **`PROTOCOL_VERSION` is `2`.** Keep it at `2` until an independently published consumer cannot move in

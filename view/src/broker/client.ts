@@ -44,6 +44,8 @@ import {
   type PackedRow,
   type PasteOutcome,
   type PointerInput,
+  type SearchPatch,
+  type SearchSnapshot,
   type SessionEvent,
   type SignalKind,
   type SignalScope,
@@ -89,6 +91,12 @@ export interface ConnectOptions {
   readonly nonce?: () => Uint8Array
   /** Optional monotonic millisecond clock for BDP RTT EWMA (defaults to `performance.now`). */
   readonly nowMs?: () => number
+  /**
+   * Optional sink for synchronous exceptions thrown by subscriber callbacks during frame/event
+   * dispatch. Defaults to rethrowing asynchronously on a microtask so user exceptions never
+   * tear down the multiplexed transport or starve sibling streams.
+   */
+  readonly onCallbackError?: (error: unknown) => void
 }
 
 export interface AttachOptions {
@@ -119,6 +127,20 @@ const DEFAULT_MAX_BYTES = 262_144
 const IMAGE_PIPELINE_WINDOW = 8
 const MAX_IMAGE_BLOB_BYTES = 65 * 1024 * 1024
 
+function defaultOnCallbackError(error: unknown): void {
+  queueMicrotask(() => {
+    throw error
+  })
+}
+
+function safeCloseTransport(stream: ByteStream): void {
+  try {
+    stream.close()
+  } catch {
+    // Transport may already be closed or broken.
+  }
+}
+
 /**
  * Single-connection multiplexed client speaking the unified v2 binary protocol.
  */
@@ -132,6 +154,7 @@ export class TerminalClient {
   private readonly unsubData: () => void
   private readonly unsubClose: () => void
   private readonly nowMs: () => number
+  private readonly onCallbackError: (error: unknown) => void
   private nextReqId = 1
   private nextStreamId = 1
   private closed = false
@@ -141,6 +164,7 @@ export class TerminalClient {
     wordDelimiters: string,
     capabilities: number,
     nowMs: () => number,
+    onCallbackError: (error: unknown) => void,
     decoder: FrameDecoder,
     unsubData: () => void,
     unsubClose: () => void,
@@ -149,6 +173,7 @@ export class TerminalClient {
     this.wordDelimiters = wordDelimiters
     this.capabilities = capabilities
     this.nowMs = nowMs
+    this.onCallbackError = onCallbackError
     this.decoder = decoder
     this.unsubData = unsubData
     this.unsubClose = unsubClose
@@ -164,6 +189,7 @@ export class TerminalClient {
     const clientNonce = (options.nonce ?? randomNonce32)()
     if (clientNonce.length !== 32) throw new Error('clientNonce must be 32 bytes')
     const nowMs = options.nowMs ?? (() => (typeof performance !== 'undefined' ? performance.now() : Date.now()))
+    const onCallbackError = options.onCallbackError ?? defaultOnCallbackError
 
     const decoder = new FrameDecoder()
     let instance: TerminalClient | null = null
@@ -214,7 +240,7 @@ export class TerminalClient {
         }
       } catch (err) {
         failEarly(err instanceof Error ? err : new Error(String(err)))
-        stream.close()
+        safeCloseTransport(stream)
       }
     })
 
@@ -305,6 +331,7 @@ export class TerminalClient {
         first.wordDelimiters || DEFAULT_WORD_DELIMITERS,
         first.capabilities,
         nowMs,
+        onCallbackError,
         decoder,
         unsubData,
         unsubClose,
@@ -318,13 +345,17 @@ export class TerminalClient {
           client.handleClosed('broker sent FIN')
           break
         }
-        client.dispatchFrame(extra.header.streamId, extra.header.reqId, extra.msg)
+        try {
+          client.dispatchFrame(extra.header.streamId, extra.header.reqId, extra.msg)
+        } catch (err) {
+          client.onCallbackError(err)
+        }
       }
       return client
     } catch (err) {
       unsubData()
       unsubClose()
-      stream.close()
+      safeCloseTransport(stream)
       throw err
     }
   }
@@ -351,43 +382,94 @@ export class TerminalClient {
     throw new WireError('LimitExceeded', 'too many concurrent attached streams')
   }
 
+  private safeCloseStream(): void {
+    safeCloseTransport(this.stream)
+  }
+
+  private writeEncoded(bytes: Uint8Array): boolean {
+    if (this.closed) return false
+    try {
+      this.stream.write(bytes)
+      return true
+    } catch (err) {
+      this.handleClosed(err instanceof Error ? err.message : String(err))
+      this.safeCloseStream()
+      return false
+    }
+  }
+
   /** Sends a fire-and-forget frame (`reqId = 0`). */
   sendPush(streamId: number, msg: ClientMsg): void {
     if (this.closed) return
-    this.stream.write(encodeClientFrame(streamId, PUSH_REQ_ID, msg))
+    // Encode outside the transport try/catch so caller WireErrors surface loudly.
+    const bytes = encodeClientFrame(streamId, PUSH_REQ_ID, msg)
+    this.writeEncoded(bytes)
   }
 
   /** Sends a correlated RPC and resolves with its reply `BrokerMsg` (rejecting on `BrokerError` or close). */
   request(streamId: number, msg: ClientMsg): Promise<BrokerMsg> {
     if (this.closed) return Promise.reject(new DisconnectedError())
-    const reqId = this.allocReqId()
+    let reqId: number
+    let bytes: Uint8Array
+    try {
+      reqId = this.allocReqId()
+      bytes = encodeClientFrame(streamId, reqId, msg)
+    } catch (err) {
+      return Promise.reject(err instanceof Error ? err : new Error(String(err)))
+    }
     return new Promise<BrokerMsg>((resolve, reject) => {
       this.pending.set(reqId, { streamId, resolve, reject })
       try {
-        this.stream.write(encodeClientFrame(streamId, reqId, msg))
+        this.stream.write(bytes)
       } catch (err) {
         this.pending.delete(reqId)
-        reject(err instanceof Error ? err : new Error(String(err)))
+        const error = err instanceof Error ? err : new Error(String(err))
+        this.handleClosed(error.message)
+        this.safeCloseStream()
+        reject(error)
       }
     })
   }
 
   private onBytes(chunk: Uint8Array): void {
     if (this.closed) return
+    // Phase 1: wire framing & decode only (errors here are fatal protocol corruption).
+    type DecodedItem =
+      | { readonly kind: 'fin' }
+      | { readonly kind: 'msg'; readonly streamId: number; readonly reqId: number; readonly msg: BrokerMsg }
+    const decoded: DecodedItem[] = []
     try {
       const frames = this.decoder.push(chunk)
       for (const f of frames) {
-        if (this.closed) return
         if (f.kind === 'fin') {
-          this.handleClosed('broker sent FIN')
-          return
+          decoded.push({ kind: 'fin' })
+          break
         }
-        const msg = decodeBrokerMsg(f.header.msgType, f.payload)
-        this.dispatchFrame(f.header.streamId, f.header.reqId, msg)
+        decoded.push({
+          kind: 'msg',
+          streamId: f.header.streamId,
+          reqId: f.header.reqId,
+          msg: decodeBrokerMsg(f.header.msgType, f.payload),
+        })
       }
     } catch (err) {
       this.handleClosed(err instanceof Error ? err.message : String(err))
-      this.stream.close()
+      this.safeCloseStream()
+      return
+    }
+    // Phase 2: fault-isolated per-frame dispatch so a throwing subscriber on one stream
+    // never tears down the multiplexed connection or drops remaining frames in `chunk`.
+    for (const item of decoded) {
+      if (this.closed) return
+      if (item.kind === 'fin') {
+        this.handleClosed('broker sent FIN')
+        return
+      }
+      try {
+        this.dispatchFrame(item.streamId, item.reqId, item.msg)
+      } catch (err) {
+        this.onCallbackError(err)
+      }
     }
   }
 
@@ -397,7 +479,7 @@ export class TerminalClient {
       if (entry) {
         if (entry.streamId !== streamId) {
           this.handleClosed(`protocol error: reply reqId ${reqId} arrived on stream ${streamId}, expected ${entry.streamId}`)
-          this.stream.close()
+          this.safeCloseStream()
           return
         }
         this.pending.delete(reqId)
@@ -412,7 +494,8 @@ export class TerminalClient {
     if (streamId !== CONTROL_STREAM_ID) {
       const st = this.streams.get(streamId)
       if (st) {
-        st.onMessage(msg)
+        // Commit stream teardown before invoking user callbacks so a throwing callback
+        // can never leak `streamId` or hang pending stream RPCs.
         if (msg.kind === 'streamClosed') {
           this.streams.delete(streamId)
           this.rejectPendingForStream(streamId, new DisconnectedError(msg.reason))
@@ -421,12 +504,13 @@ export class TerminalClient {
           const reason = msg.signal ?? (msg.exitCode !== null ? `exited (${msg.exitCode})` : 'session ended')
           this.rejectPendingForStream(streamId, new DisconnectedError(reason))
         }
+        st.onMessage(msg)
       }
       return
     }
     if (msg.kind === 'error') {
       this.handleClosed(`${msg.code}: ${msg.message}`)
-      this.stream.close()
+      this.safeCloseStream()
     }
   }
 
@@ -445,10 +529,18 @@ export class TerminalClient {
     this.unsubData()
     this.unsubClose()
     const err = new DisconnectedError(reason)
-    for (const entry of this.pending.values()) entry.reject(err)
+    const pending = [...this.pending.values()]
     this.pending.clear()
-    for (const st of this.streams.values()) st.onClosed(reason)
+    for (const entry of pending) entry.reject(err)
+    const streams = [...this.streams.values()]
     this.streams.clear()
+    for (const st of streams) {
+      try {
+        st.onClosed(reason)
+      } catch (callbackErr) {
+        this.onCallbackError(callbackErr)
+      }
+    }
   }
 
   /** Cleanly ends the connection by writing the universal 4-byte `FIN_FRAME` before closing. */
@@ -460,7 +552,7 @@ export class TerminalClient {
       // Transport may already be closed
     }
     this.handleClosed('client closed')
-    this.stream.close()
+    this.safeCloseStream()
   }
 
   // --- Control-plane RPCs (Stream 0) ---
@@ -554,6 +646,7 @@ export class TerminalClient {
       maxBytes,
       visible,
       this.nowMs,
+      this.onCallbackError,
     )
     this.streams.set(streamId, source.handler((flags & SubFlags.RAW_OUTPUT) !== 0))
 
@@ -642,6 +735,14 @@ interface Subscription {
   pendingEnded: SessionEvent | null
 }
 
+type QueuedDelivery =
+  | { readonly kind: 'frame'; readonly frame: FrameUpdate }
+  | { readonly kind: 'searchMatches'; readonly snapshot: SearchSnapshot }
+  | { readonly kind: 'searchDelta'; readonly patch: SearchPatch }
+  | { readonly kind: 'event'; readonly event: SessionEvent }
+  | { readonly kind: 'exited'; readonly event: SessionEvent; readonly terminal: boolean }
+  | { readonly kind: 'closed'; readonly reason: string }
+
 /**
  * One multiplexed session attachment implementing `TerminalSource` with byte-bounded BDP
  * `FrameCredit` pacing and pipelined `64 KiB` `GetImageBlob` chunk assembly.
@@ -649,6 +750,7 @@ interface Subscription {
 export class BrokerSessionSource implements TerminalSource {
   private readonly subs = new Set<Subscription>()
   private readonly bufferedFrames: FrameUpdate[] = []
+  private readonly liveQueue: QueuedDelivery[] = []
   private draining = false
   private lastSeq = 0
   private lastAckedSeq = 0
@@ -668,6 +770,7 @@ export class BrokerSessionSource implements TerminalSource {
     private readonly maxBytes: number,
     visible: boolean,
     private readonly nowMs: () => number,
+    private readonly onCallbackError: (error: unknown) => void = defaultOnCallbackError,
   ) {
     this.visible = visible
     this.everGrantedCredit = visible && maxFrames > 0
@@ -704,19 +807,28 @@ export class BrokerSessionSource implements TerminalSource {
   private forEachActiveSub(fn: (sub: Subscription) => void): void {
     for (const sub of [...this.subs]) {
       if (this.disposed || !sub.active) continue
-      fn(sub)
+      try {
+        fn(sub)
+      } catch (err) {
+        this.onCallbackError(err)
+      }
     }
   }
 
   private fanOutTerminalEvent(event: SessionEvent): void {
     if (this.disposed) return
     this.disposed = true
+    this.liveQueue.length = 0
     const currentSubs = [...this.subs]
     try {
       for (const sub of currentSubs) {
         if (!sub.active) continue
         sub.pendingEnded = null
-        sub.sink.onEvent?.(event)
+        try {
+          sub.sink.onEvent?.(event)
+        } catch (err) {
+          this.onCallbackError(err)
+        }
       }
     } finally {
       for (const sub of this.subs) sub.active = false
@@ -724,7 +836,12 @@ export class BrokerSessionSource implements TerminalSource {
     }
   }
 
-  private markClosed(reason: string): void {
+  private markClosed(reason: string, wireOrdered = false): void {
+    if (this.disposed) return
+    if (wireOrdered && this.draining) {
+      this.liveQueue.push({ kind: 'closed', reason })
+      return
+    }
     const event: SessionEvent = { kind: 'streamClosed', reason }
     if (this.endedEvent === null) this.endedEvent = event
     this.fanOutTerminalEvent(event)
@@ -757,15 +874,16 @@ export class BrokerSessionSource implements TerminalSource {
   }
 
   /**
-   * Single serialized frame & late-ended delivery pump. Guarantees strict FIFO ordering across
-   * buffered frames, re-entrant `subscribe()`/`unsub()`, and live frames arriving during callbacks.
+   * Single serialized FIFO delivery pump. Guarantees strict wire ordering across buffered frames,
+   * re-entrant `subscribe()`/`unsub()`, and live frames/events/search/terminal messages arriving
+   * during callbacks (including on synchronous loopback `ByteStream`s).
    */
   private drainBuffered(): void {
     if (this.draining || this.disposed) return
     this.draining = true
     try {
-      while (!this.disposed && this.subs.size > 0) {
-        if (this.bufferedFrames.length > 0) {
+      while (!this.disposed) {
+        if (this.subs.size > 0 && this.bufferedFrames.length > 0) {
           const frame = this.bufferedFrames.shift()!
           this.forEachActiveSub((sub) => {
             if (sub.manualAck) sub.owedAckSeq = Math.max(sub.owedAckSeq, frame.seq)
@@ -773,16 +891,62 @@ export class BrokerSessionSource implements TerminalSource {
           })
           continue
         }
-        let deliveredPendingEnded = false
-        for (const sub of [...this.subs]) {
-          if (this.disposed || !sub.active || sub.pendingEnded === null) continue
-          const ended = sub.pendingEnded
-          sub.pendingEnded = null
-          deliveredPendingEnded = true
-          sub.sink.onEvent?.(ended)
-          if (this.bufferedFrames.length > 0) break
+        if (this.subs.size > 0) {
+          let deliveredPendingEnded = false
+          for (const sub of [...this.subs]) {
+            if (this.disposed || !sub.active || sub.pendingEnded === null) continue
+            const ended = sub.pendingEnded
+            sub.pendingEnded = null
+            deliveredPendingEnded = true
+            try {
+              sub.sink.onEvent?.(ended)
+            } catch (err) {
+              this.onCallbackError(err)
+            }
+            if (this.bufferedFrames.length > 0) break
+          }
+          if (deliveredPendingEnded) continue
         }
-        if (!deliveredPendingEnded) break
+        if (this.liveQueue.length === 0) break
+        const item = this.liveQueue.shift()!
+        switch (item.kind) {
+          case 'frame':
+            if (this.subs.size > 0) {
+              this.forEachActiveSub((sub) => {
+                if (sub.manualAck) sub.owedAckSeq = Math.max(sub.owedAckSeq, item.frame.seq)
+                sub.sink.onFrame(item.frame)
+              })
+            } else {
+              this.pushBufferedFrame(item.frame)
+            }
+            break
+          case 'searchMatches':
+            this.forEachActiveSub((sub) => sub.sink.onSearchMatches(item.snapshot))
+            break
+          case 'searchDelta':
+            this.forEachActiveSub((sub) => sub.sink.onSearchDelta(item.patch))
+            break
+          case 'event':
+            this.forEachActiveSub((sub) => sub.sink.onEvent?.(item.event))
+            break
+          case 'exited':
+            this.endedEvent = item.event
+            if (item.terminal) {
+              this.fanOutTerminalEvent(item.event)
+            } else {
+              this.forEachActiveSub((sub) => {
+                sub.pendingEnded = null
+                sub.sink.onEvent?.(item.event)
+              })
+            }
+            break
+          case 'closed': {
+            const event: SessionEvent = { kind: 'streamClosed', reason: item.reason }
+            if (this.endedEvent === null) this.endedEvent = event
+            this.fanOutTerminalEvent(event)
+            break
+          }
+        }
       }
     } finally {
       this.draining = false
@@ -799,6 +963,7 @@ export class BrokerSessionSource implements TerminalSource {
       this.disposed
       || this.draining
       || this.bufferedFrames.length > 0
+      || this.liveQueue.length > 0
       || this.subs.size === 0
       || this.lastSeq <= this.lastAckedSeq
     ) {
@@ -811,6 +976,7 @@ export class BrokerSessionSource implements TerminalSource {
   }
 
   private handleStreamMessage(msg: BrokerMsg, hasRawOutput: boolean): void {
+    if (this.disposed) return
     switch (msg.kind) {
       case 'frame': {
         const now = this.nowMs()
@@ -820,27 +986,37 @@ export class BrokerSessionSource implements TerminalSource {
         }
         this.lastFrameAtMs = now
         this.lastSeq = msg.frame.seq
-        this.pushBufferedFrame(msg.frame)
-        if (!this.draining && this.subs.size > 0) {
-          this.drainBuffered()
+        if (this.draining) {
+          this.liveQueue.push({ kind: 'frame', frame: msg.frame })
+        } else {
+          this.pushBufferedFrame(msg.frame)
+          if (this.subs.size > 0) this.drainBuffered()
         }
         break
       }
       case 'searchMatches':
-        this.forEachActiveSub((sub) => {
-          sub.sink.onSearchMatches({ epoch: msg.epoch, matches: msg.matches, truncated: msg.truncated })
-        })
+        if (this.subs.size > 0 || this.draining) {
+          this.liveQueue.push({
+            kind: 'searchMatches',
+            snapshot: { epoch: msg.epoch, matches: msg.matches, truncated: msg.truncated },
+          })
+          if (!this.draining) this.drainBuffered()
+        }
         break
       case 'searchDelta':
-        this.forEachActiveSub((sub) => {
-          sub.sink.onSearchDelta({
-            epoch: msg.epoch,
-            fromLine: msg.fromLine,
-            toLine: msg.toLine,
-            added: msg.added,
-            truncated: msg.truncated,
+        if (this.subs.size > 0 || this.draining) {
+          this.liveQueue.push({
+            kind: 'searchDelta',
+            patch: {
+              epoch: msg.epoch,
+              fromLine: msg.fromLine,
+              toLine: msg.toLine,
+              added: msg.added,
+              truncated: msg.truncated,
+            },
           })
-        })
+          if (!this.draining) this.drainBuffered()
+        }
         break
       case 'title':
       case 'bell':
@@ -852,28 +1028,30 @@ export class BrokerSessionSource implements TerminalSource {
       case 'commandStarted':
       case 'commandFinished':
       case 'cwdChanged':
-        this.forEachActiveSub((sub) => {
-          sub.sink.onEvent?.(msg as SessionEvent)
-        })
+        if (this.subs.size > 0 || this.draining) {
+          this.liveQueue.push({ kind: 'event', event: msg as SessionEvent })
+          if (!this.draining) this.drainBuffered()
+        }
         break
       case 'exited': {
         // Without SUB_RAW_OUTPUT, `exited` is the final frame on this stream (no trailing
         // `streamClosed` follows): dispose locally while retaining any unconsumed final frame
         // and `endedEvent` for late `subscribe()` callers, without emitting a synthetic `streamClosed`.
         const event = msg as SessionEvent
-        this.endedEvent = event
-        if (hasRawOutput) {
-          this.forEachActiveSub((sub) => {
-            sub.pendingEnded = null
-            sub.sink.onEvent?.(event)
-          })
+        const terminal = !hasRawOutput
+        if (this.draining) {
+          this.liveQueue.push({ kind: 'exited', event, terminal })
+        } else if (this.subs.size === 0) {
+          this.endedEvent = event
+          if (terminal) this.disposed = true
         } else {
-          this.fanOutTerminalEvent(event)
+          this.liveQueue.push({ kind: 'exited', event, terminal })
+          this.drainBuffered()
         }
         break
       }
       case 'streamClosed':
-        this.markClosed(msg.reason)
+        this.markClosed(msg.reason, true)
         break
       case 'error':
         // Unsolicited stream-scoped errors (reqId === 0, e.g., fire-and-forget Key/Text/Pointer

@@ -258,6 +258,28 @@ impl LiveSession {
                 && (self.paused_by_stream || self.paused_by_raw_flow || self.paused_by_raw_inflight))
     }
 
+    /// Replaces the session's VT engine with a freshly built replay engine and resets idle
+    /// scrollback-compression tracking so Tier-2 compression runs on the new uncompressed engine.
+    pub(crate) fn install_restored_engine(
+        &mut self,
+        fresh_engine: GhosttyEngine,
+        slice: &apack_wal::SeekSlice,
+        trailing_resize: Option<(apack_proto::types::GridSize, apack_proto::types::CellPx)>,
+        emit_status_events: bool,
+        effects: &mut Vec<apack_core::session::SessionEffect>,
+    ) {
+        replay::restore_machine_from_slice(
+            &mut self.machine,
+            fresh_engine,
+            slice,
+            trailing_resize,
+            emit_status_events,
+            effects,
+        );
+        self.compressed_idle = false;
+        self.last_activity = Instant::now();
+    }
+
     fn summary(&self) -> SessionSummary {
         let foreground = match &self.pty {
             #[cfg(unix)]

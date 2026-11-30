@@ -414,11 +414,13 @@ export class PointerController {
         return
       }
       this.host.onLink(link, event)
+    } else {
+      this.refreshHover(true, false)
     }
   }
 
   private readonly pointerLost = (event: PointerEvent) => {
-    this.released(event)
+    if (this.released(event)) this.refreshHover(true, false)
   }
 
   private released(event: PointerEvent): Pressed | null {
