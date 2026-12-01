@@ -122,6 +122,14 @@ interface AttachedStream {
   onClosed(reason: string): void
 }
 
+/** One decoded broker frame waiting in a client's dispatch queue. */
+type InboxItem =
+  | { readonly kind: 'fin' }
+  | { readonly kind: 'msg'; readonly streamId: number; readonly reqId: number; readonly msg: BrokerMsg }
+
+/** Dispatched entries a client's queue may hold before the consumed prefix is dropped. */
+const INBOX_COMPACT_AT = 1024
+
 const DEFAULT_MAX_FRAMES = 2
 const DEFAULT_MAX_BYTES = 262_144
 const IMAGE_PIPELINE_WINDOW = 8
@@ -158,6 +166,14 @@ export class TerminalClient {
   private nextReqId = 1
   private nextStreamId = 1
   private closed = false
+  /**
+   * Decoded frames in wire order, dispatched one at a time. A chunk that arrives while a frame is being
+   * dispatched (a synchronous transport answering a write made from a callback) is appended here and
+   * dispatched after everything before it, never in the middle of it.
+   */
+  private readonly inbox: Array<InboxItem | undefined> = []
+  private inboxHead = 0
+  private dispatching = false
 
   private constructor(
     stream: ByteStream,
@@ -337,20 +353,17 @@ export class TerminalClient {
         unsubClose,
       )
       client.nextReqId = 3
-      instance = client
-      // Deliver any frames/FIN that arrived in the same read chunk right after HelloOk/AuthOk
-      while (handshakeQueue.length > 0 && !client.closed) {
-        const extra = handshakeQueue.shift()!
-        if (extra.kind === 'fin') {
-          client.handleClosed('broker sent FIN')
-          break
-        }
-        try {
-          client.dispatchFrame(extra.header.streamId, extra.header.reqId, extra.msg)
-        } catch (err) {
-          client.onCallbackError(err)
-        }
+      // Frames or a FIN that arrived in the same read chunk right after HelloOk/AuthOk go through the
+      // same queue as every later chunk, ahead of anything that arrives while they are dispatched.
+      for (const extra of handshakeQueue.splice(0)) {
+        client.inbox.push(
+          extra.kind === 'fin'
+            ? extra
+            : { kind: 'msg', streamId: extra.header.streamId, reqId: extra.header.reqId, msg: extra.msg },
+        )
       }
+      instance = client
+      client.pump()
       return client
     } catch (err) {
       unsubData()
@@ -433,11 +446,9 @@ export class TerminalClient {
 
   private onBytes(chunk: Uint8Array): void {
     if (this.closed) return
-    // Phase 1: wire framing & decode only (errors here are fatal protocol corruption).
-    type DecodedItem =
-      | { readonly kind: 'fin' }
-      | { readonly kind: 'msg'; readonly streamId: number; readonly reqId: number; readonly msg: BrokerMsg }
-    const decoded: DecodedItem[] = []
+    // Phase 1: wire framing & decode only (errors here are fatal protocol corruption). A chunk is decoded
+    // whole before any of it is queued, so a corrupt chunk closes the connection without delivering part of it.
+    const decoded: InboxItem[] = []
     try {
       const frames = this.decoder.push(chunk)
       for (const f of frames) {
@@ -457,18 +468,44 @@ export class TerminalClient {
       this.safeCloseStream()
       return
     }
-    // Phase 2: fault-isolated per-frame dispatch so a throwing subscriber on one stream
-    // never tears down the multiplexed connection or drops remaining frames in `chunk`.
-    for (const item of decoded) {
-      if (this.closed) return
-      if (item.kind === 'fin') {
-        this.handleClosed('broker sent FIN')
-        return
+    for (const item of decoded) this.inbox.push(item)
+    this.pump()
+  }
+
+  /**
+   * Phase 2: dispatches queued frames in wire order, one at a time, fault-isolated so a throwing
+   * subscriber on one stream never tears down the connection or drops the frames after it. Re-entered
+   * from a callback (directly, or by a synchronous transport answering a write such as a `FrameAck`),
+   * it returns at once and the outer call dispatches what was queued, so the stack never grows with
+   * the number of frames.
+   */
+  private pump(): void {
+    if (this.dispatching) return
+    this.dispatching = true
+    try {
+      while (!this.closed && this.inboxHead < this.inbox.length) {
+        const item = this.inbox[this.inboxHead]!
+        this.inbox[this.inboxHead] = undefined
+        this.inboxHead += 1
+        if (this.inboxHead >= INBOX_COMPACT_AT) {
+          this.inbox.splice(0, this.inboxHead)
+          this.inboxHead = 0
+        }
+        if (item.kind === 'fin') {
+          this.handleClosed('broker sent FIN')
+          break
+        }
+        try {
+          this.dispatchFrame(item.streamId, item.reqId, item.msg)
+        } catch (err) {
+          this.onCallbackError(err)
+        }
       }
-      try {
-        this.dispatchFrame(item.streamId, item.reqId, item.msg)
-      } catch (err) {
-        this.onCallbackError(err)
+    } finally {
+      this.dispatching = false
+      if (this.closed || this.inboxHead >= this.inbox.length) {
+        this.inbox.length = 0
+        this.inboxHead = 0
       }
     }
   }
@@ -523,17 +560,28 @@ export class TerminalClient {
     }
   }
 
+  /**
+   * Commits the close before anything that can throw, then always rejects every pending RPC and tells
+   * every stream, whatever the transport's unsubscribe functions or a stream's callbacks do.
+   */
   private handleClosed(reason: string): void {
     if (this.closed) return
     this.closed = true
-    this.unsubData()
-    this.unsubClose()
-    const err = new DisconnectedError(reason)
+    this.inbox.length = 0
+    this.inboxHead = 0
     const pending = [...this.pending.values()]
     this.pending.clear()
-    for (const entry of pending) entry.reject(err)
     const streams = [...this.streams.values()]
     this.streams.clear()
+    for (const unsubscribe of [this.unsubData, this.unsubClose]) {
+      try {
+        unsubscribe()
+      } catch (err) {
+        this.onCallbackError(err)
+      }
+    }
+    const err = new DisconnectedError(reason)
+    for (const entry of pending) entry.reject(err)
     for (const st of streams) {
       try {
         st.onClosed(reason)
