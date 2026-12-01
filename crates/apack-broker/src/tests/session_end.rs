@@ -433,9 +433,9 @@ fn audit_low_start_grace_is_judged_on_accept() {
     );
 }
 
-/// A session whose shell ignores `SIGHUP` (so ending it waits for the grace) and that has a
-/// `setsid` child which, on `SIGHUP`, creates `dir/hup.mark` and keeps running; returns the
-/// session and the child's PID.
+/// A session whose shell survives `SIGHUP` (so ending it waits for the grace), creating
+/// `dir/leader-hup.mark` when one arrives, and that has a `setsid` child which, on `SIGHUP`,
+/// creates `dir/hup.mark` and keeps running; returns the session and the child's PID.
 fn spawn_stubborn_session(
     client: &mut BrokerClient<interprocess::local_socket::Stream>,
     dir: &std::path::Path,
@@ -443,10 +443,11 @@ fn spawn_stubborn_session(
     let child_file = dir.join("setsid.pid");
     let mark = dir.join("hup.mark");
     let script = format!(
-        "trap '' HUP; perl -e 'use POSIX; POSIX::setsid(); $SIG{{HUP}} = sub {{ open(G, \">\", $ARGV[1]); close G }}; open(F, \">\", $ARGV[0]); print F $$; close F; {w}' {c} {m} >/dev/null 2>&1 & \
+        "trap ': > {l}' HUP; perl -e 'use POSIX; POSIX::setsid(); $SIG{{HUP}} = sub {{ open(G, \">\", $ARGV[1]); close G }}; open(F, \">\", $ARGV[0]); print F $$; close F; {w}' {c} {m} >/dev/null 2>&1 & \
          printf 'READY\\r\\n'; while {t}; do sleep 0.1; done",
         c = child_file.display(),
         m = mark.display(),
+        l = dir.join("leader-hup.mark").display(),
         w = perl_wait_for_test(),
         t = test_alive()
     );
@@ -467,6 +468,12 @@ fn audit_h4_a_kill_during_a_hang_up_turns_it_into_a_kill() {
     let mut killer = BrokerClient::connect(handle.socket_path(), &AuthConfig::None, "killer").unwrap();
     drop(owner);
     let hung_up_at = Instant::now();
+    // The Kill must reach a session that is already hanging up, or this tests a plain kill.
+    assert!(
+        eventually(Duration::from_secs(2), || tmp.path().join("leader-hup.mark").exists()),
+        "the owner leaving must hang the session up"
+    );
+    assert!(!tmp.path().join("hup.mark").exists(), "a hang-up must spare the setsid child");
     killer.kill(session).unwrap();
     assert!(
         eventually(Duration::from_secs(2), || tmp.path().join("hup.mark").exists()),
