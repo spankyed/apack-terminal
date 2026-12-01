@@ -2771,10 +2771,6 @@ fn audit_m28_engine_writes_are_the_same_however_output_is_cut() {
 fn audit_m28_a_restored_terminal_ends_a_transfer_where_the_live_one_did() {
     let stream = engine_writes_stream();
     let fresh = || GhosttyEngine::new(GhosttyConfig::new(grid(80, 24))).unwrap();
-    let mut live = fresh();
-    live.feed(&stream, &mut Vec::new());
-    let (text, counts, images, aborted, in_flight) = engine_state(&live);
-    assert_eq!(aborted, 1);
     let find = |from: usize, what: &[u8]| from + stream[from..].windows(what.len()).position(|w| w == what).unwrap();
     let at_transfer = find(0, b"TRANSFER\r\n") + 10;
     let first_chunk_end = find(at_transfer, b"\x1b\\") + 2;
@@ -2783,33 +2779,51 @@ fn audit_m28_a_restored_terminal_ends_a_transfer_where_the_live_one_did() {
     let in_second_chunk = first_chunk_end + 2_000;
     let in_placements = find(0, b"PLACING") + 100_000;
     let second_opened = first_chunk_end + 2;
-    for split in [in_placements, at_transfer, first_chunk_end, second_opened, before_crossing, in_second_chunk] {
-        let mut src = fresh();
-        src.feed(&stream[..split], &mut Vec::new());
-        let snap = src.export_snapshot(8 << 20).unwrap();
+    // The stream is about 95 MB (it takes the count to the limit), so the source is fed once, a
+    // snapshot taken at each split on the way, and is the live terminal once fed to the end.
+    let mut splits = [in_placements, at_transfer, first_chunk_end, second_opened, before_crossing, in_second_chunk];
+    splits.sort_unstable();
+    let mut live = fresh();
+    let mut fed = 0;
+    let mut restored_states = Vec::new();
+    let mut at_second_chunk = None;
+    for split in splits {
+        live.feed(&stream[fed..split], &mut Vec::new());
+        fed = split;
+        let snap = live.export_snapshot(8 << 20).unwrap();
         let mut restored = fresh();
         restored.restore_snapshot(&snap).unwrap();
-        assert_eq!(restored.kitty_transfer_bytes(), src.kitty_transfer_bytes(), "restored at {split}");
+        assert_eq!(restored.kitty_transfer_bytes(), live.kitty_transfer_bytes(), "restored at {split}");
         restored.feed(&stream[split..], &mut Vec::new());
-        let state = engine_state(&restored);
-        assert_eq!((state.0, state.1, state.2, state.4), (text.clone(), counts.clone(), images.clone(), in_flight));
+        restored_states.push((split, engine_state(&restored)));
+        if split == in_second_chunk {
+            assert!(live.export_snapshot(snap.len() - 1).is_err(), "the trailer counts against the limit");
+            assert!(live.export_snapshot(snap.len()).is_ok());
+            at_second_chunk = Some((snap, live.kitty_transfer_bytes()));
+        }
+    }
+    live.feed(&stream[fed..], &mut Vec::new());
+    let (text, counts, images, aborted, in_flight) = engine_state(&live);
+    assert_eq!(aborted, 1);
+    for (split, state) in restored_states {
+        assert_eq!(
+            (state.0, state.1, state.2, state.4),
+            (text.clone(), counts.clone(), images.clone(), in_flight),
+            "restored at {split}"
+        );
         assert_eq!(state.3, 1, "restored at {split}: the transfer is ended once, after the restore");
     }
 
     // The trailer: what is counted, the screen whose transfer is to be ended, and the parser's
     // place; a snapshot without one (or with a byte out of range) restores with nothing counted.
     use crate::engine::{ApcState, KITTY_TRAILER_LEN, KittyTrailer};
-    let mut src = fresh();
-    src.feed(&stream[..in_second_chunk], &mut Vec::new());
-    let snap = src.export_snapshot(8 << 20).unwrap();
+    let (snap, counted) = at_second_chunk.unwrap();
     let (library, trailer) = KittyTrailer::split(&snap);
     assert_eq!(library.len() + KITTY_TRAILER_LEN, snap.len());
-    assert_eq!(trailer.bytes, [src.kitty_transfer_bytes(), 0]);
+    assert_eq!(trailer.bytes, [counted, 0]);
     // The second chunk took the count past the limit; the ending waits for ground.
     assert_eq!((trailer.abort_pending, trailer.apc), (Some(0), ApcState::Kitty));
     assert_eq!(KITTY_TRAILER_LEN, 26);
-    assert!(src.export_snapshot(snap.len() - 1).is_err(), "the trailer counts against the limit");
-    assert!(src.export_snapshot(snap.len()).is_ok());
     for (at, byte) in [(16, 3u8), (17, 4), (18, b'X'), (KITTY_TRAILER_LEN - 1, 0xFF)] {
         let mut bad = snap.clone();
         bad[library.len() + at] = byte;
@@ -2834,7 +2848,7 @@ fn audit_m28_a_restored_terminal_ends_a_transfer_where_the_live_one_did() {
     assert_eq!(no_trailer.kitty_transfer_bytes(), 0);
     let mut restored = fresh();
     restored.restore_snapshot(&snap).unwrap();
-    assert_eq!(restored.kitty_transfer_bytes(), src.kitty_transfer_bytes());
+    assert_eq!(restored.kitty_transfer_bytes(), counted);
 
     // Restored at ground, text after it is not taken for a Kitty command.
     let mut src = fresh();
