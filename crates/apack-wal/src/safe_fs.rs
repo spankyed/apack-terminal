@@ -81,18 +81,36 @@ pub(crate) fn validate_lstat(is_symlink: bool, is_dir: bool, what: &'static str)
     Ok(())
 }
 
-fn open_regular(path: &Path, write: bool, what: &'static str) -> Result<(File, fs::Metadata), WalError> {
+/// How [`open_regular`] opens a file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Read,
+    ReadWrite,
+    /// Read-write, and on Unix `O_APPEND` ([`append_flag`]).
+    Append,
+}
+
+/// `O_APPEND` for a segment file the writer appends to, on Unix: every record then lands at the
+/// end of the file, so even a writer the directory lock does not stop cannot overwrite one. Not on
+/// Windows, where an append-only handle lacks `FILE_WRITE_DATA` and so cannot be truncated, which
+/// rolling back a failed write and recovering a torn tail need.
+#[cfg(unix)]
+const fn append_flag(access: Access) -> libc::c_int {
+    if matches!(access, Access::Append) { libc::O_APPEND } else { 0 }
+}
+
+fn open_regular(path: &Path, access: Access, what: &'static str) -> Result<(File, fs::Metadata), WalError> {
     #[cfg(not(unix))]
     {
         let lstat = fs::symlink_metadata(path)?;
         validate_lstat(lstat.file_type().is_symlink(), lstat.is_dir(), what)?;
     }
     let mut opts = OpenOptions::new();
-    opts.read(true).write(write);
+    opts.read(true).write(access != Access::Read);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | append_flag(access));
     }
     #[cfg(windows)]
     {
@@ -123,13 +141,18 @@ fn open_regular(path: &Path, write: bool, what: &'static str) -> Result<(File, f
 /// Opens `path` read-only without following symlinks or blocking on FIFOs, verifying the opened
 /// descriptor is a regular file.
 pub(crate) fn open_regular_ro(path: &Path, what: &'static str) -> Result<(File, fs::Metadata), WalError> {
-    open_regular(path, false, what)
+    open_regular(path, Access::Read, what)
 }
 
 /// Opens `path` read-write without following symlinks or blocking on FIFOs, verifying the opened
 /// descriptor is a regular file.
 pub(crate) fn open_regular_rw(path: &Path, what: &'static str) -> Result<(File, fs::Metadata), WalError> {
-    open_regular(path, true, what)
+    open_regular(path, Access::ReadWrite, what)
+}
+
+/// [`open_regular_rw`] for a segment file the writer appends to (`O_APPEND` on Unix, [`append_flag`]).
+pub(crate) fn open_regular_append(path: &Path, what: &'static str) -> Result<(File, fs::Metadata), WalError> {
+    open_regular(path, Access::Append, what)
 }
 
 /// Opens `path` as a regular non-symlink file and reads up to `max_bytes` using a bounded handle.
@@ -161,13 +184,24 @@ pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
 
 /// Exclusively creates a private (`0o600` on Unix) regular file (`O_CREAT | O_EXCL`).
 pub(crate) fn create_private_file(path: &Path) -> io::Result<File> {
+    create_private(path, Access::ReadWrite)
+}
+
+/// [`create_private_file`] for a segment file the writer appends to (`O_APPEND` on Unix, [`append_flag`]).
+pub(crate) fn create_private_append_file(path: &Path) -> io::Result<File> {
+    create_private(path, Access::Append)
+}
+
+fn create_private(path: &Path, access: Access) -> io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o600).custom_flags(append_flag(access));
     }
+    #[cfg(not(unix))]
+    let _ = access;
     opts.open(path)
 }
 

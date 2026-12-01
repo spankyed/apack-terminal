@@ -26,8 +26,8 @@ use sha2::{Digest, Sha256};
 
 use crate::blobs::{WalBlob, blobs_total_bytes, sweep_unreferenced, write_blob};
 use crate::directory::{
-    RecordingRegistry, WriterClaim, WriterState, discover_segments, ensure_recording_dir,
-    prepare_claimed_recording_dir, segment_filename, write_meta_atomic,
+    DirLock, RecordingRegistry, WriterClaim, WriterState, discover_segments, ensure_recording_dir,
+    inspect_recording_dir, lock_recording_dir, prepare_claimed_recording_dir, segment_filename, write_meta_atomic,
 };
 use crate::format::{
     GapReason, KeyframeV2, MAX_RECORD_PAYLOAD, MAX_WAL_TIMESTAMP_MS, RecordingMeta, SegmentFooter, WalRecord,
@@ -35,7 +35,9 @@ use crate::format::{
 };
 use crate::reader::read_sealed_header_and_footer;
 use crate::reaper::{WalReaper, global_reaper};
-use crate::safe_fs::{check_file_size, create_private_file, open_regular_rw, read_regular_file_bounded, sync_dir};
+use crate::safe_fs::{
+    check_file_size, create_private_append_file, open_regular_append, read_regular_file_bounded, sync_dir,
+};
 use crate::{
     DEFAULT_BUDGET_BYTES, DEFAULT_MAX_BACKLOG_BYTES, DEFAULT_MAX_NON_GROUND_BYTES, DEFAULT_SEGMENT_TARGET_BYTES,
     MAX_SEGMENT_FILE_BYTES, MIN_SEGMENT_TARGET_BYTES, WalError,
@@ -132,6 +134,9 @@ pub struct WalWriter {
     non_ground_dropped: u64,
     overflow_dropped: u64,
     encode_buf: Vec<u8>,
+    /// The OS lock no other process may write the directory under; declared before `claim` so it is
+    /// released before `WriterClaim::drop` wakes a writer in this process waiting to take it.
+    _dir_lock: DirLock,
     /// Declared LAST so `active` closes its OS `File` handle strictly BEFORE `WriterClaim::drop`
     /// removes the registry entry and broadcasts `WriterStage::Done` to waiting readers/writers.
     claim: WriterClaim,
@@ -182,6 +187,10 @@ impl WalWriter {
         let dir = dir.as_ref().to_path_buf();
         ensure_recording_dir(&dir)?;
         let claim = registry.claim_writer(&dir)?;
+        // A foreign directory is refused before the lock file is written into it; then no other
+        // process may hold the directory before anything in it is recovered or written.
+        inspect_recording_dir(&dir)?;
+        let dir_lock = lock_recording_dir(&dir)?;
         let existing_meta = prepare_claimed_recording_dir(&dir, &claim)?;
         let meta = match existing_meta {
             Some(m) => m,
@@ -267,7 +276,7 @@ impl WalWriter {
             // Atomically check pin state and truncate/seal under the registry mutex so no
             // concurrent `WalReader::open` (`discover_and_pin`) can observe a half-mutated segment.
             let mutated = registry.try_mutate_if_unpinned(&canonical, seg_id, || {
-                let (mut file, _) = open_regular_rw(&path, "segment is not a regular file")?;
+                let (mut file, _) = open_regular_append(&path, "segment is not a regular file")?;
                 if scan.had_torn_tail {
                     file.set_len(scan.valid_records_end as u64)?;
                     file.sync_data()?;
@@ -343,6 +352,7 @@ impl WalWriter {
             non_ground_dropped: 0,
             overflow_dropped: 0,
             encode_buf: Vec::new(),
+            _dir_lock: dir_lock,
         })
     }
 
@@ -422,7 +432,7 @@ impl WalWriter {
 
         let at_ms = self.monotonic_ms(effective_at_ms);
         let path = self.dir.join(segment_filename(seg_id));
-        let mut file = create_private_file(&path)?;
+        let mut file = create_private_append_file(&path)?;
         if let Err(err) = file.write_all(&encoded_kf) {
             drop(file);
             let _ = fs::remove_file(&path);

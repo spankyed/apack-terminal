@@ -281,6 +281,7 @@ through `safe_fs` (`O_NOFOLLOW | O_NONBLOCK` + regular-file verification):
 
 ```text
 <recording-dir>/
+├── .lock                    # Held under an exclusive OS lock (flock / LockFileEx) by the one writer
 ├── meta.apkm                # 40B CRC32C-verified metadata header (magic APKREC2\0, format v2, UUID)
 ├── blobs/<sha256>.png|zst   # Immutable content-addressed image blobs (written live & verified on read)
 ├── seg-000001.apks          # Sealed immutable segment (KeyframeV2 + records + 72B APKFTR2\0 SHA-256 footer)
@@ -293,6 +294,13 @@ through `safe_fs` (`O_NOFOLLOW | O_NONBLOCK` + regular-file verification):
   bytes inside a record can never spoof a sealed footer), and syncs the directory. Sealed historical segments
   verify via their SHA-256 footer; the tail/active segment and any live claimed directory always verify
   sequentially and truncate torn tails cleanly at `valid_records_end`.
+- **One writer per recording, across processes:** a writer takes an exclusive OS lock on `<dir>/.lock`
+  (`File::try_lock`: `flock` on Unix, `LockFileEx` on Windows) before it recovers or writes anything, and holds
+  it for its life; the in-process `RecordingRegistry` cannot see another broker, so without the lock a second
+  one adopted the first's tail and both wrote it. A second writer is refused with `AlreadyClaimed`. A foreign
+  directory is refused before the lock file is written into it. On Unix segment files are also opened
+  `O_APPEND`, so a writer the lock does not stop still cannot overwrite a record (not on Windows, where an
+  append-only handle cannot be truncated to roll back a failed write).
 - **Timestamps a TypeScript peer reads exactly:** `created_ms` in `meta.apkm`, a footer's `first_ms` and
   `last_ms`, and every record's `at_ms` are refused past `MAX_WAL_TIMESTAMP_MS` (`2^53 - 1`) when read, and the
   writer clamps the clock it is given to that bound, so it never writes a recording it cannot read back.

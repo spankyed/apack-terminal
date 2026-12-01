@@ -2600,3 +2600,104 @@ fn audit_wal_timestamps_past_2_pow_53_are_refused_and_never_written() {
     assert!(slice.tail_records.iter().all(|t| t.at_ms == max));
     assert_eq!(slice.tail_records.len(), 1);
 }
+
+/// The output records of a recording's latest segment.
+fn read_outputs(dir: &Path) -> Vec<Vec<u8>> {
+    let r = WalReader::open(dir, &RecordingRegistry::new()).unwrap();
+    let slice = r.latest_segment_records().unwrap().unwrap();
+    slice
+        .tail_records
+        .into_iter()
+        .filter_map(|t| match t.record {
+            WalRecord::Output(b) => Some(b),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Audit finding 17: a second process (here a second registry, which opens the lock through a file
+/// description of its own, as another process would) is refused a recording another writer holds,
+/// instead of adopting its tail, and may take it once that writer is gone.
+#[test]
+fn audit_t3_a_second_writer_process_on_one_recording_is_refused() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("rec");
+    let mut a = WalWriter::open_or_create(&dir, [1; 16], 1, WalConfig::default(), RecordingRegistry::new()).unwrap();
+    a.start_segment_with_keyframe(1, &sample_keyframe(None, None, None)).unwrap();
+    a.record_output(2, b"A-first", true).unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            WalWriter::open_or_create(&dir, [2; 16], 1, WalConfig::default(), RecordingRegistry::new()),
+            Err(WalError::AlreadyClaimed)
+        ));
+    }
+    a.record_output(4, b"A-after", true).unwrap();
+    a.seal_active().unwrap();
+    drop(a);
+    assert_eq!(read_outputs(&dir), vec![b"A-first".to_vec(), b"A-after".to_vec()]);
+
+    // Once the first writer is gone the lock is free; a worker's writer holds it until it ends.
+    let b = WalWriter::open_or_create(&dir, [2; 16], 1, WalConfig::default(), RecordingRegistry::new()).unwrap();
+    let handle = WalWorker::spawn(b);
+    assert!(matches!(
+        WalWriter::open_or_create(&dir, [3; 16], 1, WalConfig::default(), RecordingRegistry::new()),
+        Err(WalError::AlreadyClaimed)
+    ));
+    handle.shutdown().unwrap();
+    drop(WalWriter::open_or_create(&dir, [3; 16], 1, WalConfig::default(), RecordingRegistry::new()).unwrap());
+
+    // The lock file alone (a crash before `meta.apkm`) does not make a directory foreign, and a
+    // foreign directory is refused before the lock file is written into it.
+    let fresh = tmp.path().join("fresh");
+    fs::create_dir(&fresh).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fresh, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::write(fresh.join(crate::directory::LOCK_FILENAME), b"").unwrap();
+    fs::write(fresh.join(".meta.tmp-1-1"), b"partial").unwrap();
+    drop(WalWriter::open_or_create(&fresh, [4; 16], 1, WalConfig::default(), RecordingRegistry::new()).unwrap());
+    assert!(!fresh.join(".meta.tmp-1-1").exists());
+    let foreign = tmp.path().join("foreign");
+    fs::create_dir(&foreign).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&foreign, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::write(foreign.join("notes.txt"), b"mine").unwrap();
+    assert!(matches!(
+        WalWriter::open_or_create(&foreign, [5; 16], 1, WalConfig::default(), RecordingRegistry::new()),
+        Err(WalError::ForeignDirectory)
+    ));
+    assert!(!foreign.join(crate::directory::LOCK_FILENAME).exists(), "nothing is written into a foreign directory");
+    assert_eq!(crate::directory::LOCK_FILENAME, ".lock");
+}
+
+/// Audit finding 17, second line: on Unix a record always lands at the end of its segment file, so
+/// bytes another writer put there are never overwritten, in a segment created or adopted.
+#[cfg(unix)]
+#[test]
+fn audit_t3_records_are_appended_past_bytes_another_writer_put_in_the_segment() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("rec");
+    let foreign = b"FOREIGN-BYTES-FROM-ELSEWHERE";
+    let reg = RecordingRegistry::new();
+    let mut w = WalWriter::open_or_create(&dir, [1; 16], 1, WalConfig::default(), reg.clone()).unwrap();
+    w.start_segment_with_keyframe(1, &sample_keyframe(None, None, None)).unwrap();
+    let seg1 = dir.join(segment_filename(1));
+    append_bytes(&seg1, foreign);
+    w.record_output(2, b"after-created", true).unwrap();
+    let bytes = fs::read(&seg1).unwrap();
+    assert!(bytes.windows(foreign.len()).any(|win| win == foreign), "a record overwrote another writer's bytes");
+    drop(w);
+
+    // An adopted tail is reopened for appending too.
+    let mut w = WalWriter::open_or_create(&dir, [1; 16], 1, WalConfig::default(), reg.clone()).unwrap();
+    assert_eq!(w.active_segment_id(), Some(1));
+    append_bytes(&seg1, foreign);
+    w.record_output(3, b"after-adopted", true).unwrap();
+    let bytes = fs::read(&seg1).unwrap();
+    assert!(bytes.windows(foreign.len()).any(|win| win == foreign), "a record overwrote another writer's bytes");
+}

@@ -5,6 +5,7 @@
 //!
 //! ```text
 //! <recording-dir>/
+//! ├── .lock                    # Held under an exclusive OS lock by the one writer (any process)
 //! ├── meta.apkm                # 40B CRC32C-verified metadata header
 //! ├── blobs/<sha256>.png|zst   # Immutable content-addressed image blobs
 //! ├── seg-000001.apks          # Sealed immutable segment (KEYFRAME_V2 + records + 72B SHA-256 footer)
@@ -91,7 +92,7 @@ pub enum WalError {
     ForeignDirectory,
     /// Target directory or file path is a symbolic link (refused for security).
     SymlinkRefused,
-    /// Another active writer in this process already owns the recording directory.
+    /// Another active writer, in this process or another, already owns the recording directory.
     AlreadyClaimed,
     /// Unsupported format magic, non-regular file, or version mismatch.
     InvalidFormat(&'static str),
