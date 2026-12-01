@@ -2317,7 +2317,9 @@ fn zeros_base64(len: usize) -> String {
 /// take, so the library's buffer for it stops growing, and a transfer after it still loads.
 #[test]
 fn audit_h1_an_endless_chunked_transfer_is_ended_at_the_storage_limit() {
-    let cap = crate::KITTY_TRANSFER_MAX_BYTES;
+    // The base64 size of the 64 MiB storage limit (89,478,488) plus a sixteenth (5,592,405).
+    let cap: u64 = 95_070_893;
+    assert_eq!(crate::KITTY_TRANSFER_MAX_BYTES, cap);
     let chunk = kitty_continuation();
     let block = chunk.repeat(256);
     let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(80, 24))).unwrap();
@@ -2534,8 +2536,28 @@ fn audit_h1_a_stored_image_ends_the_count_after_a_full_reset() {
     assert_eq!(vt.kitty_transfer_bytes(), 0, "storing an image after the reset ends the count");
 }
 
+/// Audit H1: after restoring a terminal that holds an image, a transfer is counted from its first
+/// byte: the image the snapshot brought is what is stored, not a change to it.
+#[test]
+fn audit_h1_a_transfer_after_restoring_stored_images_is_counted_in_full() {
+    let mut src = GhosttyEngine::new(GhosttyConfig::new(grid(20, 5))).unwrap();
+    src.feed(&kitty_chunked("a=T,f=32,s=1,v=1,i=1,C=1,q=2", &zeros_base64(4)), &mut Vec::new());
+    let snap = src.export_snapshot(1 << 20).unwrap();
+    let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(20, 5))).unwrap();
+    vt.restore_snapshot(&snap).unwrap();
+    assert_eq!(vt.placement_counts().get(&1), Some(&1));
+    // A count takes an APC from `G` through the byte that ends it: all but `ESC _` and `\`.
+    let chunk = format!("\x1b_Gi=2,f=32,s=1,v=1,m=1,q=2;{}\x1b\\", "A".repeat(4096));
+    vt.feed(chunk.as_bytes(), &mut Vec::new());
+    assert_eq!(vt.kitty_transfer_bytes(), chunk.len() as u64 - 3);
+    // A placement moves the storage generation without storing anything.
+    let place = b"\x1b_Ga=p,i=1,p=2,q=2\x1b\\";
+    vt.feed(place, &mut Vec::new());
+    assert_eq!(vt.kitty_transfer_bytes(), (chunk.len() + place.len()) as u64 - 6);
+}
+
 /// Audit H1: a terminal restored from a snapshot has no transfer in flight, whatever the engine
-/// was counting before.
+/// was counting before, and counts ended transfers anew.
 #[test]
 fn audit_h1_a_restored_terminal_counts_no_transfer() {
     let src = GhosttyEngine::new(GhosttyConfig::new(grid(20, 5))).unwrap();
@@ -2545,6 +2567,7 @@ fn audit_h1_a_restored_terminal_counts_no_transfer() {
     assert!(vt.kitty_transfer_bytes() > 4096);
     vt.restore_snapshot(&snap).unwrap();
     assert_eq!(vt.kitty_transfer_bytes(), 0);
+    assert_eq!(vt.kitty_transfers_aborted(), 0);
     // And it counts from what the restored terminal stores.
     vt.feed(&kitty_chunked("a=t,f=32,s=1,v=1,i=5,q=2", &zeros_base64(4)), &mut Vec::new());
     assert_eq!(vt.kitty_transfer_bytes(), 0);

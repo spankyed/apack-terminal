@@ -233,7 +233,7 @@ pub(super) struct KittyTransfers {
     generation: u64,
     /// The screen whose transfer is to be ended at the next ground.
     abort_pending: Option<usize>,
-    /// Transfers ended for going past the limit.
+    /// Transfers ended for going past the limit, since the engine was created or last restored.
     aborted: u64,
 }
 

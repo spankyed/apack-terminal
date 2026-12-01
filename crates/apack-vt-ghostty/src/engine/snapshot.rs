@@ -237,13 +237,11 @@ impl GhosttyEngine {
         cache.virtual_lowest.clear();
         self.gens.images = self.gens.images.saturating_add(1);
         self.raw_images_gen = super::ffi_queries::query_images_generation(self.handle);
-        // A restored terminal has no Kitty transfer in flight: count from what it stores.
-        self.kitty = super::KittyTransfers {
-            generation: self.raw_images_gen,
-            image_bytes: super::ffi_queries::image_bytes_per_screen(self.handle),
-            aborted: self.kitty.aborted,
-            ..super::KittyTransfers::default()
-        };
+        // A restored terminal has no Kitty transfer in flight, and ended transfers count anew. What it
+        // stores needs no noting here: the write after a restore is never inside a counted APC (one is
+        // counted only from the write after the one that opens it), and that write reads the stored
+        // bytes, since a terminal holding images has a storage generation other than 0.
+        self.kitty = super::KittyTransfers::default();
         // The restored placements are checked against the cap on the next feed.
         self.placement_cap_gen = 0;
         self.placement_cap_pending = false;
