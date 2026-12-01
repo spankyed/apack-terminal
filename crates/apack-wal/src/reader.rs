@@ -1,12 +1,17 @@
 //! Fast footer-indexed [`WalReader`] for `Rewind`, `Seek(at_ms)`, and `Spawn { restore }`.
 //!
 //! Opening a recording validates the directory against symlinks, atomically discovers and pins all
-//! segments in [`RecordingRegistry`] before reading 72-byte sealed footers for closed historical
+//! segments in [`RecordingRegistry`] while it reads 72-byte sealed footers for closed historical
 //! segments (always SHA-256-verifying the tail segment and any actively claimed recording), and
-//! verifies monotonic segment bounds for binary-search seeking.
+//! verifies monotonic segment bounds for binary-search seeking. It then releases them: an open
+//! reader pins nothing, so it never stops a live writer's budget eviction. A read pins only the
+//! segment it reads, for as long as its [`PinnedSlice`] is held, and a segment evicted since the
+//! reader opened is history the recording no longer has: a read of it lands on the oldest
+//! segment still there.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
 use apack_proto::types::{BlobHash, ImageEncoding};
@@ -50,25 +55,52 @@ pub struct SeekSlice {
     pub tail_records: Vec<TimedRecord>,
 }
 
-/// Read-only handle over a segmented WAL directory with RAII eviction pinning.
+/// A [`SeekSlice`] whose segment is pinned against eviction for as long as this is held, so the
+/// blobs its keyframe references stay readable ([`WalReader::read_blob`]). Drop it, or take the
+/// slice ([`Self::into_slice`]), once they are read: nothing else a reader holds stops eviction.
+#[derive(Debug)]
+pub struct PinnedSlice {
+    slice: SeekSlice,
+    _pin: PinGuard,
+}
+
+impl PinnedSlice {
+    /// Releases the pin, keeping the slice.
+    pub fn into_slice(self) -> SeekSlice {
+        self.slice
+    }
+}
+
+impl Deref for PinnedSlice {
+    type Target = SeekSlice;
+
+    fn deref(&self) -> &SeekSlice {
+        &self.slice
+    }
+}
+
+/// Read-only handle over a segmented WAL directory: an index of its segments, pinning none of them
+/// except while a read's [`PinnedSlice`] is held.
 pub struct WalReader {
     dir: PathBuf,
+    canonical: PathBuf,
     meta: RecordingMeta,
     segments: Vec<SegmentSummary>,
-    _pin: PinGuard,
+    registry: RecordingRegistry,
 }
 
 impl WalReader {
     /// Opens a recording directory, atomically discovers and pins all segments against concurrent
-    /// eviction, and indexes their `[first_ms, last_ms]` spans using 72-byte sealed footers for
+    /// eviction while it indexes their `[first_ms, last_ms]` spans (using 72-byte sealed footers for
     /// closed historical segments while always SHA-256-verifying the tail segment and any actively
-    /// claimed recording.
+    /// claimed recording), then releases them.
     pub fn open(dir: impl AsRef<Path>, registry: &RecordingRegistry) -> Result<Self, WalError> {
         let dir = dir.as_ref().to_path_buf();
         let meta = read_meta(&dir)?;
         let discovery = registry.discover_and_pin(&dir)?;
         let is_claimed = discovery.is_claimed;
         let pin = discovery.pin;
+        let canonical = pin.canonical_dir().to_path_buf();
         let discovered = discovery.segments;
 
         let total = discovered.len();
@@ -83,7 +115,9 @@ impl WalReader {
             }
         }
 
-        Ok(Self { dir, meta, segments, _pin: pin })
+        // Indexed: the reader pins nothing more until a read.
+        drop(pin);
+        Ok(Self { dir, canonical, meta, segments, registry: registry.clone() })
     }
 
     /// Returns the recording metadata from `meta.apkm`.
@@ -109,27 +143,46 @@ impl WalReader {
     }
 
     /// Reads ONLY the newest segment (for `Spawn { restore }`), returning its keyframe and all
-    /// valid subsequent records.
+    /// valid subsequent records ([`Self::pin_latest`] without the pin).
     pub fn latest_segment_records(&self) -> Result<Option<SeekSlice>, WalError> {
-        let Some(last) = self.segments.last() else {
-            return Ok(None);
-        };
-        let slice = load_segment_slice(last, u64::MAX)?;
-        Ok(Some(slice))
+        Ok(self.pin_latest()?.map(PinnedSlice::into_slice))
+    }
+
+    /// The exact replay slice for `Seek(at_ms)` ([`Self::pin_moment`] without the pin).
+    pub fn records_for_moment(&self, at_ms: u64) -> Result<Option<SeekSlice>, WalError> {
+        Ok(self.pin_moment(at_ms)?.map(PinnedSlice::into_slice))
+    }
+
+    /// Reads ONLY the newest indexed segment, pinned while the result is held. `None` if the
+    /// recording has none, or it has been evicted since the reader opened (and so has all before it).
+    pub fn pin_latest(&self) -> Result<Option<PinnedSlice>, WalError> {
+        match self.segments.len().checked_sub(1) {
+            Some(last) => self.pin_from(last, u64::MAX),
+            None => Ok(None),
+        }
     }
 
     /// Binary-searches indexed segment bounds and reads **at most 1 segment** to construct the
-    /// exact replay slice for `Seek(at_ms)`.
-    pub fn records_for_moment(&self, at_ms: u64) -> Result<Option<SeekSlice>, WalError> {
-        if self.segments.is_empty() {
-            return Ok(None);
-        }
+    /// exact replay slice for `Seek(at_ms)`, pinned while the result is held. If that segment has
+    /// been evicted since the reader opened, so has the history before it: the slice is then the
+    /// oldest indexed segment still there, from its keyframe. `None` once none is.
+    pub fn pin_moment(&self, at_ms: u64) -> Result<Option<PinnedSlice>, WalError> {
         // `partition_point` returns the first index where `seg.first_ms > at_ms`.
         // Monotonic `first_ms` across `self.segments` was verified in `WalReader::open`.
         let idx = self.segments.partition_point(|seg| seg.first_ms <= at_ms).saturating_sub(1);
-        let target = &self.segments[idx];
-        let slice = load_segment_slice(target, at_ms)?;
-        Ok(Some(slice))
+        self.pin_from(idx, at_ms)
+    }
+
+    /// Pins and reads the first segment from `idx` on that is still there.
+    fn pin_from(&self, idx: usize, up_to_ms: u64) -> Result<Option<PinnedSlice>, WalError> {
+        for summary in self.segments.iter().skip(idx) {
+            let Some(pin) = self.registry.pin_if_present(&self.canonical, summary.id, &summary.path)? else {
+                continue;
+            };
+            let slice = load_segment_slice(summary, up_to_ms)?;
+            return Ok(Some(PinnedSlice { slice, _pin: pin }));
+        }
+        Ok(None)
     }
 }
 

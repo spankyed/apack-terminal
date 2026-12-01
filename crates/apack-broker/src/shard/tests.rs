@@ -2766,4 +2766,86 @@ mod image_source_shard_tests {
         runner.feed_vt_backlogs();
         assert!(runner.sessions[&sid].vt_backlog.is_empty());
     }
+
+    /// The keyframe a fresh 20x4 session captures, for recordings written by hand.
+    fn blank_keyframe() -> apack_wal::KeyframeV2 {
+        let mut cfg = GhosttyConfig::new(GridSize::new(20, 4).unwrap());
+        cfg.image_store = Some(Arc::new(Mutex::new(ImageStore::default())));
+        let machine = SessionMachine::new(
+            SessionId::new(99).unwrap(),
+            GhosttyEngine::new(cfg).unwrap(),
+            ResizePolicy::ExplicitOverride,
+            MarksMode::Claimed,
+            CellPx::default(),
+        );
+        super::super::replay::capture_keyframe(&machine, &[0u8; 32])
+    }
+
+    /// The `at_ms` of every `Sought` (or `Rewound`) answer sent so far, in order.
+    fn sent_offsets(rx: &mpsc::Receiver<ReactorEvent>) -> Vec<u64> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|ev| match ev {
+                ReactorEvent::SendMsg { msg: BrokerMsg::Sought { at_ms }, .. }
+                | ReactorEvent::SendMsg { msg: BrokerMsg::Rewound { at_ms, .. }, .. } => Some(at_ms),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Audit finding 16: a rewound session keeps its reader for its life but pins no segment of a
+    /// recording still being written, so its budget eviction goes on; a seek to a moment evicted
+    /// since lands on the oldest keyframe left, and says so.
+    #[test]
+    fn audit_t2_a_rewound_session_pins_nothing_and_a_seek_into_evicted_history_lands_on_what_is_left() {
+        use apack_wal::WalWriter;
+        let (mut runner, rx) = make_test_runner();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("rec");
+        let reg = runner.shared.wal_registry.clone();
+        let cfg = WalConfig {
+            segment_target_bytes: 4096,
+            budget_bytes: 64 * 1024,
+            max_backlog_bytes: 1 << 20,
+            max_non_ground_bytes: 1 << 20,
+        };
+        let kf = blank_keyframe();
+        let mut w = WalWriter::open_or_create(&dir, [1; 16], 1_000, cfg, reg.clone()).unwrap();
+        let mut at = 1_000u64;
+        let segment = |w: &mut WalWriter, at: &mut u64| {
+            w.start_segment_with_keyframe(*at, &kf).unwrap();
+            let mut out = format!("AT{at}\r\n").into_bytes();
+            out.resize(8 * 1024, b'.');
+            w.record_output(*at + 1, &out, true).unwrap();
+            *at += 100;
+        };
+        for _ in 0..3 {
+            segment(&mut w, &mut at);
+        }
+
+        let (sid, conn) = (SessionId::new(50).unwrap(), ConnId::new(1).unwrap());
+        runner.handle_rewind(sid, conn, RequestId::from_raw(1), dir.to_str().unwrap(), Some(0), None);
+        assert_eq!(sent_offsets(&rx), vec![0]);
+        assert!(runner.sessions[&sid].rewind_reader.is_some());
+        let canonical = std::fs::canonicalize(&dir).unwrap();
+        for id in 1..=3 {
+            assert!(!reg.is_pinned(&canonical, id), "segment {id} pinned by a rewound session");
+        }
+        runner.handle_seek(sid, conn, RequestId::from_raw(2), 100, None);
+        assert_eq!(sent_offsets(&rx), vec![100]);
+        assert!(!reg.is_pinned(&canonical, 2), "a seek pins nothing once it is done");
+
+        // The recording goes on, and its oldest segments are evicted while the session is open.
+        for _ in 0..6 {
+            segment(&mut w, &mut at);
+        }
+        let oldest_left = (1..=3u64).find(|id| dir.join(format!("seg-{id:06}.apks")).exists());
+        assert!(!dir.join("seg-000001.apks").exists(), "the session's reader stopped eviction");
+        let oldest_left = oldest_left.expect("an indexed segment is left");
+        runner.handle_seek(sid, conn, RequestId::from_raw(3), 0, None);
+        assert_eq!(
+            sent_offsets(&rx),
+            vec![(oldest_left - 1) * 100],
+            "a seek into evicted history lands on the oldest keyframe left"
+        );
+    }
 }

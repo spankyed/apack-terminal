@@ -393,6 +393,25 @@ impl RecordingRegistry {
         Err(WalError::Timeout)
     }
 
+    /// Pins `(canonical_dir, seg_id)` if its file at `path` is still there, checked under the same
+    /// lock eviction unlinks under, so a segment pinned here cannot vanish until the guard drops.
+    /// `Ok(None)` when it has already been evicted.
+    pub(crate) fn pin_if_present(
+        &self,
+        canonical_dir: &Path,
+        seg_id: u64,
+        path: &Path,
+    ) -> Result<Option<PinGuard>, WalError> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match fs::symlink_metadata(path) {
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(WalError::Io(err)),
+        }
+        *inner.pinned_segments.entry((canonical_dir.to_path_buf(), seg_id)).or_insert(0) += 1;
+        Ok(Some(PinGuard { canonical: canonical_dir.to_path_buf(), seg_ids: vec![seg_id], registry: self.clone() }))
+    }
+
     /// Atomically checks whether `(canonical_dir, seg_id)` is pinned and, if unpinned, runs
     /// `mutate` while holding the registry lock so no `discover_and_pin` can observe a half-mutated
     /// or half-deleted segment. Returns `Ok(None)` when pinned.
@@ -473,12 +492,19 @@ impl Drop for WriterClaim {
     }
 }
 
-/// RAII guard pinning a set of segment IDs against $O(1)$ budget eviction while a reader is open.
+/// RAII guard pinning a set of segment IDs against $O(1)$ budget eviction while it is held.
 #[derive(Debug)]
 pub struct PinGuard {
     canonical: PathBuf,
     seg_ids: Vec<u64>,
     registry: RecordingRegistry,
+}
+
+impl PinGuard {
+    /// The canonical recording directory the pinned segments are in.
+    pub(crate) fn canonical_dir(&self) -> &Path {
+        &self.canonical
+    }
 }
 
 impl Drop for PinGuard {

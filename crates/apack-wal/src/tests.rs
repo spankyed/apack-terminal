@@ -611,10 +611,12 @@ fn rollover_budget_eviction_pin_protection_live_blob_safety_and_gc() {
     let hint = writer.record_output(1_100, &vec![b'A'; 4_500], true).unwrap();
     assert_eq!(hint, RolloverHint::NeedKeyframe);
 
-    // Pin seg-1 by opening a WalReader BEFORE rolling over!
-    let reader_pinning_seg1 = WalReader::open(&rec_dir, &registry).unwrap();
-    assert_eq!(reader_pinning_seg1.segments().len(), 1);
-    assert_eq!(reader_pinning_seg1.segments()[0].id, 1);
+    // Pin seg-1 by holding a read of it BEFORE rolling over!
+    let reader = WalReader::open(&rec_dir, &registry).unwrap();
+    assert_eq!(reader.segments().len(), 1);
+    assert_eq!(reader.segments()[0].id, 1);
+    let reader_pinning_seg1 = reader.pin_moment(1_000).unwrap().unwrap();
+    assert_eq!(reader_pinning_seg1.segment_id, 1);
 
     let ev1 = writer.start_segment_with_keyframe(2_000, &sample_keyframe(Some(blob2), None, None)).unwrap();
     assert_eq!(ev1.evicted_segments, 0);
@@ -1050,11 +1052,21 @@ fn directory_and_blobs_io_error_paths_and_multi_reader_pin_refcount() {
     let canonical = fs::canonicalize(&rec_dir).unwrap();
     let r1 = WalReader::open(&rec_dir, &registry).unwrap();
     let r2 = WalReader::open(&rec_dir, &registry).unwrap();
+    assert!(!registry.is_pinned(&canonical, 1), "an open reader pins nothing");
+    let p1 = r1.pin_moment(110).unwrap().unwrap();
+    let p2 = r2.pin_moment(110).unwrap().unwrap();
     assert!(registry.is_pinned(&canonical, 1));
-    drop(r1);
+    assert!(!registry.is_pinned(&canonical, 2), "a read pins only the segment it reads");
+    drop(p1);
     assert!(registry.is_pinned(&canonical, 1));
-    drop(r2);
+    drop(p2);
     assert!(!registry.is_pinned(&canonical, 1));
+    let p3 = r1.pin_latest().unwrap().unwrap();
+    assert!(registry.is_pinned(&canonical, 2) && !registry.is_pinned(&canonical, 1));
+    let s3 = p3.into_slice();
+    assert_eq!(s3.segment_id, 2);
+    assert!(!registry.is_pinned(&canonical, 2), "a slice taken out of its pin is unpinned");
+    drop((r1, r2));
 
     let r3 = WalReader::open(&rec_dir, &registry).unwrap();
     let s1 = r3.records_for_moment(110).unwrap().unwrap();
@@ -1509,8 +1521,9 @@ fn seam4_sha256_footer_tail_validation_safe_rw_wal_blob_and_control_rollover_hin
     // Finding 1 regression: while a WalReader pins an unsealed/spoofed segment, WalWriter::open_or_create
     // MUST refuse with AlreadyClaimed rather than promoting an unsealed segment into `closed`!
     {
-        let pinned_reader = WalReader::open(&spoof_dir, &registry).unwrap();
-        assert!(!pinned_reader.segments()[1].sealed);
+        let reader = WalReader::open(&spoof_dir, &registry).unwrap();
+        assert!(!reader.segments()[1].sealed);
+        let _pinned_tail = reader.pin_latest().unwrap().unwrap();
         assert!(matches!(
             WalWriter::open_or_create(&spoof_dir, [31; 16], 100, WalConfig::default(), registry.clone()),
             Err(WalError::AlreadyClaimed)
@@ -2700,4 +2713,90 @@ fn audit_t3_records_are_appended_past_bytes_another_writer_put_in_the_segment() 
     w.record_output(3, b"after-adopted", true).unwrap();
     let bytes = fs::read(&seg1).unwrap();
     assert!(bytes.windows(foreign.len()).any(|win| win == foreign), "a record overwrote another writer's bytes");
+}
+
+/// Bytes under `dir`, recursively.
+fn dir_bytes(dir: &Path) -> u64 {
+    let mut total = 0;
+    for entry in fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let meta = entry.metadata().unwrap();
+        total += if meta.is_dir() { dir_bytes(&entry.path()) } else { meta.len() };
+    }
+    total
+}
+
+/// Audit finding 16: a reader open on a live recording (a rewound session holds one for its life,
+/// having read where it was put) does not stop the writer's budget eviction; a read pins its
+/// segment only while its slice is held; and a segment evicted since the reader opened is history
+/// the recording no longer has, so a read of it lands on the oldest segment still there.
+#[test]
+fn audit_t2_an_open_reader_does_not_disable_budget_eviction() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("rec");
+    let reg = RecordingRegistry::new();
+    let budget = 64 * 1024;
+    let cfg = WalConfig {
+        segment_target_bytes: 4096,
+        budget_bytes: budget,
+        max_backlog_bytes: 1 << 20,
+        max_non_ground_bytes: 1 << 20,
+    };
+    let mut w = WalWriter::open_or_create(&dir, [1; 16], 1, cfg, reg.clone()).unwrap();
+    w.start_segment_with_keyframe(1, &sample_keyframe(None, None, None)).unwrap();
+    w.record_output(2, &[b'x'; 8192], true).unwrap();
+    for i in 0u64..4 {
+        w.start_segment_with_keyframe(10 + i, &sample_keyframe(None, None, None)).unwrap();
+        w.record_output(10 + i, &[b'y'; 8192], true).unwrap();
+    }
+    // A rewound session: it opened the recording and read the moment it was put at.
+    let reader = WalReader::open(&dir, &reg).unwrap();
+    let first = reader.records_for_moment(2).unwrap().unwrap();
+    assert_eq!((first.segment_id, first.tail_records.len()), (1, 1));
+    let indexed = reader.segments().len();
+    assert_eq!(indexed, 5);
+
+    let mut skipped = 0;
+    for i in 0u64..64 {
+        let report = w.start_segment_with_keyframe(100 + i, &sample_keyframe(None, None, None)).unwrap();
+        skipped += report.skipped_pinned;
+        w.record_output(100 + i, &[b'y'; 8192], true).unwrap();
+        // The active segment is never evicted: what is retained exceeds the budget by at most it.
+        assert!(w.total_segment_bytes() <= budget + 9 * 1024, "{} bytes retained", w.total_segment_bytes());
+    }
+    assert_eq!(skipped, 0, "nothing was pinned");
+    assert!(dir_bytes(&dir) <= budget + 10 * 1024, "{} bytes on disk", dir_bytes(&dir));
+    assert!(!dir.join(segment_filename(5)).exists(), "every segment the reader indexed was evicted");
+
+    // Every segment it indexed is gone: a read of any of them finds no history left.
+    assert!(reader.pin_moment(2).unwrap().is_none());
+    assert!(reader.pin_moment(u64::MAX).unwrap().is_none());
+    assert!(reader.pin_latest().unwrap().is_none());
+    assert!(reader.records_for_moment(12).unwrap().is_none());
+    drop(reader);
+
+    // A reader opened now, its oldest segments then evicted, lands on the oldest left.
+    let reader = WalReader::open(&dir, &reg).unwrap();
+    let oldest = reader.segments()[0].clone();
+    let second = reader.segments()[1].clone();
+    let canonical = fs::canonicalize(&dir).unwrap();
+    // While a read is held its segment is pinned, and eviction stops there (no timeline hole).
+    let held = reader.pin_moment(oldest.first_ms).unwrap().unwrap();
+    assert_eq!(held.segment_id, oldest.id);
+    assert!(reg.is_pinned(&canonical, oldest.id));
+    let report = w.start_segment_with_keyframe(1_000, &sample_keyframe(None, None, None)).unwrap();
+    w.record_output(1_000, &[b'z'; 8192], true).unwrap();
+    let report2 = w.start_segment_with_keyframe(1_001, &sample_keyframe(None, None, None)).unwrap();
+    assert_eq!(report.skipped_pinned + report2.skipped_pinned, 2);
+    assert_eq!(report.evicted_segments + report2.evicted_segments, 0);
+    assert!(dir.join(segment_filename(oldest.id)).exists());
+    drop(held);
+    let report = w.start_segment_with_keyframe(1_002, &sample_keyframe(None, None, None)).unwrap();
+    assert!(report.evicted_segments >= 2, "{report:?}");
+    assert!(!dir.join(segment_filename(oldest.id)).exists() && !dir.join(segment_filename(second.id)).exists());
+    let landed = reader.pin_moment(oldest.first_ms).unwrap().unwrap();
+    let survivor = reader.segments().iter().find(|s| dir.join(segment_filename(s.id)).exists()).unwrap();
+    assert_eq!(landed.segment_id, survivor.id, "lands on the oldest indexed segment still there");
+    assert_eq!(landed.keyframe_at_ms, survivor.first_ms);
+    assert!(landed.tail_records.is_empty(), "nothing of it is at or before the moment asked for");
 }

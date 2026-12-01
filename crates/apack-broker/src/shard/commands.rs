@@ -31,7 +31,7 @@ use crate::{fill_random, now_unix_ms};
 
 use super::protocol::ShardCmdPermit;
 use super::replay::{
-    build_keyframe_engine, build_machine_from_slice, hydrate_slice_blobs, maybe_rollover_wal, restore_machine_from_dir,
+    build_keyframe_engine, build_machine_from_slice, maybe_rollover_wal, read_moment, restore_machine_from_dir,
 };
 use super::{DEFAULT_SCROLLBACK_LINES, End, LivePty, LiveSession, ReactorEvent, ShardRunner};
 
@@ -313,7 +313,7 @@ impl ShardRunner {
         let target_ms = at_ms.map_or(last_ms, |t| first_ms.saturating_add(t).min(last_ms));
         let duration_ms = last_ms.saturating_sub(first_ms);
 
-        let slice = match reader.records_for_moment(target_ms) {
+        let (slice, target_ms) = match read_moment(&reader, target_ms, &self.shared.image_store) {
             Ok(Some(s)) => s,
             Ok(None) => {
                 self.emit(ReactorEvent::SpawnOrRewindFailed);
@@ -340,8 +340,6 @@ impl ShardRunner {
                 return;
             }
         };
-
-        hydrate_slice_blobs(&reader, &slice, &self.shared.image_store);
 
         let fresh_engine = match build_keyframe_engine(
             &slice,
@@ -451,7 +449,7 @@ impl ShardRunner {
                 return;
             };
             let target_ms = first_ms.saturating_add(at_ms).min(last_ms);
-            let slice = match reader.records_for_moment(target_ms) {
+            let (slice, target_ms) = match read_moment(reader, target_ms, &self.shared.image_store) {
                 Ok(Some(s)) => s,
                 Ok(None) => {
                     self.send_error(
@@ -476,8 +474,6 @@ impl ShardRunner {
                     return;
                 }
             };
-
-            hydrate_slice_blobs(reader, &slice, &self.shared.image_store);
 
             let fresh_engine = match build_keyframe_engine(
                 &slice,

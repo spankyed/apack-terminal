@@ -306,7 +306,14 @@ through `safe_fs` (`O_NOFOLLOW | O_NONBLOCK` + regular-file verification):
   writer clamps the clock it is given to that bound, so it never writes a recording it cannot read back.
 - **$O(1)$ budget eviction:** When total size exceeds `DEFAULT_BUDGET_BYTES` (`32 MiB`), oldest unpinned
   sealed segments are unlinked directly (zero full-file rewrites, zero Windows rename-sharing failures) and
-  unreferenced blobs are swept.
+  unreferenced blobs are swept. Eviction stops at the first pinned segment, so it never leaves a hole in the
+  timeline; so a segment is pinned only while it is read. `WalReader::open` pins every segment while it
+  indexes them and then releases them all: a rewound session keeps its reader for its life and must not stop
+  the eviction of a recording still being written. A read (`pin_moment`, `pin_latest`) pins the one segment
+  it reads for as long as its `PinnedSlice` is held, which the shard holds only until the keyframe's blobs
+  are loaded. A segment evicted since the reader indexed it is history the recording no longer has: a seek
+  to it lands on the oldest indexed segment left (from its keyframe), and `Sought` / `Rewound` report that
+  later moment.
 - **Dual-layer `KeyframeV2` & transactional replay:** Record 0 of every segment is a zlib-compressed
   `KeyframeV2` (capped at `32 MiB` uncompressed; multi-keyframe amplification bombs after record 0 are
   rejected before inflation). Live shards persist image blobs (`write_blob`) and vouched marks (`write_marks`)

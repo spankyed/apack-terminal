@@ -53,7 +53,7 @@ pub use format::{
     RECORD_TRAILER_LEN, RecordingMeta, SEGMENT_FOOTER_LEN, SEGMENT_FOOTER_MAGIC, SegmentFooter, TimedRecord,
     VisualKeyframe, WalRecord, hash_segment_records,
 };
-pub use reader::{SeekSlice, SegmentSummary, WalReader};
+pub use reader::{PinnedSlice, SeekSlice, SegmentSummary, WalReader};
 pub use reaper::{MAX_REAP_HANDLES, WalReaper};
 pub use writer::{EvictionReport, RolloverHint, WalConfig, WalHandle, WalWorker, WalWriter};
 

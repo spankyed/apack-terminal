@@ -337,6 +337,25 @@ pub(crate) fn hydrate_slice_blobs(reader: &WalReader, slice: &SeekSlice, image_s
     }
 }
 
+/// Reads the moment `target_ms` of `reader`'s recording and loads its keyframe's blobs into
+/// `image_store` while its segment is pinned, then releases the pin: a rewound session keeps its
+/// reader, which pins nothing, so a recording still being written goes on evicting. Returns the
+/// slice and the moment it landed on, which is later than `target_ms` when that moment has been
+/// evicted since the recording was indexed (the oldest keyframe left). `None` once nothing is left.
+pub(crate) fn read_moment(
+    reader: &WalReader,
+    target_ms: u64,
+    image_store: &Arc<Mutex<ImageStore>>,
+) -> Result<Option<(SeekSlice, u64)>, apack_wal::WalError> {
+    let Some(pinned) = reader.pin_moment(target_ms)? else {
+        return Ok(None);
+    };
+    hydrate_slice_blobs(reader, &pinned, image_store);
+    let slice = pinned.into_slice();
+    let landed = target_ms.max(slice.keyframe_at_ms);
+    Ok(Some((slice, landed)))
+}
+
 /// Reconstructs sanitized printable text for a [`PackedRow`], stripping all C0 (`< 0x20`, `0x7F`)
 /// and C1 (`U+0080..=U+009F`) control characters, clamping column offsets to `cols`, skipping
 /// overlapping/out-of-order runs, and bounding total scanned + emitted bytes by `max_bytes`.
@@ -539,10 +558,11 @@ pub(super) fn restore_machine_from_dir(
     target_cell_px: CellPx,
 ) -> Result<(), apack_wal::WalError> {
     let reader = WalReader::open(dir, registry)?;
-    let Some(slice) = reader.latest_segment_records()? else {
+    let Some(pinned) = reader.pin_latest()? else {
         return Ok(());
     };
-    hydrate_slice_blobs(&reader, &slice, image_store);
+    hydrate_slice_blobs(&reader, &pinned, image_store);
+    let slice = pinned.into_slice();
     let fresh_engine = build_keyframe_engine(&slice, abi_hash, image_store, scrollback_lines)
         .map_err(|e| apack_wal::WalError::Io(std::io::Error::other(e.to_string())))?;
     let mut effects = Vec::new();
