@@ -59,6 +59,7 @@ struct StubVt {
     dirty: DirtyViewport,
     wrapped_logical: Option<(u64, u64)>,
     last_search_range: core::cell::Cell<(u64, u64)>,
+    search_calls: core::cell::Cell<usize>,
     use_row_text_of: bool,
     text_of_spans: core::cell::RefCell<Vec<(u64, u64)>>,
     fail_next_resize: bool,
@@ -79,6 +80,7 @@ impl StubVt {
             dirty: DirtyViewport { scroll_delta: 0, dirty_rows: Vec::new(), full_dirty: true },
             wrapped_logical: None,
             last_search_range: core::cell::Cell::new((0, 0)),
+            search_calls: core::cell::Cell::new(0),
             use_row_text_of: false,
             text_of_spans: core::cell::RefCell::new(Vec::new()),
             fail_next_resize: false,
@@ -308,6 +310,7 @@ impl VtEngine for StubVt {
         out: &mut Vec<CellSpan>,
     ) -> bool {
         self.last_search_range.set((from_line, to_line));
+        self.search_calls.set(self.search_calls.get() + 1);
         if needle.contains("__TRUNC__") {
             return true;
         }
@@ -1014,7 +1017,10 @@ fn session_machine_marks_search_waiters_command_output_and_exit() {
         &mut fx,
     );
     fx.clear();
+    // Waits look for their text in the rows the feed changed.
+    sess.vt_mut().use_row_text_of = true;
     sess.on_pty_output(b"SCROLL", ts(200), wall(200), &mut fx);
+    sess.vt_mut().use_row_text_of = false;
     assert!(fx.iter().any(|e| matches!(
         e,
         SessionEffect::Send { req_id, msg: BrokerMsg::Waited { outcome: WaitOutcome::Met }, .. }
@@ -1332,6 +1338,7 @@ fn session_edge_cases_and_boundary_invariants() {
     //      schedule SearchFlush once; a second dirty chunk before deadline must NOT postpone the deadline!
     let mut vt_srch = StubVt::new(40, 4);
     vt_srch.dirty.full_dirty = false;
+    vt_srch.use_row_text_of = true;
     let mut s_srch =
         SessionMachine::new(sid(14), vt_srch, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
     s_srch.attach_stream(
@@ -3924,4 +3931,83 @@ fn audit_b1_session_coalesces_state_events_per_feed_and_rate_limits_bursty_ones(
     fx.clear();
     sess.on_process_exit(Some(0), None, Vec::new(), wall(30_000), &mut fx);
     assert_eq!(sent(&fx, &|m| matches!(m, BrokerMsg::Exited { .. })), 2);
+}
+
+/// Audit M6: checking `Wait`s for text after a feed costs what the feed changed, not the whole
+/// terminal per waiter: a feed that dirties one row runs no terminal-wide search for any of 256
+/// waiters, reads the changed row's text once, and still wakes the waiter whose text it wrote.
+#[test]
+fn audit_m6_text_waits_are_checked_over_the_changed_lines_once() {
+    let mut vt = StubVt::new(40, 4);
+    vt.use_row_text_of = true;
+    vt.dirty.full_dirty = false;
+    let mut s = SessionMachine::new(sid(60), vt, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
+    let mut fx = Vec::new();
+    s.on_pty_output(b"NOOP", ts(1), wall(1), &mut fx);
+    for n in 0..(MAX_WAITERS_PER_SESSION as u32 - 1) {
+        s.register_wait(
+            conn(1),
+            RequestId::from_raw(100 + n),
+            WaitCondition::Text(format!("never-{n}")),
+            60_000,
+            ts(2),
+            &mut fx,
+        );
+    }
+    s.register_wait(conn(1), RequestId::from_raw(7), WaitCondition::Text("row-two".into()), 60_000, ts(2), &mut fx);
+    assert!(!fx.iter().any(|e| matches!(e, SessionEffect::Send { msg: BrokerMsg::Waited { .. }, .. })));
+
+    let searches = s.vt().search_calls.get();
+    s.vt().text_of_spans.borrow_mut().clear();
+    fx.clear();
+    s.on_pty_output(b"DIRTY_ROW2", ts(3), wall(3), &mut fx);
+    assert_eq!(s.vt().search_calls.get(), searches, "no terminal-wide search for a one-row change");
+    assert_eq!(*s.vt().text_of_spans.borrow(), vec![(2, 2)], "the changed row's text is read once");
+    let met: Vec<RequestId> = fx
+        .iter()
+        .filter_map(|e| match e {
+            SessionEffect::Send { req_id, msg: BrokerMsg::Waited { outcome: WaitOutcome::Met }, .. } => Some(*req_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(met, vec![RequestId::from_raw(7)], "only the waiter whose text appeared wakes");
+}
+
+/// Audit M6: a session keeps at most `MAX_SEARCH_WATCHES_PER_SESSION` search watches; past it,
+/// `SetSearch` from another stream is refused, and a stream replacing or clearing its own watch is not.
+#[test]
+fn audit_m6_search_watches_per_session_are_capped() {
+    let mut s = SessionMachine::new(
+        sid(61),
+        StubVt::new(40, 4),
+        ResizePolicy::LatestActive,
+        MarksMode::Claimed,
+        CellPx::default(),
+    );
+    let mut fx = Vec::new();
+    let cap = crate::MAX_SEARCH_WATCHES_PER_SESSION as u32;
+    let set = |s: &mut SessionMachine<StubVt>, n: u32, query: &str, fx: &mut Vec<SessionEffect>| {
+        let k = (conn(1), nz_stream(n));
+        s.attach_stream(k, att_for(k), SubFlags::from_bits(SubFlags::VIEW).unwrap(), None, fx);
+        fx.clear();
+        s.handle_stream_msg(
+            k,
+            att_for(k),
+            RequestId::from_raw(n),
+            ClientMsg::SetSearch { query: query.into(), case_sensitive: true },
+            fx,
+        );
+        fx.iter().find_map(|e| match e {
+            SessionEffect::Send { msg: BrokerMsg::SearchMatches { .. }, .. } => Some(Ok(())),
+            SessionEffect::Send { msg: BrokerMsg::Error { code, .. }, .. } => Some(Err(*code)),
+            _ => None,
+        })
+    };
+    for n in 1..=cap {
+        assert_eq!(set(&mut s, n, "x", &mut fx), Some(Ok(())), "watch {n} within the cap");
+    }
+    assert_eq!(set(&mut s, cap + 1, "x", &mut fx), Some(Err(ErrorCode::ResourceLimit)), "a watch past the cap");
+    assert_eq!(set(&mut s, 1, "y", &mut fx), Some(Ok(())), "replacing a watch is not a new one");
+    assert_eq!(set(&mut s, 2, "", &mut fx), Some(Ok(())), "clearing one frees a place");
+    assert_eq!(set(&mut s, cap + 1, "x", &mut fx), Some(Ok(())));
 }

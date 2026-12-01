@@ -38,6 +38,10 @@ pub const SEARCH_COALESCE_MS: u64 = 150;
 /// Maximum concurrent `Wait` requests registered on a single session.
 pub const MAX_WAITERS_PER_SESSION: usize = 256;
 
+/// Most search watches (`SetSearch` with a query, one per stream) a session keeps at once; each
+/// costs a search of the whole terminal whenever output changes it.
+pub const MAX_SEARCH_WATCHES_PER_SESSION: usize = 16;
+
 /// Window over which a session's bursty push events (`Bell`, `Notification`, `Clipboard`) are
 /// rate-limited (1 second).
 pub const BURST_EVENT_WINDOW_MS: u64 = 1_000;

@@ -85,10 +85,11 @@ and re-measures full-scrollback search on the compressed cold scrollback.
 | Cold full-scrollback search — case-insensitive (p50 / max) | `70.00 ms` / `71.37 ms` |
 
 > **Observed optimization note:** `GhosttyEngine::search_lines` delegates to `libghostty-vt`'s full-scrollback
-> search engine regardless of the requested `[from_line, to_line)` slice (~`67 ms` at 55k lines). During an
-> active PTY flood, registering a reactive `WaitCondition::Text` triggers incremental dirty-range checks on
-> every PTY read quantum — a narrow-range fast path for small dirty slices is a high-leverage future
-> optimization.
+> search engine regardless of the requested `[from_line, to_line)` slice (~`67 ms` at 55k lines); the library
+> offers no way to search fewer rows. A reactive `WaitCondition::Text` is therefore not checked with it after
+> a feed: the lines the feed changed are read once (`needles_in_lines`) and every waiter's text is looked for
+> in them, so the check costs what changed. Search watches still search the whole terminal per flush, at
+> most `MAX_SEARCH_WATCHES_PER_SESSION = 16` per session.
 
 ### 4. WAL Streaming Write, Rollover & Seek-to-Timestamp (`wal_stream_rollover_seek`)
 

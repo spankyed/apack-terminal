@@ -121,6 +121,12 @@ Repeatable throughput, frame-budget, scrollback, WAL, and proxy-RTT benchmarks l
   - Idle session scrollback compression (`DEFAULT_IDLE_COMPRESS = 2 s`), graceful kill escalation
     (`DEFAULT_KILL_ESCALATE = 2 s`), and caller `Wait` deadlines
 
+- **Search and `Wait` cost:** `libghostty-vt` searches the whole terminal whatever rows are asked for, so
+  `WaitCondition::Text` waiters are checked after a feed by reading the lines it changed (expanded to whole
+  logical lines) once and looking for every waiter's text in them; only an epoch change searches the
+  whole terminal per waiter. A session keeps at most `MAX_SEARCH_WATCHES_PER_SESSION = 16` search
+  watches (one per stream); a `SetSearch` from another stream past that is refused with `ResourceLimit`.
+
 ## Process-Tree & Lifetime Model (`apack-os`, `apack-core/src/lease.rs`)
 
 ### Lease Ownership & `SessionLifetime`

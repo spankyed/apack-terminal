@@ -7,6 +7,7 @@
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::num::NonZeroU64;
 
@@ -26,8 +27,8 @@ use crate::time::{TimerId, TimerWheel, TimestampMs, WallMs};
 use crate::vt::{DirtyViewport, PasteEncode, VtEngine, VtEvent, VtSnapshotMeta};
 use crate::{
     BURST_EVENT_WINDOW_MS, DEFAULT_WORD_DELIMITERS, MAX_BURST_EVENTS_PER_WINDOW, MAX_EVENT_STRING_BYTES,
-    MAX_IMAGE_PLACEMENTS, MAX_PTY_WRITE_BYTES, MAX_WAITERS_PER_SESSION, SEARCH_COALESCE_MS, SYNC_HOLD_MAX_MS,
-    truncate_utf8,
+    MAX_IMAGE_PLACEMENTS, MAX_PTY_WRITE_BYTES, MAX_SEARCH_WATCHES_PER_SESSION, MAX_WAITERS_PER_SESSION,
+    SEARCH_COALESCE_MS, SYNC_HOLD_MAX_MS, truncate_utf8,
 };
 
 /// Identifies one attached multiplexed stream across connections.
@@ -1084,13 +1085,11 @@ impl<V: VtEngine> SessionMachine<V> {
         }
 
         // Evaluate reactive WaitCondition::Text waiters over the enclosing logical lines (or full on epoch change).
-        let text_scan = if epoch_changed {
-            Some((oldest_line, total_lines))
-        } else {
-            dirty_abs_range.map(|(from, to)| self.expand_to_logical_lines(from, to, oldest_line, total_lines))
-        };
-        if let Some((from, to)) = text_scan {
-            self.check_text_waiters(from, to, effects);
+        if epoch_changed {
+            self.check_text_waiters(oldest_line, total_lines, true, effects);
+        } else if let Some((from, to)) = dirty_abs_range {
+            let (from, to) = self.expand_to_logical_lines(from, to, oldest_line, total_lines);
+            self.check_text_waiters(from, to, false, effects);
         }
 
         self.notify_views_dirty(effects);
@@ -1504,6 +1503,18 @@ impl<V: VtEngine> SessionMachine<V> {
                         priority: OutboundPriority::Bulk,
                         msg: BrokerMsg::SearchMatches { epoch: meta.epoch, matches: Vec::new(), truncated: false },
                     });
+                    return;
+                }
+                if !self.searches.contains_key(&key) && self.searches.len() >= MAX_SEARCH_WATCHES_PER_SESSION {
+                    send_stream_error(
+                        conn,
+                        wire_stream,
+                        att,
+                        req_id,
+                        ErrorCode::ResourceLimit,
+                        "too many search watches on session",
+                        effects,
+                    );
                     return;
                 }
                 let oldest = meta.oldest_line();
@@ -2027,13 +2038,30 @@ impl<V: VtEngine> SessionMachine<V> {
         }
     }
 
-    fn check_text_waiters(&mut self, from_line: u64, to_line: u64, effects: &mut Vec<SessionEffect>) {
+    /// Wakes the `Text` waiters whose text is in lines `[from_line, to_line)`. A `whole` terminal
+    /// (after an epoch change) is searched per waiter; lines a feed changed are read once and every
+    /// waiter's text is looked for in them, so the cost follows what changed, not the terminal.
+    fn check_text_waiters(&mut self, from_line: u64, to_line: u64, whole: bool, effects: &mut Vec<SessionEffect>) {
+        let needles: Vec<&str> = self
+            .waiters
+            .iter()
+            .filter_map(|w| match &w.condition {
+                WaitCondition::Text(needle) => Some(needle.as_str()),
+                _ => None,
+            })
+            .collect();
+        if needles.is_empty() {
+            return;
+        }
+        let found: Vec<bool> = if whole {
+            needles.iter().map(|needle| text_matches_in_range(&self.vt, from_line, to_line, needle)).collect()
+        } else {
+            needles_in_lines(&self.vt, from_line, to_line, &needles, TEXT_SCAN_CHUNK_LINES)
+        };
+        let mut found = found.into_iter();
         let mut kept = Vec::new();
         for w in self.waiters.drain(..) {
-            let matched = match &w.condition {
-                WaitCondition::Text(needle) => text_matches_in_range(&self.vt, from_line, to_line, needle),
-                _ => false,
-            };
+            let matched = matches!(w.condition, WaitCondition::Text(_)) && found.next().unwrap_or(false);
             if matched {
                 self.timers.cancel(w.timer);
                 effects.push(SessionEffect::Send {
@@ -2122,8 +2150,11 @@ impl<V: VtEngine> SessionMachine<V> {
     }
 }
 
+/// Lines of text read per chunk when scanning lines for waited-for text.
+const TEXT_SCAN_CHUNK_LINES: u64 = 128;
+
 fn text_matches_in_range<V: VtEngine>(vt: &V, from_line: u64, to_line: u64, needle: &str) -> bool {
-    text_matches_in_range_chunked(vt, from_line, to_line, needle, 128)
+    text_matches_in_range_chunked(vt, from_line, to_line, needle, TEXT_SCAN_CHUNK_LINES)
 }
 
 pub(crate) fn text_matches_in_range_chunked<V: VtEngine>(
@@ -2145,14 +2176,31 @@ pub(crate) fn text_matches_in_range_chunked<V: VtEngine>(
         return false;
     }
     // When `search_lines` truncates (e.g. dense scrollback matches hit global candidate/alloc caps)
-    // before reaching `[from_line, to_line)`, stream bounded non-overlapping row chunks in O(N)
-    // with a rolling `needle.len() - 1` byte tail carry so needles split across soft-wrapped lines
-    // or arbitrary multi-line boundaries are always matched with bounded memory.
+    // before reaching `[from_line, to_line)`, scan the lines' text directly.
+    needles_in_lines(vt, from_line, to_line, &[needle], chunk_lines)[0]
+}
+
+/// Which of `needles` appear in the text of lines `[from_line, to_line)`, read once for all of them.
+///
+/// Streams bounded row chunks in O(lines) with a rolling tail carry of the longest needle (less one
+/// byte), so a needle split across soft-wrapped lines or a chunk boundary is still found, with
+/// bounded memory. An empty needle is never found.
+pub(crate) fn needles_in_lines<V: VtEngine>(
+    vt: &V,
+    from_line: u64,
+    to_line: u64,
+    needles: &[&str],
+    chunk_lines: u64,
+) -> Vec<bool> {
+    let mut found = vec![false; needles.len()];
+    if from_line >= to_line || needles.iter().all(|n| n.is_empty()) {
+        return found;
+    }
     let step = chunk_lines.max(1);
     let meta = vt.meta();
     let max_col = meta.size.cols.get().saturating_sub(1);
     let end_line = to_line.saturating_sub(1);
-    let keep = needle.len().saturating_sub(1);
+    let keep = needles.iter().map(|n| n.len()).max().unwrap_or(0).saturating_sub(1);
     let mut carry = String::new();
     let mut prev_wrapped = false;
     let mut cur = from_line;
@@ -2167,8 +2215,11 @@ pub(crate) fn text_matches_in_range_chunked<V: VtEngine>(
             combined.push('\n');
         }
         combined.push_str(&chunk);
-        if combined.contains(needle) {
-            return true;
+        for (hit, needle) in found.iter_mut().zip(needles) {
+            *hit = *hit || (!needle.is_empty() && combined.contains(needle));
+        }
+        if found.iter().all(|&hit| hit) {
+            break;
         }
         // If a multi-row chunk hit `MAX_STRING_BYTES` (accounting for up to 3 bytes dropped at a
         // UTF-8 char boundary), halve the actual clamped span length and retry from `cur` so
@@ -2188,7 +2239,7 @@ pub(crate) fn text_matches_in_range_chunked<V: VtEngine>(
         cur = chunk_end.saturating_add(1);
         cur_step = step;
     }
-    false
+    found
 }
 
 fn normalize_progress(state: ProgressState, percent: Option<u8>) -> Option<u8> {
