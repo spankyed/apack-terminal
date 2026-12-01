@@ -362,6 +362,9 @@ pub enum ShardCmd {
         condition: WaitCondition,
         /// Deadline in milliseconds.
         timeout_ms: u32,
+        /// Held until the `Waited` answer (or an error) is handed to the reactor, so a connection
+        /// half-closed with `ClientFin` stays open until its pending waits are answered.
+        hold: Option<Arc<ShardCmdPermit>>,
     },
     /// Attach a multiplexed stream to `session_id`.
     Attach {

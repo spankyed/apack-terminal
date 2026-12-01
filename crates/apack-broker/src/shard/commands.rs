@@ -230,6 +230,7 @@ impl ShardRunner {
             pending_image_tail: Vec::new(),
             reaped_exit: None,
             exit_drain: None,
+            wait_holds: std::collections::HashMap::new(),
         };
 
         // Persist any restored image blobs BEFORE starting segment 0's KeyframeV2 via the unified
@@ -395,6 +396,7 @@ impl ShardRunner {
                 pending_image_tail: Vec::new(),
                 reaped_exit: None,
                 exit_drain: None,
+                wait_holds: std::collections::HashMap::new(),
             },
         );
         self.load.store(self.sessions.len(), Ordering::Relaxed);

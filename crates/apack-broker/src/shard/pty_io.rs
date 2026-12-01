@@ -80,6 +80,12 @@ impl ShardRunner {
                             }),
                         }
                     } else {
+                        // A `Wait`'s answer carries the wait's hold, released once the reactor has it.
+                        let hold = if matches!(msg, BrokerMsg::Waited { .. } | BrokerMsg::Error { .. }) {
+                            self.sessions.get_mut(&session_id).and_then(|s| s.wait_holds.remove(&(conn, req_id)))
+                        } else {
+                            None
+                        };
                         self.emit(ReactorEvent::SendMsg {
                             conn,
                             stream_id,
@@ -87,7 +93,7 @@ impl ShardRunner {
                             req_id,
                             priority,
                             msg,
-                            permit: permit.clone(),
+                            permit: hold.or_else(|| permit.clone()),
                         });
                     }
                 }

@@ -133,6 +133,7 @@ mod win_shard_tests {
                 pending_image_tail: Vec::new(),
                 reaped_exit: None,
                 exit_drain: None,
+                wait_holds: HashMap::new(),
             }
         };
 
@@ -393,6 +394,7 @@ mod image_source_shard_tests {
                 pending_image_tail: Vec::new(),
                 reaped_exit: None,
                 exit_drain: None,
+                wait_holds: HashMap::new(),
             },
         );
     }

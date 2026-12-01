@@ -1233,3 +1233,123 @@ fn pr3_proxy_autostart_retries_held_exit_clean_exit_timeout_stderr_and_stdin_err
     drop(p2);
     assert_eq!(wakes.load(Ordering::Acquire), 1, "final permit drop while fin_pending must wake reactor");
 }
+
+/// Spec for a session that prints `DONE_MARK` one second after it starts and then idles.
+fn late_marker_spec() -> SpawnSpec {
+    let mut spec = echo_command_spec("x", None, None);
+    #[cfg(unix)]
+    {
+        spec.argv = vec![
+            String::from("/bin/sh"),
+            String::from("-c"),
+            String::from("sleep 1; printf 'DONE_MARK\\r\\n'; sleep 20"),
+        ];
+    }
+    #[cfg(windows)]
+    {
+        spec.argv = vec![
+            String::from("cmd.exe"),
+            String::from("/C"),
+            String::from("ping -n 2 127.0.0.1 >nul & echo DONE_MARK & ping -n 20 127.0.0.1 >nul"),
+        ];
+    }
+    spec
+}
+
+/// Audit M3 (`audit_fin_with_pending_wait_and_pending_spawn`): a client that sends `Wait` and then
+/// half-closes with `FIN` still gets the `Wait` answered before the broker closes the connection.
+#[test]
+fn audit_m3_fin_after_wait_still_gets_the_answer() {
+    let tmp = tempdir().unwrap();
+    let sock = unique_endpoint(tmp.path(), "m3-fin");
+    let mut cfg = BrokerConfig::for_socket(&sock);
+    cfg.shard_count = 1;
+    let mut handle = BrokerServer::bind(cfg).unwrap().spawn().unwrap();
+    // A second connection holds a broker lease so the session outlives the FIN-ing connection.
+    let mut holder = BrokerClient::connect(handle.socket_path(), &AuthConfig::None, "holder").unwrap();
+    let _ = holder.acquire_lease(LeaseKind::BrokerImmediate).unwrap();
+    let (session, _) = holder.spawn(late_marker_spec()).unwrap();
+
+    let mut oneshot = BrokerClient::connect(handle.socket_path(), &AuthConfig::None, "oneshot").unwrap();
+    let req = oneshot.alloc_req_id();
+    oneshot
+        .send_raw(
+            apack_proto::types::StreamId::CONTROL,
+            req,
+            &ClientMsg::Wait { session, condition: WaitCondition::Text(String::from("DONE_MARK")), timeout_ms: 10_000 },
+        )
+        .unwrap();
+    oneshot.send_fin().unwrap();
+    let reply = oneshot.wait_reply(req).expect("the Wait must be answered before the connection closes");
+    assert_eq!(reply, BrokerMsg::Waited { outcome: WaitOutcome::Met });
+    let _ = handle.shutdown();
+}
+
+/// A proxy client whose stdin can be closed while it keeps reading stdout.
+struct HalfClosableProxyClient {
+    reader: ChanReader,
+    writer: std::sync::Arc<std::sync::Mutex<Option<ChanWriter>>>,
+}
+
+impl Read for HalfClosableProxyClient {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.reader.read(buf)
+    }
+}
+
+impl Write for HalfClosableProxyClient {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self.writer.lock().unwrap().as_mut() {
+            Some(w) => w.write(buf),
+            None => Err(io::Error::new(io::ErrorKind::BrokenPipe, "stdin closed")),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Audit M3 through `proxy`: stdin EOF (which the proxy turns into `FIN`) right after a `Wait`
+/// still gets the `Wait` answer on stdout, as v1 did.
+#[test]
+fn audit_m3_proxy_stdin_eof_after_wait_still_gets_the_answer() {
+    let tmp = tempdir().unwrap();
+    let sock = unique_endpoint(tmp.path(), "m3-proxy");
+    let mut cfg = BrokerConfig::for_socket(&sock);
+    cfg.shard_count = 1;
+    let mut handle = BrokerServer::bind(cfg).unwrap().spawn().unwrap();
+    let mut holder = BrokerClient::connect(handle.socket_path(), &AuthConfig::None, "holder").unwrap();
+    let _ = holder.acquire_lease(LeaseKind::BrokerImmediate).unwrap();
+    let (session, _) = holder.spawn(late_marker_spec()).unwrap();
+
+    let (c2p_tx, c2p_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(32);
+    let (p2c_tx, p2c_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(32);
+    let sock_clone = handle.socket_path().to_owned();
+    let proxy_thread = std::thread::spawn(move || {
+        let proxy_in = ChanReader { rx: c2p_rx, buf: Vec::new(), pos: 0 };
+        let proxy_out = ChanWriter { tx: p2c_tx };
+        run_proxy_over(proxy_in, proxy_out, || apack_os::transport::connect_local_stream(&sock_clone))
+    });
+    let stdin = std::sync::Arc::new(std::sync::Mutex::new(Some(ChanWriter { tx: c2p_tx })));
+    let transport = HalfClosableProxyClient {
+        reader: ChanReader { rx: p2c_rx, buf: Vec::new(), pos: 0 },
+        writer: std::sync::Arc::clone(&stdin),
+    };
+    let mut client = BrokerClient::handshake(transport, &AuthConfig::None, "proxy-oneshot").unwrap();
+    let req = client.alloc_req_id();
+    client
+        .send_raw(
+            apack_proto::types::StreamId::CONTROL,
+            req,
+            &ClientMsg::Wait { session, condition: WaitCondition::Text(String::from("DONE_MARK")), timeout_ms: 10_000 },
+        )
+        .unwrap();
+    // stdin EOF: the proxy sends FIN and keeps forwarding what the broker says.
+    stdin.lock().unwrap().take();
+    let reply = client.wait_reply(req).expect("the Wait must be answered through the proxy after stdin EOF");
+    assert_eq!(reply, BrokerMsg::Waited { outcome: WaitOutcome::Met });
+    assert!(matches!(client.recv_frame(), Err(ClientError::Closed)), "the broker then closes the connection");
+    proxy_thread.join().unwrap().expect("the proxy exits cleanly once the broker closes");
+    let _ = handle.shutdown();
+}

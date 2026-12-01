@@ -21,7 +21,9 @@ Every regular frame on the wire has a 14-byte little-endian header followed by `
 ```
 
 - `FIN_FRAME = [0, 0, 0, 0]` (`body_len == 0`): universal 4-byte clean EOF sentinel across Unix sockets,
-  Windows named pipes, and SSH `proxy` links.
+  Windows named pipes, and SSH `proxy` links. It half-closes: the broker answers every request it already
+  read, including each pending `Wait` (however long that takes, up to the wait's own timeout), before it
+  closes the connection. So `proxy` with stdin at EOF still prints the answer to a `Wait`.
 - `body_len`: byte length of `[stream_id..]` (`10 <= body_len <= MAX_FRAME_PAYLOAD + 10`, where
   `MAX_FRAME_PAYLOAD = 8 MiB = 8_388_608`; values in `1..10` or above the cap fail decoding cleanly).
 - `stream_id`: `0` (`CONTROL_STREAM_ID`) for connection-level control RPCs; `>= 1` (`NonZeroStreamId`) for

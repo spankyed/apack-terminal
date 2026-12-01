@@ -63,6 +63,9 @@ pub(crate) const MAX_SHARD_EVENTS_PER_TURN: usize = 256;
 /// (and shard->reactor replies) at once.
 pub(crate) const MAX_INFLIGHT_SHARD_CMDS_PER_CONN: usize = 1_024;
 
+/// Most `Wait`s one connection may have registered and unanswered at once.
+pub(crate) const MAX_PENDING_WAITS_PER_CONN: usize = 1_024;
+
 /// Dedicated in-flight permit cap for interactive input (`Key`/`Text`/`Pointer`/`Focus`/`ViewportHint`)
 /// so bulk RPC bursts (`FetchRows`, `GetImageBlob`, etc.) can never reject typing with `Busy`.
 pub(crate) const MAX_INFLIGHT_INPUT_CMDS_PER_CONN: usize = 1_024;
@@ -379,6 +382,8 @@ pub(crate) struct ConnState {
     pub(crate) inflight_shard_cmds: Arc<AtomicUsize>,
     /// Number of interactive UI input commands (`Key`/`Text`/`Pointer`/`Focus`/`ViewportHint`) in flight.
     pub(crate) inflight_input_cmds: Arc<AtomicUsize>,
+    /// Number of registered `Wait`s from this connection not yet answered.
+    pub(crate) pending_waits: Arc<AtomicUsize>,
     /// Set once `ClientFin` arrived while in-flight shard commands were still pending.
     pub(crate) fin_pending: Arc<AtomicBool>,
 }
@@ -387,7 +392,9 @@ impl ConnState {
     pub(crate) fn has_inflight_cmds(&self) -> bool {
         // SeqCst Dekker pair with `ShardCmdPermit::drop` (`counter.fetch_sub(1, SeqCst)` +
         // `fin_pending.load(SeqCst)`).
-        self.inflight_shard_cmds.load(Ordering::SeqCst) != 0 || self.inflight_input_cmds.load(Ordering::SeqCst) != 0
+        self.inflight_shard_cmds.load(Ordering::SeqCst) != 0
+            || self.inflight_input_cmds.load(Ordering::SeqCst) != 0
+            || self.pending_waits.load(Ordering::SeqCst) != 0
     }
 }
 
@@ -888,6 +895,7 @@ impl ReactorState {
                             queued_frame_streams: HashMap::new(),
                             inflight_shard_cmds: Arc::new(AtomicUsize::new(0)),
                             inflight_input_cmds: Arc::new(AtomicUsize::new(0)),
+                            pending_waits: Arc::new(AtomicUsize::new(0)),
                             fin_pending: Arc::new(AtomicBool::new(false)),
                         },
                     );
@@ -1387,6 +1395,37 @@ impl ReactorState {
         }
     }
 
+    /// Counts one more unanswered `Wait` for `conn`, or answers `Busy` past
+    /// [`MAX_PENDING_WAITS_PER_CONN`].
+    fn try_acquire_wait_hold(
+        &mut self,
+        conn: ConnId,
+        req_id: RequestId,
+        now: TimestampMs,
+    ) -> Option<Arc<ShardCmdPermit>> {
+        let (counter, fin_pending) =
+            self.conns.get(&conn).map(|c| (Arc::clone(&c.pending_waits), Arc::clone(&c.fin_pending)))?;
+        match ShardCmdPermit::try_acquire_with_wake(
+            &counter,
+            MAX_PENDING_WAITS_PER_CONN,
+            Some(fin_pending),
+            Some(Arc::clone(&self.wake_reactor)),
+        ) {
+            Some(hold) => Some(Arc::new(hold)),
+            None => {
+                self.enqueue_message_evicting(
+                    conn,
+                    StreamId::CONTROL,
+                    req_id,
+                    OutboundPriority::Control,
+                    BrokerMsg::Error { code: ErrorCode::Busy, message: String::from("too many pending waits") },
+                    now,
+                );
+                None
+            }
+        }
+    }
+
     fn try_acquire_shard_permit(
         &mut self,
         conn: ConnId,
@@ -1741,10 +1780,18 @@ impl ReactorState {
                 }
                 BrokerAction::WaitSession { conn, req_id, session, condition, timeout_ms } => {
                     if let Some(&shard_idx) = self.session_shard.get(&session)
+                        && let Some(hold) = self.try_acquire_wait_hold(conn, req_id, now)
                         && let Some(permit) = self.try_acquire_shard_permit(conn, StreamId::CONTROL, req_id, now)
                     {
                         self.shards[shard_idx].send_with_permit(
-                            ShardCmd::Wait { session_id: session, conn, req_id, condition, timeout_ms },
+                            ShardCmd::Wait {
+                                session_id: session,
+                                conn,
+                                req_id,
+                                condition,
+                                timeout_ms,
+                                hold: Some(hold),
+                            },
                             Some(permit),
                         );
                     }
@@ -1975,6 +2022,7 @@ mod reactor_unit_tests {
                 queued_frame_streams: HashMap::new(),
                 inflight_shard_cmds: Arc::new(AtomicUsize::new(0)),
                 inflight_input_cmds: Arc::new(AtomicUsize::new(0)),
+                pending_waits: Arc::new(AtomicUsize::new(0)),
                 fin_pending: Arc::new(AtomicBool::new(false)),
             },
         );
@@ -2402,6 +2450,7 @@ mod reactor_unit_tests {
                     queued_frame_streams: HashMap::new(),
                     inflight_shard_cmds: Arc::new(AtomicUsize::new(0)),
                     inflight_input_cmds: Arc::new(AtomicUsize::new(0)),
+                    pending_waits: Arc::new(AtomicUsize::new(0)),
                     fin_pending: Arc::new(AtomicBool::new(false)),
                 },
             );

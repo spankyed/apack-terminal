@@ -626,6 +626,7 @@ mod tests {
             pending_image_tail: Vec::new(),
             reaped_exit: None,
             exit_drain: None,
+            wait_holds: std::collections::HashMap::new(),
         };
         let abi_hash = [0u8; 32];
 
@@ -717,6 +718,7 @@ mod tests {
             pending_image_tail: Vec::new(),
             reaped_exit: None,
             exit_drain: None,
+            wait_holds: std::collections::HashMap::new(),
         };
         let abi_hash = [0x42u8; 32];
 

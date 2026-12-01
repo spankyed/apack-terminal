@@ -275,6 +275,8 @@ pub(crate) struct LiveSession {
     reaped_exit: Option<(Option<i32>, Option<String>)>,
     /// Post-exit ConPTY drain window (`ChildExited -> DrainingConPtyToEof(deadline)` on Windows).
     pub(crate) exit_drain: Option<ExitDrainState>,
+    /// Per registered `Wait` (by connection and request), the hold released with its answer.
+    pub(crate) wait_holds: HashMap<(ConnId, RequestId), Arc<ShardCmdPermit>>,
 }
 
 impl LiveSession {
@@ -535,10 +537,13 @@ impl ShardRunner {
                     self.send_no_such_session(conn, req_id, permit);
                 }
             }
-            ShardCmd::Wait { session_id, conn, req_id, condition, timeout_ms } => {
+            ShardCmd::Wait { session_id, conn, req_id, condition, timeout_ms, hold } => {
                 let now = now_monotonic_ms();
                 let mut effects = Vec::new();
                 if let Some(sess) = self.sessions.get_mut(&session_id) {
+                    if let Some(hold) = hold {
+                        sess.wait_holds.insert((conn, req_id), hold);
+                    }
                     sess.machine.register_wait(conn, req_id, condition, timeout_ms, now, &mut effects);
                     self.apply_effects_with_permit(session_id, effects, permit);
                 } else {
@@ -570,6 +575,7 @@ impl ShardRunner {
                 self.detached_before_attach.retain(|(c, _)| *c != conn);
                 for sess in self.sessions.values_mut() {
                     sess.machine.cancel_waiters_for_conn(conn);
+                    sess.wait_holds.retain(|(c, _), _| *c != conn);
                 }
             }
             ShardCmd::StreamMsg { session_id, conn, stream_id, attachment_id, req_id, msg } => {
