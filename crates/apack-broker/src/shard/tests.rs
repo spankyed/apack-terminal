@@ -3096,6 +3096,57 @@ mod image_source_shard_tests {
         );
     }
 
+    /// Audit B3: a replay ended part way, with the parser inside a sequence its record went on to
+    /// finish, does not take the shell's next output as part of that sequence.
+    #[test]
+    fn audit_b3_an_abandoned_replay_leaves_the_parser_at_ground() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rec = tmp.path().join("rec");
+        let (mut runner, _rx) = make_test_runner();
+        let source = SessionId::new(70).unwrap();
+        insert_image_session(&mut runner, source, false);
+        let kf =
+            super::super::replay::capture_keyframe(&runner.sessions[&source].machine, &runner.shared.engine_abi_hash);
+        let mut writer = apack_wal::WalWriter::open_or_create(
+            &rec,
+            [7; 16],
+            1_000,
+            WalConfig::default(),
+            runner.shared.wal_registry.clone(),
+        )
+        .unwrap();
+        writer.start_segment_with_keyframe(1_000, &kf).unwrap();
+        writer.record_output(1_001, b"REPLAYED\r\n", true).unwrap();
+        writer.seal_active().unwrap();
+        drop(writer);
+
+        let restored = SessionId::new(71).unwrap();
+        insert_image_session(&mut runner, restored, false);
+        let sess = runner.sessions.get_mut(&restored).unwrap();
+        sess.replay = super::super::replay::restore_machine_from_dir(
+            &mut sess.machine,
+            &rec,
+            &runner.shared.wal_registry,
+            &runner.shared.engine_abi_hash,
+            &runner.shared.image_store,
+            DEFAULT_SCROLLBACK_LINES,
+            None,
+            GridSize::new(80, 24).unwrap(),
+            CellPx { width: 8, height: 16 },
+        )
+        .unwrap();
+        assert!(sess.replay.is_some());
+        // Where a turn's budget ran out: inside a CSI whose final byte the record held next.
+        sess.machine.vt_mut().feed(b"\x1b[?3", &mut Vec::new());
+        assert!(!sess.machine.vt().at_ground());
+        runner.ingest_pty_bytes(restored, b"\r\nSHELL_SAYS_BYE");
+        runner.end_session(restored, End::HangUp);
+        assert!(runner.sessions[&restored].replay.is_none());
+        runner.turn += 1;
+        runner.feed_vt_backlogs();
+        assert!(cursor_text(&runner, restored).contains("SHELL_SAYS_BYE"), "{:?}", cursor_text(&runner, restored));
+    }
+
     /// Stream 2's finding on replay: a recording whose records cost the VT engine far more than a
     /// turn's budget (a `DECCOLM` storm over a full scrollback, then a run of resizes, each a
     /// reflow) is replayed a slice at a time within the session's VT budget, by a `Rewind`, a

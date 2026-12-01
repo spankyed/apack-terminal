@@ -99,7 +99,8 @@ Repeatable throughput, frame-budget, scrollback, WAL, and proxy-RTT benchmarks l
     any is left. Views are not sent the replay part way: a replay that is over forces them a full
     sync. A restored session's shell output waits in its backlog behind the replay, its exit waits for
     it, and its recording's first keyframe is taken only once it is over; ending the session ends the
-    replay where it is.
+    replay where it is, with a CAN if that is inside a sequence, so the shell's last output is not
+    taken as the rest of it.
   - **Tier 0 mailbox lanes:** a shard's mailbox has a priority lane (`Shutdown`, `TeardownAll`, lease
     teardowns, `SetKept`, `Detach`, `CancelConnWaiters`, and the shard's own feedback) and one FIFO
     per client connection, which holds that client's requests (`Kill` among them) in the order it sent

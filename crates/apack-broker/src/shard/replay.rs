@@ -693,6 +693,12 @@ pub(super) fn abandon_replay(sess: &mut LiveSession, effects: &mut Vec<SessionEf
     let Some(pending) = sess.replay.take() else {
         return false;
     };
+    // A replay ended part way can leave the parser inside a sequence its record went on to
+    // finish, which would take the shell's next bytes as its own: CAN ends any sequence. It is the
+    // replay's, not the shell's output, so it is not recorded.
+    if !sess.machine.vt().at_ground() {
+        sess.machine.vt_mut().feed(&[0x18], &mut Vec::new());
+    }
     finish_replay(sess, pending, effects);
     true
 }
