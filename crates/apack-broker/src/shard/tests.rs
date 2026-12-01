@@ -72,6 +72,7 @@ mod win_shard_tests {
             sessions: HashMap::new(),
             cond: Arc::clone(&cv),
             total_pty_bytes: 0,
+            turn: 0,
             running: true,
             tearing_down_all: false,
             detached_before_attach: HashSet::new(),
@@ -131,6 +132,8 @@ mod win_shard_tests {
                 reaped_exit: None,
                 exit_drain: None,
                 wait_holds: HashMap::new(),
+                vt_budget: VtBudget::default(),
+                vt_backlog: Vec::new(),
             }
         };
 
@@ -333,6 +336,7 @@ mod image_source_shard_tests {
             #[cfg(unix)]
             write_scratch: Vec::new(),
             total_pty_bytes: 0,
+            turn: 0,
             running: true,
             tearing_down_all: false,
             detached_before_attach: HashSet::new(),
@@ -341,11 +345,15 @@ mod image_source_shard_tests {
     }
 
     fn insert_image_session(runner: &mut ShardRunner, sid: SessionId, image_files: bool) {
+        insert_session_with_scrollback(runner, sid, image_files, 100);
+    }
+
+    fn insert_session_with_scrollback(runner: &mut ShardRunner, sid: SessionId, image_files: bool, scrollback: usize) {
         let size = GridSize::new(80, 24).unwrap();
         let cell_px = CellPx { width: 8, height: 16 };
         let mut vt_cfg = GhosttyConfig::new(size);
         vt_cfg.cell_px = cell_px;
-        vt_cfg.scrollback_lines = 100;
+        vt_cfg.scrollback_lines = scrollback;
         vt_cfg.image_store = Some(Arc::clone(&runner.shared.image_store));
         let engine = GhosttyEngine::new(vt_cfg).expect("ghostty");
         let machine = SessionMachine::new(sid, engine, ResizePolicy::LatestActive, MarksMode::Claimed, cell_px);
@@ -391,8 +399,21 @@ mod image_source_shard_tests {
                 reaped_exit: None,
                 exit_drain: None,
                 wait_holds: HashMap::new(),
+                vt_budget: VtBudget::default(),
+                vt_backlog: Vec::new(),
             },
         );
+    }
+
+    /// Ingests `bytes` in a turn of its own, then feeds what the VT budget left over in the turns
+    /// after, as the run loop would, until all is fed or the session's reads pause.
+    fn ingest_over_turns(runner: &mut ShardRunner, sid: SessionId, bytes: &[u8]) {
+        runner.turn += 1;
+        runner.ingest_pty_bytes(sid, bytes);
+        while runner.sessions.get(&sid).is_some_and(|s| !s.vt_backlog.is_empty() && !s.is_pty_paused()) {
+            runner.turn += 1;
+            runner.feed_vt_backlogs();
+        }
     }
 
     fn wait_and_drain_image(runner: &mut ShardRunner, sid: SessionId) {
@@ -808,7 +829,7 @@ mod image_source_shard_tests {
         // High-water chunk during termination must NOT pause PTY (prevents ttydrain deadlock)!
         runner.sessions.get_mut(&sid).unwrap().ending = Some(Ending::new(End::HangUp, Instant::now()));
         let big_chunk = vec![b'X'; protocol::PTY_INFLIGHT_SESSION_HIGH_WATER];
-        runner.ingest_pty_bytes(sid, &big_chunk);
+        ingest_over_turns(&mut runner, sid, &big_chunk);
         assert!(!runner.sessions[&sid].paused_by_pty_inflight, "terminating session must not pause PTY");
         // Dropping each event releases any in-flight credit it carries.
         while rrx.try_recv().is_ok() {}
@@ -816,7 +837,7 @@ mod image_source_shard_tests {
 
         // Live session hitting high-water pauses PTY, stays paused under PtyInflightDrained & Tier 2 while still >= high-water,
         // and resumes once counters drop below cap!
-        runner.ingest_pty_bytes(sid, &big_chunk);
+        ingest_over_turns(&mut runner, sid, &big_chunk);
         assert!(runner.sessions[&sid].paused_by_pty_inflight, "must pause PTY at raw high-water");
         assert!(runner.sessions[&sid].is_pty_paused());
         runner.handle_cmd(ShardCmd::PtyInflightDrained, None);
@@ -824,16 +845,16 @@ mod image_source_shard_tests {
         runner.run_tier2(TimestampMs::from_millis(5));
         assert!(runner.sessions[&sid].paused_by_pty_inflight, "Tier 2 must not unpause while inflight >= high-water");
 
-        let mut saw_raw = false;
+        let (mut raw_bytes, mut raw_credit) = (0, 0);
         while let Ok(ev) = rrx.try_recv() {
             if let ReactorEvent::PublishRawOutput { session, bytes, credit } = ev {
                 assert_eq!(session, sid);
-                assert_eq!(bytes.len(), big_chunk.len());
-                assert_eq!(credit.bytes(), big_chunk.len());
-                saw_raw = true;
+                assert_eq!(credit.bytes(), bytes.len());
+                raw_bytes += bytes.len();
+                raw_credit += credit.bytes();
             }
         }
-        assert!(saw_raw);
+        assert_eq!((raw_bytes, raw_credit), (big_chunk.len(), big_chunk.len()));
         runner.handle_cmd(ShardCmd::PtyInflightDrained, None);
         assert!(!runner.sessions[&sid].paused_by_pty_inflight, "PtyInflightDrained must unpause PTY");
 
@@ -2404,5 +2425,285 @@ mod image_source_shard_tests {
             let _exited = protocol::ExitedOnDrop(exited);
         }));
         assert!(handle.join_until(Instant::now() + Duration::from_secs(5)), "an exiting shard is joined");
+    }
+
+    /// What a `DECCOLM` toggle costs grows with the scrollback: one unit reflows it twice.
+    const DECCOLM_UNIT: &[u8] = b"\x1b[?40h\x1b[?3h\x1b[?3l";
+
+    /// A session whose scrollback holds `lines` numbered lines, fed outside any turn's budget.
+    fn insert_filled_session(runner: &mut ShardRunner, sid: SessionId, image_files: bool, lines: usize) {
+        insert_session_with_scrollback(runner, sid, image_files, lines);
+        let fill: Vec<u8> = (0..lines).flat_map(|i| format!("{i}\r\n").into_bytes()).collect();
+        let sess = runner.sessions.get_mut(&sid).unwrap();
+        let mut evs = Vec::new();
+        sess.machine.vt_mut().feed(&fill, &mut evs);
+    }
+
+    fn cursor_text(runner: &ShardRunner, sid: SessionId) -> String {
+        let vt = runner.sessions[&sid].machine.vt();
+        let meta = vt.meta();
+        let span = CellSpan {
+            start: CellPos { line: meta.first_active_line, col: 0 },
+            end: CellPos { line: meta.first_active_line + u64::from(meta.size.rows.get()) - 1, col: 79 },
+        };
+        vt.text_of(span, 1 << 16)
+    }
+
+    /// Audit B3: slices shrink to fit the target at the rate a costly slice showed, grow back
+    /// doubling while cheap, and the budget pauses a session once per turn it is spent.
+    #[test]
+    fn audit_b3_vt_budget_sizes_slices_and_counts_paused_turns() {
+        let target = VT_SLICE_TARGET;
+        // A slice at exactly the target, or between half and the target, keeps its size.
+        assert_eq!(next_slice(1024, 1024, target), 1024);
+        assert_eq!(next_slice(1024, 1024, target / 2), 1024);
+        // Over the target: the bytes that fit the target at this slice's rate.
+        assert_eq!(next_slice(4096, 4096, target * 4), 1024);
+        assert_eq!(next_slice(4096, 100, target * 10), 10);
+        assert_eq!(next_slice(4096, 1, target * 1000), 1, "a slice never shrinks below one byte");
+        assert_eq!(next_slice(16, 4096, target * 2), 16, "shrinking never grows a slice");
+        // Under half the target: doubles, up to the largest slice.
+        assert_eq!(next_slice(1, 1, target / 4), 2);
+        assert_eq!(next_slice(VT_SLICE_MAX_BYTES, 1, Duration::ZERO), VT_SLICE_MAX_BYTES);
+        assert_eq!(next_slice(VT_SLICE_MAX_BYTES / 2 + 1, 1, Duration::ZERO), VT_SLICE_MAX_BYTES);
+
+        let mut b = VtBudget::default();
+        assert_eq!(b.slice(), VT_SLICE_MAX_BYTES);
+        b.enter(1);
+        assert_eq!(b.allowance(1), VT_SLICE_MAX_BYTES);
+        b.charge_slice(4096, target * 4);
+        assert_eq!((b.slices(), b.slice(), b.paused_turns()), (1, 1024, 0));
+        assert!(!b.exhausted(1));
+        // Spending the rest of the budget pauses the session for the turn, counted once.
+        b.charge(VT_TURN_BUDGET);
+        assert!(b.exhausted(1));
+        assert_eq!((b.allowance(1), b.paused_turns()), (0, 1));
+        b.charge(VT_TURN_BUDGET);
+        assert_eq!(b.paused_turns(), 1, "a turn is counted paused once");
+        assert!(!b.exhausted(2), "another turn has its own budget");
+        // Entering the same turn again keeps what was spent in it.
+        b.enter(1);
+        assert!(b.exhausted(1));
+        b.enter(2);
+        assert_eq!((b.slices(), b.allowance(2)), (0, 1024));
+        b.charge(VT_TURN_BUDGET - Duration::from_nanos(1));
+        assert!(!b.exhausted(2));
+        b.charge(Duration::from_nanos(1));
+        assert!(b.exhausted(2));
+        assert_eq!(b.paused_turns(), 2);
+    }
+
+    /// Audit B3: output that costs the VT engine more than a turn's budget pauses that session for
+    /// the rest of the turn, keeping what it has not fed in order for the next turn, and is fed in
+    /// full over later turns: the same terminal as feeding it at once.
+    #[test]
+    fn audit_b3_a_session_over_its_vt_budget_pauses_until_the_next_turn() {
+        let (mut runner, _rx) = make_test_runner();
+        let hostile = SessionId::new(1).unwrap();
+        let reference = SessionId::new(2).unwrap();
+        insert_filled_session(&mut runner, hostile, false, 10_000);
+        insert_filled_session(&mut runner, reference, false, 10_000);
+
+        // 16 KiB of DECCOLM toggles over a 10,000-line scrollback: seconds of reflow, far past 4 ms.
+        let mut storm: Vec<u8> = DECCOLM_UNIT.iter().copied().cycle().take(DECCOLM_UNIT.len() * 1024).collect();
+        storm.extend_from_slice(b"STORM_DONE");
+
+        runner.turn = 1;
+        runner.ingest_pty_bytes(hostile, &storm);
+        let sess = &runner.sessions[&hostile];
+        assert!(sess.vt_budget.exhausted(1), "the storm must spend the turn's budget");
+        assert_eq!(sess.vt_budget.paused_turns(), 1);
+        assert!(!sess.vt_backlog.is_empty(), "what the budget left unfed waits for the next turn");
+        assert!(sess.vt_backlog.len() < storm.len(), "the turn fed part of the storm");
+        assert!(!sess.may_read_pty(1), "its PTY is not read again this turn");
+        assert!(sess.vt_budget.slice() < VT_SLICE_MAX_BYTES, "costly slices shrink the next ones");
+
+        // Output arriving while a backlog waits goes behind it.
+        runner.ingest_pty_bytes(hostile, b"\r\nAFTER_STORM");
+        assert!(runner.sessions[&hostile].vt_backlog.ends_with(b"AFTER_STORM"));
+
+        let mut turns = 1u64;
+        while !runner.sessions[&hostile].vt_backlog.is_empty() {
+            turns += 1;
+            assert!(turns < 1_000_000, "the backlog must drain");
+            runner.turn = turns;
+            let before = runner.sessions[&hostile].vt_backlog.len();
+            runner.feed_vt_backlogs();
+            let sess = &runner.sessions[&hostile];
+            assert!(sess.vt_backlog.len() < before, "every turn feeds some of the backlog");
+            assert!(sess.vt_budget.slices() >= 1);
+        }
+        assert!(runner.sessions[&hostile].vt_budget.paused_turns() >= 2, "later turns paused too");
+        assert!(runner.sessions[&hostile].may_read_pty(turns + 1));
+
+        let mut evs = Vec::new();
+        let r = runner.sessions.get_mut(&reference).unwrap();
+        r.machine.vt_mut().feed(&storm, &mut evs);
+        r.machine.vt_mut().feed(b"\r\nAFTER_STORM", &mut evs);
+        let paced = cursor_text(&runner, hostile);
+        assert!(paced.contains("STORM_DONE") && paced.contains("AFTER_STORM"), "{paced:?}");
+        assert_eq!(paced, cursor_text(&runner, reference), "paced feeding must leave the same screen");
+    }
+
+    /// Audit B3: with `image_files`, the APC scanner path keeps to the same budget.
+    #[test]
+    fn audit_b3_the_image_scanner_path_keeps_to_the_vt_budget() {
+        let (mut runner, _rx) = make_test_runner();
+        let sid = SessionId::new(3).unwrap();
+        insert_filled_session(&mut runner, sid, true, 10_000);
+        let mut storm: Vec<u8> = Vec::new();
+        for _ in 0..512 {
+            storm.extend_from_slice(DECCOLM_UNIT);
+            storm.extend_from_slice(b"\x1b_Gi=1,a=q,s=1,v=1,f=24,t=d;AAAA\x1b\\");
+        }
+        storm.extend_from_slice(b"SCANNED_DONE");
+        runner.turn = 1;
+        runner.ingest_pty_bytes(sid, &storm);
+        assert!(runner.sessions[&sid].vt_budget.exhausted(1));
+        assert!(!runner.sessions[&sid].vt_backlog.is_empty());
+        let mut turn = 1;
+        while !runner.sessions[&sid].vt_backlog.is_empty() {
+            turn += 1;
+            assert!(turn < 1_000_000);
+            runner.turn = turn;
+            runner.feed_vt_backlogs();
+        }
+        assert!(cursor_text(&runner, sid).contains("SCANNED_DONE"));
+    }
+
+    /// Audit B3: a session that exits while output it read still waits for VT budget ends only once
+    /// that output is fed, so its last frame and its `Wait`s see everything it wrote.
+    #[test]
+    fn audit_b3_a_session_ends_only_once_its_vt_backlog_is_fed() {
+        let (mut runner, rx) = make_test_runner();
+        let sid = SessionId::new(4).unwrap();
+        insert_filled_session(&mut runner, sid, false, 10_000);
+        let mut storm: Vec<u8> = DECCOLM_UNIT.iter().copied().cycle().take(DECCOLM_UNIT.len() * 1024).collect();
+        storm.extend_from_slice(b"LAST_WORDS");
+        runner.turn = 1;
+        runner.ingest_pty_bytes(sid, &storm);
+        assert!(!runner.sessions[&sid].vt_backlog.is_empty());
+
+        // The child has been reaped; the session must not end while its backlog waits.
+        runner.sessions.get_mut(&sid).unwrap().reaped_exit = Some((Some(0), None));
+        runner.try_reap_session(sid);
+        assert!(runner.sessions.contains_key(&sid), "the session ended with output still unfed");
+        assert!(runner.sessions[&sid].reaped_exit.is_some(), "the exit is kept for when the backlog is fed");
+
+        let mut turn = 1;
+        loop {
+            turn += 1;
+            assert!(turn < 1_000_000);
+            runner.turn = turn;
+            runner.feed_vt_backlogs();
+            if runner.sessions[&sid].vt_backlog.is_empty() {
+                break;
+            }
+            runner.try_reap_session(sid);
+            assert!(runner.sessions.contains_key(&sid), "the session ended with output still unfed");
+        }
+        assert!(cursor_text(&runner, sid).contains("LAST_WORDS"));
+        runner.try_reap_session(sid);
+        assert!(!runner.sessions.contains_key(&sid), "a session whose backlog is fed ends");
+        assert!(
+            std::iter::from_fn(|| rx.try_recv().ok()).any(|e| matches!(e, ReactorEvent::SessionEnded { .. })),
+            "its end is reported"
+        );
+    }
+
+    /// Audit B3: at exit, the PTY's tail is read only once the backlog is fed (so the backlog holds
+    /// at most one tail), and a tail the turn has no budget for is fed before the session ends.
+    #[cfg(unix)]
+    #[test]
+    fn audit_b3_the_exit_tail_waits_behind_the_vt_backlog_and_is_fed_before_the_end() {
+        let (mut runner, _rx) = make_test_runner();
+        // A child that has written its tail and waits (while this test runs) to be hung up.
+        let attach_exited_tail = |runner: &mut ShardRunner, sid: SessionId| {
+            let program = format!(
+                r#"$| = 1; print "\e[?40h\e[?3h\e[?3l" x 32, "TAIL_WORDS"; for (1..60) {{ last unless kill 0, {}; sleep 1 }}"#,
+                std::process::id()
+            );
+            let pty_cfg = PtySpawnConfig {
+                size: GridSize::new(80, 24).unwrap(),
+                cell_px: CellPx { width: 8, height: 16 },
+                shell: Some(String::from("/usr/bin/perl")),
+                args: vec![String::from("-e"), program],
+                env: Vec::new(),
+                unset: Vec::new(),
+                cwd: None,
+            };
+            let spawned = spawn_pty(&pty_cfg).expect("spawn pty");
+            let mut poller = PtyPoller::new().unwrap();
+            poller
+                .register(
+                    PollToken(1),
+                    spawned.master.fd(),
+                    apack_os::pty_poller::Interest { readable: true, writable: false },
+                )
+                .unwrap();
+            let mut events = Vec::new();
+            let _ = poller.poll(&mut events, Some(Duration::from_secs(10)));
+            assert!(events.iter().any(|e| e.readable), "the child's tail must be waiting in the PTY");
+            poller.deregister(PollToken(1)).unwrap();
+            let sess = runner.sessions.get_mut(&sid).unwrap();
+            sess.pty = Some(LivePty::Unix {
+                master: spawned.master,
+                token: PollToken(sid.get()),
+                eof: false,
+                write_broken: false,
+            });
+            sess.child = Some(spawned.child);
+            sess.reaped_exit = Some((Some(0), None));
+        };
+
+        // A tail read when the turn's budget is spent waits in the backlog, and the session waits for it.
+        let b = SessionId::new(5).unwrap();
+        insert_filled_session(&mut runner, b, false, 10_000);
+        attach_exited_tail(&mut runner, b);
+        runner.turn = 1;
+        runner.sessions.get_mut(&b).unwrap().vt_budget.enter(1);
+        runner.sessions.get_mut(&b).unwrap().vt_budget.charge(VT_TURN_BUDGET);
+        runner.try_reap_session(b);
+        assert!(runner.sessions.contains_key(&b), "the session ended before its tail was fed");
+        assert!(runner.sessions[&b].vt_backlog.ends_with(b"TAIL_WORDS"), "the tail waits in the backlog");
+
+        // With a backlog waiting, the tail is not read at all yet.
+        let a = SessionId::new(6).unwrap();
+        insert_filled_session(&mut runner, a, false, 10_000);
+        runner.turn = 2;
+        let storm: Vec<u8> = DECCOLM_UNIT.iter().copied().cycle().take(DECCOLM_UNIT.len() * 1024).collect();
+        runner.ingest_pty_bytes(a, &storm);
+        let waiting = runner.sessions[&a].vt_backlog.len();
+        assert!(waiting != 0);
+        attach_exited_tail(&mut runner, a);
+        runner.try_reap_session(a);
+        assert!(runner.sessions.contains_key(&a));
+        assert_eq!(runner.sessions[&a].vt_backlog.len(), waiting, "the tail was read behind a waiting backlog");
+        for sid in [a, b] {
+            runner.sessions.get_mut(&sid).unwrap().pty = None;
+        }
+    }
+
+    /// Audit B3: while any session has output waiting for VT budget, the next turn comes at once.
+    #[test]
+    fn audit_b3_a_waiting_vt_backlog_makes_the_next_turn_come_at_once() {
+        let (mut runner, _rx) = make_test_runner();
+        let sid = SessionId::new(7).unwrap();
+        insert_image_session(&mut runner, sid, false);
+        let now = crate::now_monotonic_ms();
+        assert!(runner.compute_wait_timeout(now) > Duration::ZERO);
+        runner.sessions.get_mut(&sid).unwrap().vt_backlog = b"x".to_vec();
+        assert_eq!(runner.compute_wait_timeout(now), Duration::ZERO);
+        assert!(!runner.sessions[&sid].may_read_pty(runner.turn), "nothing is read behind a waiting backlog");
+
+        // A session whose reads are paused does not have its backlog fed either, nor make the shard spin.
+        runner.sessions.get_mut(&sid).unwrap().paused_by_stream = true;
+        assert!(runner.compute_wait_timeout(now) > Duration::ZERO);
+        runner.turn += 1;
+        runner.feed_vt_backlogs();
+        assert_eq!(runner.sessions[&sid].vt_backlog, b"x");
+        runner.sessions.get_mut(&sid).unwrap().paused_by_stream = false;
+        runner.feed_vt_backlogs();
+        assert!(runner.sessions[&sid].vt_backlog.is_empty());
     }
 }

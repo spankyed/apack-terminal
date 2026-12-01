@@ -2034,3 +2034,61 @@ fn pr114_round3_deccolm_reconcile_row_col_bounds_and_event_coalescing() {
         "row1"
     );
 }
+
+fn screen_text(vt: &GhosttyEngine) -> String {
+    let meta = vt.meta();
+    let span = CellSpan {
+        start: CellPos { line: meta.first_active_line, col: 0 },
+        end: CellPos {
+            line: meta.first_active_line + u64::from(meta.size.rows.get()) - 1,
+            col: meta.size.cols.get() - 1,
+        },
+    };
+    vt.text_of(span, 1 << 16)
+}
+
+/// Audit B3: `feed_paced` takes each slice's size from `pace`, tells it what the slice before
+/// took, stops where `pace` answers `0`, and leaves the terminal as one whole feed would.
+#[test]
+fn audit_b3_feed_paced_slices_as_told_and_stops_where_told() {
+    let bytes = b"hello \x1b]2;title\x07world\r\nsecond line";
+    let mut whole = GhosttyEngine::new(GhosttyConfig::new(grid(40, 5))).unwrap();
+    let mut evs = Vec::new();
+    whole.feed(bytes, &mut evs);
+
+    // Slices of 4: an OSC end cuts one short.
+    let mut paced = GhosttyEngine::new(GhosttyConfig::new(grid(40, 5))).unwrap();
+    let mut told = Vec::new();
+    let mut evs = Vec::new();
+    let (consumed, apc) = paced.feed_paced(bytes, false, &mut evs, &mut |fed| {
+        told.push(fed);
+        4
+    });
+    assert_eq!((consumed, apc), (bytes.len(), false));
+    assert_eq!(told[0], 0, "the first slice is asked for with nothing fed");
+    assert!(told[1..].iter().all(|&n| (1..=4).contains(&n)), "{told:?}");
+    assert_eq!(told[1..].iter().sum::<usize>(), bytes.len(), "the last call reports the last slice: {told:?}");
+    assert!(told[1..].contains(&2), "the OSC end (`\\x07` at byte 18) cut a slice short: {told:?}");
+    assert!(evs.iter().any(|e| matches!(e, VtEvent::Title(t) if t == "title")));
+    assert_eq!(screen_text(&paced), screen_text(&whole));
+
+    // Answering 0 stops the feed; the rest can be fed later.
+    let mut stopped = GhosttyEngine::new(GhosttyConfig::new(grid(40, 5))).unwrap();
+    let mut calls = 0;
+    let (consumed, _) = stopped.feed_paced(bytes, false, &mut Vec::new(), &mut |_| {
+        calls += 1;
+        if calls <= 2 { 3 } else { 0 }
+    });
+    assert_eq!(consumed, 6, "two slices of 3, then stopped");
+    let (zero, _) = stopped.feed_paced(&bytes[consumed..], false, &mut Vec::new(), &mut |_| 0);
+    assert_eq!(zero, 0);
+    let (rest, _) = stopped.feed_paced(&bytes[consumed..], false, &mut Vec::new(), &mut |_| usize::MAX);
+    assert_eq!(consumed + rest, bytes.len());
+    assert_eq!(screen_text(&stopped), screen_text(&whole));
+
+    // With `stop_on_apc`, the feed ends having entered the APC.
+    let mut apc_vt = GhosttyEngine::new(GhosttyConfig::new(grid(40, 5))).unwrap();
+    let with_apc = b"ab\x1b_Gi=1;AAAA\x1b\\cd";
+    let (consumed, entered) = apc_vt.feed_paced(with_apc, true, &mut Vec::new(), &mut |_| 1);
+    assert_eq!((consumed, entered), (4, true), "stops right after the APC introducer");
+}

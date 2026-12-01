@@ -8,7 +8,8 @@
 //! - Every shard turn executes strictly:
 //!   1. **Tier 0** (mailbox: the priority lane in full, then a bounded round-robin batch of client
 //!      commands; see [`ShardRunner::drain_mailbox`])
-//!   2. **Tier 1** (live PTY output round-robin, capped at `256 KiB` per session per turn)
+//!   2. **Tier 1** (live PTY output round-robin, capped at `256 KiB` per session per turn and at the
+//!      session's VT time budget, [`VtBudget`]; output read past the budget waits in its backlog)
 //!   3. **Tier 2** (session timers, child reap, 2 s kill escalation, cooperative idle compression)
 
 mod commands;
@@ -21,6 +22,7 @@ mod pty_io;
 mod replay;
 #[cfg(test)]
 mod tests;
+mod vt_budget;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(windows)]
@@ -77,6 +79,9 @@ use images::PendingImageLoad;
 pub(crate) use lifecycle::EndingStep;
 pub(crate) use lifecycle::{End, Ending};
 use protocol::{ExitedOnDrop, FgVerifyReq, ShardTelemetryAtomics, ShardWake, ThreadExited};
+pub(crate) use vt_budget::VtBudget;
+#[cfg(test)]
+pub(crate) use vt_budget::{VT_SLICE_MAX_BYTES, VT_SLICE_TARGET, VT_TURN_BUDGET, next_slice};
 
 /// Per-session PTY read cap per shard turn (`256 KiB`) preventing one flood from starving siblings.
 pub const PTY_READ_QUANTUM_BYTES: usize = 262_144;
@@ -210,6 +215,7 @@ pub fn spawn_shard(
             #[cfg(unix)]
             write_scratch: Vec::new(),
             total_pty_bytes: 0,
+            turn: 0,
             running: true,
             tearing_down_all: false,
             detached_before_attach: HashSet::new(),
@@ -292,9 +298,20 @@ pub(crate) struct LiveSession {
     pub(crate) exit_drain: Option<ExitDrainState>,
     /// Per registered `Wait` (by connection and request), the hold released with its answer.
     pub(crate) wait_holds: HashMap<(ConnId, RequestId), Arc<ShardCmdPermit>>,
+    /// The session's VT time budget for the current turn ([`VtBudget`]).
+    pub(crate) vt_budget: VtBudget,
+    /// PTY output read but not yet fed to the VT engine because the session spent its VT budget: fed
+    /// first next turn, before the PTY is read again (at most one read, or one exit's tail drain).
+    pub(crate) vt_backlog: Vec<u8>,
 }
 
 impl LiveSession {
+    /// `true` when the session's PTY may be read in `turn`: its reads are not paused, it has VT budget
+    /// left in `turn`, and nothing it read earlier still waits to be fed.
+    pub(crate) fn may_read_pty(&self, turn: u64) -> bool {
+        !self.is_pty_paused() && self.vt_backlog.is_empty() && !self.vt_budget.exhausted(turn)
+    }
+
     pub(crate) fn is_pty_paused(&self) -> bool {
         self.pending_image.is_some()
             || (self.ending.is_none()
@@ -375,6 +392,8 @@ pub(crate) struct ShardRunner {
     #[cfg(unix)]
     write_scratch: Vec<u8>,
     total_pty_bytes: u64,
+    /// Shard turns begun so far: what a session's [`VtBudget`] is counted against.
+    pub(crate) turn: u64,
     running: bool,
     tearing_down_all: bool,
     /// Attachments whose `Detach` (priority lane) overtook their still-queued `Attach` (client
@@ -388,11 +407,15 @@ impl ShardRunner {
         let mut poll_events: Vec<PollEvent> = Vec::with_capacity(64);
 
         while self.running {
+            self.turn = self.turn.wrapping_add(1);
             // Tier 0: Drain all pending control/interactive commands first.
             self.drain_mailbox();
             if !self.running {
                 break;
             }
+
+            // Tier 1: PTY output a session read but had no VT budget left to feed, before any new read.
+            self.feed_vt_backlogs();
 
             // Tier 1: Drain ready PTY output (round-robin, 256 KiB quantum per session) + PTY writes.
             #[cfg(windows)]
@@ -448,6 +471,10 @@ impl ShardRunner {
     pub(crate) fn compute_wait_timeout(&self, now_ms: TimestampMs) -> Duration {
         let mut timeout = Duration::from_secs(5);
         for sess in self.sessions.values() {
+            if !sess.vt_backlog.is_empty() && !sess.is_pty_paused() {
+                // Output still waits to be fed: the next turn must come without waiting.
+                return Duration::ZERO;
+            }
             let pty_eof = match &sess.pty {
                 #[cfg(unix)]
                 Some(LivePty::Unix { eof, .. }) => *eof,

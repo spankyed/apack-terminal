@@ -75,6 +75,17 @@ Repeatable throughput, frame-budget, scrollback, WAL, and proxy-RTT benchmarks l
     `apack_os::pty_poller::PtyPoller` (`epoll` on Linux via `pty_poller_epoll.rs`, `poll(2)` on macOS/BSD),
     draining at most `PTY_READ_QUANTUM_BYTES` (`256 KiB`) per session per tick so one flooding session cannot
     starve peer sessions on the same shard.
+  - **Per-session VT time budget:** what a PTY emits can cost the VT engine far more than its bytes
+    (`DECCOLM` reflows the whole scrollback from 16 bytes), and the broker does not parse VT bytes
+    ahead of `libghostty-vt` to recognise such sequences. Instead each read is fed in slices
+    (`GhosttyEngine::feed_paced`, at most `4 KiB`) with the clock read between them: once a session
+    has spent `4 ms` of VT time in a turn, what it read and has not fed waits in its backlog, its PTY
+    is not read again that turn, and the backlog is fed first next turn. A slice costing more than
+    `500 µs` shrinks the session's next slices to fit that at the rate it showed (down to one byte),
+    and cheap slices double them back, so a turn overruns the budget by at most one slice. A session
+    that exits ends once its backlog is fed, and its PTY's tail is read only behind it. No option in
+    the shipped `libghostty-vt` headers pins mode 40 off (`MODE_DEFAULT` sets a reset default the
+    program can still change); pinning it would need an upstream option.
   - **Tier 0 mailbox lanes:** a shard's mailbox has a priority lane (`Shutdown`, `TeardownAll`, lease
     teardowns, `SetKept`, `Detach`, `CancelConnWaiters`, and the shard's own feedback) and one FIFO
     per client connection, which holds that client's requests (`Kill` among them) in the order it sent

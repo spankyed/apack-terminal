@@ -607,6 +607,24 @@ impl GhosttyEngine {
     }
 
     pub(super) fn feed_inner(&mut self, bytes: &[u8], stop_on_apc: bool, events: &mut Vec<VtEvent>) -> (usize, bool) {
+        self.feed_paced(bytes, stop_on_apc, events, &mut |_| usize::MAX)
+    }
+
+    /// Feeds `bytes` in slices, stopping at the first APC/SOS/PM introducer when `stop_on_apc`
+    /// (as [`Self::feed_until_apc`]), and returns `(bytes_consumed, entered_apc)`.
+    ///
+    /// `pace` is asked before every slice how many bytes that slice may take, being told how many
+    /// the slice before took (`0` before the first); answering `0` stops the feed there, so fewer
+    /// than `bytes.len()` may be consumed. It is asked once more after the last slice, to be told
+    /// what that slice took, and that answer is ignored. A slice ends early at an OSC end (and at an
+    /// APC introducer when `stop_on_apc`).
+    pub fn feed_paced(
+        &mut self,
+        bytes: &[u8],
+        stop_on_apc: bool,
+        events: &mut Vec<VtEvent>,
+        pace: &mut dyn FnMut(usize) -> usize,
+    ) -> (usize, bool) {
         let mut rest = bytes;
         let mut total_consumed = 0usize;
         let mut entered_apc = false;
@@ -617,24 +635,37 @@ impl GhosttyEngine {
         } else {
             sys::TerminalBoundary::OSC_END
         };
-        while !rest.is_empty() {
+        let mut last_slice = 0usize;
+        loop {
+            let allowed = pace(last_slice);
+            if rest.is_empty() || entered_apc || allowed == 0 {
+                break;
+            }
+            let window = &rest[..rest.len().min(allowed)];
             let mut stop =
                 sys::TerminalWriteStop { size: std::mem::size_of::<sys::TerminalWriteStop>(), ..Default::default() };
-            // SAFETY: `self.handle` is live for `&mut self`, `rest` outlives the call, `stop` is sized.
+            // SAFETY: `self.handle` is live for `&mut self`, `window` outlives the call, `stop` is sized.
             let res = unsafe {
-                sys::ghostty_terminal_vt_write_until(self.handle, rest.as_ptr(), rest.len(), boundaries, &raw mut stop)
+                sys::ghostty_terminal_vt_write_until(
+                    self.handle,
+                    window.as_ptr(),
+                    window.len(),
+                    boundaries,
+                    &raw mut stop,
+                )
             };
             let consumed = match res {
-                sys::Result::SUCCESS => stop.consumed.clamp(1, rest.len()),
-                sys::Result::NO_VALUE => rest.len(),
+                sys::Result::SUCCESS => stop.consumed.clamp(1, window.len()),
+                sys::Result::NO_VALUE => window.len(),
                 _ => {
                     // SAFETY: fallback plain write when `vt_write_until` returns an unexpected code.
-                    unsafe { sys::ghostty_terminal_vt_write(self.handle, rest.as_ptr(), rest.len()) };
-                    rest.len()
+                    unsafe { sys::ghostty_terminal_vt_write(self.handle, window.as_ptr(), window.len()) };
+                    window.len()
                 }
             };
             rest = &rest[consumed..];
             total_consumed = total_consumed.saturating_add(consumed);
+            last_slice = consumed;
 
             // Synchronize scroll / alt-screen epoch BEFORE stamping cursor_line on callbacks from this slice!
             let mut pending = self.callbacks.with_mut(|cb| std::mem::take(&mut cb.events));
@@ -666,14 +697,10 @@ impl GhosttyEngine {
             raw_events.extend(pending);
             raw_events.extend(post_events);
 
-            if stop_on_apc
+            entered_apc = stop_on_apc
                 && res == sys::Result::SUCCESS
                 && stop.reached == sys::TerminalBoundary::APC_START
-                && matches!(stop.byte, b'_' | 0x9f)
-            {
-                entered_apc = true;
-                break;
-            }
+                && matches!(stop.byte, b'_' | 0x9f);
         }
         coalesce_feed_events(raw_events, events);
         if total_consumed != 0 {

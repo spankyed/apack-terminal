@@ -232,12 +232,19 @@ impl ShardRunner {
             return;
         };
 
+        // Output still waiting for VT budget is fed (in later turns) before the tail is read.
+        if let Some(sess) = self.sessions.get_mut(&session_id)
+            && !sess.vt_backlog.is_empty()
+        {
+            sess.reaped_exit = Some((code, signal));
+            return;
+        }
         // Drain tail PTY bytes BEFORE finalizing exit so both ordinary tail output and short-lived
         // commands that print a `t=f` / `t=s` APC and exit immediately are ingested before `Exited`.
         // Explicit termination clears `image_scanner` upfront so it never starts a new image load.
         self.drain_tail_pty_bytes(session_id);
         if let Some(sess) = self.sessions.get_mut(&session_id)
-            && sess.pending_image.is_some()
+            && (sess.pending_image.is_some() || !sess.vt_backlog.is_empty())
         {
             sess.reaped_exit = Some((code, signal));
             return;

@@ -228,3 +228,55 @@ fn audit_m1_a_client_flooding_expensive_requests_does_not_freeze_its_shard() {
     let _ = handle.shutdown();
     assert_eq!(outcome, WaitOutcome::Met, "a sibling's flood of expensive requests froze the victim's session");
 }
+
+/// A Perl program writing `DECCOLM` toggles (each reflows the whole scrollback twice) for as long as
+/// this test's process is alive, `units` per write, for at most `writes` writes.
+fn deccolm_storm(units: u32, writes: u32) -> String {
+    format!(
+        r#"perl -e 'my $u = "\e[?40h\e[?3h\e[?3l" x {units}; for (1..{writes}) {{ last unless kill 0, {pid}; print $u }}'"#,
+        pid = std::process::id()
+    )
+}
+
+/// Audit B3 (`c_deccolm_big_scrollback`): a session whose output costs its VT engine seconds per
+/// read (DECCOLM toggles reflowing a 10,000-line scrollback) must not stop the reads of another
+/// session on its shard: the victim's output arrives and its `Wait` is answered in time.
+///
+/// Timing: the victim prints 3 s after spawn and its wait allows 4 s more. Without the VT budget,
+/// one turn feeds the storm's `256 KiB` read quantum, about 30 s of reflow, before reading anyone
+/// else; with it a turn spends about `4 ms` on the storm, so the bound holds with seconds to spare.
+#[test]
+fn audit_b3_a_session_with_costly_output_does_not_stop_its_siblings_reads() {
+    let tmp = tempdir().unwrap();
+    let sock = unique_endpoint(tmp.path(), "b3-starve");
+    let mut cfg = BrokerConfig::for_socket(&sock);
+    cfg.shard_count = 1;
+    let mut handle = BrokerServer::bind(cfg).unwrap().spawn().unwrap();
+    let mut client = BrokerClient::connect(handle.socket_path(), &AuthConfig::None, "b3").unwrap();
+    let _ = client.acquire_lease(LeaseKind::BrokerImmediate).unwrap();
+
+    let mut victim_spec = echo_command_spec("x", None, None);
+    victim_spec.argv = vec![
+        String::from("/bin/sh"),
+        String::from("-c"),
+        format!(
+            "sleep 3; printf 'MARKER_LATE\\r\\n'; perl -e 'for (1..60) {{ last unless kill 0, {}; sleep 1 }}'",
+            std::process::id()
+        ),
+    ];
+    let (victim, _) = client.spawn(victim_spec).unwrap();
+
+    let mut hostile_spec = echo_command_spec("x", None, None);
+    hostile_spec.argv = vec![
+        String::from("/bin/sh"),
+        String::from("-c"),
+        format!("seq 1 10000; printf 'FILLED_OK\\r\\n'; {}", deccolm_storm(4096, 100_000)),
+    ];
+    hostile_spec.scrollback_limit = 10_000;
+    let (hostile, _) = client.spawn(hostile_spec).unwrap();
+    assert_eq!(client.wait(hostile, WaitCondition::Text(String::from("FILLED_OK")), 15_000).unwrap(), WaitOutcome::Met);
+
+    let outcome = client.wait(victim, WaitCondition::Text(String::from("MARKER_LATE")), 4_000).unwrap();
+    let _ = handle.shutdown();
+    assert_eq!(outcome, WaitOutcome::Met, "a sibling's costly output stopped the victim's reads");
+}
