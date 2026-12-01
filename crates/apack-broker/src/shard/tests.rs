@@ -2319,6 +2319,12 @@ mod image_source_shard_tests {
         // After the sweep there is no rescan, and the session finishes once the leader has gone.
         assert_eq!(kill_tick(false, false, true, true, true), tick(false, false, true));
 
+        use super::super::lifecycle::kill_needs_rescan;
+        assert!(kill_needs_rescan(false, false, false));
+        assert!(!kill_needs_rescan(true, false, false));
+        assert!(!kill_needs_rescan(false, true, false));
+        assert!(!kill_needs_rescan(false, false, true));
+
         assert_eq!(sweep_reach(true), Reach::Tree);
         assert_eq!(sweep_reach(false), Reach::Session);
         assert!(sweep_kills_leader_group(End::Kill, false));

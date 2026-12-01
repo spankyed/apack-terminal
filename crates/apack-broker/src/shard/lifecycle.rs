@@ -474,6 +474,13 @@ pub(crate) struct KillTick {
     pub(crate) finish: bool,
 }
 
+/// Whether a kill looks once more for session members before calling it over: the leader and
+/// every member found so far have gone, and the sweep has not run.
+#[cfg(any(unix, test))]
+pub(crate) fn kill_needs_rescan(leader_running: bool, members_left: bool, swept: bool) -> bool {
+    !leader_running && !members_left && !swept
+}
+
 /// Decides a kill's tick. `members_left` is read before a rescan; `members_left_after_rescan` is
 /// what a rescan (if `rescan`) found.
 #[cfg(any(unix, test))]
@@ -484,7 +491,7 @@ pub(crate) fn kill_tick(
     grace_over: bool,
     swept: bool,
 ) -> KillTick {
-    let rescan = !leader_running && !members_left && !swept;
+    let rescan = kill_needs_rescan(leader_running, members_left, swept);
     let members_left = if rescan { members_left_after_rescan } else { members_left };
     let nothing_left = !leader_running && !members_left;
     let sweep = !nothing_left && grace_over && !swept;
@@ -547,14 +554,12 @@ fn progress_ending(sess: &mut super::LiveSession, now: Instant, grace: Duration)
         End::Kill => {
             retain_running(&mut ending.members);
             let members_left = !ending.members.is_empty();
-            let rescanned = if !leader_running && !members_left && !ending.swept {
-                tree_members(leader, Reach::Session)
-            } else {
-                Vec::new()
-            };
-            let tick = kill_tick(leader_running, members_left, !rescanned.is_empty(), grace_over, ending.swept);
-            if tick.rescan {
-                ending.members = rescanned;
+            let rescanned = kill_needs_rescan(leader_running, members_left, ending.swept)
+                .then(|| tree_members(leader, Reach::Session));
+            let found_late = rescanned.as_ref().is_some_and(|found| !found.is_empty());
+            let tick = kill_tick(leader_running, members_left, found_late, grace_over, ending.swept);
+            if let Some(found) = rescanned {
+                ending.members = found;
             }
             if tick.sweep {
                 sweep(ending, leader, leader_running);

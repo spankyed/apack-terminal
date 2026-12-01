@@ -10,6 +10,24 @@ use super::*;
 /// inside it, short enough to keep the tests quick.
 const GRACE: Duration = Duration::from_millis(1_500);
 
+/// The jobs these tests start are built to outlive what ends them: that is what a hang-up must
+/// spare. So none of them may loop for good. A test killed part-way (by a mutant's timeout, or
+/// a failed assertion before its `KillOnDrop` runs) would otherwise leave them running after it,
+/// one set per run. Every waiting loop below runs only while this test's process is alive, and a
+/// Perl helper also stops after [`HELPER_LIFE_SECS`].
+const HELPER_LIFE_SECS: u32 = 60;
+
+/// A shell condition that holds while this test's process is alive.
+fn test_alive() -> String {
+    format!("kill -0 {} 2>/dev/null", std::process::id())
+}
+
+/// A Perl statement that sleeps while this test's process is alive, for at most
+/// [`HELPER_LIFE_SECS`]; a signal handler that returns does not end it.
+fn perl_wait_for_test() -> String {
+    format!("for (1..{HELPER_LIFE_SECS}) {{ last unless kill 0, {}; sleep 1 }}", std::process::id())
+}
+
 fn start_broker(label: &str) -> (tempfile::TempDir, crate::runtime::BrokerHandle) {
     let tmp = tempdir().unwrap();
     let sock = unique_endpoint(tmp.path(), label);
@@ -92,8 +110,9 @@ fn exited_survivors(client: &mut BrokerClient<interprocess::local_socket::Stream
 /// A job-control shell whose foreground job needs 300 ms on `SIGHUP` to save its state.
 fn handler_script(marker: &std::path::Path) -> String {
     format!(
-        "set -m; sh -c \"trap 'sleep 0.3; echo saved > {m}; exit 0' HUP; printf 'JOB_READY\\r\\n'; while :; do sleep 0.05; done\"",
-        m = marker.display()
+        "set -m; sh -c \"trap 'sleep 0.3; echo saved > {m}; exit 0' HUP; printf 'JOB_READY\\r\\n'; while {t}; do sleep 0.05; done\"",
+        m = marker.display(),
+        t = test_alive()
     )
 }
 
@@ -108,11 +127,17 @@ fn audit_h4_a_sighup_handler_completes_under_hang_up_and_kill() {
     let mut c = BrokerClient::connect(handle.socket_path(), &AuthConfig::None, "killer").unwrap();
     let (s_kill, _) = c.spawn(sh_spec(handler_script(&kill_marker))).unwrap();
     assert_eq!(c.wait(s_kill, WaitCondition::Text(String::from("JOB_READY")), 5_000).unwrap(), WaitOutcome::Met);
+    let mut watcher = BrokerClient::connect(handle.socket_path(), &AuthConfig::None, "watcher").unwrap();
+    attach_events(&mut watcher, s_kill);
+    let killed_at = Instant::now();
     c.kill(s_kill).unwrap();
-    assert!(
-        eventually(GRACE + Duration::from_secs(2), || kill_marker.exists()),
-        "a job's SIGHUP handler must complete when its session is killed"
-    );
+    let _ = exited_survivors(&mut watcher);
+    let ended_after = killed_at.elapsed();
+    assert!(kill_marker.exists(), "a job's SIGHUP handler must complete before its killed session ends");
+    // Once the handler has finished nothing is left to wait for, so the kill ends well inside the
+    // grace rather than at it (the handler takes 300 ms; the grace is 1.5 s).
+    assert!(ended_after < GRACE, "a kill with nothing left must end before the grace ({ended_after:?})");
+    drop(watcher);
 
     // Hang-up: the lease holder that spawned it disconnects.
     let hangup_marker = tmp.path().join("saved-hangup");
@@ -137,11 +162,12 @@ fn audit_h4_hang_up_spares_nohup_and_setsid_jobs_and_lists_them() {
     let nohup_file = tmp.path().join("nohup.pid");
     let setsid_file = tmp.path().join("setsid.pid");
     let script = format!(
-        "nohup sleep 30 >/dev/null 2>&1 & echo $! > {n}; \
-         perl -e 'use POSIX; POSIX::setsid(); open(F, \">\", $ARGV[0]); print F $$; close F; sleep 30' {s} >/dev/null 2>&1 & \
+        "nohup perl -e '{w}' >/dev/null 2>&1 & echo $! > {n}; \
+         perl -e 'use POSIX; POSIX::setsid(); open(F, \">\", $ARGV[0]); print F $$; close F; {w}' {s} >/dev/null 2>&1 & \
          printf 'READY\\r\\n'; sleep 30",
         n = nohup_file.display(),
-        s = setsid_file.display()
+        s = setsid_file.display(),
+        w = perl_wait_for_test()
     );
     let mut owner = BrokerClient::connect(handle.socket_path(), &AuthConfig::None, "owner").unwrap();
     let _ = owner.acquire_lease(LeaseKind::BrokerImmediate).unwrap();
@@ -174,12 +200,13 @@ fn audit_h4_kill_ends_nohup_and_setsid_descendants_within_the_grace() {
     let nohup_file = tmp.path().join("nohup.pid");
     let setsid_file = tmp.path().join("setsid.pid");
     let script = format!(
-        "nohup sleep 30 >/dev/null 2>&1 & echo $! > {n}; \
-         perl -e 'use POSIX; POSIX::setsid(); $SIG{{HUP}} = sub {{ open(G, \">\", $ARGV[1]); close G }}; open(F, \">\", $ARGV[0]); print F $$; close F; sleep 1 while 1' {s} {m} >/dev/null 2>&1 & \
+        "nohup perl -e '{w}' >/dev/null 2>&1 & echo $! > {n}; \
+         perl -e 'use POSIX; POSIX::setsid(); $SIG{{HUP}} = sub {{ open(G, \">\", $ARGV[1]); close G }}; open(F, \">\", $ARGV[0]); print F $$; close F; {w}' {s} {m} >/dev/null 2>&1 & \
          printf 'READY\\r\\n'; sleep 30",
         n = nohup_file.display(),
         s = setsid_file.display(),
-        m = tmp.path().join("hup.mark").display()
+        m = tmp.path().join("hup.mark").display(),
+        w = perl_wait_for_test()
     );
     let mut c = BrokerClient::connect(handle.socket_path(), &AuthConfig::None, "killer").unwrap();
     let (session, _) = c.spawn(sh_spec(script)).unwrap();
@@ -218,9 +245,11 @@ fn audit_h4_a_shell_exiting_by_itself_takes_nothing_with_it() {
     let nohup_file = tmp.path().join("nohup.pid");
     let go_file = tmp.path().join("go");
     let script = format!(
-        "nohup sleep 30 >/dev/null 2>&1 & echo $! > {n}; while [ ! -e {g} ]; do sleep 0.05; done; exit 0",
+        "nohup perl -e '{w}' >/dev/null 2>&1 & echo $! > {n}; while [ ! -e {g} ] && {t}; do sleep 0.05; done; exit 0",
         n = nohup_file.display(),
-        g = go_file.display()
+        g = go_file.display(),
+        t = test_alive(),
+        w = perl_wait_for_test()
     );
     let mut c = BrokerClient::connect(handle.socket_path(), &AuthConfig::None, "natural").unwrap();
     let (session, _) = c.spawn(sh_spec(script)).unwrap();
@@ -414,10 +443,12 @@ fn spawn_stubborn_session(
     let child_file = dir.join("setsid.pid");
     let mark = dir.join("hup.mark");
     let script = format!(
-        "trap '' HUP; perl -e 'use POSIX; POSIX::setsid(); $SIG{{HUP}} = sub {{ open(G, \">\", $ARGV[1]); close G }}; open(F, \">\", $ARGV[0]); print F $$; close F; sleep 1 while 1' {c} {m} >/dev/null 2>&1 & \
-         printf 'READY\\r\\n'; while :; do sleep 0.1; done",
+        "trap '' HUP; perl -e 'use POSIX; POSIX::setsid(); $SIG{{HUP}} = sub {{ open(G, \">\", $ARGV[1]); close G }}; open(F, \">\", $ARGV[0]); print F $$; close F; {w}' {c} {m} >/dev/null 2>&1 & \
+         printf 'READY\\r\\n'; while {t}; do sleep 0.1; done",
         c = child_file.display(),
-        m = mark.display()
+        m = mark.display(),
+        w = perl_wait_for_test(),
+        t = test_alive()
     );
     let (session, _) = client.spawn(sh_spec(script)).unwrap();
     assert_eq!(client.wait(session, WaitCondition::Text(String::from("READY")), 5_000).unwrap(), WaitOutcome::Met);
@@ -489,7 +520,11 @@ fn audit_h4_shard_exit_sweeps_a_session_still_ending() {
         session_id: SessionId::new(1).unwrap(),
         conn: ConnId::new(1).unwrap(),
         req_id: RequestId::from_raw(1),
-        spec: Box::new(sh_spec(format!("trap '' HUP; : > {}; while :; do sleep 0.1; done", ready.display()))),
+        spec: Box::new(sh_spec(format!(
+            "trap '' HUP; : > {}; while {}; do sleep 0.1; done",
+            ready.display(),
+            test_alive()
+        ))),
     });
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut leader = None;
