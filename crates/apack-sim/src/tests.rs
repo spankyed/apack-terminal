@@ -400,7 +400,15 @@ fn pr114_round6_sim_cumulative_search_cap_and_view_only_exit() {
     //    with full-scan ground truth (and recover surviving older matches if newer lines clear).
     let mut world = SimWorld::new(601);
     let sid = SessionId::new(1).unwrap();
-    world.add_session(sid, GridSize::new(40, 20).unwrap(), ResizePolicy::LatestActive, MarksMode::Claimed);
+    // Scrollback deep enough to hold more than MAX_SEARCH_MATCHES matching lines: with the default 256
+    // the cap is never reached and the test passes with the truncation bookkeeping reverted.
+    world.add_session_with_scrollback(
+        sid,
+        GridSize::new(40, 20).unwrap(),
+        4096,
+        ResizePolicy::LatestActive,
+        MarksMode::Claimed,
+    );
     let conn = ConnId::new(1).unwrap();
     world.connect_client(conn);
     let st = NonZeroStreamId::new(1).unwrap();
@@ -440,10 +448,22 @@ fn pr114_round6_sim_cumulative_search_cap_and_view_only_exit() {
     world.advance(200);
     world.assert_searches_match_ground_truth();
 
+    assert!(world.client_search(conn, st).expect("search model").truncated, "2200 matches must be cut at the cap");
+
     // Emit non-matching lines to mutate active viewport while truncated -> remains converged.
     world.feed_pty(sid, b"clean\r\nclean\r\n");
     world.advance(200);
     world.assert_searches_match_ground_truth();
+
+    // Enough clean lines to push every match out of the scrollback: back under the cap, and no longer truncated.
+    let clean = b"clean\r\n".repeat(4200);
+    world.feed_pty(sid, &clean);
+    world.advance(200);
+    world.assert_searches_match_ground_truth();
+    let history = &world.client_search(conn, st).expect("search model").truncated_history;
+    let first_true = history.iter().position(|&t| t).expect("the client must have been told the matches were cut");
+    assert!(history[first_true..].contains(&false), "and then that they no longer are: {history:?}");
+    assert_eq!(history.last(), Some(&false));
 
     // 2. L7: VIEW-only stream (without SubFlags::EVENTS) under exhausted pacer credit still
     //    flushes its final frame on exit_session.

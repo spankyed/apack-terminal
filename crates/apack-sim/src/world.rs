@@ -149,25 +149,33 @@ pub struct ClientSearchModel {
     pub epoch: u64,
     /// Current reconstructed match spans.
     pub matches: Vec<CellSpan>,
+    /// Whether the broker last said there were more matches than [`MAX_SEARCH_MATCHES`].
+    pub truncated: bool,
+    /// Every `truncated` the broker sent, in order (`SearchMatches` and applied `SearchDelta`s).
+    pub truncated_history: Vec<bool>,
 }
 
 impl ClientSearchModel {
     /// Creates an empty client search projection.
     pub fn new(query: String, case_sensitive: bool) -> Self {
-        Self { query, case_sensitive, epoch: 0, matches: Vec::new() }
+        Self { query, case_sensitive, epoch: 0, matches: Vec::new(), truncated: false, truncated_history: Vec::new() }
     }
 
     /// Applies a full `SearchMatches` snapshot.
-    pub fn apply_full(&mut self, epoch: u64, matches: Vec<CellSpan>) {
+    pub fn apply_full(&mut self, epoch: u64, matches: Vec<CellSpan>, truncated: bool) {
         self.epoch = epoch;
         self.matches = matches;
+        self.truncated = truncated;
+        self.truncated_history.push(truncated);
     }
 
     /// Applies an incremental `SearchDelta` replacing `[from_line, to_line)`.
-    pub fn apply_delta(&mut self, epoch: u64, from_line: u64, to_line: u64, added: Vec<CellSpan>) {
+    pub fn apply_delta(&mut self, epoch: u64, from_line: u64, to_line: u64, added: Vec<CellSpan>, truncated: bool) {
         if epoch != self.epoch {
             return;
         }
+        self.truncated = truncated;
+        self.truncated_history.push(truncated);
         self.matches.retain(|s| s.start.line < from_line || s.start.line >= to_line);
         self.matches.extend(added);
         self.matches.sort_by_key(|s| (s.start.line, s.start.col, s.end.line, s.end.col));
@@ -351,6 +359,11 @@ impl SimWorld {
         }
     }
 
+    /// Returns the reconstructed client search model for `(conn, stream)`, if it set a search.
+    pub fn client_search(&self, conn: ConnId, stream: NonZeroStreamId) -> Option<&ClientSearchModel> {
+        self.searches.get(&(conn, stream))
+    }
+
     /// Returns the reconstructed client view model for `(conn, stream)`, if any frames were received.
     pub fn client_view(&self, conn: ConnId, stream: NonZeroStreamId) -> Option<&ClientViewModel> {
         self.views.get(&(conn, stream))
@@ -446,7 +459,7 @@ impl SimWorld {
             let meta = sess.vt().meta();
             assert_eq!(model.epoch, meta.epoch, "search watch epoch diverged for {key:?}");
             let mut expected = Vec::new();
-            let _ = sess.vt().search_lines(
+            let more = sess.vt().search_lines(
                 meta.oldest_line(),
                 meta.total_lines(),
                 &model.query,
@@ -455,6 +468,7 @@ impl SimWorld {
                 &mut expected,
             );
             assert_eq!(model.matches, expected, "SearchWatch highlights diverged from VT ground truth for {key:?}");
+            assert_eq!(model.truncated, more, "SearchWatch truncation diverged from VT ground truth for {key:?}");
         }
     }
 
@@ -830,18 +844,18 @@ impl SimWorld {
                                 self.pending_acks.insert((cid, nz), frame.seq);
                             }
                         }
-                        BrokerMsg::SearchMatches { epoch, matches, .. } => {
+                        BrokerMsg::SearchMatches { epoch, matches, truncated } => {
                             if let Some(nz) = NonZeroStreamId::new(hdr.stream_id.raw())
                                 && let Some(model) = self.searches.get_mut(&(cid, nz))
                             {
-                                model.apply_full(*epoch, matches.clone());
+                                model.apply_full(*epoch, matches.clone(), *truncated);
                             }
                         }
-                        BrokerMsg::SearchDelta { epoch, from_line, to_line, added, .. } => {
+                        BrokerMsg::SearchDelta { epoch, from_line, to_line, added, truncated } => {
                             if let Some(nz) = NonZeroStreamId::new(hdr.stream_id.raw())
                                 && let Some(model) = self.searches.get_mut(&(cid, nz))
                             {
-                                model.apply_delta(*epoch, *from_line, *to_line, added.clone());
+                                model.apply_delta(*epoch, *from_line, *to_line, added.clone(), *truncated);
                             }
                         }
                         BrokerMsg::CommandFinished(rec) => {
