@@ -347,7 +347,8 @@ impl Drop for UmaskGuard {
 ///   then tightens the socket permissions to `0o600`, overwriting stale socket files once
 ///   [`acquire_socket_hold`] has established exclusivity.
 /// - On Windows: attaches [`crate::security::owner_only_security_descriptor`] so `Everyone` never
-///   receives pipe access, mapping `AddrInUse` / `PermissionDenied` to [`OsError::AlreadyHeld`].
+///   receives pipe access. A name that is already taken is [`OsError::AlreadyHeld`] only when the
+///   pipe holding it is this user's; one held by another account is [`OsError::HeldByAnotherUser`].
 pub fn bind_local_listener(socket: &str) -> Result<Listener, OsError> {
     #[cfg(unix)]
     {
@@ -393,16 +394,27 @@ pub fn bind_local_listener(socket: &str) -> Result<Listener, OsError> {
             Ok(listener)
         }
         #[cfg(windows)]
-        Err(err) => Err(crate::transport_windows::map_bind_error(err)),
+        Err(err) => Err(crate::transport_windows::map_bind_error(socket, err)),
         #[cfg(not(windows))]
         Err(err) => Err(OsError::io("binding local listener", err)),
     }
 }
 
 /// Connects to an existing local broker socket or named pipe.
+///
+/// On Windows the wait for a busy pipe is bounded by `transport_windows::PIPE_CONNECT_TIMEOUT` (2 s)
+/// rather than forever; a
+/// Unix `connect(2)` to a local socket does not wait for the server at all.
 pub fn connect_local_stream(socket: &str) -> io::Result<Stream> {
-    let name = socket.to_fs_name::<GenericFilePath>()?;
-    Stream::connect(name)
+    #[cfg(windows)]
+    {
+        crate::transport_windows::connect_pipe(socket, crate::transport_windows::PIPE_CONNECT_TIMEOUT)
+    }
+    #[cfg(unix)]
+    {
+        let name = socket.to_fs_name::<GenericFilePath>()?;
+        Stream::connect(name)
+    }
 }
 
 /// Whether a peer the kernel reports as `peer` (a uid, or a SID) is the user `own`. An identity the

@@ -392,6 +392,9 @@ through `safe_fs` (`O_NOFOLLOW | O_NONBLOCK` + regular-file verification):
   Protected SDDL DACL (`O:{sid}D:P(A;;GA;;;{sid})(A;;GA;;;SY)`), server-side client PID SID verification
   (`verify_client_is_current_user` via `GetNamedPipeClientProcessId` → `OpenProcess` → `GetTokenInformation`),
   and client-side pipe owner SID verification (`owned_by_this_user`) before sending a byte ([windows-pipe-access.md](windows-pipe-access.md)).
+  A client waits at most 2 s for a busy pipe, and a bind whose name is taken is reported as a running broker
+  (`HELD_EXIT`) only when the pipe holding it is this user's; a name another account holds is
+  `OsError::HeldByAnotherUser`.
 - **Graceful process shutdown (`crates/apack-os/src/transport.rs`, `crates/apack-broker/src/runtime.rs`):**
   `BrokerServer::run` installs async-signal-safe `SIGINT`/`SIGTERM` handlers (self-pipe on Unix) and a
   Windows `SetConsoleCtrlHandler` hook so operator termination triggers graceful `TeardownAll`, seals active

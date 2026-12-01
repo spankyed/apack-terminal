@@ -1,27 +1,50 @@
-//! Windows named-pipe transport helpers: per-SID default name, `GetSecurityInfo` owner check,
-//! `CancelIoEx` + `DisconnectNamedPipe` hang-up, and `assume_flushed` non-discarding let-go.
+//! Windows named-pipe transport helpers: per-SID default name, bounded client connect,
+//! bind-failure attribution, `GetSecurityInfo` owner check, `CancelIoEx` + `DisconnectNamedPipe`
+//! hang-up, and `assume_flushed` non-discarding let-go.
 //!
 //! Listed in `.cargo/windows-only` so Linux mutation shards skip it and Windows CI mutates it.
 
 #![cfg(windows)]
 
 use std::io;
-use std::os::windows::io::{AsHandle, AsRawHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, INVALID_HANDLE_VALUE};
+use interprocess::local_socket::Stream;
+use widestring::U16CString;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, ERROR_SEM_TIMEOUT, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL,
+    INVALID_HANDLE_VALUE,
+};
 use windows_sys::Win32::Security::Authorization::{ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT};
 use windows_sys::Win32::Security::{OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
 use windows_sys::Win32::System::Console::{
     GetConsoleCP, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler,
     SetStdHandle,
 };
 use windows_sys::Win32::System::IO::CancelIoEx;
-use windows_sys::Win32::System::Pipes::{DisconnectNamedPipe, GetNamedPipeClientProcessId};
+use windows_sys::Win32::System::Pipes::{DisconnectNamedPipe, GetNamedPipeClientProcessId, WaitNamedPipeW};
 use windows_sys::Win32::System::Threading::{
     CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+
+/// How long a client waits for a pipe instance of the broker's name to become free before giving up.
+///
+/// A broker of ours always keeps one instance listening (`interprocess` creates the next instance
+/// inside `accept`), so a wait only ever covers the moment between two accepts. A pipe whose every
+/// instance stays busy this long is not behaving as ours does, and waiting on it with
+/// `WaitNamedPipeW(NMPWAIT_WAIT_FOREVER)` (what `interprocess`'s default `ConnectWaitMode::Unbounded`
+/// reaches) would hang the client for as long as whoever holds the name likes.
+pub const PIPE_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Flags the client end is opened with: overlapped, because `interprocess` drives a wrapped pipe handle
+/// with overlapped I/O (its `TryFrom<OwnedHandle>` assumes it).
+const CLIENT_PIPE_FLAGS: FILE_FLAGS_AND_ATTRIBUTES = FILE_FLAG_OVERLAPPED;
 
 const WINDOWS_DETACHED_FLAGS: u32 = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
 
@@ -66,13 +89,150 @@ pub fn prepare_detached_daemon(redirect_stderr: bool) {
     }
 }
 
-/// Maps Windows named-pipe bind errors indicating an existing instance to [`crate::OsError::AlreadyHeld`].
-pub fn map_bind_error(err: io::Error) -> crate::OsError {
-    if matches!(err.kind(), io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied) {
-        crate::OsError::AlreadyHeld
-    } else {
-        crate::OsError::io("binding local listener", err)
+/// Who answered at a pipe name that could not be created.
+#[derive(Debug)]
+enum Holder {
+    /// A pipe owned by this user: a broker of ours already runs there.
+    ThisUser,
+    /// A pipe owned by another account, or one that refuses this process outright. Our own pipe's
+    /// DACL grants this user `GA` (`crate::security::windows_pipe_sddl`), so a refusal cannot be ours.
+    AnotherUser,
+    /// The name vanished between the failed create and the probe: whoever held it has exited.
+    Gone,
+    /// Nothing answered in time, or the owner could not be read.
+    Unknown(io::Error),
+}
+
+/// Asks whoever holds `socket` who they are, over a bounded connect, without sending a byte.
+fn probe_holder(socket: &str) -> Holder {
+    match connect_pipe(socket, PIPE_CONNECT_TIMEOUT) {
+        Ok(Stream::NamedPipe(pipe)) => match owned_by_this_user(&pipe) {
+            Ok(true) => Holder::ThisUser,
+            Ok(false) => Holder::AnotherUser,
+            Err(err) => Holder::Unknown(err),
+        },
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Holder::AnotherUser,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Holder::Gone,
+        Err(err) => Holder::Unknown(err),
     }
+}
+
+/// Returns `true` for a `CreateNamedPipeW` failure that means a pipe of that name already exists.
+///
+/// `FILE_FLAG_FIRST_PIPE_INSTANCE` (which `interprocess` sets on a listener's first instance) makes
+/// the create fail with `ERROR_ACCESS_DENIED` when any pipe of that name exists, whoever made it, and
+/// a pipe at its instance limit fails with `ERROR_PIPE_BUSY`
+/// (<https://learn.microsoft.com/en-us/windows/win32/api/namedpipeapi/nf-namedpipeapi-createnamedpipew>).
+/// So neither says the holder is a broker of ours: [`map_bind_error`] has to ask.
+fn is_name_taken(err: &io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(code) if code == ERROR_ACCESS_DENIED as i32 || code == ERROR_PIPE_BUSY as i32)
+        || err.kind() == io::ErrorKind::AddrInUse
+}
+
+/// Classifies a failed bind given how the holder answered (`probe` runs only when the name is taken).
+fn classify_bind_error(err: io::Error, probe: impl FnOnce() -> Holder) -> crate::OsError {
+    if !is_name_taken(&err) {
+        return crate::OsError::io("binding local listener", err);
+    }
+    match probe() {
+        Holder::ThisUser | Holder::Gone => crate::OsError::AlreadyHeld,
+        Holder::AnotherUser => crate::OsError::HeldByAnotherUser,
+        Holder::Unknown(source) => crate::OsError::io("asking who holds the pipe name", source),
+    }
+}
+
+/// Maps a failed named-pipe bind at `socket` to [`crate::OsError::AlreadyHeld`] only when the pipe
+/// that holds the name is this user's; a name held by another account is
+/// [`crate::OsError::HeldByAnotherUser`], and a holder that does not answer within
+/// [`PIPE_CONNECT_TIMEOUT`] is an I/O error. None of them is reported as a broker already running.
+pub fn map_bind_error(socket: &str, err: io::Error) -> crate::OsError {
+    classify_bind_error(err, || probe_holder(socket))
+}
+
+/// Opens the client end of the named pipe `path`, waiting at most `timeout` for a free instance.
+///
+/// `ERROR_PIPE_BUSY` is waited out with `WaitNamedPipeW` bounded by what is left of `timeout`
+/// (<https://learn.microsoft.com/en-us/windows/win32/api/namedpipeapi/nf-namedpipeapi-waitnamedpipew>),
+/// and a pipe that refuses this process (`ERROR_ACCESS_DENIED`) is reported as `PermissionDenied`
+/// naming why: the broker's own pipe always admits its user.
+pub fn connect_pipe(path: &str, timeout: Duration) -> io::Result<Stream> {
+    let wide = U16CString::from_str(path)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "pipe name contains a NUL"))?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        // SAFETY: `wide` is a NUL-terminated UTF-16 path that outlives the call, the security
+        // attributes and template handle are documented as optional (null), and the returned handle
+        // is checked against `INVALID_HANDLE_VALUE` before use.
+        let raw = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                CLIENT_PIPE_FLAGS,
+                std::ptr::null_mut(),
+            )
+        };
+        if raw != INVALID_HANDLE_VALUE {
+            // SAFETY: `raw` is a valid handle `CreateFileW` just returned, owned by nothing else.
+            let owned = unsafe { OwnedHandle::from_raw_handle(raw as RawHandle) };
+            return wrap_client_handle(owned);
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(code) if code == ERROR_PIPE_BUSY as i32 => {}
+            Some(code) if code == ERROR_ACCESS_DENIED as i32 => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "{path} exists but refuses this process: it is held by another account's process \
+                         (a broker's own pipe always admits its user)"
+                    ),
+                ));
+            }
+            _ => return Err(err),
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(busy_timeout(path, timeout));
+        }
+        let wait_ms = wait_millis(remaining);
+        // SAFETY: `wide` is a NUL-terminated UTF-16 path that outlives the call.
+        if unsafe { WaitNamedPipeW(wide.as_ptr(), wait_ms) } == 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_SEM_TIMEOUT as i32) {
+                return Err(busy_timeout(path, timeout));
+            }
+            return Err(err);
+        }
+    }
+}
+
+/// Converts what is left of a connect timeout into a `WaitNamedPipeW` argument: never `0`
+/// (`NMPWAIT_USE_DEFAULT_WAIT`, the server's default) and never `u32::MAX` (`NMPWAIT_WAIT_FOREVER`).
+fn wait_millis(remaining: Duration) -> u32 {
+    u32::try_from(remaining.as_millis()).unwrap_or(u32::MAX).clamp(1, u32::MAX - 1)
+}
+
+fn busy_timeout(path: &str, timeout: Duration) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!(
+            "every instance of {path} stayed busy for {} ms; a broker's own pipe keeps one free",
+            timeout.as_millis()
+        ),
+    )
+}
+
+/// Hands an opened client pipe handle to `interprocess`.
+fn wrap_client_handle(handle: OwnedHandle) -> io::Result<Stream> {
+    let pipe = interprocess::os::windows::named_pipe::local_socket::Stream::try_from(handle)
+        .map_err(|err| io::Error::other(format!("wrapping client pipe handle: {err}")))?;
+    // Nothing has been written yet, so there is nothing for a drop to flush (the state
+    // `interprocess`'s own connect leaves a fresh client in).
+    pipe.inner().assume_flushed();
+    Ok(Stream::NamedPipe(pipe))
 }
 
 /// Cancels pending I/O on a named pipe and disconnects it abruptly.
@@ -275,19 +435,134 @@ mod tests {
     use super::*;
 
     #[test]
-    fn map_bind_error_classifies_held_vs_other() {
+    fn bind_error_is_held_only_when_the_holder_is_this_user() {
+        let denied = || io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32);
+        let busy = || io::Error::from_raw_os_error(ERROR_PIPE_BUSY as i32);
+        assert!(matches!(classify_bind_error(denied(), || Holder::ThisUser), crate::OsError::AlreadyHeld));
+        assert!(matches!(classify_bind_error(busy(), || Holder::ThisUser), crate::OsError::AlreadyHeld));
+        assert!(matches!(classify_bind_error(denied(), || Holder::Gone), crate::OsError::AlreadyHeld));
         assert!(matches!(
-            map_bind_error(io::Error::new(io::ErrorKind::AddrInUse, "in use")),
+            classify_bind_error(io::Error::new(io::ErrorKind::AddrInUse, "in use"), || Holder::ThisUser),
             crate::OsError::AlreadyHeld
         ));
-        assert!(matches!(
-            map_bind_error(io::Error::new(io::ErrorKind::PermissionDenied, "denied")),
-            crate::OsError::AlreadyHeld
-        ));
-        assert!(matches!(
-            map_bind_error(io::Error::new(io::ErrorKind::NotFound, "missing")),
-            crate::OsError::Io { .. }
-        ));
+        assert!(matches!(classify_bind_error(denied(), || Holder::AnotherUser), crate::OsError::HeldByAnotherUser));
+        assert!(matches!(classify_bind_error(busy(), || Holder::AnotherUser), crate::OsError::HeldByAnotherUser));
+        let unknown = classify_bind_error(denied(), || Holder::Unknown(io::Error::from(io::ErrorKind::TimedOut)));
+        assert!(
+            matches!(&unknown, crate::OsError::Io { source, .. } if source.kind() == io::ErrorKind::TimedOut),
+            "an unanswering holder is an I/O error, not a running broker: {unknown:?}"
+        );
+        // An error that does not mean "the name is taken" is passed through without asking anyone.
+        let other = classify_bind_error(io::Error::new(io::ErrorKind::NotFound, "missing"), || {
+            panic!("probe must not run for an error that does not mean the name is taken")
+        });
+        assert!(matches!(other, crate::OsError::Io { source, .. } if source.kind() == io::ErrorKind::NotFound));
+
+        assert_eq!(wait_millis(Duration::ZERO), 1, "0 would mean NMPWAIT_USE_DEFAULT_WAIT");
+        assert_eq!(wait_millis(Duration::from_micros(400)), 1);
+        assert_eq!(wait_millis(Duration::from_millis(1500)), 1500);
+        assert_eq!(
+            wait_millis(Duration::from_secs(u64::MAX)),
+            u32::MAX - 1,
+            "u32::MAX would mean NMPWAIT_WAIT_FOREVER"
+        );
+    }
+
+    /// A pipe name already taken by this user's own listener is a broker already running.
+    #[test]
+    fn second_bind_of_own_pipe_is_already_held() {
+        let name = format!(r"\\.\pipe\apack-v2-os-own-held-{}", std::process::id());
+        let _first = crate::transport::bind_local_listener(&name).expect("first bind");
+        let second = crate::transport::bind_local_listener(&name);
+        assert!(matches!(second, Err(crate::OsError::AlreadyHeld)), "own pipe must read as held: {second:?}");
+    }
+
+    /// Creates a pipe at `name` owned by `BUILTIN\Administrators` rather than this user, with `dacl`.
+    ///
+    /// An owner other than the creating user needs a token that may assign it: an elevated
+    /// administrator's (as GitHub's `windows-latest` runner has), where `BA` carries
+    /// `SE_GROUP_OWNER`. That is the closest a single-account CI can come to another user's pipe.
+    fn squat_as_administrators(name: &str, dacl: &str) -> interprocess::local_socket::Listener {
+        let sddl = widestring::U16CString::from_str(format!("O:BA{dacl}")).expect("sddl");
+        let sd = interprocess::os::windows::security_descriptor::SecurityDescriptor::deserialize(&sddl)
+            .expect("parse squatter descriptor");
+        ListenerOptions::new()
+            .name(name.to_owned().to_fs_name::<GenericFilePath>().expect("pipe name"))
+            .security_descriptor(sd)
+            .create_sync()
+            .unwrap_or_else(|err| {
+                panic!(
+                    "creating a pipe owned by BUILTIN\\Administrators needs an elevated token \
+                     (GitHub's windows-latest runner has one): {err}"
+                )
+            })
+    }
+
+    /// Medium 19: a name held by another account is not "already running", whether that pipe
+    /// admits this user (the owner check answers) or refuses it (the DACL answers).
+    #[test]
+    fn bind_over_another_owners_pipe_is_held_by_another_user() {
+        let open_name = format!(r"\\.\pipe\apack-v2-os-squat-open-{}", std::process::id());
+        let _open_squat = squat_as_administrators(&open_name, "D:P(A;;GA;;;WD)");
+        let open = crate::transport::bind_local_listener(&open_name);
+        assert!(
+            matches!(open, Err(crate::OsError::HeldByAnotherUser)),
+            "a pipe that admits us but is owned by another account must not read as our broker: {open:?}"
+        );
+
+        let shut_name = format!(r"\\.\pipe\apack-v2-os-squat-shut-{}", std::process::id());
+        let _shut_squat = squat_as_administrators(&shut_name, "D:P(A;;GA;;;SY)");
+        let refused = crate::transport::connect_local_stream(&shut_name).map(|_| ()).expect_err("DACL refuses us");
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        assert!(refused.to_string().contains("another account"), "unhelpful refusal: {refused}");
+        let shut = crate::transport::bind_local_listener(&shut_name);
+        assert!(
+            matches!(shut, Err(crate::OsError::HeldByAnotherUser)),
+            "a pipe that refuses us cannot be ours (our DACL grants us GA): {shut:?}"
+        );
+    }
+
+    /// Medium 19: a pipe whose every instance stays busy bounds both the client's connect and the
+    /// bind's probe; neither waits forever and the bind does not say "already running".
+    #[test]
+    fn busy_pipe_bounds_connect_and_bind() {
+        use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+        use windows_sys::Win32::System::Pipes::{CreateNamedPipeW, PIPE_TYPE_BYTE};
+
+        let name = format!(r"\\.\pipe\apack-v2-os-busy-{}", std::process::id());
+        let wide = widestring::U16CString::from_str(&name).expect("name");
+        // SAFETY: `wide` is NUL-terminated and outlives the call; one instance at most, default
+        // security; the handle is checked and owned immediately.
+        let server = unsafe {
+            let raw =
+                CreateNamedPipeW(wide.as_ptr(), PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, 1, 4096, 4096, 0, std::ptr::null());
+            assert_ne!(raw, INVALID_HANDLE_VALUE, "create single-instance pipe: {}", io::Error::last_os_error());
+            OwnedHandle::from_raw_handle(raw as RawHandle)
+        };
+        // Occupy the only instance.
+        let _occupant = connect_pipe(&name, PIPE_CONNECT_TIMEOUT).expect("first client takes the only instance");
+
+        let (tx, rx) = channel();
+        let connect_name = name.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::transport::connect_local_stream(&connect_name).map(|_| ()));
+        });
+        let outcome = rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("connect to a pipe with no free instance must give up within its timeout, not wait forever");
+        assert_eq!(outcome.expect_err("no instance is free").kind(), io::ErrorKind::TimedOut);
+
+        let bind_name = name.clone();
+        let (btx, brx) = channel();
+        std::thread::spawn(move || {
+            let _ = btx.send(crate::transport::bind_local_listener(&bind_name).map(|_| ()));
+        });
+        let bound = brx.recv_timeout(Duration::from_secs(15)).expect("bind's probe must be bounded too");
+        assert!(
+            matches!(&bound, Err(crate::OsError::Io { source, .. }) if source.kind() == io::ErrorKind::TimedOut),
+            "an unanswering holder must not read as our broker already running: {bound:?}"
+        );
+        drop(server);
     }
 
     #[test]
