@@ -278,3 +278,28 @@ fn cli_binary_usage_version_serve_inspect_and_proxy() {
         assert!(!std::path::Path::new(&auth_sock).exists(), "auth serve must unlink {auth_sock} on exit");
     }
 }
+
+/// `serve` and `inspect` refuse an `APACK_TERMINAL_AUTH_KEY` that is set but empty, before binding or
+/// connecting, rather than reading it as "no authentication".
+#[test]
+fn an_empty_auth_key_is_a_startup_error() {
+    let bin = env!("CARGO_BIN_EXE_apack-terminal");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    #[cfg(unix)]
+    let sock = tmp.path().join("empty-key.sock").to_string_lossy().into_owned();
+    #[cfg(windows)]
+    let sock = format!(r"\\.\pipe\apack-v2-cli-empty-key-{}", std::process::id());
+    for args in [vec!["serve", "--socket", sock.as_str()], vec!["inspect", "--socket", sock.as_str()]] {
+        let out = Command::new(bin)
+            .args(&args)
+            .env(apack_broker::config::AUTH_KEY_ENV, "")
+            .stdin(Stdio::null())
+            .output()
+            .expect("spawn apack-terminal");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains("APACK_TERMINAL_AUTH_KEY is set but empty"), "{args:?}: {stderr}");
+    }
+    #[cfg(unix)]
+    assert!(!tmp.path().join("empty-key.sock").exists(), "a refused serve binds nothing");
+}

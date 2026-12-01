@@ -45,8 +45,15 @@ fn main() -> ExitCode {
             #[allow(unsafe_code)]
             // SAFETY: invoked strictly at single-threaded `main()` startup before any threads exist.
             let auth_key = unsafe { take_secret_env_at_startup(AUTH_KEY_ENV) };
-            let mut cfg =
-                BrokerConfig::for_socket(socket_path).apply_env_overrides(grace_env.as_deref(), auth_key.as_deref());
+            let mut cfg = match BrokerConfig::for_socket(socket_path)
+                .apply_env_overrides(grace_env.as_deref(), auth_key.as_deref())
+            {
+                Ok(cfg) => cfg,
+                Err(msg) => {
+                    eprintln!("apack-terminal: {msg}");
+                    return ExitCode::from(2);
+                }
+            };
             if let Some(n) = shards {
                 cfg.shard_count = clamp_shard_count(n);
             }
@@ -90,7 +97,13 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-            let cfg = BrokerConfig::for_socket(socket_path).with_env_overrides();
+            let cfg = match BrokerConfig::for_socket(socket_path).with_env_overrides() {
+                Ok(cfg) => cfg,
+                Err(msg) => {
+                    eprintln!("apack-terminal inspect: {msg}");
+                    return ExitCode::from(2);
+                }
+            };
             match collect_report(&cfg.socket_path, &cfg.auth) {
                 Ok(report) => {
                     print!("{}", format_report(&report, json));

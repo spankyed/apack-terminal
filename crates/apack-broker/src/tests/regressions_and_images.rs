@@ -66,7 +66,7 @@ fn review_regressions_env_grace_pipelined_fin_teardown_spawn_and_seek_cell_px() 
     // 1. apply_env_overrides(None, None) preserves custom programmatic start_grace.
     let mut custom = BrokerConfig::for_socket("/tmp/ignored");
     custom.start_grace = Duration::from_millis(777);
-    let kept_grace = custom.apply_env_overrides(None, None);
+    let kept_grace = custom.apply_env_overrides(None, None).unwrap();
     assert_eq!(kept_grace.start_grace, Duration::from_millis(777));
 
     // 2. Pipelined RPC + FIN_FRAME delivers the queued reply cleanly before EOF.

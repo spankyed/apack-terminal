@@ -68,11 +68,14 @@ fn cli_parsing_config_and_helpers() {
     assert_ne!(abi, abi_hash_for_features(f_alt));
 
     // Config apply_env_overrides
-    let c_none = BrokerConfig::for_socket("/tmp/x").apply_env_overrides(Some("250"), Some(""));
+    let c_none = BrokerConfig::for_socket("/tmp/x").apply_env_overrides(Some("250"), None).unwrap();
     assert_eq!(c_none.start_grace, Duration::from_millis(250));
     assert_eq!(c_none.auth, AuthConfig::None);
-    let c_auth = BrokerConfig::for_socket("/tmp/x").apply_env_overrides(None, Some("secret-key"));
+    let c_auth = BrokerConfig::for_socket("/tmp/x").apply_env_overrides(None, Some("secret-key")).unwrap();
     assert!(c_auth.auth.is_required());
+    // A key that is set but empty is a mistake, not a request to run without authentication.
+    let empty = BrokerConfig::for_socket("/tmp/x").apply_env_overrides(None, Some("")).unwrap_err();
+    assert!(empty.contains("APACK_TERMINAL_AUTH_KEY") && empty.contains("empty"), "{empty}");
 
     assert_eq!(PROXY_REPLAY_CAP, 1_048_576);
 
