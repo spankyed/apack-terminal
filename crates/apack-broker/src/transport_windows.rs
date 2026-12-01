@@ -481,3 +481,45 @@ impl ReactorState {
         sent
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use apack_os::transport::{connect_local_stream, deliver_console_ctrl_event};
+
+    use crate::config::BrokerConfig;
+    use crate::runtime::BrokerServer;
+
+    /// `CTRL_CLOSE_EVENT` (`wincon.h`).
+    const CTRL_CLOSE_EVENT: u32 = 2;
+
+    /// Medium 20: Windows ends the process as soon as the console handler returns from a close
+    /// event, so the handler may return only once `BrokerServer::run` has shut the broker down. The
+    /// reactor drops its pipe as the last step of that shutdown (after sealing recordings), so a
+    /// pipe that is gone when the handler returns says the shutdown finished first.
+    #[test]
+    fn console_close_returns_only_after_the_broker_has_shut_down() {
+        let name = format!(r"\\.\pipe\apack-v2-broker-close-{}", std::process::id());
+        let mut cfg = BrokerConfig::for_socket(&name);
+        cfg.shard_count = 1;
+        cfg.start_grace = Duration::from_secs(60);
+        let server = BrokerServer::bind(cfg).expect("bind");
+        let run = std::thread::spawn(move || server.run());
+
+        // Until `run` has installed its handler no handler takes the event, and nothing happens.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !deliver_console_ctrl_event(CTRL_CLOSE_EVENT) {
+            assert!(Instant::now() < deadline, "broker never installed its console handler");
+            assert!(!run.is_finished(), "broker exited before installing its console handler");
+            std::thread::yield_now();
+        }
+
+        let after = connect_local_stream(&name).map(|_| ());
+        assert!(
+            matches!(&after, Err(err) if err.kind() == std::io::ErrorKind::NotFound),
+            "the close handler returned while the broker still served its pipe: {after:?}"
+        );
+        run.join().expect("join run thread").expect("run");
+    }
+}

@@ -444,7 +444,7 @@ pub fn verify_peer_is_current_user(stream: &Stream) -> io::Result<bool> {
 }
 
 #[cfg(windows)]
-pub use crate::transport_windows::{ShutdownSignalGuard, install_shutdown_signals};
+pub use crate::transport_windows::{ShutdownSignalGuard, deliver_console_ctrl_event, install_shutdown_signals};
 
 #[cfg(unix)]
 mod unix_signals {

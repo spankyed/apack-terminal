@@ -9,7 +9,7 @@
 use std::io;
 use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use interprocess::local_socket::Stream;
@@ -25,8 +25,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
 };
 use windows_sys::Win32::System::Console::{
-    GetConsoleCP, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler,
-    SetStdHandle,
+    CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT, GetConsoleCP, GetStdHandle, STD_ERROR_HANDLE,
+    STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler, SetStdHandle,
 };
 use windows_sys::Win32::System::IO::CancelIoEx;
 use windows_sys::Win32::System::Pipes::{DisconnectNamedPipe, WaitNamedPipeW};
@@ -283,30 +283,86 @@ pub fn owned_by_this_user(pipe: &impl AsHandle) -> io::Result<bool> {
     owned_by(pipe, &crate::security::current_user_sid()?)
 }
 
+/// How long the handler holds back a terminating console event (close, logoff, shutdown) waiting for
+/// the broker to finish shutting down.
+///
+/// Windows terminates the process when the handler returns `TRUE` for these events, or when its
+/// time-out elapses: `SPI_GETHUNGAPPTIMEOUT` for `CTRL_CLOSE_EVENT` and `SPI_GETWAITTOKILLTIMEOUT`
+/// for logoff and shutdown, both 5000 ms by default
+/// (<https://learn.microsoft.com/en-us/windows/console/handlerroutine>, "Timeouts"). Returning
+/// before then is what keeps the exit ours rather than the system's.
+pub const TERMINATING_EVENT_BUDGET: Duration = Duration::from_millis(4_500);
+
+/// Returns `true` for the console events after which Windows ends the process once the handler
+/// returns (<https://learn.microsoft.com/en-us/windows/console/handlerroutine>): the handler is the
+/// only place left to wait for the broker's shutdown (WAL seal, pipe removal) to finish.
+fn is_terminating_event(ctrl_type: u32) -> bool {
+    matches!(ctrl_type, CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT)
+}
+
+/// A one-way latch set when the broker has finished shutting down.
+#[derive(Default)]
+struct Completion {
+    done: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Completion {
+    fn complete(&self) {
+        *self.done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.changed.notify_all();
+    }
+
+    /// Waits until [`Completion::complete`] or `budget` elapses; returns whether it completed.
+    fn wait(&self, budget: Duration) -> bool {
+        let deadline = Instant::now() + budget;
+        let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            done = self.changed.wait_timeout(done, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        true
+    }
+}
+
 struct CtrlHook {
     flag: Arc<AtomicBool>,
     wake: Arc<dyn Fn() + Send + Sync>,
+    completion: Arc<Completion>,
 }
 
-// Strict 3-node lock DAG: `CTRL_REG_LOCK -> OS ConsoleHandlerLock -> CTRL_HOOK`.
-// `console_ctrl_handler` (invoked under the OS ConsoleHandlerLock) ONLY touches `CTRL_HOOK`,
-// while `install_shutdown_signals` and `ShutdownSignalGuard::drop` hold `CTRL_REG_LOCK` and
-// drop `CTRL_HOOK` before calling `SetConsoleCtrlHandler`, preventing AB-BA lock inversion.
+// Lock order, acyclic: `CTRL_REG_LOCK -> OS ConsoleHandlerLock -> {CTRL_HOOK, Completion}`.
+// - `console_ctrl_handler` runs under the OS ConsoleHandlerLock. It takes `CTRL_HOOK` only to clone
+//   the hook, drops it, calls `wake()` holding nothing of ours, and then waits on the hook's
+//   `Completion`, a leaf lock never held while another is taken.
+// - `install_shutdown_signals` and `ShutdownSignalGuard::drop` hold `CTRL_REG_LOCK` and release
+//   `CTRL_HOOK` before calling `SetConsoleCtrlHandler`, which takes the OS lock.
+// - Waiting is not locking: a handler blocked in `Completion::wait` holds the OS lock until the
+//   broker completes. So `ShutdownSignalGuard::drop` completes the latch FIRST, before it takes
+//   `CTRL_REG_LOCK` or calls `SetConsoleCtrlHandler` (which would wait on that same OS lock), and the
+//   broker's shutdown path never touches the console handler list. A late `complete` is bounded by
+//   `TERMINATING_EVENT_BUDGET`, after which the handler returns and Windows ends the process.
 static CTRL_REG_LOCK: Mutex<bool> = Mutex::new(false);
 static CTRL_HOOK: Mutex<Option<CtrlHook>> = Mutex::new(None);
 
-// SAFETY: Windows calls this handler on a dedicated OS control thread (not an async POSIX signal
-// context); locking a short non-reentrant mutex to clone the hook and dropping the lock BEFORE
-// invoking `wake()` avoids holding a global mutex across caller callbacks.
-unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> i32 {
+// SAFETY: Windows calls this handler on a thread it creates for the event (not an async POSIX
+// signal context); locking a short non-reentrant mutex to clone the hook and dropping the lock
+// BEFORE invoking `wake()` or waiting avoids holding a global mutex across caller callbacks.
+unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> i32 {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let cloned = {
             let guard = CTRL_HOOK.lock().unwrap_or_else(|e| e.into_inner());
-            guard.as_ref().map(|hook| (Arc::clone(&hook.flag), Arc::clone(&hook.wake)))
+            guard.as_ref().map(|hook| (Arc::clone(&hook.flag), Arc::clone(&hook.wake), Arc::clone(&hook.completion)))
         };
-        if let Some((flag, wake)) = cloned {
+        if let Some((flag, wake, completion)) = cloned {
             flag.store(true, Ordering::Release);
             wake();
+            if is_terminating_event(ctrl_type) {
+                completion.wait(TERMINATING_EVENT_BUDGET);
+            }
             return 1;
         }
         0
@@ -314,11 +370,29 @@ unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> i32 {
     .unwrap_or(0)
 }
 
+/// Delivers `ctrl_type` to the registered console control handler as Windows would, returning
+/// whether a handler took it. For tests that cannot raise `CTRL_CLOSE_EVENT` (which
+/// `GenerateConsoleCtrlEvent` cannot send).
+#[doc(hidden)]
+pub fn deliver_console_ctrl_event(ctrl_type: u32) -> bool {
+    // SAFETY: calls our own handler directly; it touches only Rust-owned statics and is fenced by
+    // `catch_unwind`, exactly as on an OS control thread.
+    unsafe { console_ctrl_handler(ctrl_type) != 0 }
+}
+
 /// Guard keeping a Windows `SetConsoleCtrlHandler` registration active until dropped.
-pub struct ShutdownSignalGuard(());
+///
+/// Dropping it tells a handler holding back a close, logoff or shutdown event that the broker has
+/// finished shutting down, so it is dropped once `run_control_reactor` has returned.
+pub struct ShutdownSignalGuard {
+    completion: Arc<Completion>,
+}
 
 impl Drop for ShutdownSignalGuard {
     fn drop(&mut self) {
+        // First, holding no lock: release any handler waiting on a terminating event (see the lock
+        // order above).
+        self.completion.complete();
         let old = {
             let mut active = CTRL_REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let old = {
@@ -337,8 +411,10 @@ impl Drop for ShutdownSignalGuard {
     }
 }
 
-/// Installs a Windows console control handler (`Ctrl+C`, `Ctrl+Break`, close, shutdown) that sets
-/// `flag` and calls `wake` so the broker shuts down cleanly.
+/// Installs a Windows console control handler (`Ctrl+C`, `Ctrl+Break`, close, logoff, shutdown) that
+/// sets `flag` and calls `wake` so the broker shuts down cleanly. For close, logoff and shutdown, after
+/// which Windows ends the process as soon as the handler returns, the handler then waits (at most
+/// [`TERMINATING_EVENT_BUDGET`]) until the returned guard is dropped.
 pub fn install_shutdown_signals(
     flag: Arc<AtomicBool>,
     wake: impl Fn() + Send + Sync + 'static,
@@ -347,9 +423,10 @@ pub fn install_shutdown_signals(
     if *active {
         return Err(io::Error::new(io::ErrorKind::AlreadyExists, "shutdown signal handler already installed"));
     }
+    let completion = Arc::new(Completion::default());
     {
         let mut guard = CTRL_HOOK.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some(CtrlHook { flag, wake: Arc::new(wake) });
+        *guard = Some(CtrlHook { flag, wake: Arc::new(wake), completion: Arc::clone(&completion) });
     }
     // SAFETY: registers a valid `extern "system"` console control callback while `CTRL_REG_LOCK`
     // serializes registration and `CTRL_HOOK` is NOT held (strict DAG: `CTRL_REG_LOCK -> OS -> CTRL_HOOK`).
@@ -366,7 +443,7 @@ pub fn install_shutdown_signals(
         return Err(err);
     }
     *active = true;
-    Ok(ShutdownSignalGuard(()))
+    Ok(ShutdownSignalGuard { completion })
 }
 
 fn owned_by(pipe: &impl AsHandle, sid: &widestring::U16CStr) -> io::Result<bool> {
@@ -792,6 +869,58 @@ mod tests {
         // SAFETY: invokes the registered callback directly; `catch_unwind` prevents unwinding across FFI.
         assert_eq!(unsafe { console_ctrl_handler(0) }, 0);
         drop(panic_guard);
+    }
+
+    /// Medium 20: Windows ends the process as soon as the handler returns for close, logoff and
+    /// shutdown, so for those the handler must hold the event until the broker has shut down (the
+    /// guard is dropped), and for Ctrl+C / Ctrl+Break, after which the process lives on, it must not.
+    #[test]
+    fn terminating_console_events_wait_for_shutdown_and_others_do_not() {
+        use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT};
+
+        assert!(TERMINATING_EVENT_BUDGET < Duration::from_secs(5), "must return before Windows' 5 s time-out");
+
+        for event in [CTRL_C_EVENT, CTRL_BREAK_EVENT] {
+            let flag = Arc::new(AtomicBool::new(false));
+            let guard = install_shutdown_signals(Arc::clone(&flag), || {}).expect("install");
+            // Returns with the guard still alive: nothing waits for the broker here.
+            assert!(deliver_console_ctrl_event(event));
+            assert!(flag.load(Ordering::Acquire));
+            drop(guard);
+        }
+
+        for event in [CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT] {
+            let flag = Arc::new(AtomicBool::new(false));
+            let (woke_tx, woke_rx) = channel();
+            let guard = install_shutdown_signals(Arc::clone(&flag), move || {
+                let _ = woke_tx.send(());
+            })
+            .expect("install");
+            let (ret_tx, ret_rx) = channel();
+            std::thread::spawn(move || {
+                let _ = ret_tx.send(deliver_console_ctrl_event(event));
+            });
+            woke_rx.recv_timeout(Duration::from_secs(10)).expect("handler must wake the broker first");
+            assert!(flag.load(Ordering::Acquire));
+            assert!(
+                ret_rx.recv_timeout(Duration::from_millis(500)).is_err(),
+                "event {event}: the handler returned while the broker was still shutting down, and Windows \
+                 ends the process when it returns"
+            );
+            drop(guard);
+            assert_eq!(
+                ret_rx.recv_timeout(Duration::from_secs(10)),
+                Ok(true),
+                "event {event}: dropping the guard must release the handler"
+            );
+        }
+
+        // The wait is bounded even if the broker never finishes.
+        let stuck = Completion::default();
+        assert!(!stuck.wait(Duration::from_millis(20)));
+        stuck.complete();
+        assert!(stuck.wait(Duration::ZERO), "a completed latch does not wait");
+        assert!(!is_terminating_event(0) && !is_terminating_event(1) && !is_terminating_event(3));
     }
 
     #[test]

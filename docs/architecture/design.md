@@ -402,7 +402,11 @@ through `safe_fs` (`O_NOFOLLOW | O_NONBLOCK` + regular-file verification):
   WAL segments, and removes the broker socket cleanly. The socket is unlinked as shutdown begins, so a client
   connecting while sessions are still ending fails at once. A broker no lifecycle client has reached exits
   once its start grace has passed and no connection is open: a client accepted within the grace keeps it up
-  while it handshakes (judged on accept, as in v1).
+  while it handshakes (judged on accept, as in v1). Windows ends the process as soon as the handler returns
+  from a console close, logoff or shutdown event, so for those three the handler waits (at most 4.5 s, under
+  the system's 5 s time-out) until `BrokerServer::run` drops its guard after the reactor has shut down; the
+  guard completes that wait before it takes any lock, so the handler's hold on the OS handler lock never meets
+  ours.
 - **Optional mutual HMAC-SHA256 authentication (`apack-core/src/auth.rs`, `apack-broker/src/config.rs`):**
   Local transport defaults to `AuthConfig::None` (relying on OS peer UID / pipe owner verification); setting
   `APACK_TERMINAL_AUTH_KEY` derives a 32-byte `AuthSecret` via SHA-256 and enforces the `Hello -> HelloOk -> AuthProof -> AuthOk`
