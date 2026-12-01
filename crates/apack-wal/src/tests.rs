@@ -1208,18 +1208,22 @@ fn remaining_edge_cases_and_helper_invariants() {
     let mut w = WalWriter::open_or_create(&same_ms_dir, [14; 16], 100, WalConfig::default(), registry.clone()).unwrap();
     w.start_segment_with_keyframe(100, &sample_keyframe(None, None, None)).unwrap();
     w.start_segment_with_keyframe(100, &sample_keyframe(None, None, None)).unwrap();
-    // evict_to_budget sweeps orphaned blobs/tmp files even when evicted_segments == 0 so cleared
-    // images never leak disk space until budget exhaustion.
-    fs::create_dir_all(same_ms_dir.join("blobs")).unwrap();
-    fs::write(same_ms_dir.join("blobs").join(".tmp-orphan"), b"x").unwrap();
-    let ev0 = w.evict_to_budget().unwrap();
+    // evict_to_budget sweeps orphaned blobs even when evicted_segments == 0 so cleared images
+    // never leak disk space until budget exhaustion; a staging file a crash left is removed when
+    // the recording is next opened for writing.
+    let orphan = w.write_blob(ImageEncoding::Png, b"orphan").unwrap();
+    assert_eq!(w.retain_live_blobs(&HashSet::from([orphan])), 0, "a blob still on screen is kept");
+    let ev0 = w.start_segment_with_keyframe(100, &sample_keyframe(None, None, None)).unwrap();
     assert_eq!(ev0.evicted_segments, 0);
     assert_eq!(ev0.swept_blobs, 1);
-    assert!(!same_ms_dir.join("blobs").join(".tmp-orphan").exists());
+    assert!(!same_ms_dir.join("blobs").join(blob_filename(orphan, ImageEncoding::Png)).exists());
     drop(w);
+    fs::write(same_ms_dir.join("blobs").join(".tmp-orphan"), b"x").unwrap();
+    drop(WalWriter::open_or_create(&same_ms_dir, [14; 16], 100, WalConfig::default(), registry.clone()).unwrap());
+    assert!(!same_ms_dir.join("blobs").join(".tmp-orphan").exists());
 
     let r = WalReader::open(&same_ms_dir, &registry).unwrap();
-    assert_eq!(r.segments().len(), 2);
+    assert_eq!(r.segments().len(), 3);
 
     // read_sealed_header_and_footer rejects non-keyframe record 0 and mismatched footer.first_ms
     let non_kf_path = tmp.path().join("non-kf-sealed.apks");
@@ -1262,7 +1266,7 @@ fn evict_credits_freed_blob_bytes_before_cascading_segments() {
     let tmp = tempdir().unwrap();
     let dir = tmp.path().join("blob-credit");
     let registry = RecordingRegistry::new();
-    let cfg = WalConfig { budget_bytes: 20_000, segment_target_bytes: 1_000_000, ..WalConfig::default() };
+    let cfg = WalConfig { budget_bytes: 40_000, segment_target_bytes: 1_000_000, ..WalConfig::default() };
     let mut w = WalWriter::open_or_create(&dir, [21; 16], 100, cfg, registry.clone()).unwrap();
 
     // Segment 1 references a large 16 KiB image blob.
@@ -1271,10 +1275,10 @@ fn evict_credits_freed_blob_bytes_before_cascading_segments() {
     let kf1 = sample_keyframe(Some(hash), None, None);
     w.start_segment_with_keyframe(100, &kf1).unwrap();
 
-    // Segment 2 has no blobs (~small keyframe), plus 4 KiB of output so seg1+seg2+seg3+blob > 20_000
-    // while seg2+seg3 alone << 20_000.
+    // Segment 2 has no blobs (~small keyframe), plus 24 KB of output so seg1+seg2+seg3+blob > 40_000
+    // while seg2+seg3 alone < 40_000.
     w.start_segment_with_keyframe(200, &sample_keyframe(None, None, None)).unwrap();
-    w.record_output(210, &vec![b'a'; 4_000], true).unwrap();
+    w.record_output(210, &vec![b'a'; 24_000], true).unwrap();
     let ev = w.start_segment_with_keyframe(300, &sample_keyframe(None, None, None)).unwrap();
     // Evicting seg1 sweeps the 16 KiB blob immediately and credits it to `total`, so seg2 MUST survive!
     assert_eq!(ev.evicted_segments, 1);
@@ -2799,4 +2803,256 @@ fn audit_t2_an_open_reader_does_not_disable_budget_eviction() {
     assert_eq!(landed.segment_id, survivor.id, "lands on the oldest indexed segment still there");
     assert_eq!(landed.keyframe_at_ms, survivor.first_ms);
     assert!(landed.tail_records.is_empty(), "nothing of it is at or before the moment asked for");
+}
+
+fn blob_file_count(dir: &Path) -> usize {
+    fs::read_dir(dir.join("blobs")).map(|d| d.count()).unwrap_or(0)
+}
+
+/// A distinct `len`-byte blob.
+fn numbered_blob(i: u32, len: usize) -> Vec<u8> {
+    let mut img = vec![0u8; len];
+    img[..4].copy_from_slice(&i.to_le_bytes());
+    img
+}
+
+/// Audit H2: image blobs written while the terminal never returns to ground (so no rollover
+/// keyframe comes) are kept only while on screen, and never take the recording past its budget.
+#[test]
+fn audit_t1_blobs_written_while_never_at_ground_stay_within_budget() {
+    let budget = 64 * 1024;
+    let cfg = WalConfig {
+        segment_target_bytes: 4096,
+        budget_bytes: budget,
+        max_backlog_bytes: 1 << 20,
+        max_non_ground_bytes: 8 * 1024,
+    };
+    for broker_says_what_is_live in [true, false] {
+        let tmp = tempdir().unwrap();
+        let dir = tmp.path().join("rec");
+        let mut w = WalWriter::open_or_create(&dir, [1; 16], 1, cfg, RecordingRegistry::new()).unwrap();
+        w.start_segment_with_keyframe(1, &sample_keyframe(None, None, None)).unwrap();
+        let mut refused = 0;
+        for i in 0u32..200 {
+            // A distinct 16 KiB image, the one on screen; the PTY read that carried it ends inside
+            // an unterminated OSC, so the terminal is never at ground.
+            let img = numbered_blob(i, 16 * 1024);
+            match w.write_blob(ImageEncoding::Png, &img) {
+                Ok(hash) => {
+                    if broker_says_what_is_live {
+                        w.retain_live_blobs(&HashSet::from([hash]));
+                    }
+                }
+                Err(WalError::LimitExceeded(crate::writer::LIVE_BLOB_REFUSAL)) => refused += 1,
+                Err(err) => panic!("{err:?}"),
+            }
+            assert_eq!(w.record_output(2 + u64::from(i), &img, false).unwrap(), RolloverHint::Continue);
+            assert!(dir_bytes(&dir) <= budget, "{} bytes on disk after {i} images", dir_bytes(&dir));
+        }
+        if broker_says_what_is_live {
+            assert_eq!(refused, 0, "the one image on screen is always kept");
+            assert_eq!(blob_file_count(&dir), 1);
+        } else {
+            // Nothing says what left the screen: what is kept stops at half the budget.
+            assert_eq!(blob_file_count(&dir), 2);
+            assert_eq!(refused, 198);
+        }
+        assert_eq!(w.blob_bytes(), blob_file_count(&dir) as u64 * 16 * 1024);
+    }
+}
+
+/// Audit finding 18: blobs the recording cannot evict (on screen since the latest keyframe, or
+/// referenced by it) are held to half the budget, so one image larger than that (or several
+/// together) is not kept rather than evicting all rewind history.
+#[test]
+fn audit_t4_images_on_screen_never_take_more_than_half_the_budget_from_history() {
+    assert_eq!(WalConfig::default().live_blob_cap(), 16 << 20);
+    assert_eq!(WalConfig::default().max_blob_bytes(), 16 << 20);
+    assert_eq!(WalConfig { budget_bytes: 1 << 40, ..WalConfig::default() }.max_blob_bytes(), MAX_BLOB_FILE_BYTES);
+    let budget = 256 * 1024;
+    let cfg = WalConfig {
+        segment_target_bytes: 4096,
+        budget_bytes: budget,
+        max_backlog_bytes: 1 << 20,
+        max_non_ground_bytes: 1 << 20,
+    };
+    let cap = cfg.live_blob_cap();
+    assert_eq!(cap, 128 * 1024);
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("rec");
+    let mut w = WalWriter::open_or_create(&dir, [1; 16], 1, cfg, RecordingRegistry::new()).unwrap();
+    w.start_segment_with_keyframe(1, &sample_keyframe(None, None, None)).unwrap();
+    for i in 0u64..24 {
+        w.record_output(2 + i, &[b'x'; 8192], true).unwrap();
+        w.start_segment_with_keyframe(2 + i, &sample_keyframe(None, None, None)).unwrap();
+    }
+    let history = w.segment_count();
+    assert!(w.total_segment_bytes() > budget - cap, "history takes more than the other half");
+    let refused =
+        |r: Result<BlobHash, WalError>| matches!(r, Err(WalError::LimitExceeded(crate::writer::LIVE_BLOB_REFUSAL)));
+
+    // One image larger than half the budget is not kept, and evicts nothing.
+    let big = vec![7u8; 300 * 1024];
+    assert!(refused(w.write_blob(ImageEncoding::Png, &big)));
+    assert_eq!(blob_file_count(&dir), 0);
+    let report = w.start_segment_with_keyframe(100, &sample_keyframe(Some(hash_blob(&big)), None, None)).unwrap();
+    assert_eq!(report.evicted_segments, 0);
+    assert_eq!(w.segment_count(), history + 1);
+
+    // A blob is charged to the budget when written: history over it is evicted at once.
+    let before = w.segment_count();
+    let fits = budget - w.total_segment_bytes() - w.blob_bytes();
+    let over = numbered_blob(9, fits as usize + 1);
+    let over_hash = w.write_blob(ImageEncoding::Png, &over).unwrap();
+    assert_eq!(w.segment_count(), before - 1, "the oldest segment is evicted by the write");
+    assert!(w.total_segment_bytes() + w.blob_bytes() <= budget);
+    assert_eq!(w.retain_live_blobs(&HashSet::new()), 1);
+    let _ = over_hash;
+
+    // Exactly half is kept; a byte more on screen is not, until what is on screen leaves it.
+    let half = numbered_blob(1, cap as usize);
+    let half_hash = w.write_blob(ImageEncoding::Png, &half).unwrap();
+    assert_eq!(w.write_blob(ImageEncoding::Png, &half).unwrap(), half_hash, "the same image again costs nothing");
+    let one = numbered_blob(2, 4);
+    assert!(refused(w.write_blob(ImageEncoding::Png, &one)));
+    assert_eq!(w.retain_live_blobs(&HashSet::new()), 1);
+    assert_eq!(w.blob_bytes(), 0);
+    let one_hash = w.write_blob(ImageEncoding::Png, &one).unwrap();
+
+    // An image in the latest keyframe and written again since is counted once.
+    let third = numbered_blob(3, cap as usize / 2 + 1);
+    let third_hash = w.write_blob(ImageEncoding::Png, &third).unwrap();
+    w.start_segment_with_keyframe(200, &sample_keyframe(Some(third_hash), None, None)).unwrap();
+    w.write_blob(ImageEncoding::Png, &third).unwrap();
+    let small = numbered_blob(4, 8);
+    let small_hash = w.write_blob(ImageEncoding::Png, &small).unwrap();
+    // One referenced by the latest keyframe stays when the screen no longer shows it.
+    w.retain_live_blobs(&HashSet::new());
+    assert!(dir.join("blobs").join(blob_filename(third_hash, ImageEncoding::Png)).exists());
+    assert!(!dir.join("blobs").join(blob_filename(small_hash, ImageEncoding::Png)).exists());
+    assert!(!dir.join("blobs").join(blob_filename(one_hash, ImageEncoding::Png)).exists(), "swept at the keyframe");
+
+    // Once only an older keyframe references it, it can be evicted, so writing it again takes
+    // room on screen like any new image.
+    w.start_segment_with_keyframe(300, &sample_keyframe(None, None, None)).unwrap();
+    let filler = w.write_blob(ImageEncoding::Png, &numbered_blob(5, cap as usize / 2)).unwrap();
+    assert!(refused(w.write_blob(ImageEncoding::Png, &third)));
+    let filler2 = w.write_blob(ImageEncoding::Png, &numbered_blob(6, cap as usize / 2)).unwrap();
+
+    // History keeps the other half whatever is on screen.
+    for i in 0u64..40 {
+        w.record_output(400 + i, &[b'y'; 8192], true).unwrap();
+        w.start_segment_with_keyframe(400 + i, &sample_keyframe(Some(filler), Some(filler2), None)).unwrap();
+        assert!(w.total_segment_bytes() + w.blob_bytes() <= budget + 9 * 1024);
+    }
+    assert!(w.total_segment_bytes() >= budget - cap - 9 * 1024, "{} bytes of history", w.total_segment_bytes());
+    assert_eq!(w.blob_bytes(), cap, "only what is on screen is left");
+}
+
+/// Audit H2: blob files are accounted across a reopen, so one written before it is swept once
+/// unreferenced, and a file that cannot be deleted stays accounted until it can be.
+#[test]
+fn audit_h2_blob_accounting_survives_reopen_and_a_failed_delete() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("rec");
+    let reg = RecordingRegistry::new();
+    let cfg = WalConfig {
+        segment_target_bytes: 4096,
+        budget_bytes: 1 << 20,
+        max_backlog_bytes: 1 << 20,
+        max_non_ground_bytes: 1 << 20,
+    };
+    let mut w = WalWriter::open_or_create(&dir, [1; 16], 1, cfg, reg.clone()).unwrap();
+    let a = w.write_blob(ImageEncoding::Png, &numbered_blob(1, 1000)).unwrap();
+    let b = w.write_blob(ImageEncoding::ZstdRgba, &numbered_blob(2, 3000)).unwrap();
+    w.start_segment_with_keyframe(1, &sample_keyframe(Some(a), Some(b), None)).unwrap();
+    w.seal_active().unwrap();
+    drop(w);
+    let mut w = WalWriter::open_or_create(&dir, [1; 16], 1, cfg, reg.clone()).unwrap();
+    assert_eq!(w.blob_bytes(), 4000);
+    w.start_segment_with_keyframe(2, &sample_keyframe(Some(a), None, None)).unwrap();
+    assert_eq!(w.blob_bytes(), 4000, "both referenced by a retained keyframe");
+    let c = w.write_blob(ImageEncoding::Png, &numbered_blob(3, 500)).unwrap();
+    assert_eq!(w.blob_bytes(), 4500);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let blobs = dir.join("blobs");
+        fs::set_permissions(&blobs, fs::Permissions::from_mode(0o500)).unwrap();
+        assert_eq!(w.retain_live_blobs(&HashSet::new()), 0, "a file that cannot be deleted is not");
+        assert_eq!(w.blob_bytes(), 4500, "and stays accounted");
+        fs::set_permissions(&blobs, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(blobs.join(blob_filename(c, ImageEncoding::Png)).exists());
+        let report = w.evict_to_budget().unwrap();
+        assert_eq!(report.swept_blobs, 1, "the next sweep deletes it");
+    }
+    #[cfg(not(unix))]
+    assert_eq!(w.retain_live_blobs(&HashSet::new()), 1);
+    assert!(!dir.join("blobs").join(blob_filename(c, ImageEncoding::Png)).exists());
+    assert_eq!(w.blob_bytes(), 4000);
+}
+
+/// Audit H2: the worker applies what the broker says is on screen in order with blob writes, a
+/// blob refused for its size never fails the recording, and live sets queued back to back take
+/// one control slot.
+#[test]
+fn audit_h2_live_blob_sets_through_the_worker() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("rec");
+    let cfg = WalConfig {
+        segment_target_bytes: 4096,
+        budget_bytes: 64 * 1024,
+        max_backlog_bytes: 1 << 20,
+        max_non_ground_bytes: 1 << 20,
+    };
+    let w = WalWriter::open_or_create(&dir, [1; 16], 1, cfg, RecordingRegistry::new()).unwrap();
+    let h = WalWorker::spawn(w);
+    assert_eq!(h.max_blob_bytes(), 32 * 1024);
+    assert!(!h.write_blob(ImageEncoding::Png, vec![1; 32 * 1024 + 1]), "larger than the recording keeps");
+    assert!(h.start_segment(1, sample_keyframe(None, None, None)));
+    let first = numbered_blob(1, 20 * 1024);
+    assert!(h.write_blob(ImageEncoding::Png, first.clone()));
+    // Within the largest blob, but past half the budget with the first on screen: not kept.
+    assert!(h.write_blob(ImageEncoding::Png, numbered_blob(2, 20 * 1024)));
+    h.flush_barrier().unwrap();
+    assert!(!h.is_failed(), "a refused blob does not fail the recording");
+    assert_eq!(blob_file_count(&dir), 1);
+    assert!(h.set_live_blobs([]));
+    assert!(h.write_blob(ImageEncoding::Png, numbered_blob(3, 20 * 1024)));
+    let third = hash_blob(&numbered_blob(3, 20 * 1024));
+    assert!(h.set_live_blobs([third]));
+    h.flush_barrier().unwrap();
+    assert!(!dir.join("blobs").join(blob_filename(hash_blob(&first), ImageEncoding::Png)).exists());
+    assert!(dir.join("blobs").join(blob_filename(third, ImageEncoding::Png)).exists());
+    // Every live set takes its control slot back once applied.
+    for i in 0..(MAX_CONTROL_QUEUE_LEN + 100) {
+        assert!(h.set_live_blobs([third]), "live set {i} refused");
+        assert!(h.write_resize(2, GridSize::new(20, 4).unwrap(), CellPx::default()), "resize {i} refused");
+        if i % 128 == 0 {
+            h.flush_barrier().unwrap();
+        }
+    }
+    assert!(h.set_live_blobs([]));
+    let largest = vec![9; 32 * 1024];
+    assert!(h.write_blob(ImageEncoding::Png, largest.clone()), "exactly the largest blob is written");
+    h.flush_barrier().unwrap();
+    assert!(dir.join("blobs").join(blob_filename(hash_blob(&largest), ImageEncoding::Png)).exists());
+    h.shutdown().unwrap();
+
+    // Back to back, live sets replace the one queued last instead of taking another slot.
+    let (release, rx) = std::sync::mpsc::channel();
+    let blocked = WalHandle::spawn_test_blocked(rx);
+    assert!(blocked.write_resize(1, GridSize::new(20, 4).unwrap(), CellPx::default()));
+    for _ in 0..MAX_CONTROL_QUEUE_LEN * 2 {
+        assert!(blocked.set_live_blobs([third]));
+    }
+    for _ in 0..MAX_CONTROL_QUEUE_LEN - 2 {
+        assert!(blocked.write_resize(1, GridSize::new(20, 4).unwrap(), CellPx::default()));
+    }
+    assert!(!blocked.write_resize(1, GridSize::new(20, 4).unwrap(), CellPx::default()), "the control queue is full");
+    assert!(!blocked.set_live_blobs([third]), "a live set after another control needs a slot");
+    blocked.mark_closed_for_test();
+    let _ = release.send(());
+    drop(blocked);
 }

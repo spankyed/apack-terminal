@@ -314,6 +314,23 @@ through `safe_fs` (`O_NOFOLLOW | O_NONBLOCK` + regular-file verification):
   are loaded. A segment evicted since the reader indexed it is history the recording no longer has: a seek
   to it lands on the oldest indexed segment left (from its keyframe), and `Sought` / `Rewound` report that
   later moment.
+- **Image blobs within the budget, rollover or not:** the writer accounts for every blob file in memory
+  (listed once at open) and charges a blob to the budget when it is written, evicting history then if it
+  is over. A blob is kept while a retained segment's keyframe references it, or, if written since the latest
+  keyframe, while the terminal still holds it: the shard sends the images the terminal holds
+  (`WalHandle::set_live_blobs`) whenever they change, and the writer deletes the rest
+  (`WalWriter::retain_live_blobs`). Without that, blobs waited for the next keyframe, which output that
+  never returns to ground never lets come (a rollover is not forced off ground: a keyframe is a screen
+  snapshot, not the parser's place inside an unfinished sequence, and output off ground is already capped
+  and recorded as a gap, so only blobs grew).
+- **Images on screen get at most half the budget:** the blobs a recording cannot evict (on screen since the
+  latest keyframe, or referenced by it) are held to `WalConfig::live_blob_cap` (half the budget). A blob
+  that would take them past it is not kept (`WalWriter::write_blob` refuses it, and the worker goes on); one
+  larger than that is never sent (`WalHandle::max_blob_bytes`), and the shard skips it like any blob that
+  can never be written. So no image, or set of images, on screen can evict more than half the history, as
+  one image larger than the budget used to evict all of it. Budgeting the two apart, rather than refusing
+  only a single blob over a fraction, is what bounds several images together. A restore then shows such
+  an image only if the engine checkpoint holds it; nothing is recorded as a gap, since no output was lost.
 - **Dual-layer `KeyframeV2` & transactional replay:** Record 0 of every segment is a zlib-compressed
   `KeyframeV2` (capped at `32 MiB` uncompressed; multi-keyframe amplification bombs after record 0 are
   rejected before inflation). Live shards persist image blobs (`write_blob`) and vouched marks (`write_marks`)
