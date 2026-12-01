@@ -51,13 +51,13 @@ exclude_re = [
     "crates/apack-os/src/pty_poller.rs:.*replace \\| with \\^ in create_nonblocking_pipe",
     "crates/apack-os/src/tree_windows.rs:.*replace \\| with \\^ in JobGuard::attach",
     "crates/apack-os/src/transport_windows.rs:.*replace \\| with \\^$",
+    "crates/apack-os/src/conpty_windows.rs:.*replace \\| with \\^",
     "crates/apack-wal/src/safe_fs.rs:.*replace \\| with \\^ in (open_regular|sync_dir)",
     # 3. The kernel-query wrappers around `is_same_user` (`transport.rs`), whose decision is
     #    mutation-tested there with other users' ids: a wrapper can only be shown a peer that is
     #    another OS user with a second local account, which CI does not have.
-    #    (Stream 6, Windows, removes `verify_client_is_current_user`'s entry with that function, and
-    #    `owned_by_this_user`'s once an elevated Windows test kills it; on merge keep this comment and
-    #    whichever of the three entries still name a function.)
+    #    `owned_by_this_user`'s entry can go once a Windows test run elevated (with a pipe another
+    #    account holds) kills it.
     "crates/apack-os/src/transport.rs:.*replace verify_peer_is_current_user -> io::Result<bool> with Ok\\(true\\)",
     "crates/apack-os/src/transport_windows.rs:.*replace owned_by_this_user -> io::Result<bool> with Ok\\(true\\)",
     # 4. macOS half-closed socket fallback (`Shutdown::Both || Shutdown::Write`) is unobservable on Linux
@@ -72,6 +72,7 @@ exclude_re = [
     #    `MappedGuard` in `Drop` leaks a kernel resource not observable by functional assertions.
     "crates/apack-os/src/security_windows.rs:.*<impl Drop for (TokenHandle|LocalMem)>::drop",
     "crates/apack-os/src/image_sources/posix.rs:.*<impl Drop for MappedGuard>::drop",
+    "crates/apack-os/src/conpty_windows.rs:.*<impl Drop for AttributeList>::drop",
     # 6. `LinkReader::read`'s guards are defensive. libghostty-vt keeps an OSC 8 URI of at most 2,046
     #    bytes (its OSC buffer is 2,048 bytes with `8;`) and never an empty one: a longer or empty URI
     #    links nothing (bisected and pinned by `osc8_uris_the_library_keeps_are_short_and_never_empty`).
@@ -79,4 +80,8 @@ exclude_re = [
     #    second read, sized to the length the library reported, succeeds: no input reaches them.
     "crates/apack-vt-ghostty/src/rows.rs:.*replace > with (==|>=) in LinkReader::read",
     "crates/apack-vt-ghostty/src/rows.rs:.*replace \\|\\| with && in LinkReader::read",
+    # 7. Retrying a broker spawn without `CREATE_BREAKAWAY_FROM_JOB` after an error other than the job
+    #    refusing breakaway fails again the same way (the program, its directory and its arguments are
+    #    unchanged), so whether the retry is limited to `ERROR_ACCESS_DENIED` cannot be observed.
+    "crates/apack-os/src/transport_windows.rs:.*replace match guard err.raw_os_error\\(\\) == Some\\(ERROR_ACCESS_DENIED as i32\\) with true in spawn_detached",
 ]

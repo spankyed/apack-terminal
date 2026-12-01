@@ -21,8 +21,8 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Security::Authorization::{ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT};
 use windows_sys::Win32::Security::{OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
-    SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+    CreateFileW, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES, OPEN_EXISTING, SECURITY_IDENTIFICATION,
+    SECURITY_SQOS_PRESENT,
 };
 use windows_sys::Win32::System::Console::{
     CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT, GetConsoleCP, GetStdHandle, STD_ERROR_HANDLE,
@@ -55,7 +55,13 @@ pub const PIPE_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const CLIENT_PIPE_FLAGS: FILE_FLAGS_AND_ATTRIBUTES =
     FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
 
+/// The client end reads and writes.
+const CLIENT_PIPE_ACCESS: u32 = GENERIC_READ | GENERIC_WRITE;
+
 const WINDOWS_DETACHED_FLAGS: u32 = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+
+/// [`WINDOWS_DETACHED_FLAGS`], and out of the caller's job.
+const WINDOWS_BREAKAWAY_FLAGS: u32 = WINDOWS_DETACHED_FLAGS | CREATE_BREAKAWAY_FROM_JOB;
 
 /// Configures a spawned broker [`std::process::Command`] to run detached from the caller's console.
 pub fn configure_detached_command(cmd: &mut std::process::Command) {
@@ -75,7 +81,7 @@ pub fn configure_detached_command(cmd: &mut std::process::Command) {
 /// before, inside the job.
 pub fn spawn_detached(cmd: &mut std::process::Command) -> io::Result<std::process::Child> {
     use std::os::windows::process::CommandExt;
-    cmd.creation_flags(WINDOWS_DETACHED_FLAGS | CREATE_BREAKAWAY_FROM_JOB);
+    cmd.creation_flags(WINDOWS_BREAKAWAY_FLAGS);
     match cmd.spawn() {
         Err(err) if err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
             cmd.creation_flags(WINDOWS_DETACHED_FLAGS);
@@ -197,8 +203,11 @@ pub fn connect_pipe(path: &str, timeout: Duration) -> io::Result<Stream> {
         let raw = unsafe {
             CreateFileW(
                 wide.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                CLIENT_PIPE_ACCESS,
+                // No sharing, as Microsoft's own pipe client opens it: each open of a pipe name is a
+                // connection of its own
+                // (<https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-client>).
+                0,
                 std::ptr::null(),
                 OPEN_EXISTING,
                 CLIENT_PIPE_FLAGS,
@@ -260,9 +269,6 @@ fn busy_timeout(path: &str, timeout: Duration) -> io::Error {
 fn wrap_client_handle(handle: OwnedHandle) -> io::Result<Stream> {
     let pipe = interprocess::os::windows::named_pipe::local_socket::Stream::try_from(handle)
         .map_err(|err| io::Error::other(format!("wrapping client pipe handle: {err}")))?;
-    // Nothing has been written yet, so there is nothing for a drop to flush (the state
-    // `interprocess`'s own connect leaves a fresh client in).
-    pipe.inner().assume_flushed();
     Ok(Stream::NamedPipe(pipe))
 }
 
@@ -549,6 +555,15 @@ mod tests {
         );
     }
 
+    /// A name that was taken when the bind failed but is gone by the time it is asked about belonged
+    /// to a broker that has just exited: still "held", so the proxy polls and respawns.
+    #[test]
+    fn bind_error_for_a_name_already_gone_is_held() {
+        let name = format!(r"\\.\pipe\apack-v2-os-gone-{}", std::process::id());
+        let mapped = map_bind_error(&name, io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32));
+        assert!(matches!(mapped, crate::OsError::AlreadyHeld), "a vanished holder reads as held: {mapped:?}");
+    }
+
     /// A pipe name already taken by this user's own listener is a broker already running.
     #[test]
     fn second_bind_of_own_pipe_is_already_held() {
@@ -626,12 +641,22 @@ mod tests {
         let (tx, rx) = channel();
         let connect_name = name.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(crate::transport::connect_local_stream(&connect_name).map(|_| ()));
+            let started = std::time::Instant::now();
+            let outcome = crate::transport::connect_local_stream(&connect_name).map(|_| ());
+            let _ = tx.send((outcome, started.elapsed()));
         });
-        let outcome = rx
+        let (outcome, waited) = rx
             .recv_timeout(Duration::from_secs(15))
             .expect("connect to a pipe with no free instance must give up within its timeout, not wait forever");
-        assert_eq!(outcome.expect_err("no instance is free").kind(), io::ErrorKind::TimedOut);
+        let err = outcome.expect_err("no instance is free");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(err.to_string().contains("stayed busy"), "the timeout must say why: {err}");
+        // A lower bound only: a loaded machine can only make the wait longer. Below it, the client gave
+        // up without waiting for an instance to come free.
+        assert!(
+            waited + Duration::from_millis(250) >= PIPE_CONNECT_TIMEOUT,
+            "connect gave up after {waited:?}, before waiting out {PIPE_CONNECT_TIMEOUT:?}"
+        );
 
         let bind_name = name.clone();
         let (btx, brx) = channel();
@@ -931,9 +956,11 @@ mod tests {
             );
             drop(guard);
             assert_eq!(
-                ret_rx.recv_timeout(Duration::from_secs(10)),
+                ret_rx.recv_timeout(Duration::from_secs(2)),
                 Ok(true),
-                "event {event}: dropping the guard must release the handler"
+                "event {event}: dropping the guard must release the handler at once, not at the end of its \
+                 {} ms budget",
+                TERMINATING_EVENT_BUDGET.as_millis()
             );
         }
 

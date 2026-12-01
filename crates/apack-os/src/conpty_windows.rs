@@ -734,6 +734,101 @@ mod tests {
         prepare_conpty_host().expect("the bundled conpty.dll sits beside this test executable");
     }
 
+    #[test]
+    fn program_search_tries_pathext_and_falls_back_to_the_bare_name() {
+        let system =
+            std::env::var_os("SystemRoot").map(|root| PathBuf::from(root).join("System32")).expect("SystemRoot");
+        let mut cmd = CommandBuilder::new("cmd");
+        cmd.env_clear();
+        cmd.env("PATH", &system);
+        cmd.env("PATHEXT", ".COM;.EXE");
+        let found = search_path(&cmd, OsStr::new("cmd"));
+        assert_eq!(PathBuf::from(&found), system.join("cmd.exe"), "`cmd` must resolve through PATHEXT");
+        assert_eq!(search_path(&cmd, OsStr::new("apack-no-such-program")), OsStr::new("apack-no-such-program"));
+        let mut no_path = CommandBuilder::new("cmd");
+        no_path.env_clear();
+        assert_eq!(search_path(&no_path, OsStr::new("cmd")), OsStr::new("cmd"), "no PATH, no search");
+    }
+
+    /// A relative working directory is made absolute against the broker's own, as before.
+    #[test]
+    fn relative_working_directory_is_made_absolute() {
+        let base = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(base.path().join("rel")).expect("mkdir");
+        std::env::set_current_dir(base.path()).expect("chdir");
+        let mut cmd = CommandBuilder::new("cmd.exe");
+        cmd.env_clear();
+        cmd.cwd("rel");
+        let got = current_directory(&cmd).expect("cwd");
+        let got = PathBuf::from(String::from_utf16(&got[..got.len() - 1]).expect("utf-16"));
+        assert!(got.is_absolute(), "{got:?}");
+        assert_eq!(
+            std::fs::canonicalize(&got).expect("canon"),
+            std::fs::canonicalize(base.path().join("rel")).expect("canon")
+        );
+    }
+
+    /// LOW: after `prepare_conpty_host`, a DLL loaded by bare name is no longer looked for in the
+    /// current directory (where a cloned repository could plant one).
+    #[test]
+    fn prepared_host_does_not_load_dlls_from_the_current_directory() {
+        use windows_sys::Win32::Foundation::FreeLibrary;
+        use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+
+        let planted = tempfile::tempdir().expect("tempdir");
+        std::fs::copy(bundled_conpty_path().expect("conpty path"), planted.path().join("apack-planted.dll"))
+            .expect("plant a DLL");
+        std::env::set_current_dir(planted.path()).expect("chdir");
+        prepare_conpty_host().expect("prepare");
+        let name = to_wide_nul(OsStr::new("apack-planted.dll"));
+        // SAFETY: `name` is a NUL-terminated UTF-16 module name; a module that loads is freed below.
+        let module = unsafe { LoadLibraryW(name.as_ptr()) };
+        if !module.is_null() {
+            // SAFETY: `module` was loaded just above and is freed once.
+            unsafe { FreeLibrary(module) };
+        }
+        assert!(module.is_null(), "a DLL in the current directory was loaded by bare name");
+    }
+
+    /// Every way the broker ends a session's leader ends it.
+    #[test]
+    fn child_and_killers_terminate_a_live_child() {
+        fn ended(child: &mut Box<dyn Child + Send + Sync>) -> Option<ExitStatus> {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(status) = child.try_wait().expect("try_wait") {
+                    return Some(status);
+                }
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::yield_now();
+            }
+        }
+        let long = ["/C", "ping -n 30 127.0.0.1 >nul"];
+
+        let mut by_child = spawn(&config(&long)).expect("spawn");
+        drain(&by_child.master);
+        assert!(by_child.child.try_wait().expect("try_wait").is_none(), "a live child has not exited");
+        by_child.child.kill().expect("kill via child");
+        assert_eq!(ended(&mut by_child.child).expect("killed via child").exit_code(), 1);
+
+        let mut by_killer = spawn(&config(&long)).expect("spawn");
+        drain(&by_killer.master);
+        by_killer.killer.kill().expect("kill via killer");
+        assert_eq!(ended(&mut by_killer.child).expect("killed via killer").exit_code(), 1);
+
+        let mut by_clone = spawn(&config(&long)).expect("spawn");
+        drain(&by_clone.master);
+        by_clone.child.clone_killer().kill().expect("kill via the child's cloned killer");
+        assert_eq!(ended(&mut by_clone.child).expect("killed via child's clone").exit_code(), 1);
+
+        let mut by_clone_of_killer = spawn(&config(&long)).expect("spawn");
+        drain(&by_clone_of_killer.master);
+        by_clone_of_killer.killer.clone_killer().kill().expect("kill via the killer's clone");
+        assert_eq!(ended(&mut by_clone_of_killer.child).expect("killed via killer's clone").exit_code(), 1);
+    }
+
     fn config(args: &[&str]) -> PtySpawnConfig {
         PtySpawnConfig {
             size: GridSize::new(80, 24).expect("grid"),
