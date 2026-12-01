@@ -572,3 +572,21 @@ describe('Cmd/Ctrl-click opens only what was drawn (H3 audit traces)', () => {
     expect(opened).toEqual(['https://evil.example/x'])
   })
 })
+
+describe('hovering a detected link', () => {
+  it('underlines every row a wrapped URL spans, and a click from any of them opens the same link', () => {
+    const opened: string[] = []
+    const { source, painted, point } = mountedView({ mac: true, onLink: (l) => opened.push(l.target) })
+    source.send(frame({ seq: 1, size: { cols: 20, rows: 4 }, rows: [row(0, 'go https://apack.dev', { wrapped: true }), row(1, '/docs/page and')] }))
+    painted()
+    point('pointermove', 5, 0, { at: 10 })
+    const scene = painted()
+    const underlines = (index: number) => scene.rows[index]!.lines.filter((l) => l.kind === 'single').map((l) => [l.column, l.cells])
+    expect(underlines(0)).toEqual([[3, 17]])
+    expect(underlines(1)).toEqual([[0, 10]])
+    point('pointermove', 2, 1, { at: 20 })
+    point('pointerdown', 2, 1, { button: 0, metaKey: true, at: 22 })
+    point('pointerup', 2, 1, { button: 0, metaKey: true, at: 24 })
+    expect(opened).toEqual(['https://apack.dev/docs/page'])
+  })
+})

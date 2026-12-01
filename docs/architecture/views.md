@@ -103,7 +103,12 @@ to force Canvas 2D).
   for `LINK_DWELL_MS` (400 ms), and no pointer move — a jitter, a move off it and back — shortens that. Moving
   onto a link that is already drawn stays instant. A click with no earlier pointer position (after a remount,
   or a pointer that never moved) goes through the same rule. Mouse reporting tells the program where the
-  pointer is, but a swap under it still dwells, so that knowledge does not let it win the race.
+  pointer is, but a swap under it still dwells, so that knowledge does not let it win the race. A detector reads
+  a cell drawn INVISIBLE (SGR 8) as spaces, so hidden text never extends a detected URL, and a detected URL is
+  underlined on every row it spans. A URL with userinfo (`https://github.com@evil.example`), detected or declared
+  with OSC 8, is not a link. Text whose colours make it unreadable (fg equal or close to bg) is left to
+  `Theme.minimumContrast`, which draws it readable: an equality test in the detector would need the resolved
+  palette and still miss a colour one step away.
 - **Accessibility:** Mirrors active viewport text in `[data-terminal-text]`.
 - **Optional `clock`:** Structural `{ after(ms, run): () => void }` injection lets hosts share one timer
   queue across many open views or run deterministic tests with zero runtime dependencies.
