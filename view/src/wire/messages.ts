@@ -413,7 +413,7 @@ export type BrokerMsg =
   | { readonly kind: 'attached'; readonly session: number; readonly streamId: number; readonly size: GridSize; readonly epoch: number; readonly firstActiveLine: number; readonly scrollbackLines: number; readonly foreground: ForegroundProcess | null; readonly statuses: readonly StatusRecord[] }
   | { readonly kind: 'waited'; readonly outcome: WaitOutcome }
   | { readonly kind: 'frame'; readonly frame: FrameUpdate }
-  | { readonly kind: 'rows'; readonly epoch: number; readonly rows: readonly PackedRow[] }
+  | { readonly kind: 'rows'; readonly epoch: number; readonly rows: readonly PackedRow[]; readonly truncated: boolean }
   | { readonly kind: 'pasted'; readonly outcome: PasteOutcome }
   | { readonly kind: 'spanReply'; readonly span: CellSpan | null }
   | { readonly kind: 'textReply'; readonly text: string }
@@ -956,6 +956,7 @@ export function encodeBrokerPayload(msg: BrokerMsg): { readonly msgType: number;
       if (msg.rows.length > MAX_ROWS_PER_FETCH) throw new WireError('LimitExceeded', 'wire limit exceeded: rows reply')
       w.varU64(msg.epoch)
       w.slice(msg.rows, encodePackedRow)
+      w.bool(msg.truncated)
       return { msgType: MsgType.ROWS, payload: w.toBytes() }
     case 'pasted':
       encodePasteOutcome(w, msg.outcome)
@@ -1192,6 +1193,7 @@ export function decodeBrokerMsg(msgType: number, payload: Uint8Array): BrokerMsg
         kind: 'rows',
         epoch: r.varU64(),
         rows: r.vecBounded(MAX_ROWS_PER_FETCH, 'rows reply', decodePackedRow),
+        truncated: r.bool(),
       }
       break
     }

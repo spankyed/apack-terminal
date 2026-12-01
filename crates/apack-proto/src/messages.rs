@@ -909,6 +909,10 @@ pub enum BrokerMsg {
         epoch: u64,
         /// Requested packed rows.
         rows: Vec<PackedRow>,
+        /// Whether the broker stopped short of the requested range because the next row would not fit
+        /// the frame budget. When `true`, lines after the last row may exist: ask for them again. When
+        /// `false`, a requested line with no row does not exist.
+        truncated: bool,
     },
     /// Reply to `Paste`.
     Pasted {
@@ -1154,9 +1158,10 @@ impl BrokerMsg {
             }
             Self::Waited { outcome } => outcome.encode(w),
             Self::Frame(frame) => frame.encode(w),
-            Self::Rows { epoch, rows } => {
+            Self::Rows { epoch, rows, truncated } => {
                 w.var_u64(*epoch);
                 w.slice(rows, |w, row| row.encode(w));
+                w.bool(*truncated);
             }
             Self::Pasted { outcome } => outcome.encode(w),
             Self::SpanReply { span } => w.opt(span.as_ref(), |w, s| s.encode(w)),
@@ -1270,6 +1275,7 @@ impl BrokerMsg {
             msg_type::ROWS => Self::Rows {
                 epoch: r.var_u64()?,
                 rows: r.vec_bounded(MAX_ROWS_PER_FETCH as usize, "rows reply", PackedRow::decode)?,
+                truncated: r.bool()?,
             },
             msg_type::PASTED => Self::Pasted { outcome: PasteOutcome::decode(&mut r)? },
             msg_type::SPAN_REPLY => Self::SpanReply { span: r.opt(CellSpan::decode)? },

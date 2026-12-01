@@ -1271,11 +1271,26 @@ export class BrokerSessionSource implements TerminalSource {
     return reply.outcome
   }
 
+  /**
+   * Fetches the rows of `[fromLine, fromLine + count)` that exist. A reply the broker cut short to fit its
+   * frame budget (`truncated`) is followed by a request for the rest, from after the last row it sent, so
+   * a line missing from the answer does not exist.
+   */
   async fetchRows(epoch: number, fromLine: number, count: number): Promise<readonly PackedRow[]> {
     this.ensureActive()
-    const reply = await this.client.request(this.streamId, { kind: 'fetchRows', epoch, fromLine, count })
-    if (reply.kind !== 'rows') throw new WireError('InvalidTag', `expected rows, got ${reply.kind}`)
-    return reply.rows
+    const end = fromLine + count
+    const rows: PackedRow[] = []
+    let from = fromLine
+    while (from < end) {
+      const reply = await this.client.request(this.streamId, { kind: 'fetchRows', epoch, fromLine: from, count: end - from })
+      if (reply.kind !== 'rows') throw new WireError('InvalidTag', `expected rows, got ${reply.kind}`)
+      rows.push(...reply.rows)
+      if (!reply.truncated) break
+      const next = (reply.rows.at(-1)?.line ?? from - 1) + 1
+      if (next <= from) throw new WireError('InvalidValue', 'truncated rows reply made no progress')
+      from = next
+    }
+    return rows
   }
 
   async wordAt(epoch: number, pos: CellPos): Promise<CellSpan | null> {

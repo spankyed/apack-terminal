@@ -1468,16 +1468,19 @@ impl<V: VtEngine> SessionMachine<V> {
                 }
                 let max_rows_bytes = apack_proto::MAX_FRAME_PAYLOAD.saturating_sub(4_096);
                 let mut rows = Vec::new();
-                self.vt.extract_history_rows(from_line, count.min(MAX_ROWS_PER_FETCH), max_rows_bytes, &mut rows);
+                let stopped =
+                    self.vt.extract_history_rows(from_line, count.min(MAX_ROWS_PER_FETCH), max_rows_bytes, &mut rows);
                 // Enforce the wire frame payload cap as defense-in-depth for custom `VtEngine` impls.
-                truncate_rows_to_budget(&mut rows, max_rows_bytes);
+                let cut = truncate_rows_to_budget(&mut rows, max_rows_bytes);
+                // A view marks lines it was not sent as absent unless the reply says it stopped short.
+                let truncated = stopped || cut;
                 effects.push(SessionEffect::Send {
                     conn,
                     stream_id: wire_stream,
                     attachment: att,
                     req_id,
                     priority: OutboundPriority::Bulk,
-                    msg: BrokerMsg::Rows { epoch: cur_epoch, rows },
+                    msg: BrokerMsg::Rows { epoch: cur_epoch, rows, truncated },
                 });
             }
             ClientMsg::WordAt { epoch, pos } => {
@@ -2364,7 +2367,9 @@ pub(crate) fn budget_frame_rows(rows: &mut Vec<PackedRow>, first_active_line: u6
     deferred
 }
 
-pub(crate) fn truncate_rows_to_budget(rows: &mut Vec<PackedRow>, max_rows_bytes: usize) {
+/// Keeps the longest prefix of `rows` that fits `max_rows_bytes` (always at least one row),
+/// answering whether any row was dropped.
+pub(crate) fn truncate_rows_to_budget(rows: &mut Vec<PackedRow>, max_rows_bytes: usize) -> bool {
     let mut used_bytes = 32usize;
     let mut keep_count = 0usize;
     for row in rows.iter() {
@@ -2375,7 +2380,9 @@ pub(crate) fn truncate_rows_to_budget(rows: &mut Vec<PackedRow>, max_rows_bytes:
         used_bytes = used_bytes.saturating_add(row_bytes);
         keep_count += 1;
     }
+    let cut = keep_count < rows.len();
     rows.truncate(keep_count);
+    cut
 }
 
 fn clamp_span(span: CellSpan, meta: &VtSnapshotMeta) -> Option<CellSpan> {

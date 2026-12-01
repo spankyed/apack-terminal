@@ -288,7 +288,7 @@ fn all_broker_messages() -> Vec<BrokerMsg> {
             images_gen: 5,
             full_sync: true,
         })),
-        BrokerMsg::Rows { epoch: 2, rows: vec![sample_row()] },
+        BrokerMsg::Rows { epoch: 2, rows: vec![sample_row()], truncated: true },
         BrokerMsg::Pasted { outcome: PasteOutcome::Unsafe },
         BrokerMsg::SpanReply { span: Some(span) },
         BrokerMsg::TextReply { text: "selected".to_owned() },
@@ -1104,7 +1104,7 @@ fn packed_row_style_piece_and_run_invariants() {
     };
     assert_eq!(plain.style(0), PackedStyle::default());
     assert_eq!(plain.link(0), "");
-    let ok_msg = BrokerMsg::Rows { epoch: 1, rows: vec![plain.clone()] };
+    let ok_msg = BrokerMsg::Rows { epoch: 1, rows: vec![plain.clone()], truncated: false };
     let mut w = Writer::new();
     ok_msg.encode(&mut w);
     assert_eq!(BrokerMsg::decode(msg_type::ROWS, w.as_slice()), Ok(ok_msg));
@@ -1116,7 +1116,7 @@ fn packed_row_style_piece_and_run_invariants() {
         PackedStyle { fg: 256, bg: 0x01_00_00_00, underline_color: 0x01_FF_FF_FF, flags: 0x03F7 },
     ];
     max_style_row.runs[0].style_idx = 1;
-    let ok_max_style = BrokerMsg::Rows { epoch: 1, rows: vec![max_style_row] };
+    let ok_max_style = BrokerMsg::Rows { epoch: 1, rows: vec![max_style_row], truncated: false };
     let mut w = Writer::new();
     ok_max_style.encode(&mut w);
     assert_eq!(BrokerMsg::decode(msg_type::ROWS, w.as_slice()), Ok(ok_max_style));
@@ -1130,7 +1130,7 @@ fn packed_row_style_piece_and_run_invariants() {
         let mut r = plain.clone();
         r.styles = vec![PackedStyle::default(), bad_style];
         let mut w = Writer::new();
-        BrokerMsg::Rows { epoch: 1, rows: vec![r] }.encode(&mut w);
+        BrokerMsg::Rows { epoch: 1, rows: vec![r], truncated: false }.encode(&mut w);
         assert_eq!(
             BrokerMsg::decode(msg_type::ROWS, w.as_slice()),
             Err(WireError::InvalidValue("invalid PackedStyle colour encoding"))
@@ -1140,7 +1140,7 @@ fn packed_row_style_piece_and_run_invariants() {
         let mut r = plain.clone();
         r.styles = vec![PackedStyle::default(), PackedStyle { flags: bad_flags, ..PackedStyle::default() }];
         let mut w = Writer::new();
-        BrokerMsg::Rows { epoch: 1, rows: vec![r] }.encode(&mut w);
+        BrokerMsg::Rows { epoch: 1, rows: vec![r], truncated: false }.encode(&mut w);
         assert_eq!(
             BrokerMsg::decode(msg_type::ROWS, w.as_slice()),
             Err(WireError::InvalidValue("invalid PackedStyle flags"))
@@ -1151,7 +1151,7 @@ fn packed_row_style_piece_and_run_invariants() {
     let mut bad_s0 = plain.clone();
     bad_s0.styles = vec![PackedStyle { fg: 1, ..PackedStyle::default() }];
     let mut w = Writer::new();
-    BrokerMsg::Rows { epoch: 1, rows: vec![bad_s0] }.encode(&mut w);
+    BrokerMsg::Rows { epoch: 1, rows: vec![bad_s0], truncated: false }.encode(&mut w);
     assert_eq!(
         BrokerMsg::decode(msg_type::ROWS, w.as_slice()),
         Err(WireError::InvalidValue("styles[0] must be default style"))
@@ -1159,14 +1159,14 @@ fn packed_row_style_piece_and_run_invariants() {
     let mut bad_l0 = plain.clone();
     bad_l0.links = vec!["https://not-empty".to_owned()];
     let mut w = Writer::new();
-    BrokerMsg::Rows { epoch: 1, rows: vec![bad_l0] }.encode(&mut w);
+    BrokerMsg::Rows { epoch: 1, rows: vec![bad_l0], truncated: false }.encode(&mut w);
     assert_eq!(BrokerMsg::decode(msg_type::ROWS, w.as_slice()), Err(WireError::InvalidValue("links[0] must be empty")));
 
     // Non-empty pieces without FLAG_HAS_PLACEHOLDER rejected
     let mut bad_piece_flag = sample_row();
     bad_piece_flag.flags &= !PackedRow::FLAG_HAS_PLACEHOLDER;
     let mut w = Writer::new();
-    BrokerMsg::Rows { epoch: 1, rows: vec![bad_piece_flag] }.encode(&mut w);
+    BrokerMsg::Rows { epoch: 1, rows: vec![bad_piece_flag], truncated: false }.encode(&mut w);
     assert_eq!(
         BrokerMsg::decode(msg_type::ROWS, w.as_slice()),
         Err(WireError::InvalidValue("pieces require FLAG_HAS_PLACEHOLDER"))
@@ -1187,7 +1187,7 @@ fn packed_row_style_piece_and_run_invariants() {
         let mut r = sample_row();
         r.pieces = vec![bad_piece];
         let mut w = Writer::new();
-        BrokerMsg::Rows { epoch: 1, rows: vec![r] }.encode(&mut w);
+        BrokerMsg::Rows { epoch: 1, rows: vec![r], truncated: false }.encode(&mut w);
         assert_eq!(BrokerMsg::decode(msg_type::ROWS, w.as_slice()), Err(WireError::InvalidValue(expected)));
     }
 
@@ -1197,7 +1197,7 @@ fn packed_row_style_piece_and_run_invariants() {
         bad.runs[0].col_start = col_start;
         bad.runs[0].col_len = col_len;
         let mut w = Writer::new();
-        BrokerMsg::Rows { epoch: 1, rows: vec![bad] }.encode(&mut w);
+        BrokerMsg::Rows { epoch: 1, rows: vec![bad], truncated: false }.encode(&mut w);
         assert_eq!(
             BrokerMsg::decode(msg_type::ROWS, w.as_slice()),
             Err(WireError::InvalidValue("invalid PackedRun column span"))
@@ -1208,7 +1208,7 @@ fn packed_row_style_piece_and_run_invariants() {
     let mut bad = plain.clone();
     bad.flags = 0x10;
     let mut w = Writer::new();
-    BrokerMsg::Rows { epoch: 1, rows: vec![bad] }.encode(&mut w);
+    BrokerMsg::Rows { epoch: 1, rows: vec![bad], truncated: false }.encode(&mut w);
     assert_eq!(
         BrokerMsg::decode(msg_type::ROWS, w.as_slice()),
         Err(WireError::InvalidValue("unknown PackedRow flag bits"))
@@ -1217,7 +1217,7 @@ fn packed_row_style_piece_and_run_invariants() {
     let mut bad = plain.clone();
     bad.runs[0].flags = 2;
     let mut w = Writer::new();
-    BrokerMsg::Rows { epoch: 1, rows: vec![bad] }.encode(&mut w);
+    BrokerMsg::Rows { epoch: 1, rows: vec![bad], truncated: false }.encode(&mut w);
     assert_eq!(
         BrokerMsg::decode(msg_type::ROWS, w.as_slice()),
         Err(WireError::InvalidValue("unknown PackedRun flag bits"))
@@ -1227,7 +1227,7 @@ fn packed_row_style_piece_and_run_invariants() {
     let mut bad = plain.clone();
     bad.runs[0].byte_len = 3;
     let mut w = Writer::new();
-    BrokerMsg::Rows { epoch: 1, rows: vec![bad] }.encode(&mut w);
+    BrokerMsg::Rows { epoch: 1, rows: vec![bad], truncated: false }.encode(&mut w);
     assert_eq!(
         BrokerMsg::decode(msg_type::ROWS, w.as_slice()),
         Err(WireError::InvalidValue("run byte range out of bounds or mid-UTF-8"))
@@ -1239,7 +1239,7 @@ fn packed_row_style_piece_and_run_invariants() {
         bad_utf8.runs[0].byte_offset = byte_offset;
         bad_utf8.runs[0].byte_len = byte_len;
         let mut w = Writer::new();
-        BrokerMsg::Rows { epoch: 1, rows: vec![bad_utf8] }.encode(&mut w);
+        BrokerMsg::Rows { epoch: 1, rows: vec![bad_utf8], truncated: false }.encode(&mut w);
         assert_eq!(
             BrokerMsg::decode(msg_type::ROWS, w.as_slice()),
             Err(WireError::InvalidValue("run byte range out of bounds or mid-UTF-8"))
@@ -1251,7 +1251,7 @@ fn packed_row_style_piece_and_run_invariants() {
     bad_style.styles = vec![PackedStyle::default()];
     bad_style.runs[0].style_idx = 1;
     let mut w = Writer::new();
-    BrokerMsg::Rows { epoch: 1, rows: vec![bad_style] }.encode(&mut w);
+    BrokerMsg::Rows { epoch: 1, rows: vec![bad_style], truncated: false }.encode(&mut w);
     assert_eq!(
         BrokerMsg::decode(msg_type::ROWS, w.as_slice()),
         Err(WireError::InvalidValue("run style_idx out of bounds"))
@@ -1261,7 +1261,7 @@ fn packed_row_style_piece_and_run_invariants() {
     bad_link.links = vec![String::new()];
     bad_link.runs[0].link_idx = 1;
     let mut w = Writer::new();
-    BrokerMsg::Rows { epoch: 1, rows: vec![bad_link] }.encode(&mut w);
+    BrokerMsg::Rows { epoch: 1, rows: vec![bad_link], truncated: false }.encode(&mut w);
     assert_eq!(
         BrokerMsg::decode(msg_type::ROWS, w.as_slice()),
         Err(WireError::InvalidValue("run link_idx out of bounds"))

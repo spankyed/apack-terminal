@@ -579,7 +579,7 @@ fn build_broker_vectors() -> Vec<BrokerVector> {
             name: "rows",
             stream_id: s3,
             req_id: r(21),
-            msg: BrokerMsg::Rows { epoch: 4, rows: vec![sample_packed_row()] },
+            msg: BrokerMsg::Rows { epoch: 4, rows: vec![sample_packed_row()], truncated: true },
         },
         BrokerVector {
             name: "pasted",

@@ -84,6 +84,11 @@ bad HMAC, or timeout closes the connection.
 | Per-Session Replies (`0x0300..=0x030A`) | `Frame`, `Rows`, `Pasted`, `SpanReply`, `TextReply`, `SearchMatches`, `SearchDelta`, `CommandsReply`, `CommandOutputReply`, `ImagesReply`, `ImageBlobChunk` | Differential `FrameUpdate` pushes, scrollback rows, paste outcome, word/line/text queries, incremental search matches/deltas, shell commands & output, Kitty image placements & chunks |
 | Per-Session Push Events (`0x0310..=0x0323`) | `Title`, `Bell`, `Clipboard`, `Notification`, `Progress`, `ProgramStatus`, `ProgramStatusCleared`, `CommandStarted`, `CommandFinished`, `CwdChanged`, `Exited`, `Output`, `Throttled`, `OutputDropped`, `StreamClosed` | Terminal metadata/events, vouched/claimed shell lifecycle, OSC 7501 status updates & clears, credit-bounded raw PTY `Output`, explicit backpressure notices (`Throttled`, `OutputDropped`), stream close |
 
+`Rows { epoch, rows, truncated }` answers `FetchRows` with the rows that fit one frame (`MAX_FRAME_PAYLOAD` less
+headroom). `truncated` is `true` exactly when the broker stopped short of the requested range for that budget with
+a row left unsent: the client asks again from after the last row it got. Only a reply with `truncated: false`
+means a requested line with no row does not exist, so a view never marks lines absent that were merely cut off.
+
 ## Flow Control & Backpressure (`crates/apack-core/src/flow.rs`)
 
 `apack-terminal` v2 strictly separates **conflatable visual state** from **ordered byte/event streams**:
