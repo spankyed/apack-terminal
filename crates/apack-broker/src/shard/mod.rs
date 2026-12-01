@@ -71,6 +71,8 @@ pub(crate) use pty_io::{drain_unix_pty_nonblocking, unix_pty_interest};
 pub(crate) use replay::{build_keyframe_engine, capture_keyframe, hydrate_slice_blobs, restore_machine_from_slice};
 
 use images::PendingImageLoad;
+#[cfg(windows)]
+pub(crate) use lifecycle::EndingStep;
 pub(crate) use lifecycle::{End, Ending};
 use protocol::{ExitedOnDrop, FgVerifyReq, ShardTelemetryAtomics, ShardWake, ThreadExited};
 
@@ -233,7 +235,7 @@ pub(crate) struct LiveSession {
     pub(crate) machine: SessionMachine<GhosttyEngine>,
     pub(crate) pty: Option<LivePty>,
     child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
-    killer: Option<Box<dyn portable_pty::ChildKiller + Send + Sync>>,
+    pub(crate) killer: Option<Box<dyn portable_pty::ChildKiller + Send + Sync>>,
     tree: Option<TreeGuard>,
     pid: Option<SignalTarget>,
     kept: bool,

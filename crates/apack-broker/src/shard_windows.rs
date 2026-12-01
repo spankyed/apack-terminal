@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use apack_os::pty_windows::{ConPtyBridge, ConPtyOutput};
 use apack_proto::types::SessionId;
 
-use crate::shard::{ExitDrainState, LivePty, LiveSession, ShardMailboxState, ShardRunner};
+use crate::shard::{EndingStep, ExitDrainState, LivePty, LiveSession, ShardMailboxState, ShardRunner};
 
 const WIN_PTY_WRITE_CHUNK_BYTES: usize = 65_536;
 
@@ -178,4 +178,19 @@ impl ShardRunner {
         }
         any_exhausted
     }
+}
+
+/// Windows [`EndingStep`] for an ending session: the job object already ended the tree when the
+/// session was asked to end; a leader still there at the grace is killed through its handle.
+pub(crate) fn progress_ending(sess: &mut LiveSession, now: Instant, grace: Duration) -> EndingStep {
+    if let Some(ending) = sess.ending.as_mut()
+        && !ending.swept
+        && now.saturating_duration_since(ending.since) >= grace
+    {
+        ending.swept = true;
+        if let Some(killer) = sess.killer.as_mut() {
+            let _ = killer.kill();
+        }
+    }
+    EndingStep::Reap
 }

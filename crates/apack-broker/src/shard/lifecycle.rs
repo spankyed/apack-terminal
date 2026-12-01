@@ -17,6 +17,8 @@ use apack_proto::types::{SessionId, SignalTarget};
 use apack_proto::types::{SignalKind, SignalScope};
 
 use crate::now_wall_ms;
+#[cfg(windows)]
+use crate::shard_windows::progress_ending;
 
 #[cfg(unix)]
 use super::PTY_READ_BUF_BYTES;
@@ -79,7 +81,7 @@ impl Ending {
 
 /// What ending a session needs next.
 #[derive(Debug, PartialEq, Eq)]
-enum EndingStep {
+pub(crate) enum EndingStep {
     /// Something is still to be waited for.
     Wait,
     /// The leader may be reaped and the session finished.
@@ -494,22 +496,6 @@ fn progress_ending(sess: &mut super::LiveSession, now: Instant, grace: Duration)
             if !leader_running && (nothing_left || ending.swept) { EndingStep::Reap } else { EndingStep::Wait }
         }
     }
-}
-
-#[cfg(not(unix))]
-fn progress_ending(sess: &mut super::LiveSession, now: Instant, grace: Duration) -> EndingStep {
-    // The job object already ended the tree when the session was asked to end; a leader still
-    // there at the grace is killed through its handle.
-    if let Some(ending) = sess.ending.as_mut()
-        && !ending.swept
-        && now.saturating_duration_since(ending.since) >= grace
-    {
-        ending.swept = true;
-        if let Some(killer) = sess.killer.as_mut() {
-            let _ = killer.kill();
-        }
-    }
-    EndingStep::Reap
 }
 
 /// The SIGKILL an ending's grace running out sends, by its [`End`]: for a hang-up, the leader that
