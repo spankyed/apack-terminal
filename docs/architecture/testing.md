@@ -29,12 +29,17 @@ wire codec and cross-language test vectors directly from `apack-proto`:
   `view/src/wire/messages.ts` are generated deterministically from `apack-proto` constants, bounds (such as
   `MAX_SEARCH_NEEDLE_BYTES`), tags, and declarative wire schemas.
 - **Golden wire vectors:** `crates/apack-broker/tests/wire_vectors_v2.rs` encodes every `ClientMsg` and
-  `BrokerMsg` variant (plus mutual HMAC-SHA256 proofs) into `node/wire-vectors-v2.json`.
+  `BrokerMsg` variant (plus mutual HMAC-SHA256 proofs) into `node/wire-vectors-v2.json`, each with its
+  decoded `value` keyed by the TypeScript field names. The values are written by hand from the Rust types
+  (`tests/wire_vectors_v2/value.rs`), never from the codegen schema, so a schema that reads a field into the
+  wrong name fails even though its bytes round-trip. The Rust test also requires that the vectors make such a
+  swap visible: every message type the codec knows has a vector, every pair of sibling fields differs in some
+  vector, every `Option` is both empty and full, and every variant of every enum appears.
 - **Drift & release lockstep gates:** `cargo xtask check-generated` fails CI if generated TS wire files or
   `node/wire-vectors-v2.json` drift from Rust, and `cargo xtask check-versions` fails CI if root `Cargo.toml`,
   workspace crates, `node/package.json` (plus platform `optionalDependencies`), `view/package.json`, or
-  `view/package-lock.json` drift out of lockstep. `view/tests/wire-vectors.spec.ts` decodes every broker vector
-  and re-encodes every client vector byte-for-byte in TypeScript on every CI run.
+  `view/package-lock.json` drift out of lockstep. `view/tests/wire-vectors.spec.ts` decodes every vector to its `value`,
+  re-encodes it byte-for-byte, and holds the set of message types its decoders know to the vectors'.
 
 ## 3. Unit, Integration, Cross-Platform & Real-Chromium E2E Suites
 

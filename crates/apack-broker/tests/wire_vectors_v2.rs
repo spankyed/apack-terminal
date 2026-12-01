@@ -21,6 +21,9 @@ use apack_proto::types::{
 };
 use apack_proto::{FIN_FRAME, PROTOCOL_VERSION};
 
+#[path = "wire_vectors_v2/value.rs"]
+mod value;
+
 fn to_hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -144,7 +147,7 @@ fn sample_packed_row() -> PackedRow {
     }
 }
 
-fn build_client_vectors() -> Vec<ClientVector> {
+fn build_base_client_vectors() -> Vec<ClientVector> {
     let sid = SessionId::new(7).unwrap();
     let stream = NonZeroStreamId::new(3).unwrap();
     let s3 = stream.as_stream_id();
@@ -412,7 +415,7 @@ fn build_client_vectors() -> Vec<ClientVector> {
     ]
 }
 
-fn build_broker_vectors() -> Vec<BrokerVector> {
+fn build_base_broker_vectors() -> Vec<BrokerVector> {
     let sid = SessionId::new(7).unwrap();
     let stream = NonZeroStreamId::new(3).unwrap();
     let s3 = stream.as_stream_id();
@@ -795,6 +798,288 @@ fn build_broker_vectors() -> Vec<BrokerVector> {
     ]
 }
 
+fn leak(name: String) -> &'static str {
+    Box::leak(name.into_boxed_str())
+}
+
+/// Every golden client vector: the hand-picked ones, then those that give every enum variant and every
+/// `Option` state a vector of its own and make sibling fields differ (`golden_vectors_make_every_swap_visible`).
+fn build_client_vectors() -> Vec<ClientVector> {
+    let mut out = build_base_client_vectors();
+    let sid = SessionId::new(7).unwrap();
+    let ctl = StreamId::CONTROL;
+    let s3 = NonZeroStreamId::new(3).unwrap().as_stream_id();
+    let mut req = 100;
+    let mut add = |out: &mut Vec<ClientVector>, name: String, stream_id: StreamId, msg: ClientMsg| {
+        req += 1;
+        let req_id = if stream_id == ctl { RequestId::from_raw(req) } else { RequestId::PUSH };
+        out.push(ClientVector { name: leak(name), stream_id, req_id, msg });
+    };
+
+    let scopes = [SignalScope::Leader, SignalScope::Group, SignalScope::Pid(SignalTarget::new(4321).unwrap())];
+    let signals = [
+        SignalKind::Hup,
+        SignalKind::Int,
+        SignalKind::Quit,
+        SignalKind::Term,
+        SignalKind::Kill,
+        SignalKind::Usr1,
+        SignalKind::Usr2,
+        SignalKind::Stop,
+        SignalKind::Cont,
+    ];
+    for (i, signal) in signals.into_iter().enumerate() {
+        let name = format!("signal_{signal:?}").to_lowercase();
+        add(&mut out, name, ctl, ClientMsg::Signal { session: sid, signal, scope: scopes[i % scopes.len()] });
+    }
+    for (name, condition) in [
+        ("wait_idle", WaitCondition::Idle),
+        ("wait_text", WaitCondition::Text(String::from("$ "))),
+        ("wait_exit", WaitCondition::Exit),
+    ] {
+        add(&mut out, name.into(), ctl, ClientMsg::Wait { session: sid, condition, timeout_ms: 2_500 });
+    }
+    add(
+        &mut out,
+        "attach_no_viewport".into(),
+        ctl,
+        ClientMsg::Attach {
+            session: sid,
+            stream_id: NonZeroStreamId::new(5).unwrap(),
+            flags: SubFlags::from_bits(SubFlags::VIEW).unwrap(),
+            initial_viewport: None,
+            initial_output_credit: 0,
+            initial_frame_credit: FrameCredit { max_frames: 2, max_bytes: 4_096 },
+        },
+    );
+    add(&mut out, "rewind_latest".into(), ctl, ClientMsg::Rewind { record_dir: String::from("/tmp/rec"), at_ms: None });
+    for (name, resize_policy, restore_from) in [
+        ("spawn_restore", ResizePolicy::LatestActive, Some(String::from("/tmp/rec/a"))),
+        ("spawn_explicit", ResizePolicy::ExplicitOverride, None),
+    ] {
+        add(
+            &mut out,
+            name.into(),
+            ctl,
+            ClientMsg::Spawn(Box::new(SpawnSpec {
+                argv: vec![String::from("zsh")],
+                cwd: None,
+                env: vec![],
+                size: GridSize::new(100, 30).unwrap(),
+                cell_px: CellPx { width: 7, height: 15 },
+                scrollback_limit: 0,
+                marks_key: None,
+                resize_policy,
+                record_dir: None,
+                restore_from,
+                image_files: true,
+                kept: false,
+            })),
+        );
+    }
+    for shape in [CursorShape::Underline, CursorShape::Hollow] {
+        let name = format!("set_cursor_defaults_{shape:?}").to_lowercase();
+        add(&mut out, name, s3, ClientMsg::SetCursorDefaults { shape, blinking: false });
+    }
+    for action in [KeyAction::Repeat, KeyAction::Release] {
+        let name = format!("key_{action:?}").to_lowercase();
+        let input = KeyInput {
+            code: String::from("KeyA"),
+            action,
+            modifiers: 0x01,
+            text: String::from("A"),
+            unshifted_codepoint: 'a' as u32,
+            composed: true,
+        };
+        add(&mut out, name, s3, ClientMsg::Key(input));
+    }
+    for action in [
+        PointerAction::Release,
+        PointerAction::Motion,
+        PointerAction::WheelUp,
+        PointerAction::WheelDown,
+        PointerAction::WheelLeft,
+        PointerAction::WheelRight,
+    ] {
+        let name = format!("pointer_{action:?}").to_lowercase();
+        let input = PointerInput {
+            action,
+            button: 2,
+            modifiers: 0x04,
+            x_px: 33,
+            y_px: 17,
+            cell_px: CellPx { width: 6, height: 12 },
+        };
+        add(&mut out, name, s3, ClientMsg::Pointer(input));
+    }
+    out
+}
+
+/// Every golden broker vector, as [`build_client_vectors`] is for the client.
+fn build_broker_vectors() -> Vec<BrokerVector> {
+    let mut out = build_base_broker_vectors();
+    let sid = SessionId::new(7).unwrap();
+    let ctl = StreamId::CONTROL;
+    let s3 = NonZeroStreamId::new(3).unwrap().as_stream_id();
+    let base = |name: &str| out.iter().find(|v| v.name == name).expect("base vector").msg.clone();
+    let frame = base("frame");
+    let chunk = base("image_blob_chunk");
+    let mut req = 100;
+    let mut add = |out: &mut Vec<BrokerVector>, name: String, stream_id: StreamId, msg: BrokerMsg| {
+        req += 1;
+        let req_id = if stream_id == ctl { RequestId::from_raw(req) } else { RequestId::PUSH };
+        out.push(BrokerVector { name: leak(name), stream_id, req_id, msg });
+    };
+
+    for code in [
+        ErrorCode::Handshake,
+        ErrorCode::Unauthorized,
+        ErrorCode::Malformed,
+        ErrorCode::NoSuchSession,
+        ErrorCode::NoSuchStream,
+        ErrorCode::Pty,
+        ErrorCode::OutsideSession,
+        ErrorCode::Unsupported,
+        ErrorCode::ResourceLimit,
+        ErrorCode::Busy,
+    ] {
+        let name = format!("error_{code:?}").to_lowercase();
+        add(&mut out, name, ctl, BrokerMsg::Error { code, message: format!("{code:?}") });
+    }
+    add(&mut out, "spawned_no_pid".into(), ctl, BrokerMsg::Spawned { session: sid, pid: None });
+    add(
+        &mut out,
+        "sessions_list_varied".into(),
+        ctl,
+        BrokerMsg::SessionsList {
+            sessions: vec![
+                SessionSummary {
+                    id: SessionId::new(8).unwrap(),
+                    size: GridSize::new(90, 20).unwrap(),
+                    alive: false,
+                    kept: true,
+                    rewound: false,
+                    title: String::new(),
+                    cwd: None,
+                    pid: None,
+                    foreground: None,
+                    created_ms: 1_600_000_000_000,
+                    dropped_events: 0,
+                },
+                SessionSummary {
+                    id: SessionId::new(9).unwrap(),
+                    size: GridSize::new(70, 22).unwrap(),
+                    alive: true,
+                    kept: false,
+                    rewound: true,
+                    title: String::from("vim"),
+                    cwd: Some(String::from("/src")),
+                    pid: Some(SignalTarget::new(5150).unwrap()),
+                    foreground: Some(ForegroundProcess { pid: SignalTarget::new(5151).unwrap(), name: None }),
+                    created_ms: 1_650_000_000_000,
+                    dropped_events: 7,
+                },
+            ],
+        },
+    );
+    let status = |state, kind, progress: Option<u8>, text: Option<&str>, changed, confirmed| StatusRecord {
+        id: format!("{state:?}-{changed}"),
+        state,
+        kind,
+        progress,
+        app: text.map(|t| format!("app-{t}")),
+        title: text.map(|t| format!("title-{t}")),
+        message: Some(format!("message-{changed}")),
+        changed,
+        since_ms: 1_700_000_000_000 + changed,
+        confirmed,
+    };
+    add(
+        &mut out,
+        "attached_statuses".into(),
+        ctl,
+        BrokerMsg::Attached {
+            session: sid,
+            stream_id: NonZeroStreamId::new(6).unwrap(),
+            size: GridSize::new(132, 43).unwrap(),
+            epoch: 2,
+            first_active_line: 7_000,
+            scrollback_lines: 6_500,
+            foreground: None,
+            statuses: vec![
+                status(StatusState::Idle, None, None, None, 2, Confirmed::Mismatched),
+                status(StatusState::Blocked, Some(BlockedKind::Question), Some(50), Some("q"), 3, Confirmed::Unknown),
+                status(StatusState::Blocked, Some(BlockedKind::Auth), Some(0), Some("a"), 4, Confirmed::Matched),
+                status(StatusState::Error, None, None, Some("e"), 5, Confirmed::Matched),
+            ],
+        },
+    );
+    for outcome in [WaitOutcome::Timeout, WaitOutcome::Exited] {
+        let name = format!("waited_{outcome:?}").to_lowercase();
+        add(&mut out, name, ctl, BrokerMsg::Waited { outcome });
+    }
+    if let BrokerMsg::Frame(f) = &frame {
+        let mut plain = f.clone();
+        plain.seq += 1;
+        plain.palette = None;
+        plain.modes = ViewModes { alt_screen: true, mouse: true, reverse_video: false, bracketed_paste: false };
+        plain.cursor = CursorState { shape: CursorShape::Underline, ..plain.cursor };
+        add(&mut out, "frame_no_palette".into(), s3, BrokerMsg::Frame(plain));
+        let mut partial = f.clone();
+        partial.seq += 2;
+        partial.palette = Some(PaletteOverrides { fg: None, bg: None, cursor: None, palette: vec![] });
+        partial.cursor = CursorState { shape: CursorShape::Hollow, ..partial.cursor };
+        add(&mut out, "frame_palette_defaults".into(), s3, BrokerMsg::Frame(partial));
+    }
+    add(&mut out, "pasted_pasted".into(), s3, BrokerMsg::Pasted { outcome: PasteOutcome::Pasted });
+    add(&mut out, "span_reply_none".into(), s3, BrokerMsg::SpanReply { span: None });
+    let record = |id, outcome| CommandRecord {
+        id,
+        command: None,
+        cwd: None,
+        started_ms: None,
+        finished_ms: None,
+        outcome,
+        prompt_line: None,
+        output_line: None,
+        end_line: None,
+    };
+    add(
+        &mut out,
+        "commands_reply_outcomes".into(),
+        s3,
+        BrokerMsg::CommandsReply {
+            commands: vec![
+                record(20, CommandOutcome::Running),
+                record(21, CommandOutcome::Unknown(UnknownReason::NoStatus)),
+                record(22, CommandOutcome::Unknown(UnknownReason::SessionEnded)),
+                record(23, CommandOutcome::Claimed(None)),
+            ],
+        },
+    );
+    add(&mut out, "command_output_reply_none".into(), s3, BrokerMsg::CommandOutputReply { text: None });
+    if let BrokerMsg::ImageBlobChunk { blob, total_bytes, offset, data, .. } = chunk {
+        let msg = BrokerMsg::ImageBlobChunk { blob, encoding: ImageEncoding::ZstdRgba, total_bytes, offset, data };
+        add(&mut out, "image_blob_chunk_zstd".into(), s3, msg);
+    }
+    for (state, percent) in [
+        (ProgressState::None, None),
+        (ProgressState::Error, Some(90)),
+        (ProgressState::Indeterminate, None),
+        (ProgressState::Paused, Some(10)),
+    ] {
+        let name = format!("progress_{state:?}").to_lowercase();
+        add(&mut out, name, s3, BrokerMsg::Progress { state, percent });
+    }
+    add(
+        &mut out,
+        "exited_signal".into(),
+        s3,
+        BrokerMsg::Exited { exit_code: None, signal: Some(String::from("SIGTERM")), survivors: Vec::new() },
+    );
+    out
+}
+
 fn build_malformed_vectors() -> Vec<MalformedVector> {
     let mut out = Vec::new();
 
@@ -1034,7 +1319,7 @@ fn build_malformed_vectors() -> Vec<MalformedVector> {
     out
 }
 
-fn generate_vectors_json() -> String {
+fn generate_vectors_json() -> (String, value::Coverage) {
     let mut fin_bytes = Vec::new();
     encode_fin(&mut fin_bytes);
     assert_eq!(fin_bytes, FIN_FRAME);
@@ -1099,6 +1384,7 @@ fn generate_vectors_json() -> String {
     let client_hmac = compute_client_proof(&secret, &client_nonce, &server_nonce);
     let server_hmac = compute_server_proof(&secret, &server_nonce, &client_nonce);
 
+    let mut coverage = value::Coverage::default();
     let mut json = String::new();
     json.push_str("{\n");
     let _ = writeln!(json, "  \"protocolVersion\": {PROTOCOL_VERSION},");
@@ -1116,9 +1402,11 @@ fn generate_vectors_json() -> String {
         let mut frame = Vec::new();
         v.msg.encode_to_frame(v.stream_id, v.req_id, &mut frame).unwrap();
         let comma = if i + 1 < client_vecs.len() { "," } else { "" };
+        let mut decoded = String::new();
+        value::client_msg(&mut coverage, &v.msg).render(&mut decoded);
         let _ = writeln!(
             json,
-            "    {{ \"name\": {}, \"streamId\": {}, \"msgType\": {}, \"reqId\": {}, \"hex\": {} }}{comma}",
+            "    {{ \"name\": {}, \"streamId\": {}, \"msgType\": {}, \"reqId\": {}, \"hex\": {}, \"value\": {decoded} }}{comma}",
             json_str(v.name),
             v.stream_id.raw(),
             v.msg.msg_type(),
@@ -1133,9 +1421,11 @@ fn generate_vectors_json() -> String {
         let mut frame = Vec::new();
         v.msg.encode_to_frame(v.stream_id, v.req_id, &mut frame).unwrap();
         let comma = if i + 1 < broker_vecs.len() { "," } else { "" };
+        let mut decoded = String::new();
+        value::broker_msg(&mut coverage, &v.msg).render(&mut decoded);
         let _ = writeln!(
             json,
-            "    {{ \"name\": {}, \"streamId\": {}, \"msgType\": {}, \"reqId\": {}, \"hex\": {} }}{comma}",
+            "    {{ \"name\": {}, \"streamId\": {}, \"msgType\": {}, \"reqId\": {}, \"hex\": {}, \"value\": {decoded} }}{comma}",
             json_str(v.name),
             v.stream_id.raw(),
             v.msg.msg_type(),
@@ -1159,12 +1449,12 @@ fn generate_vectors_json() -> String {
     }
     json.push_str("  ]\n");
     json.push_str("}\n");
-    json
+    (json, coverage)
 }
 
 #[test]
 fn golden_wire_vectors_v2_match_committed_file() {
-    let generated = generate_vectors_json();
+    let (generated, _) = generate_vectors_json();
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf();
     let path = root.join("node").join("wire-vectors-v2.json");
 
@@ -1181,4 +1471,35 @@ fn golden_wire_vectors_v2_match_committed_file() {
         committed_norm, generated,
         "node/wire-vectors-v2.json drifted from apack-proto; regenerate with UPDATE_VECTORS=1 cargo test -p apack-broker --test wire_vectors_v2"
     );
+}
+
+/// The vectors make a swap of two fields, or of two variants' names, visible: every pair of sibling
+/// fields differs in some vector, every `Option` is both empty and full in some vector, and every
+/// variant of every enum is in some vector.
+#[test]
+fn golden_vectors_make_every_swap_visible() {
+    let (_, coverage) = generate_vectors_json();
+    let gaps = coverage.gaps();
+    assert!(gaps.is_empty(), "{} gaps:\n{}", gaps.len(), gaps.join("\n"));
+}
+
+/// The vectors hold every message type the Rust codec knows, and nothing else: a type is known when
+/// decoding an empty payload of it fails for any reason other than an unknown tag.
+#[test]
+fn golden_vectors_cover_every_msg_type() {
+    use std::collections::BTreeSet;
+    let known = |decode: &dyn Fn(u16) -> Option<apack_proto::codec::WireError>, side: &str| -> BTreeSet<u16> {
+        (0..=u16::MAX)
+            .filter(|&t| {
+                !matches!(decode(t), Some(apack_proto::codec::WireError::InvalidTag { kind, tag }) if kind == side && tag == t)
+            })
+            .collect()
+    };
+    let client_known = known(&|t| ClientMsg::decode(t, &[]).err(), "ClientMsg");
+    let broker_known = known(&|t| BrokerMsg::decode(t, &[]).err(), "BrokerMsg");
+    let client_vectors: BTreeSet<u16> = build_client_vectors().iter().map(|v| v.msg.msg_type()).collect();
+    let broker_vectors: BTreeSet<u16> = build_broker_vectors().iter().map(|v| v.msg.msg_type()).collect();
+    assert_eq!(client_vectors, client_known);
+    assert_eq!(broker_vectors, broker_known);
+    assert!(client_known.is_disjoint(&broker_known));
 }

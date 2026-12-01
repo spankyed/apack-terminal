@@ -54,6 +54,8 @@ interface GoldenFrame {
   readonly msgType: number
   readonly reqId: number
   readonly hex: string
+  /** The message Rust encoded, keyed by the TypeScript field names (`crates/apack-broker/tests/wire_vectors_v2/value.rs`). */
+  readonly value: unknown
 }
 
 interface GoldenFile {
@@ -94,6 +96,67 @@ function toHex(bytes: Uint8Array): string {
 }
 
 const golden = goldenRaw as GoldenFile
+
+/**
+ * A decoded message in the shape Rust writes each vector's `value`: bytes as lowercase hex, and a
+ * `PackedRow` as what it means (each run's text and named fields) rather than its packed words.
+ */
+function normalize(value: unknown): unknown {
+  if (value instanceof Uint8Array) return toHex(value)
+  if (Array.isArray(value)) return value.map(normalize)
+  if (value === null || typeof value !== 'object') return value
+  const obj = value as Record<string, unknown>
+  if (obj.runs instanceof Uint32Array && obj.styles instanceof Uint32Array && typeof obj.text === 'string') {
+    const text = obj.text
+    const runs = obj.runs
+    const styles = obj.styles
+    const runList = []
+    for (let i = 0; i < runs.length; i += 4) {
+      const [col, txt, sl, flags] = [runs[i]!, runs[i + 1]!, runs[i + 2]!, runs[i + 3]!]
+      const start = txt & 0xffff
+      runList.push({
+        colStart: col & 0xffff,
+        colLen: col >>> 16,
+        text: text.slice(start, start + (txt >>> 16)),
+        styleIdx: sl & 0xffff,
+        linkIdx: sl >>> 16,
+        flags,
+      })
+    }
+    const styleList = []
+    for (let i = 0; i < styles.length; i += 4) {
+      styleList.push({ fg: styles[i]!, bg: styles[i + 1]!, underlineColor: styles[i + 2]!, flags: styles[i + 3]! })
+    }
+    return {
+      line: obj.line,
+      flags: obj.flags,
+      text,
+      runs: runList,
+      styles: styleList,
+      links: obj.links,
+      pieces: normalize(obj.pieces ?? []),
+    }
+  }
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(obj)) out[k] = normalize(v)
+  return out
+}
+
+/** Every `msgType` a decoder knows: those it does not refuse as an unknown tag. */
+function knownTypes(decode: (msgType: number, payload: Uint8Array) => unknown, side: string): Set<number> {
+  const known = new Set<number>()
+  for (let t = 0; t <= 0xffff; t += 1) {
+    try {
+      decode(t, new Uint8Array(0))
+      known.add(t)
+    } catch (err) {
+      if (!(err instanceof WireError && err.kind === 'InvalidTag' && err.message === `invalid ${side} wire tag ${t}`)) {
+        known.add(t)
+      }
+    }
+  }
+  return known
+}
 
 describe('v2 golden wire vectors (Rust <-> TypeScript parity)', () => {
   it('matches FIN_FRAME and mutual HMAC-SHA256 golden vector byte-for-byte', () => {
@@ -149,6 +212,29 @@ describe('v2 golden wire vectors (Rust <-> TypeScript parity)', () => {
       const reencoded = encodeBrokerFrame(vec.streamId, vec.reqId, decoded)
       expect(toHex(reencoded), `round-trip mismatch for ${vec.name}`).toBe(vec.hex)
     }
+  })
+
+  // With the byte round-trips above, this also holds the encoders to Rust: the object they re-encode
+  // to the same bytes is the one Rust encoded, field by field.
+  it('decodes every vector to the value Rust encoded, field by field', () => {
+    for (const vec of golden.client) {
+      const [f] = new FrameDecoder().push(fromHex(vec.hex))
+      if (f?.kind !== 'frame') throw new Error(vec.name)
+      expect(normalize(decodeClientMsg(f.header.msgType, f.payload)), vec.name).toStrictEqual(vec.value)
+    }
+    for (const vec of golden.broker) {
+      const [f] = new FrameDecoder().push(fromHex(vec.hex))
+      if (f?.kind !== 'frame') throw new Error(vec.name)
+      expect(normalize(decodeBrokerMsg(f.header.msgType, f.payload)), vec.name).toStrictEqual(vec.value)
+    }
+  })
+
+  it('covers every message type, and the decoders know no others', () => {
+    const clientTypes = new Set(golden.client.map((v) => v.msgType))
+    const brokerTypes = new Set(golden.broker.map((v) => v.msgType))
+    expect(new Set([...clientTypes, ...brokerTypes])).toEqual(new Set(Object.values(MsgType)))
+    expect(knownTypes(decodeClientMsg, 'ClientMsg')).toEqual(clientTypes)
+    expect(knownTypes(decodeBrokerMsg, 'BrokerMsg')).toEqual(brokerTypes)
   })
 
   it('rejects every malformed frame/payload vector with WireError', () => {
