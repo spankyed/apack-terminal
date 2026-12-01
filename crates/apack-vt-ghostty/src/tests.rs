@@ -2261,3 +2261,18 @@ fn audit_m7_hyperlink_uris_are_hashed_and_decoded_once_per_run() {
     let idx: Vec<u16> = out[0].runs.iter().map(|r| r.link_idx).collect();
     assert_eq!(idx, vec![1, 2, 1, 2, 1, 2, 1, 2]);
 }
+
+/// Audit M5: `libghostty-vt` reports overlapping matches (`aa` three times in `aaaa`), which is
+/// what `search_matches_overlap` tells the session: a line's matches do not depend on where its
+/// logical line starts, so evicting the head of a wrapped line leaves the tail's matches as they were.
+#[test]
+fn audit_m5_libghostty_search_reports_overlapping_matches() {
+    let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(20, 5))).unwrap();
+    vt.feed(b"aaaa\r\nxaaax", &mut Vec::new());
+    let m = vt.meta();
+    let mut out = Vec::new();
+    let _ = vt.search_lines(m.oldest_line(), m.total_lines(), "aa", true, 100, &mut out);
+    let at: Vec<(u64, u16)> = out.iter().map(|s| (s.start.line, s.start.col)).collect();
+    assert_eq!(at, vec![(0, 0), (0, 1), (0, 2), (1, 1), (1, 2)]);
+    assert!(vt.search_matches_overlap());
+}

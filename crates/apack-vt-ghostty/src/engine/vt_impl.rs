@@ -303,6 +303,11 @@ impl VtEngine for GhosttyEngine {
         out
     }
 
+    /// `libghostty-vt` reports every occurrence, overlapping ones included.
+    fn search_matches_overlap(&self) -> bool {
+        true
+    }
+
     fn search_lines(
         &self,
         from_line: u64,

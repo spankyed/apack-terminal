@@ -300,6 +300,11 @@ impl VtEngine for StubVt {
         format!("rect:{}:{}", span.start.col, span.end.col)
     }
 
+    // Rows are searched one by one, so where a logical line starts never moves a match.
+    fn search_matches_overlap(&self) -> bool {
+        true
+    }
+
     fn search_lines(
         &self,
         from_line: u64,
@@ -3608,6 +3613,11 @@ fn pr114_round6_cumulative_search_cap_and_text_of_oob() {
     }
 
     impl VtEngine for DenseSearchVt {
+        // Matches are counted per line, so where a logical line starts never moves one.
+        fn search_matches_overlap(&self) -> bool {
+            true
+        }
+
         fn feed(&mut self, bytes: &[u8], _events: &mut Vec<VtEvent>) {
             let cmd = core::str::from_utf8(bytes).unwrap_or("");
             if let Some(rest) = cmd.strip_prefix("ADD:") {

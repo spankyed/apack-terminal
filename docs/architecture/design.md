@@ -126,6 +126,11 @@ Repeatable throughput, frame-budget, scrollback, WAL, and proxy-RTT benchmarks l
   logical lines) once and looking for every waiter's text in them; only an epoch change searches the
   whole terminal per waiter. A session keeps at most `MAX_SEARCH_WATCHES_PER_SESSION = 16` search
   watches (one per stream); a `SetSearch` from another stream past that is refused with `ResourceLimit`.
+  A watch's counts are kept per line from deltas over the lines output changed. `libghostty-vt` reports
+  overlapping matches (`aa` three times in `aaaa`), so a line's matches never depend on where its logical
+  line starts; for an engine whose matches do not overlap (`VtEngine::search_matches_overlap` is `false`,
+  the default) the session also searches again the first logical line left after scrollback eviction and
+  the logical line after a changed range, whose starts those changes can move.
 
 ## Process-Tree & Lifetime Model (`apack-os`, `apack-core/src/lease.rs`)
 

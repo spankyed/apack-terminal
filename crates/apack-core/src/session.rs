@@ -1884,6 +1884,7 @@ impl<V: VtEngine> SessionMachine<V> {
 
     fn flush_searches(&mut self, effects: &mut Vec<SessionEffect>) {
         let meta = self.vt.meta();
+        let overlapping = self.vt.search_matches_overlap();
         let oldest = meta.oldest_line();
         let total_lines = meta.total_lines();
         let mut expanded_ranges: Vec<(StreamKey, u64, u64)> = Vec::new();
@@ -1935,11 +1936,24 @@ impl<V: VtEngine> SessionMachine<V> {
             } else {
                 None
             };
-            if watch.dirty_range.take().is_some() {
-                let (clamped_from, clamped_to) = expanded_ranges
+            // Matches that do not overlap depend on where their logical line starts, so a change
+            // that moves a line's start moves the matches after it in that line: when eviction cut
+            // the head off the first logical line left, search that line again, and when a change
+            // split a line, search the part after the change (the next logical line) again.
+            let line_end = |line: u64| self.vt.line_at(line).map_or(line, |l| l.end.line).saturating_add(1);
+            let dirty = watch.dirty_range.take().map(|_| {
+                let (lo, hi) = expanded_ranges
                     .iter()
                     .find(|(k, _, _)| *k == (conn, stream_id))
                     .map_or((oldest, oldest), |&(_, lo, hi)| (lo, hi));
+                if overlapping || hi >= total_lines { (lo, hi) } else { (lo, line_end(hi).min(total_lines)) }
+            });
+            let head = eviction.filter(|_| !overlapping).map(|_| (oldest, line_end(oldest).min(total_lines)));
+            let range = match (dirty, head) {
+                (Some((lo, hi)), Some((head_lo, head_hi))) => Some((lo.min(head_lo), hi.max(head_hi))),
+                (dirty, head) => dirty.or(head),
+            };
+            if let Some((clamped_from, clamped_to)) = range {
                 let mut added = Vec::new();
                 let mut truncated = self.vt.search_lines(
                     clamped_from,
