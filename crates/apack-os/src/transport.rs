@@ -405,6 +405,16 @@ pub fn connect_local_stream(socket: &str) -> io::Result<Stream> {
     Stream::connect(name)
 }
 
+/// Whether a peer the kernel reports as `peer` (a uid, or a SID) is the user `own`. An identity the
+/// kernel could not report is never the user.
+///
+/// This is the decision every owner check makes, kept apart from the kernel queries so it is tested
+/// (and mutation-tested) on its own: CI has one OS user, so a query wrapper can only ever be shown a
+/// peer that is the same user.
+pub fn is_same_user<T: PartialEq + ?Sized>(peer: Option<&T>, own: &T) -> bool {
+    peer.is_some_and(|p| p == own)
+}
+
 /// Verifies (client-side) via kernel credentials (`SO_PEERCRED`/`getpeereid` on Unix,
 /// `GetSecurityInfo` pipe owner SID on Windows) that the broker endpoint belongs to the current user.
 pub fn verify_peer_is_current_user(stream: &Stream) -> io::Result<bool> {
@@ -417,7 +427,7 @@ pub fn verify_peer_is_current_user(stream: &Stream) -> io::Result<bool> {
     {
         use interprocess::local_socket::traits::StreamCommon as _;
         let user = crate::current_euid();
-        Ok(stream.peer_creds()?.euid() == Some(user))
+        Ok(is_same_user(stream.peer_creds()?.euid().as_ref(), &user))
     }
 }
 
@@ -803,6 +813,25 @@ pub fn write_vectored_some(writer: &mut impl Write, slices: &[IoSlice<'_>]) -> i
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(err),
         }
+    }
+}
+
+#[cfg(test)]
+mod same_user_tests {
+    use super::is_same_user;
+
+    /// A peer that is another user, or whose identity the kernel could not report, is refused.
+    #[test]
+    fn only_the_same_reported_identity_is_the_user() {
+        let own = 501u32;
+        assert!(is_same_user(Some(&own), &own));
+        assert!(!is_same_user(Some(&0), &own), "root is not the user");
+        assert!(!is_same_user(Some(&502), &own));
+        assert!(!is_same_user(None, &own));
+        let sid = "S-1-5-21-1-2-3-1001";
+        assert!(is_same_user(Some("S-1-5-21-1-2-3-1001"), sid));
+        assert!(!is_same_user(Some("S-1-5-21-1-2-3-1002"), sid));
+        assert!(!is_same_user(None, sid));
     }
 }
 
