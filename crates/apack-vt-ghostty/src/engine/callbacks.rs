@@ -132,6 +132,17 @@ pub(super) unsafe extern "C" fn cb_title_changed(term: sys::Terminal, userdata: 
     });
 }
 
+// SAFETY: `libghostty-vt` calls this synchronously with our `CallbackBox` pointer after a full reset (RIS).
+pub(super) unsafe extern "C" fn cb_reset(_term: sys::Terminal, userdata: *mut std::ffi::c_void) {
+    ffi_guard((), || {
+        if userdata.is_null() {
+            return;
+        }
+        // SAFETY: `userdata` is our live `CallbackState`.
+        unsafe { &mut *userdata.cast::<CallbackState>() }.full_reset = true;
+    });
+}
+
 // SAFETY: `libghostty-vt` calls this synchronously with our `CallbackBox` pointer.
 pub(super) unsafe extern "C" fn cb_bell(_term: sys::Terminal, userdata: *mut std::ffi::c_void) {
     ffi_guard((), || {

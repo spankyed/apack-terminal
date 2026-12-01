@@ -1,12 +1,17 @@
-//! A byte-capped allocator for terminals decoded from snapshots.
+//! The allocator every engine terminal allocates through, byte-capped while a snapshot is decoded.
+//!
+//! Each terminal gets its own [`CappedAllocator`] backed by Rust's global allocator, with no
+//! `resize` or `remap` (the library grows a block by allocating, copying and freeing), so the
+//! memory a terminal frees is reused: with the library's default allocator, or with `remap` done by
+//! `realloc`, the buffers of ended Kitty transfers (up to about 90 MB each) kept adding to the
+//! process's resident memory, where this way it stays flat (`audit_h1_rss_of_an_endless_chunked_transfer`).
 //!
 //! A snapshot declares the sizes the decoder allocates for (records, pages, images) before their
 //! bytes are read, so a few hostile bytes could ask for gigabytes. The decoder and the terminal it
-//! returns allocate through this allocator, which refuses any allocation that would take what is
-//! live past its cap while the snapshot is decoded: the decode then fails with `OUT_OF_MEMORY` and
-//! the restore falls back like any other bad snapshot. Once decoded, the terminal keeps using it with
-//! no cap (it is held to the engine's own limits like any other terminal), so it lives as long as the
-//! terminal does.
+//! returns allocate through an allocator that refuses any allocation that would take what is live
+//! past its cap while the snapshot is decoded: the decode then fails with `OUT_OF_MEMORY` and the
+//! restore falls back like any other bad snapshot. Once decoded, the cap is lifted (the terminal is
+//! held to the engine's own limits like any other), and the allocator lives as long as the terminal.
 
 use std::alloc::Layout;
 use std::cell::Cell;

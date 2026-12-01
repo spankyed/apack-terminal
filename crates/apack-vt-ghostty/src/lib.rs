@@ -34,6 +34,14 @@ pub const GLOBAL_IMAGE_STORE_BYTES: usize = 256 << 20;
 /// Per-session `libghostty-vt` Kitty graphics storage limit (`64 MiB`).
 pub const SESSION_IMAGE_STORAGE_BYTES: u64 = 64 << 20;
 
+/// Most bytes of Kitty graphics APCs a screen may write during one transfer (about `90.7 MiB`):
+/// the base64 size of [`SESSION_IMAGE_STORAGE_BYTES`] plus a sixteenth for the chunks' own keys and
+/// terminators. A transfer past it could never be stored once decoded, so it is ended there.
+pub const KITTY_TRANSFER_MAX_BYTES: u64 = {
+    let base64 = SESSION_IMAGE_STORAGE_BYTES.div_ceil(3) * 4;
+    base64 + base64 / 16
+};
+
 /// Per-session `libghostty-vt` scrollback memory cap (`256 MiB`, matching v1 `HISTORY_BYTES`).
 pub const SCROLLBACK_MAX_BYTES: usize = 256 << 20;
 

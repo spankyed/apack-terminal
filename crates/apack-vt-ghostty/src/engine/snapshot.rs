@@ -11,7 +11,7 @@ use crate::{SESSION_IMAGE_STORAGE_BYTES, UNKNOWN_OSC_MAX_BYTES};
 use super::alloc::CappedAllocator;
 use super::callbacks::{
     cb_bell, cb_clipboard_write, cb_notification, cb_program_status, cb_progress, cb_pwd_changed, cb_render_hold,
-    cb_semantic_prompt, cb_size, cb_title_changed, cb_unknown_sequence, cb_write_pty, ffi_guard,
+    cb_reset, cb_semantic_prompt, cb_size, cb_title_changed, cb_unknown_sequence, cb_write_pty, ffi_guard,
 };
 use super::ffi_queries::{handle_at_ground, query_alt_screen, query_scrollback_rows, read_u16, track_active_top};
 use super::vt_impl::apply_cursor_defaults;
@@ -88,7 +88,7 @@ impl GhosttyEngine {
             // The decode is over: the terminal is held to the engine's own limits from here. The old
             // handle's allocator, if it had one, goes now: the old handle is already freed.
             alloc.uncap();
-            self.restore_alloc = Some(alloc);
+            self.alloc = alloc;
         }
         (res, usage)
     }
@@ -96,7 +96,7 @@ impl GhosttyEngine {
     fn restore_snapshot_with(&mut self, snapshot: &[u8], alloc: &CappedAllocator) -> Result<(), GhosttyError> {
         let mut decoder: sys::SnapshotDecoder = std::ptr::null_mut();
         // SAFETY: `decoder` is a valid out-pointer; `snapshot` outlives the decoder below, and `alloc`
-        // outlives the decoder and the terminal it returns (kept in `self.restore_alloc` on success,
+        // outlives the decoder and the terminal it returns (kept in `self.alloc` on success,
         // dropped by the caller only after both are freed on failure).
         GhosttyError::check("ghostty_snapshot_decoder_new_buf", unsafe {
             sys::ghostty_snapshot_decoder_new_buf(alloc.as_ptr(), &raw mut decoder, snapshot.as_ptr(), snapshot.len())
@@ -269,6 +269,7 @@ impl GhosttyEngine {
             (sys::TerminalOption::PROGRESS_REPORT, cb_progress as *const std::ffi::c_void, "PROGRESS_REPORT"),
             (sys::TerminalOption::PROGRAM_STATUS, cb_program_status as *const std::ffi::c_void, "PROGRAM_STATUS"),
             (sys::TerminalOption::UNKNOWN_SEQUENCE, cb_unknown_sequence as *const std::ffi::c_void, "UNKNOWN_SEQUENCE"),
+            (sys::TerminalOption::RESET, cb_reset as *const std::ffi::c_void, "RESET"),
         ] {
             // SAFETY: each callback matches the exact `extern "C"` signature for its `TerminalOption`.
             GhosttyError::check(name, unsafe { sys::ghostty_terminal_set(handle, opt, func) })?;

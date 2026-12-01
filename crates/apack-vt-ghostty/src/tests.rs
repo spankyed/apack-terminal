@@ -2276,3 +2276,151 @@ fn audit_m5_libghostty_search_reports_overlapping_matches() {
     assert_eq!(at, vec![(0, 0), (0, 1), (0, 2), (1, 1), (1, 2)]);
     assert!(vt.search_matches_overlap());
 }
+
+/// One Kitty continuation chunk (`m=1`) of 4,096 base64 bytes.
+fn kitty_continuation() -> String {
+    format!("\x1b_Gm=1;{}\x1b\\", "A".repeat(4096))
+}
+
+/// A Kitty transfer of `base64` sent in 4,096-byte chunks, the first carrying `keys`.
+fn kitty_chunked(keys: &str, base64: &str) -> Vec<u8> {
+    let chunks: Vec<&[u8]> = base64.as_bytes().chunks(4096).collect();
+    let mut out = Vec::with_capacity(base64.len() + chunks.len() * 16);
+    for (n, chunk) in chunks.iter().enumerate() {
+        let more = u8::from(n + 1 < chunks.len());
+        if n == 0 {
+            out.extend(format!("\x1b_G{keys},m={more};").into_bytes());
+        } else {
+            out.extend(format!("\x1b_Gm={more};").into_bytes());
+        }
+        out.extend_from_slice(chunk);
+        out.extend_from_slice(b"\x1b\\");
+    }
+    out
+}
+
+/// Base64 of `len` zero bytes.
+fn zeros_base64(len: usize) -> String {
+    let mut out = "A".repeat(len / 3 * 4);
+    match len % 3 {
+        1 => out.push_str("AA=="),
+        2 => out.push_str("AAA="),
+        _ => {}
+    }
+    out
+}
+
+/// Audit H1 (`a_kitty_incomplete_plateau`): a chunked transfer that never ends is ended once its
+/// screen has been written more Kitty APC bytes than an image that fits the storage limit could
+/// take, so the library's buffer for it stops growing, and a transfer after it still loads.
+#[test]
+fn audit_h1_an_endless_chunked_transfer_is_ended_at_the_storage_limit() {
+    let cap = crate::KITTY_TRANSFER_MAX_BYTES;
+    let chunk = kitty_continuation();
+    let block = chunk.repeat(256);
+    let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(80, 24))).unwrap();
+    let mut ev = Vec::new();
+    vt.feed(format!("\x1b_Gi=1,f=32,s=1,v=1,m=1;{}\x1b\\", "A".repeat(4096)).as_bytes(), &mut ev);
+    let mut most = 0;
+    for _ in 0..(cap as usize / block.len() + 16) {
+        vt.feed(block.as_bytes(), &mut ev);
+        most = most.max(vt.kitty_transfer_bytes());
+        assert!(vt.kitty_transfer_bytes() <= cap + chunk.len() as u64, "{} bytes in flight", vt.kitty_transfer_bytes());
+    }
+    assert!(most > cap - block.len() as u64, "the transfer must have reached the limit ({most})");
+    assert_eq!(vt.kitty_transfers_aborted(), 1, "ended once, at the limit");
+
+    // Once the program ends its own transfer, another one loads.
+    vt.feed(b"\x1b_Gm=0,q=2;\x1b\\", &mut ev);
+    let image = kitty_chunked("a=T,f=32,s=2,v=2,i=2,C=1,q=2", &zeros_base64(16));
+    vt.feed(&image, &mut ev);
+    assert_eq!(vt.placement_counts().get(&2), Some(&1));
+}
+
+/// Audit H1: an image just under the storage limit (4000 x 4000 RGBA, 64,000,000 bytes, about
+/// 85 MB of base64) loads, and so do several images whose transfers add up past the limit.
+#[test]
+fn audit_h1_images_under_the_storage_limit_load_however_many() {
+    let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(80, 24))).unwrap();
+    let mut ev = Vec::new();
+    let big = kitty_chunked("a=T,f=32,s=4000,v=4000,i=9,C=1,q=2", &zeros_base64(4000 * 4000 * 4));
+    assert!(big.len() as u64 > crate::KITTY_TRANSFER_MAX_BYTES * 7 / 8, "the image is near the limit");
+    for piece in big.chunks(1 << 20) {
+        vt.feed(piece, &mut ev);
+    }
+    assert_eq!(vt.kitty_transfers_aborted(), 0);
+    assert_eq!(vt.placement_counts().get(&9), Some(&1), "the image must have loaded");
+    assert_eq!(vt.kitty_transfer_bytes(), 0, "a stored image ends its transfer");
+
+    // Five 16 MB images: 107 MB of transfers, each ending when its image is stored.
+    let base64 = zeros_base64(2000 * 2000 * 4);
+    for id in 10..15 {
+        let image = kitty_chunked(&format!("a=T,f=32,s=2000,v=2000,i={id},C=1,q=2"), &base64);
+        for piece in image.chunks(1 << 20) {
+            vt.feed(piece, &mut ev);
+        }
+        assert_eq!(vt.placement_counts().get(&id), Some(&1), "image {id} must have loaded");
+    }
+    assert_eq!(vt.kitty_transfers_aborted(), 0);
+}
+
+/// Audit H1: each screen counts its own transfer (switching screens leaves the other's load in
+/// the library), and a full reset (RIS) ends both.
+#[test]
+fn audit_h1_transfers_are_counted_per_screen_and_ended_by_a_full_reset() {
+    let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(80, 24))).unwrap();
+    let mut ev = Vec::new();
+    let start = format!("\x1b_Gi=1,f=32,s=1,v=1,m=1;{}\x1b\\", "A".repeat(4096));
+    vt.feed(start.as_bytes(), &mut ev);
+    vt.feed(kitty_continuation().repeat(16).as_bytes(), &mut ev);
+    let primary = vt.kitty_transfer_bytes();
+    assert!(primary > 16 * 4096);
+    vt.feed(b"\x1b[?1049h", &mut ev);
+    assert_eq!(vt.kitty_transfer_bytes(), 0, "the alternate screen has no transfer yet");
+    vt.feed(start.as_bytes(), &mut ev);
+    vt.feed(kitty_continuation().repeat(4).as_bytes(), &mut ev);
+    let alternate = vt.kitty_transfer_bytes();
+    assert!(alternate > 4 * 4096);
+    vt.feed(b"\x1b[?1049l", &mut ev);
+    assert_eq!(vt.kitty_transfer_bytes(), primary, "the primary screen's transfer is still counted");
+    vt.feed(b"\x1b[?1049h", &mut ev);
+    assert_eq!(vt.kitty_transfer_bytes(), alternate);
+    vt.feed(b"\x1bc", &mut ev);
+    assert_eq!(vt.kitty_transfer_bytes(), 0, "a full reset ends the transfers");
+    vt.feed(b"\x1b[?1049h", &mut ev);
+    assert_eq!(vt.kitty_transfer_bytes(), 0);
+    assert_eq!(vt.kitty_transfers_aborted(), 0);
+}
+
+/// Audit H1 (`a_kitty_incomplete_plateau`), measured: what an endless chunked transfer adds to the
+/// process's resident memory (about 430 MB before the library's own limit without the cut).
+#[test]
+#[ignore]
+fn audit_h1_rss_of_an_endless_chunked_transfer() {
+    fn rss_mb() -> f64 {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().parse::<f64>().unwrap_or(0.0) / 1024.0
+    }
+    let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(80, 24))).unwrap();
+    let mut ev = Vec::new();
+    let block = kitty_continuation().repeat(2000);
+    let base = rss_mb();
+    vt.feed(format!("\x1b_Gi=1,f=32,s=1,v=1,m=1;{}\x1b\\", "A".repeat(4096)).as_bytes(), &mut ev);
+    let mut most = 0.0f64;
+    for round in 0..75 {
+        vt.feed(block.as_bytes(), &mut ev);
+        let grown = rss_mb() - base;
+        most = most.max(grown);
+        if round % 15 == 14 {
+            println!(
+                "fed {} MB: rss +{grown:.0} MB, ended {}",
+                ((round + 1) * block.len()) >> 20,
+                vt.kitty_transfers_aborted()
+            );
+        }
+    }
+    assert!(most < 300.0, "an endless transfer grew RSS by {most:.0} MB");
+}

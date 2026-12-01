@@ -10,16 +10,16 @@ use ghostty_vt_rs_sys as sys;
 use crate::image_store::encode_png_pixels;
 use crate::input::query_mode;
 use crate::rows::VirtualImageInfo;
-use crate::{MAX_FEED_SLICE_BYTES, MAX_IMAGE_PLACEMENTS};
+use crate::{KITTY_TRANSFER_MAX_BYTES, MAX_FEED_SLICE_BYTES, MAX_IMAGE_PLACEMENTS};
 
 use super::ffi_queries::{
-    copy_kitty_pixels, handle_at_ground, hash_viewport_row, placement_counts, query_alt_screen, query_graphics,
-    query_image_generation, query_images_generation, query_mouse_tracking, query_palette_overrides,
+    copy_kitty_pixels, handle_at_ground, hash_viewport_row, image_bytes_per_screen, placement_counts, query_alt_screen,
+    query_graphics, query_image_generation, query_images_generation, query_mouse_tracking, query_palette_overrides,
     query_scrollback_rows, read_placement_u32, read_u16, track_active_top, tracked_screen_row,
     viewport_row_has_placeholder,
 };
 use super::vt_impl::coalesce_feed_events;
-use super::{GhosttyEngine, NamedImageProbe};
+use super::{ApcState, GhosttyEngine, NamedImageProbe};
 
 const REVERSE_VIDEO_MODE: u16 = 5;
 const BRACKETED_PASTE_MODE: u16 = 2004;
@@ -623,6 +623,51 @@ impl GhosttyEngine {
         self.feed_paced(bytes, stop_on_apc, events, &mut |_| MAX_FEED_SLICE_BYTES)
     }
 
+    /// Notes the stored image bytes per screen and the Kitty storage generation.
+    fn note_kitty_storage(&mut self) {
+        self.kitty.generation = query_images_generation(self.handle);
+        self.kitty.image_bytes = image_bytes_per_screen(self.handle);
+    }
+
+    /// Follows the Kitty transfers in flight ([`super::KittyTransfers`]) after a write: a full
+    /// reset ends both screens' transfers, a change in a screen's stored image bytes (an image
+    /// stored or deleted) ends that screen's, and a transfer past [`KITTY_TRANSFER_MAX_BYTES`] is
+    /// ended at ground with an empty final chunk, which makes the library release its buffer.
+    fn track_kitty_transfers(&mut self) {
+        if self.callbacks.with_mut(|cb| std::mem::take(&mut cb.full_reset)) {
+            self.kitty.bytes = [0, 0];
+            self.kitty.abort_pending = None;
+        }
+        if self.kitty.bytes != [0, 0] {
+            let generation = query_images_generation(self.handle);
+            if generation != self.kitty.generation {
+                self.kitty.generation = generation;
+                let stored = image_bytes_per_screen(self.handle);
+                for (screen, (&now, &before)) in stored.iter().zip(&self.kitty.image_bytes).enumerate() {
+                    if now != before {
+                        self.kitty.bytes[screen] = 0;
+                        if self.kitty.abort_pending == Some(screen) {
+                            self.kitty.abort_pending = None;
+                        }
+                    }
+                }
+                self.kitty.image_bytes = stored;
+            }
+        }
+        let screen = usize::from(self.alt_screen);
+        if self.kitty.abort_pending == Some(screen) && handle_at_ground(self.handle) {
+            let end = b"\x1b_Gm=0,q=2;\x1b\\";
+            // SAFETY: `self.handle` is live for `&mut self` and the parser is at ground, so this
+            // whole command is parsed on its own and cannot split a sequence from the PTY.
+            unsafe { sys::ghostty_terminal_vt_write(self.handle, end.as_ptr(), end.len()) };
+            // Nothing the ending raises is the program's: drop it.
+            self.callbacks.with_mut(|cb| cb.events.clear());
+            self.kitty.bytes[screen] = 0;
+            self.kitty.abort_pending = None;
+            self.kitty.aborted = self.kitty.aborted.saturating_add(1);
+        }
+    }
+
     /// Keeps the active screen's Kitty placements within [`MAX_IMAGE_PLACEMENTS`], read from the
     /// library's own storage after each slice: past it, the placements of the image with the most
     /// are deleted (a Kitty delete command written at ground), then the next most, until under it.
@@ -686,11 +731,10 @@ impl GhosttyEngine {
         let mut entered_apc = false;
         let mut total_scrolled = 0u64;
         let mut raw_events: Vec<VtEvent> = Vec::new();
-        let base_boundaries = if stop_on_apc {
-            sys::TerminalBoundary::OSC_END | sys::TerminalBoundary::APC_START
-        } else {
-            sys::TerminalBoundary::OSC_END
-        };
+        // APC starts and ends are always stops: they delimit the Kitty commands a transfer is
+        // counted from (`KittyTransfers`).
+        let base_boundaries =
+            sys::TerminalBoundary::OSC_END | sys::TerminalBoundary::APC_START | sys::TerminalBoundary::APC_END;
         let mut last_slice = 0usize;
         loop {
             let allowed = pace(last_slice);
@@ -698,8 +742,19 @@ impl GhosttyEngine {
                 break;
             }
             let window = &rest[..rest.len().min(allowed).min(MAX_FEED_SLICE_BYTES)];
-            // Placements over the cap wait for ground to be deleted: stop there.
-            let boundaries = if self.placement_cap_pending && !handle_at_ground(self.handle) {
+            let screen = usize::from(self.alt_screen);
+            // An APC just opened is classified by its first byte, before it is written.
+            if self.kitty.apc == ApcState::Opened {
+                self.kitty.apc = if window[0] == b'G' { ApcState::Kitty } else { ApcState::Other };
+            }
+            let region = self.kitty.apc;
+            if region == ApcState::Kitty && self.kitty.bytes[screen] == 0 {
+                // A transfer may start here: note what is stored now, to see when it ends.
+                self.note_kitty_storage();
+            }
+            // Placements over the cap, and a transfer to end, wait for ground: stop there.
+            let wait_ground = self.placement_cap_pending || self.kitty.abort_pending == Some(screen);
+            let boundaries = if wait_ground && !handle_at_ground(self.handle) {
                 base_boundaries | sys::TerminalBoundary::GROUND
             } else {
                 base_boundaries
@@ -728,6 +783,20 @@ impl GhosttyEngine {
             rest = &rest[consumed..];
             total_consumed = total_consumed.saturating_add(consumed);
             last_slice = consumed;
+            if region == ApcState::Kitty {
+                let bytes = &mut self.kitty.bytes[screen];
+                *bytes = bytes.saturating_add(consumed as u64);
+                if *bytes > KITTY_TRANSFER_MAX_BYTES && self.allow_images {
+                    self.kitty.abort_pending = Some(screen);
+                }
+            }
+            if res == sys::Result::SUCCESS {
+                if stop.reached == sys::TerminalBoundary::APC_START {
+                    self.kitty.apc = ApcState::Opened;
+                } else if stop.reached == sys::TerminalBoundary::APC_END {
+                    self.kitty.apc = ApcState::Outside;
+                }
+            }
 
             // Synchronize scroll / alt-screen epoch BEFORE stamping cursor_line on callbacks from this slice!
             let mut pending = self.callbacks.with_mut(|cb| std::mem::take(&mut cb.events));
@@ -764,6 +833,7 @@ impl GhosttyEngine {
                 && stop.reached == sys::TerminalBoundary::APC_START
                 && matches!(stop.byte, b'_' | 0x9f);
             self.enforce_placement_cap();
+            self.track_kitty_transfers();
         }
         coalesce_feed_events(raw_events, events);
         if total_consumed != 0 {

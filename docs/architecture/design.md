@@ -222,10 +222,31 @@ Everything written into a PTY is treated as **hostile untrusted bytes**:
   changed it; past the cap it deletes the placements of the image with the most (a Kitty `a=d,d=i`
   command written at ground; off ground the next slice stops at ground first), then the next most, until
   under it. The library's own work per placement grows with the placements kept, so the cap is what bounds
-  it (about `130 µs` per placement command at the cap). Images transmitted without any placement are
-  invisible to the placement API, so their count is bounded only by the `64 MiB` pixel storage limit,
-  which does not charge an image's own overhead (about 400 bytes: a million 1×1 images hold about
-  400 MB); bounding that needs an image-count limit, or overhead charged to the limit, upstream.
+  it (about `130 µs` per placement command at the cap).
+- **Unplaced Kitty images (needs upstream):** images transmitted without any placement (`a=t`) are
+  bounded only by the `64 MiB` pixel storage limit, which does not charge an image's own overhead
+  (about 400 bytes of resident memory each: a million 1×1 images hold about 400 MB). Nothing the
+  library exposes counts or evicts them without reading the commands' keys: the placement and
+  render-state image iterators list placements only, the storage generation comes from one counter
+  shared by every terminal in the process (so its steps do not count one terminal's images), the
+  memory figures count pixels only, and the only deletion that reaches them without an id is an id
+  range (`a=d,d=R`) that deletes every image. Bounding them needs an image-count limit, or overhead
+  charged to the storage limit, in `libghostty-vt`.
+- **Chunked Kitty transfers:** `libghostty-vt` buffers a chunked transfer (`m=1`) without charging it
+  to the storage limit and exposes neither its size nor a limit for it (it keeps about 400 MB per
+  screen). The engine always stops its writes at APC starts and ends, reads each APC's first byte
+  (`G` for a Kitty command; no keys are read), and counts the Kitty APC bytes each screen is written
+  until its stored image bytes change (an image stored or deleted ends a load), a full reset (RIS),
+  or the engine ends the transfer. Past `KITTY_TRANSFER_MAX_BYTES` (about `90.7 MiB`: the base64
+  size of the `64 MiB` storage limit plus a sixteenth for the chunks' keys), which no image that fits
+  the storage limit can reach, it writes an empty final chunk (`m=0`) at ground, which makes the
+  library release the buffer. A screen switch does not end the other screen's load in the library,
+  so each screen keeps its own count. The count can only overstate a transfer (a same-size image
+  replaced keeps it), so a program sending that much Kitty data with no change in what is stored
+  could lose one transfer each time it passes the limit. Each terminal allocates through its own
+  allocator backed by Rust's (`engine/alloc.rs`, no `remap`): with the library's default allocator,
+  the buffers of ended transfers kept adding to resident memory (+443 MB after 587 MB of transfer),
+  where now they are reused (+228 MB, flat).
 - **Lazily synced image cache & content-addressed `ImageStore` (`256 MiB` LRU cap):** `GhosttyEngine` syncs
   decoded Kitty image metadata into its bounded local cache when images, rows or blobs are next read after
   an image changed (once per frame or `images()` call, not per feed), reading placements through the
@@ -280,7 +301,7 @@ through `safe_fs` (`O_NOFOLLOW | O_NONBLOCK` + regular-file verification):
      cursor, modes, palette, image placements, `MarksKey` state, and command history (sanitized on fallback).
   2. Optional `EngineCheckpoint` — ABI-hashed `libghostty-vt` binary snapshot (`<= 8 MiB`) enabling lossless
      restore on matching builds with automatic graceful fallback to `VisualKeyframe` across VT upgrades.
-     The decoder and the terminal it builds allocate through a byte-capped allocator: whatever sizes a
+     The decoder and the terminal it builds allocate through the engine's allocator, capped: whatever sizes a
      snapshot declares, its decode holds at most `448 MiB` (what a live session's terminal may hold:
      scrollback, both screens' images, and `64 MiB` more), and one that would hold more fails like any
      other bad checkpoint. The cap is lifted once the snapshot is decoded.
