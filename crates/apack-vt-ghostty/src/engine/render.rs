@@ -13,9 +13,9 @@ use crate::rows::VirtualImageInfo;
 use crate::{KITTY_TRANSFER_MAX_BYTES, MAX_FEED_SLICE_BYTES, MAX_IMAGE_PLACEMENTS, escape_capped_len};
 
 use super::ffi_queries::{
-    copy_kitty_pixels, handle_at_ground, hash_viewport_row, image_bytes_per_screen, placement_counts, query_alt_screen,
-    query_graphics, query_image_generation, query_images_generation, query_mouse_tracking, query_palette_overrides,
-    query_scrollback_rows, read_placement_u32, read_u16, track_active_top, tracked_screen_row,
+    copy_kitty_pixels, handle_at_ground, hash_viewport_row, image_bytes_per_screen, placement_counts, placement_total,
+    query_alt_screen, query_graphics, query_image_generation, query_images_generation, query_mouse_tracking,
+    query_palette_overrides, query_scrollback_rows, read_placement_u32, read_u16, track_active_top, tracked_screen_row,
     viewport_row_has_placeholder,
 };
 use super::vt_impl::coalesce_feed_events;
@@ -674,10 +674,10 @@ impl GhosttyEngine {
             return;
         }
         self.placement_cap_gen = generation;
-        let Some(counts) = placement_counts(self.handle) else {
+        // Counted first without reading any placement: under the cap, as almost always, that is all.
+        let Some(total) = placement_total(self.handle) else {
             return;
         };
-        let mut total: usize = counts.values().sum();
         if total <= MAX_IMAGE_PLACEMENTS {
             self.placement_cap_pending = false;
             return;
@@ -686,6 +686,10 @@ impl GhosttyEngine {
             self.placement_cap_pending = true;
             return;
         }
+        let Some(counts) = placement_counts(self.handle) else {
+            return;
+        };
+        let mut total: usize = counts.values().sum();
         let mut by_count: Vec<(u32, usize)> = counts.into_iter().collect();
         by_count.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         for (image_id, placements) in by_count {
