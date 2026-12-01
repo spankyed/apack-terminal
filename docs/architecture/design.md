@@ -265,6 +265,10 @@ Everything written into a PTY is treated as **hostile untrusted bytes**:
     (compared in constant time via `ct_eq_32`) AND a strictly increasing sequence number can produce
     `VouchedExitCode` (`CommandOutcome::Exited`) or emit `PromptArrived`. Invalid or replayed keyed marks are
     rejected and counted in `refused`, never downgraded to claims.
+  - A restored tracker holds only what a live one could, since a keyframe comes from a client-chosen
+    directory: in `Claimed` mode no command is `Exited` (a restored or replayed-in vouched exit becomes the
+    claim of the same code, and so does the history a keyed recording brings to a shell without a key), and
+    no two commands share an ID (a repeated ID, or `0`, is given a fresh one above the rest).
   - `MARKS_KEY_ENV` (`APACK_TERMINAL_KEY`) is kept distinct from the broker auth env var
     (`APACK_TERMINAL_AUTH_KEY`), which `serve` reads and removes from its process environment before spawning
     any worker thread or shell.
