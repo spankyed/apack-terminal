@@ -1019,10 +1019,9 @@ mod tests {
         fn in_job(child: &std::process::Child, job: &OwnedHandle) -> bool {
             let mut result = 0;
             // SAFETY: both handles are live; `result` is a valid out-pointer.
-            assert_ne!(
-                unsafe { IsProcessInJob(child.as_raw_handle() as HANDLE, job.as_raw_handle() as HANDLE, &mut result) },
-                0
-            );
+            let ok =
+                unsafe { IsProcessInJob(child.as_raw_handle() as HANDLE, job.as_raw_handle() as HANDLE, &mut result) };
+            assert_ne!(ok, 0);
             result != 0
         }
 
