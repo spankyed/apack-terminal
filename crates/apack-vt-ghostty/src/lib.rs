@@ -42,12 +42,21 @@ pub const MAX_FEED_SLICE_ESCAPES: usize = 4;
 /// bytes: up to the next one past that, or all of it (never `0` for a window that is not empty).
 #[must_use]
 pub(crate) fn escape_capped_len(window: &[u8]) -> usize {
-    window
-        .iter()
-        .enumerate()
-        .filter(|&(_, &b)| b == 0x1b)
-        .nth(MAX_FEED_SLICE_ESCAPES)
-        .map_or(window.len(), |(at, _)| at)
+    // Most windows (text, an image's payload) hold no `ESC`: `contains` finds that with libcore's
+    // memchr, and the loop is plain so it stays cheap in an unoptimized build too.
+    if !window.contains(&0x1b) {
+        return window.len();
+    }
+    let mut seen = 0;
+    for (at, &byte) in window.iter().enumerate() {
+        if byte == 0x1b {
+            if seen == MAX_FEED_SLICE_ESCAPES {
+                return at;
+            }
+            seen += 1;
+        }
+    }
+    window.len()
 }
 
 /// Default broker-wide deduplicated image store cap (`256 MiB`).
