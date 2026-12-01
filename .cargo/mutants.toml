@@ -59,7 +59,6 @@ exclude_re = [
     #    `owned_by_this_user`'s once an elevated Windows test kills it; on merge keep this comment and
     #    whichever of the three entries still name a function.)
     "crates/apack-os/src/transport.rs:.*replace verify_peer_is_current_user -> io::Result<bool> with Ok\\(true\\)",
-    "crates/apack-os/src/transport.rs:.*replace verify_client_is_current_user -> io::Result<bool> with Ok\\(true\\)",
     "crates/apack-os/src/transport_windows.rs:.*replace owned_by_this_user -> io::Result<bool> with Ok\\(true\\)",
     # 4. macOS half-closed socket fallback (`Shutdown::Both || Shutdown::Write`) is unobservable on Linux
     #    where `Shutdown::Both` always succeeds.

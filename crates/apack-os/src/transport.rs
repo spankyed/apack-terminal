@@ -443,21 +443,6 @@ pub fn verify_peer_is_current_user(stream: &Stream) -> io::Result<bool> {
     }
 }
 
-/// Verifies (server-side) via kernel credentials (`SO_PEERCRED`/`getpeereid` on Unix,
-/// `GetNamedPipeClientProcessId` + client token user SID on Windows) that an accepted client
-/// belongs to the current user.
-pub fn verify_client_is_current_user(stream: &Stream) -> io::Result<bool> {
-    #[cfg(windows)]
-    {
-        let Stream::NamedPipe(pipe) = stream;
-        crate::transport_windows::client_is_this_user(pipe)
-    }
-    #[cfg(unix)]
-    {
-        verify_peer_is_current_user(stream)
-    }
-}
-
 #[cfg(windows)]
 pub use crate::transport_windows::{ShutdownSignalGuard, install_shutdown_signals};
 
@@ -1169,7 +1154,6 @@ mod tests {
 
         assert!(verify_peer_is_current_user(&server).expect("peer check server"));
         assert!(verify_peer_is_current_user(&client).expect("peer check client"));
-        assert!(verify_client_is_current_user(&server).expect("client check server"));
         let sfd = stream_fd(&server).as_raw_fd();
         assert!(sfd > 2, "stream fd must be > 2");
         let cfd = stream_fd(&client).as_raw_fd();

@@ -389,8 +389,9 @@ through `safe_fs` (`O_NOFOLLOW | O_NONBLOCK` + regular-file verification):
   and mode `0o700` (world/group-writable directories like `/tmp` are refused). Socket permissions are `0o600`,
   and both broker and client verify peer UID via `SO_PEERCRED` / `getpeereid`.
 - **Windows named pipes (`crates/apack-os/src/security.rs`, `security_windows.rs`, `transport_windows.rs`):**
-  Protected SDDL DACL (`O:{sid}D:P(A;;GA;;;{sid})(A;;GA;;;SY)`), server-side client PID SID verification
-  (`verify_client_is_current_user` via `GetNamedPipeClientProcessId` → `OpenProcess` → `GetTokenInformation`),
+  Protected SDDL DACL (`O:{sid}D:P(A;;GA;;;{sid})(A;;GA;;;SY)`), which the kernel checks against each client's
+  own token when it opens the pipe and which alone decides who may connect, a client end opened at
+  `SECURITY_IDENTIFICATION` so no pipe server can act as the client,
   and client-side pipe owner SID verification (`owned_by_this_user`) before sending a byte ([windows-pipe-access.md](windows-pipe-access.md)).
   A client waits at most 2 s for a busy pipe, and a bind whose name is taken is reported as a running broker
   (`HELD_EXIT`) only when the pipe holding it is this user's; a name another account holds is

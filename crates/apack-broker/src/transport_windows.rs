@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use apack_core::broker::{CloseReason, StreamAttachmentId};
 use apack_core::flow::QueuedMessage;
 use apack_core::lease::ConnId;
-use apack_os::transport::{hang_up, let_go, verify_client_is_current_user};
+use apack_os::transport::{hang_up, let_go};
 use apack_proto::messages::BrokerMsg;
 use apack_proto::types::{NonZeroStreamId, RequestId, StreamId};
 use interprocess::local_socket::traits::Listener as _;
@@ -41,7 +41,7 @@ pub(crate) enum WinWriteMsg {
 
 /// Transport event bridged from Windows named-pipe threads into the single-threaded reactor.
 pub(crate) enum WinTransportEvent {
-    /// Newly accepted and user-verified client connection.
+    /// Newly accepted client connection (admitted by the pipe DACL).
     Accepted(Stream),
     /// Raw bytes read from `ConnId`.
     Bytes(ConnId, Vec<u8>),
@@ -147,12 +147,12 @@ pub(crate) fn spawn_win_accept_thread(
                         let _ = hang_up(&stream);
                         break;
                     }
-                    if matches!(verify_client_is_current_user(&stream), Ok(true)) {
-                        let _ = ev_tx.send(WinTransportEvent::Accepted(stream));
-                        wake();
-                    } else {
-                        let _ = hang_up(&stream);
-                    }
+                    // Who may connect was decided when the client opened the pipe: its protected DACL
+                    // admits this user and SYSTEM alone (`apack_os::security::windows_pipe_sddl`,
+                    // docs/architecture/windows-pipe-access.md), checked by the kernel against the
+                    // client's own token.
+                    let _ = ev_tx.send(WinTransportEvent::Accepted(stream));
+                    wake();
                 }
                 Err(_) => {
                     if shutdown.load(Ordering::Acquire) {

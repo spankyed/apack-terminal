@@ -22,16 +22,15 @@ use windows_sys::Win32::Security::Authorization::{ConvertSidToStringSidW, GetSec
 use windows_sys::Win32::Security::{OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
 };
 use windows_sys::Win32::System::Console::{
     GetConsoleCP, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler,
     SetStdHandle,
 };
 use windows_sys::Win32::System::IO::CancelIoEx;
-use windows_sys::Win32::System::Pipes::{DisconnectNamedPipe, GetNamedPipeClientProcessId, WaitNamedPipeW};
-use windows_sys::Win32::System::Threading::{
-    CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-};
+use windows_sys::Win32::System::Pipes::{DisconnectNamedPipe, WaitNamedPipeW};
+use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS};
 
 /// How long a client waits for a pipe instance of the broker's name to become free before giving up.
 ///
@@ -42,9 +41,19 @@ use windows_sys::Win32::System::Threading::{
 /// reaches) would hang the client for as long as whoever holds the name likes.
 pub const PIPE_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Flags the client end is opened with: overlapped, because `interprocess` drives a wrapped pipe handle
-/// with overlapped I/O (its `TryFrom<OwnedHandle>` assumes it).
-const CLIENT_PIPE_FLAGS: FILE_FLAGS_AND_ATTRIBUTES = FILE_FLAG_OVERLAPPED;
+/// Flags the client end is opened with.
+///
+/// - `FILE_FLAG_OVERLAPPED`: `interprocess` drives a wrapped pipe handle with overlapped I/O (its
+///   `TryFrom<OwnedHandle>` assumes it).
+/// - `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`: whoever serves the pipe may learn who we
+///   are but may not act as us. Without `SECURITY_SQOS_PRESENT` a pipe client is opened at
+///   `SecurityImpersonation`, so a server that read one message from us could open files and
+///   processes under our token
+///   (<https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew>,
+///   "Security Quality of Service"). The broker never impersonates, and a pipe that is not the
+///   broker's is exactly the server this denies.
+const CLIENT_PIPE_FLAGS: FILE_FLAGS_AND_ATTRIBUTES =
+    FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
 
 const WINDOWS_DETACHED_FLAGS: u32 = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
 
@@ -272,33 +281,6 @@ pub fn default_pipe_name() -> Option<String> {
 /// Verifies (client-side) that `pipe` is owned by the current user's SID.
 pub fn owned_by_this_user(pipe: &impl AsHandle) -> io::Result<bool> {
     owned_by(pipe, &crate::security::current_user_sid()?)
-}
-
-/// Verifies (server-side) that the connected named-pipe client process runs as the current user's SID.
-///
-/// Unlike [`owned_by_this_user`] (which reads the pipe object's own owner SID), this inspects the
-/// connecting client's PID via `GetNamedPipeClientProcessId` and compares its process token user SID
-/// against the current user's SID.
-pub fn client_is_this_user(pipe: &impl AsHandle) -> io::Result<bool> {
-    let expected = crate::security::current_user_sid()?;
-    let handle = pipe.as_handle().as_raw_handle() as HANDLE;
-    let mut client_pid: u32 = 0;
-    // SAFETY: `handle` is borrowed from a live server-side named pipe; `client_pid` is a valid out-pointer.
-    if unsafe { GetNamedPipeClientProcessId(handle, &mut client_pid) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if client_pid == 0 {
-        return Ok(false);
-    }
-    // SAFETY: opens the client process for query-only token inspection and closes the handle before returning.
-    let proc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, client_pid) };
-    if proc.is_null() {
-        return Ok(false);
-    }
-    let client_sid = crate::security_windows::user_sid_for_process(proc);
-    // SAFETY: `proc` is a valid non-null handle opened by `OpenProcess` above.
-    unsafe { CloseHandle(proc) };
-    Ok(client_sid.is_ok_and(|sid| sid == expected))
 }
 
 struct CtrlHook {
@@ -565,6 +547,156 @@ mod tests {
         drop(server);
     }
 
+    /// Impersonates the client of `pipe` on this thread just long enough to read the impersonation
+    /// level its token carries, and reverts. `Err` holds the Win32 error of the step that failed.
+    fn client_impersonation_level(pipe: &impl AsHandle) -> Result<i32, u32> {
+        use windows_sys::Win32::Foundation::GetLastError;
+        use windows_sys::Win32::Security::{GetTokenInformation, RevertToSelf, TOKEN_QUERY, TokenImpersonationLevel};
+        use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+
+        let handle = pipe.as_handle().as_raw_handle() as HANDLE;
+        // SAFETY: `handle` is a live server-side pipe. Once impersonation succeeds this thread runs
+        // as the client until `RevertToSelf`, which is called on every path before returning; a
+        // revert that fails aborts rather than let the test thread go on as someone else. The token
+        // handle is closed on every path, and `level` is an `i32` out-buffer of the size passed.
+        unsafe {
+            if ImpersonateNamedPipeClient(handle) == 0 {
+                return Err(GetLastError());
+            }
+            let mut token: HANDLE = std::ptr::null_mut();
+            let mut level: i32 = -1;
+            let mut len: u32 = 0;
+            // `OpenAsSelf = TRUE`: an identification-level token cannot itself open its token.
+            let opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token) != 0;
+            let read = opened
+                && GetTokenInformation(
+                    token,
+                    TokenImpersonationLevel,
+                    std::ptr::from_mut(&mut level).cast(),
+                    size_of::<i32>() as u32,
+                    &mut len,
+                ) != 0;
+            let result = if read { Ok(level) } else { Err(GetLastError()) };
+            if !token.is_null() {
+                CloseHandle(token);
+            }
+            if RevertToSelf() == 0 {
+                std::process::abort();
+            }
+            result
+        }
+    }
+
+    /// LOW (was H5): the client end is opened at identification level, so a server can learn who
+    /// connected but cannot act as them. Also probes the assumption the audit's downgrade rested on:
+    /// Windows refuses `ImpersonateNamedPipeClient` until the server has read from the pipe
+    /// (`ERROR_CANNOT_IMPERSONATE`, "Unable to impersonate using a named pipe until data has been
+    /// read from that pipe").
+    #[test]
+    fn client_end_admits_identification_only_and_impersonation_waits_for_a_read() {
+        use windows_sys::Win32::Foundation::ERROR_CANNOT_IMPERSONATE;
+        use windows_sys::Win32::Security::SecurityIdentification;
+
+        let name = format!(r"\\.\pipe\apack-v2-os-sqos-{}", std::process::id());
+        let listener = crate::transport::bind_local_listener(&name).expect("bind");
+        let connect_name = name.clone();
+        let client_th = std::thread::spawn(move || crate::transport::connect_local_stream(&connect_name));
+        let server = listener.accept().expect("accept");
+        let client = client_th.join().expect("join").expect("connect");
+        let Stream::NamedPipe(server_pipe) = &server;
+
+        assert_eq!(
+            client_impersonation_level(server_pipe),
+            Err(ERROR_CANNOT_IMPERSONATE),
+            "assumption: a server cannot impersonate a client it has read nothing from"
+        );
+
+        (&client).write_all(b"x").expect("client writes");
+        let mut byte = [0u8; 1];
+        (&server).read_exact(&mut byte).expect("server reads");
+        assert_eq!(
+            client_impersonation_level(server_pipe),
+            Ok(SecurityIdentification),
+            "the client end must be opened with SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION"
+        );
+    }
+
+    /// The broker relies on its pipe's DACL alone to decide who may connect (no per-connection
+    /// check after accept), so read that DACL back off a live listener: protected, and exactly two
+    /// allow ACEs, full access for this user and for `SYSTEM`.
+    #[test]
+    fn listener_dacl_admits_only_this_user_and_system() {
+        use windows_sys::Win32::Security::{
+            ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, DACL_SECURITY_INFORMATION, GetAce,
+            GetAclInformation, GetSecurityDescriptorControl, SE_DACL_PROTECTED,
+        };
+        use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+        /// `ACCESS_ALLOWED_ACE_TYPE` (`winnt.h`).
+        const ACCESS_ALLOWED: u8 = 0;
+
+        let name = format!(r"\\.\pipe\apack-v2-os-dacl-{}", std::process::id());
+        let _listener = crate::transport::bind_local_listener(&name).expect("bind");
+        let Stream::NamedPipe(client) = crate::transport::connect_local_stream(&name).expect("connect");
+        let handle = client.as_handle().as_raw_handle() as HANDLE;
+
+        let mut trustees = Vec::new();
+        // SAFETY: `handle` is a live client pipe opened with READ_CONTROL (in GENERIC_READ).
+        // `GetSecurityInfo` allocates `descriptor`, freed by `LocalMem`; `dacl` points into it.
+        // Every ACE pointer comes from `GetAce` for an index below the ACL's own count, and each is an
+        // `ACCESS_ALLOWED_ACE` once its header type says so; its SID starts at `SidStart`.
+        unsafe {
+            let mut dacl: *mut ACL = std::ptr::null_mut();
+            let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+            let rc = GetSecurityInfo(
+                handle,
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut descriptor,
+            );
+            assert_eq!(rc, 0, "GetSecurityInfo(DACL): {}", io::Error::from_raw_os_error(rc as i32));
+            let _guard = crate::security_windows::LocalMem(descriptor as HLOCAL);
+            assert!(!dacl.is_null(), "a null DACL grants everyone everything");
+
+            let mut control: u16 = 0;
+            let mut revision: u32 = 0;
+            assert_ne!(GetSecurityDescriptorControl(descriptor, &mut control, &mut revision), 0);
+            assert_ne!(control & SE_DACL_PROTECTED, 0, "DACL must be protected from inheritance");
+
+            let mut info: ACL_SIZE_INFORMATION = std::mem::zeroed();
+            assert_ne!(
+                GetAclInformation(
+                    dacl,
+                    std::ptr::from_mut(&mut info).cast(),
+                    size_of::<ACL_SIZE_INFORMATION>() as u32,
+                    AclSizeInformation
+                ),
+                0
+            );
+            for index in 0..info.AceCount {
+                let mut ace: *mut core::ffi::c_void = std::ptr::null_mut();
+                assert_ne!(GetAce(dacl, index, &mut ace), 0);
+                let allowed = &*ace.cast::<ACCESS_ALLOWED_ACE>();
+                assert_eq!(allowed.Header.AceType, ACCESS_ALLOWED, "only allow ACEs are expected");
+                assert_eq!(allowed.Mask, FILE_ALL_ACCESS, "GA resolves to FA on a pipe");
+                let sid = std::ptr::from_ref(&allowed.SidStart).cast_mut().cast::<core::ffi::c_void>();
+                let mut text: windows_sys::core::PWSTR = std::ptr::null_mut();
+                assert_ne!(ConvertSidToStringSidW(sid, &mut text), 0);
+                let _text_guard = crate::security_windows::LocalMem(text.cast::<core::ffi::c_void>() as HLOCAL);
+                trustees.push(widestring::U16CStr::from_ptr_str(text).to_string_lossy());
+            }
+        }
+        trustees.sort();
+        let mut expected =
+            vec![crate::security::current_user_sid().expect("sid").to_string_lossy(), "S-1-5-18".to_owned()];
+        expected.sort();
+        assert_eq!(trustees, expected, "the pipe must admit this user and SYSTEM and nobody else");
+    }
+
     #[test]
     fn pipe_owner_check_let_go_and_hang_up() {
         let name = format!(r"\\.\pipe\apack-v2-os-test-{}", std::process::id());
@@ -582,8 +714,6 @@ mod tests {
         let Stream::NamedPipe(client) = client_th.join().expect("join");
 
         assert!(owned_by_this_user(&client).expect("owner check"));
-        let Stream::NamedPipe(server_pipe) = &*server;
-        assert!(client_is_this_user(server_pipe).expect("client user check"));
         let system = widestring::U16CString::from_str("S-1-5-18").expect("system sid");
         assert!(!owned_by(&client, &system).expect("not SYSTEM"));
 
@@ -634,7 +764,6 @@ mod tests {
         assert!(!let_go(&idle_server, || {}));
         assert!(hang_up(&idle_server));
         assert!(!hang_up(&idle_server));
-        assert!(client_is_this_user(&idle_server).is_err(), "disconnected pipe must fail client_is_this_user");
     }
 
     #[test]

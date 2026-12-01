@@ -70,6 +70,29 @@ ours. In the same run the second account created such a pipe, open to Everyone, 
 pointed at it: the proxy refused and the other account's pipe received 0 bytes. Reading that owner is verified
 in `crates/apack-os` on Windows against a pipe created with the broker's own security descriptor.
 
+## No second check after accept
+
+**The DACL is the whole of the server's answer.** The kernel checks it against the client's own token when
+the client opens the pipe, so every connection the broker accepts was admitted by it: this user, or `SYSTEM`.
+`crates/apack-os` reads that DACL back off a live listener on Windows CI (protected, two allow ACEs, this user and
+`S-1-5-18`).
+
+An earlier check after accept asked `GetNamedPipeClientProcessId` for the client's PID and compared that
+process's token user with ours. It is gone: a PID names a process, not the credentials the connection was
+opened with, and the process may have exited and its PID been reused between connect and `OpenProcess`. A
+check by the connection's own token (`ImpersonateNamedPipeClient` + `OpenThreadToken`) reads the same token
+the DACL was already checked against, so it could only ever refuse a client the DACL admitted on purpose
+(`SYSTEM`), and Windows refuses it until the server has read from the pipe, which would move the check to
+the first read on a thread that runs, for that moment, as the client.
+
+**The client end admits identification only.** The proxy and the Rust client open the pipe with
+`SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`: whoever serves the name may learn who connected but cannot
+act as them. Without it a pipe is opened at `SecurityImpersonation`, and a squatter that read one message
+could open files under the user's token. Both clients check the owner before writing a byte, and Windows
+refuses impersonation until a message has been read (`ERROR_CANNOT_IMPERSONATE`), so this was not reachable
+before either; it is now refused by the kernel rather than by the order of two calls. Both facts are checked on
+Windows CI.
+
 ## A name someone else took first
 
 **The name is predictable, so it can be taken before the broker starts.** `\\.\pipe\apack-terminal-<SID>`
