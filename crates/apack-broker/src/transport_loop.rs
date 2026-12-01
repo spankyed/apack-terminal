@@ -2424,7 +2424,8 @@ mod reactor_unit_tests {
             let _sat_peer = connect_local_stream(&sock).unwrap();
             let mut sat_server = state.listener.accept().unwrap();
             set_stream_nonblocking(&sat_server, true).unwrap();
-            let fill = [0x55u8; 4096];
+            // One byte at a time, so the socket is full whatever its buffer size.
+            let fill = [0x55u8; 1];
             loop {
                 match sat_server.write(&fill) {
                     Ok(0) => break,
@@ -2465,9 +2466,14 @@ mod reactor_unit_tests {
                 }],
                 now,
             );
+            let after_close = Instant::now();
             let parked =
                 state.draining_unix.get(&sat_tok).expect("saturated graceful close must park in draining_unix");
-            assert!(parked.deadline > before_close, "draining_unix deadline must be in the future");
+            assert!(
+                parked.deadline >= before_close + state.graceful_drain_timeout
+                    && parked.deadline <= after_close + state.graceful_drain_timeout,
+                "draining_unix deadline must be the close time plus graceful_drain_timeout"
+            );
             state.reap_draining_conns();
             assert!(
                 state.draining_unix.contains_key(&sat_tok),
