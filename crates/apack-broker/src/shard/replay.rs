@@ -3,16 +3,18 @@
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use apack_core::marks::MarksMode;
-use apack_core::session::{ReplayRecord, RestoreKeyframe, SessionEffect, SessionMachine};
+use apack_core::session::{Replay, ReplayRecord, RestoreKeyframe, SessionEffect, SessionMachine};
 use apack_core::time::WallMs;
 use apack_core::vt::VtEngine;
 use apack_proto::types::{CellPx, GridSize, ImageEncoding, MarksKey, PackedRow, ResizePolicy, SessionId};
 use apack_vt_ghostty::{GhosttyConfig, GhosttyEngine, GhosttyError, ImageStore};
 use apack_wal::{
     EngineCheckpoint, KeyframeV2, MAX_ENGINE_SNAPSHOT_BYTES, MAX_KEYFRAME_HISTORY_ROWS, MAX_KEYFRAME_UNCOMPRESSED,
-    MAX_RECORD_PAYLOAD, RecordingRegistry, SeekSlice, VisualKeyframe, WalHandle, WalReader, WalReaper, WalRecord,
+    MAX_RECORD_PAYLOAD, RecordingRegistry, SeekSlice, TimedRecord, VisualKeyframe, WalHandle, WalReader, WalReaper,
+    WalRecord,
 };
 
 use crate::{now_unix_ms, now_wall_ms};
@@ -185,6 +187,10 @@ fn maybe_rollover_wal_inner(
     mut write_blob: impl FnMut(&WalHandle, apack_proto::types::ImageEncoding, Vec<u8>) -> bool,
 ) {
     if detach_failed_wal(sess, wal_reaper) {
+        return;
+    }
+    // A keyframe of a replay part way would record a screen the session never showed: it waits.
+    if sess.replay.is_some() {
         return;
     }
     if sess.wal.as_ref().is_some_and(WalHandle::take_rollover_needed) {
@@ -503,19 +509,23 @@ pub(crate) fn build_keyframe_engine(
     Ok(engine)
 }
 
-fn slice_to_replay_inputs(
-    slice: &SeekSlice,
-    trailing_resize: Option<(GridSize, CellPx)>,
-) -> (RestoreKeyframe, Vec<ReplayRecord<'_>>) {
-    let visual = &slice.keyframe.visual;
-    let restore_kf = RestoreKeyframe {
+fn restore_keyframe(visual: &VisualKeyframe) -> RestoreKeyframe {
+    RestoreKeyframe {
         cell_px: visual.cell_px,
         marks_mode: visual.marks_key.map_or(MarksMode::Claimed, MarksMode::Keyed),
         marks_last_seq: visual.marks_last_seq,
         marks_active_vouched_seq: visual.marks_active_vouched_seq,
         marks_refused: visual.marks_refused,
         commands: visual.commands.clone(),
-    };
+    }
+}
+
+#[cfg(test)]
+fn slice_to_replay_inputs(
+    slice: &SeekSlice,
+    trailing_resize: Option<(GridSize, CellPx)>,
+) -> (RestoreKeyframe, Vec<ReplayRecord<'_>>) {
+    let restore_kf = restore_keyframe(&slice.keyframe.visual);
     let mut tail: Vec<ReplayRecord<'_>> = slice
         .tail_records
         .iter()
@@ -532,15 +542,9 @@ fn slice_to_replay_inputs(
     (restore_kf, tail)
 }
 
-pub(super) fn build_machine_from_slice(
-    session_id: SessionId,
-    fresh_engine: GhosttyEngine,
-    slice: &SeekSlice,
-) -> SessionMachine<GhosttyEngine> {
-    let (restore_kf, tail) = slice_to_replay_inputs(slice, None);
-    SessionMachine::from_replay(session_id, fresh_engine, ResizePolicy::ExplicitOverride, restore_kf, &tail)
-}
-
+/// Replays `slice` into `machine` in one go, however long that takes: what the shard does a slice at
+/// a time ([`PendingReplay`]), kept for checks that compare against it.
+#[cfg(test)]
 pub(crate) fn restore_machine_from_slice(
     machine: &mut SessionMachine<GhosttyEngine>,
     fresh_engine: GhosttyEngine,
@@ -553,6 +557,148 @@ pub(crate) fn restore_machine_from_slice(
     machine.restore_from_replay(fresh_engine, restore_kf, &tail, emit_status_events, effects);
 }
 
+/// A recording replayed into a session a slice at a time within the session's VT budget
+/// ([`feed_replay`]): what a recording holds can cost the VT engine far more than its bytes (a
+/// `DECCOLM` storm), and a client chooses the recording, so a `Rewind`, `Seek` or
+/// `Spawn { restore_from }` never holds the shard's thread more than one slice past the budget a
+/// turn. Holds the records after the keyframe, how far they are fed, and what follows them.
+pub(crate) struct PendingReplay {
+    records: Vec<TimedRecord>,
+    /// The record fed next, and how many of its bytes (an output record's) are fed already.
+    next: usize,
+    offset: usize,
+    trailing_resize: Option<(GridSize, CellPx)>,
+    progress: Replay,
+    /// For a session restored into a new shell: the marks mode the shell takes up once replayed.
+    then_live: Option<MarksMode>,
+}
+
+impl PendingReplay {
+    /// Records fed whole, and bytes of the next one fed.
+    #[cfg(test)]
+    pub(crate) fn fed(&self) -> (usize, usize) {
+        (self.next, self.offset)
+    }
+}
+
+/// Starts replaying `slice` into a new rewound session's machine built on `fresh_engine`.
+pub(super) fn replaying_machine(
+    session_id: SessionId,
+    fresh_engine: GhosttyEngine,
+    slice: SeekSlice,
+) -> (SessionMachine<GhosttyEngine>, PendingReplay) {
+    let keyframe = restore_keyframe(&slice.keyframe.visual);
+    let (machine, progress) =
+        SessionMachine::replaying(session_id, fresh_engine, ResizePolicy::ExplicitOverride, keyframe);
+    let replay = PendingReplay {
+        records: slice.tail_records,
+        next: 0,
+        offset: 0,
+        trailing_resize: None,
+        progress,
+        then_live: None,
+    };
+    (machine, replay)
+}
+
+/// Starts replaying `slice` into `machine`, replacing its engine with `fresh_engine` now.
+pub(crate) fn replay_into(
+    machine: &mut SessionMachine<GhosttyEngine>,
+    fresh_engine: GhosttyEngine,
+    slice: SeekSlice,
+    trailing_resize: Option<(GridSize, CellPx)>,
+    emit_status_events: bool,
+    effects: &mut Vec<SessionEffect>,
+) -> PendingReplay {
+    let keyframe = restore_keyframe(&slice.keyframe.visual);
+    let progress = machine.restore_replaying(fresh_engine, keyframe, emit_status_events, effects);
+    PendingReplay { records: slice.tail_records, next: 0, offset: 0, trailing_resize, progress, then_live: None }
+}
+
+/// Feeds `sess`'s pending replay within its VT budget for `turn`, as its PTY output is fed (in
+/// slices, the clock read between them): stops once the budget is spent, to go on next turn.
+/// Returns `true` once the replay is over and finished on the machine (its trailing resize applied,
+/// and a restored shell's marks mode taken up), and `false` while some is left, or if there was none.
+pub(super) fn feed_replay(sess: &mut LiveSession, turn: u64, effects: &mut Vec<SessionEffect>) -> bool {
+    let Some(mut pending) = sess.replay.take() else {
+        return false;
+    };
+    let budget = &mut sess.vt_budget;
+    let machine = &mut sess.machine;
+    budget.enter(turn);
+    let mut last = Instant::now();
+    while !budget.exhausted(turn)
+        && let Some(timed) = pending.records.get(pending.next)
+    {
+        match &timed.record {
+            WalRecord::Output(bytes) => {
+                let rest = &bytes[pending.offset..];
+                if !rest.is_empty() {
+                    let fed = machine.replay_output_with(WallMs::from_millis(timed.at_ms), |vt, events| {
+                        let mut pace = |fed: usize| {
+                            let at = Instant::now();
+                            if fed != 0 {
+                                budget.charge_slice(fed, at.saturating_duration_since(last));
+                                last = at;
+                            }
+                            budget.allowance(turn)
+                        };
+                        vt.feed_paced(rest, false, events, &mut pace).0
+                    });
+                    pending.offset += fed;
+                    if pending.offset < bytes.len() {
+                        continue;
+                    }
+                }
+            }
+            WalRecord::Resize { size, cell_px } => {
+                machine.replay_record(&ReplayRecord::Resize { size: *size, cell_px: *cell_px });
+            }
+            WalRecord::Marks { key, last_seq } => {
+                machine.replay_record(&ReplayRecord::Marks { key: *key, last_seq: *last_seq });
+            }
+            WalRecord::Keyframe(_) | WalRecord::Gap { .. } => {}
+        }
+        pending.next += 1;
+        pending.offset = 0;
+        // What a record costs outside the engine's slices (a resize's reflow) counts too.
+        let at = Instant::now();
+        budget.charge(at.saturating_duration_since(last));
+        last = at;
+    }
+    if pending.next < pending.records.len() {
+        sess.replay = Some(pending);
+        return false;
+    }
+    finish_replay(sess, pending, effects);
+    true
+}
+
+/// Finishes `pending` on `sess`'s machine with whatever of it has been fed (its trailing resize is
+/// one reflow at most, like one slice).
+fn finish_replay(sess: &mut LiveSession, pending: PendingReplay, effects: &mut Vec<SessionEffect>) {
+    if let Some((size, cell_px)) = pending.trailing_resize {
+        sess.machine.replay_record(&ReplayRecord::Resize { size, cell_px });
+    }
+    sess.machine.finish_replay(pending.progress, effects);
+    if let Some(mode) = pending.then_live {
+        sess.machine.prepare_for_live_after_restore(mode, now_wall_ms());
+    }
+}
+
+/// Ends `sess`'s pending replay where it is (a session being ended stops replaying), finishing it
+/// on the machine with what has been fed. Returns `false` if there was none.
+pub(super) fn abandon_replay(sess: &mut LiveSession, effects: &mut Vec<SessionEffect>) -> bool {
+    let Some(pending) = sess.replay.take() else {
+        return false;
+    };
+    finish_replay(sess, pending, effects);
+    true
+}
+
+/// Starts restoring `machine` from the latest segment of the recording in `dir` for a new shell:
+/// its keyframe now, the rest replayed by the shard within the session's VT budget (the returned
+/// [`PendingReplay`]), then resized to `target_size` and given the live shell's marks mode.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn restore_machine_from_dir(
     machine: &mut SessionMachine<GhosttyEngine>,
@@ -564,20 +710,20 @@ pub(super) fn restore_machine_from_dir(
     live_marks_key: Option<MarksKey>,
     target_size: GridSize,
     target_cell_px: CellPx,
-) -> Result<(), apack_wal::WalError> {
+) -> Result<Option<PendingReplay>, apack_wal::WalError> {
     let reader = WalReader::open(dir, registry)?;
     let Some(pinned) = reader.pin_latest()? else {
-        return Ok(());
+        return Ok(None);
     };
     hydrate_slice_blobs(&reader, &pinned, image_store);
     let slice = pinned.into_slice();
     let fresh_engine = build_keyframe_engine(&slice, abi_hash, image_store, scrollback_lines)
         .map_err(|e| apack_wal::WalError::Io(std::io::Error::other(e.to_string())))?;
     let mut effects = Vec::new();
-    restore_machine_from_slice(machine, fresh_engine, &slice, Some((target_size, target_cell_px)), false, &mut effects);
-    let live_mode = live_marks_key.map_or(MarksMode::Claimed, MarksMode::Keyed);
-    machine.prepare_for_live_after_restore(live_mode, now_wall_ms());
-    Ok(())
+    let mut replay =
+        replay_into(machine, fresh_engine, slice, Some((target_size, target_cell_px)), false, &mut effects);
+    replay.then_live = Some(live_marks_key.map_or(MarksMode::Claimed, MarksMode::Keyed));
+    Ok(Some(replay))
 }
 
 #[cfg(test)]
@@ -656,6 +802,7 @@ mod tests {
             wait_holds: std::collections::HashMap::new(),
             vt_budget: crate::shard::VtBudget::default(),
             vt_backlog: Vec::new(),
+            replay: None,
         };
         let abi_hash = [0u8; 32];
 
@@ -749,6 +896,7 @@ mod tests {
             wait_holds: std::collections::HashMap::new(),
             vt_budget: crate::shard::VtBudget::default(),
             vt_backlog: Vec::new(),
+            replay: None,
         };
         let abi_hash = [0x42u8; 32];
 
@@ -914,6 +1062,7 @@ mod tests {
             wait_holds: std::collections::HashMap::new(),
             vt_budget: crate::shard::VtBudget::default(),
             vt_backlog: Vec::new(),
+            replay: None,
         }
     }
 

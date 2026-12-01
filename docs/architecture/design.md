@@ -91,6 +91,15 @@ Repeatable throughput, frame-budget, scrollback, WAL, and proxy-RTT benchmarks l
     that exits ends once its backlog is fed, and its PTY's tail is read only behind it. No option in
     the shipped `libghostty-vt` headers pins mode 40 off (`MODE_DEFAULT` sets a reset default the
     program can still change); pinning it would need an upstream option.
+  - **Replays keep to the same budget:** a recording can hold output just as costly, and a client
+    chooses which recording a `Rewind`, `Seek` or `Spawn { restore_from }` replays, so only the
+    keyframe is restored in the command's turn. The records after it are fed by the shard at the start
+    of each turn (`feed_replays`, ahead of backlogs and reads) within the session's VT budget, in the
+    same slices as PTY output, a resize record charged as it costs; the next turn comes at once while
+    any is left. Views are not sent the replay part way: a replay that is over forces them a full
+    sync. A restored session's shell output waits in its backlog behind the replay, its exit waits for
+    it, and its recording's first keyframe is taken only once it is over; ending the session ends the
+    replay where it is.
   - **Tier 0 mailbox lanes:** a shard's mailbox has a priority lane (`Shutdown`, `TeardownAll`, lease
     teardowns, `SetKept`, `Detach`, `CancelConnWaiters`, and the shard's own feedback) and one FIFO
     per client connection, which holds that client's requests (`Kill` among them) in the order it sent
@@ -358,8 +367,9 @@ through `safe_fs` (`O_NOFOLLOW | O_NONBLOCK` + regular-file verification):
   `KeyframeV2` (capped at `32 MiB` uncompressed; multi-keyframe amplification bombs after record 0 are
   rejected before inflation). Live shards persist image blobs (`write_blob`) and vouched marks (`write_marks`)
   alongside output, and `Rewind`/`Seek`/`restore_from` hydrate referenced blobs from `<dir>/blobs/` and restore
-  through `restore_machine_from_slice` -> `SessionMachine::restore_from_replay` (monotonically advancing `epoch`,
-  resetting/replaying marks & statuses, refreshing `SearchWatch`es, and forcing full sync):
+  through `SessionMachine::restore_replaying` / `replaying`, the tail fed a slice at a time within the VT
+  budget (`replay_output_with`), then `finish_replay` (monotonically advancing `epoch`, resetting/replaying
+  marks & statuses, refreshing `SearchWatch`es, and forcing full sync):
   1. `VisualKeyframe` — broker-owned, version-stable snapshot of screen rows, up to `1_000` history rows,
      cursor, modes, palette, image placements, `MarksKey` state, and command history (sanitized on fallback).
   2. Optional `EngineCheckpoint` — ABI-hashed `libghostty-vt` binary snapshot (`<= 8 MiB`) enabling lossless

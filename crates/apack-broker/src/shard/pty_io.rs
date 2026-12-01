@@ -343,8 +343,35 @@ impl ShardRunner {
         self.read_buf = buf;
     }
 
+    /// Feeds, at the start of a turn, the recording each session is replaying ([`super::replay::PendingReplay`])
+    /// within its VT budget. A replay that is over is finished, and what waited behind it follows:
+    /// the session's PTY output (in its backlog) and its recording's first keyframe.
+    pub(super) fn feed_replays(&mut self) {
+        let ids: Vec<SessionId> = self.sessions.iter().filter(|(_, s)| s.replay.is_some()).map(|(&id, _)| id).collect();
+        for id in ids {
+            let mut effects = Vec::new();
+            let Some(sess) = self.sessions.get_mut(&id) else {
+                continue;
+            };
+            if !super::replay::feed_replay(sess, self.turn, &mut effects) {
+                continue;
+            }
+            let at_ground = sess.machine.vt().at_ground();
+            super::replay::maybe_rollover_wal(
+                sess,
+                now_unix_ms(),
+                at_ground,
+                &self.shared.engine_abi_hash,
+                &self.shared.image_store,
+                &self.shared.wal_reaper,
+            );
+            self.apply_effects(id, effects);
+        }
+    }
+
     /// Feeds, at the start of a turn, the output each session read but had no VT budget left for
-    /// (unless the session's reads are paused, which stops what it read being fed too).
+    /// (unless the session's reads are paused, which stops what it read being fed too; a session
+    /// still replaying a recording keeps it waiting, [`Self::ingest_pty_bytes`]).
     pub(super) fn feed_vt_backlogs(&mut self) {
         let ids: Vec<SessionId> = self
             .sessions
@@ -362,7 +389,8 @@ impl ShardRunner {
 
     /// Feeds `bytes` of a session's PTY output to its VT engine, within the session's VT budget
     /// for this turn ([`super::VtBudget`]): what the budget leaves unfed waits in its backlog, as
-    /// do `bytes` arriving while a backlog waits, so output is always fed in the order it was read.
+    /// do `bytes` arriving while a backlog waits or a recording is still being replayed into the
+    /// session, so output is always fed in the order it was read, after the replay.
     pub(crate) fn ingest_pty_bytes(&mut self, session_id: SessionId, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
@@ -380,7 +408,7 @@ impl ShardRunner {
                 sess.pending_image_tail.extend_from_slice(bytes);
                 return;
             }
-            if !sess.vt_backlog.is_empty() {
+            if !sess.vt_backlog.is_empty() || sess.replay.is_some() {
                 sess.vt_backlog.extend_from_slice(bytes);
                 return;
             }

@@ -134,6 +134,7 @@ mod win_shard_tests {
                 wait_holds: HashMap::new(),
                 vt_budget: VtBudget::default(),
                 vt_backlog: Vec::new(),
+                replay: None,
             }
         };
 
@@ -401,6 +402,7 @@ mod image_source_shard_tests {
                 wait_holds: HashMap::new(),
                 vt_budget: VtBudget::default(),
                 vt_backlog: Vec::new(),
+                replay: None,
             },
         );
     }
@@ -2123,7 +2125,7 @@ mod image_source_shard_tests {
         sess.last_activity = stale;
 
         let mut fx = Vec::new();
-        sess.install_restored_engine(fresh_engine, &slice, None, true, &mut fx);
+        sess.install_restored_engine(fresh_engine, slice, None, true, &mut fx);
         assert!(!sess.compressed_idle, "installing a fresh restored engine must reset compressed_idle");
         assert!(sess.last_activity > stale, "installing a fresh restored engine must refresh last_activity");
     }
@@ -2866,6 +2868,18 @@ mod image_source_shard_tests {
         );
     }
 
+    /// Runs turns until no session is replaying a recording; returns how many it took.
+    fn finish_replays(runner: &mut ShardRunner) -> u64 {
+        let mut turns = 0;
+        while runner.sessions.values().any(|s| s.replay.is_some()) {
+            turns += 1;
+            assert!(turns < 1_000_000, "a replay must end");
+            runner.turn += 1;
+            runner.feed_replays();
+        }
+        turns
+    }
+
     /// Gives session `sid` a recording in `dir` with its first segment started.
     fn record_session(runner: &mut ShardRunner, sid: SessionId, dir: &std::path::Path, cfg: WalConfig) {
         let writer =
@@ -2876,15 +2890,6 @@ mod image_source_shard_tests {
         assert!(wal.start_segment(1_000, kf));
         sess.wal = Some(wal);
         sess.wal_has_segment = true;
-    }
-
-    fn engine_text(vt: &GhosttyEngine) -> String {
-        let meta = vt.meta();
-        let span = CellSpan {
-            start: CellPos { line: meta.first_active_line, col: 0 },
-            end: CellPos { line: meta.first_active_line + u64::from(meta.size.rows.get()) - 1, col: 79 },
-        };
-        vt.text_of(span, 1 << 16)
     }
 
     /// The output records of `dir`'s latest segment, joined.
@@ -2945,22 +2950,18 @@ mod image_source_shard_tests {
                 None,
                 None,
             );
+            finish_replays(&mut runner);
             assert!(runner.sessions[&rewound].machine.vt().at_ground(), "the rewound recording is left inside an APC");
             let text = cursor_text(&runner, rewound);
             assert!(text.contains("BEFORE"), "{text:?}");
             assert_eq!(text.contains("AFTER_KILL"), !after_kill.is_empty(), "{text:?}");
 
-            let mut cfg = GhosttyConfig::new(GridSize::new(80, 24).unwrap());
-            cfg.image_store = Some(Arc::clone(&runner.shared.image_store));
-            let mut restored = SessionMachine::new(
-                SessionId::new(82 + 3 * n).unwrap(),
-                GhosttyEngine::new(cfg).unwrap(),
-                ResizePolicy::LatestActive,
-                MarksMode::Claimed,
-                CellPx { width: 8, height: 16 },
-            );
-            super::super::replay::restore_machine_from_dir(
-                &mut restored,
+            // Restored into a new shell (`Spawn { restore_from }`): replayed, then the shell's output.
+            let restored = SessionId::new(82 + 3 * n).unwrap();
+            insert_image_session(&mut runner, restored, false);
+            let sess = runner.sessions.get_mut(&restored).unwrap();
+            sess.replay = super::super::replay::restore_machine_from_dir(
+                &mut sess.machine,
                 &rec,
                 &runner.shared.wal_registry,
                 &runner.shared.engine_abi_hash,
@@ -2971,14 +2972,13 @@ mod image_source_shard_tests {
                 CellPx { width: 8, height: 16 },
             )
             .unwrap();
-            assert!(restored.vt().at_ground(), "the restored session starts inside an APC");
-            restored.on_pty_output(
-                b"NEW_SHELL",
-                TimestampMs::from_millis(5),
-                apack_core::time::WallMs::from_millis(5),
-                &mut Vec::new(),
-            );
-            let text = engine_text(restored.vt());
+            assert!(sess.replay.is_some());
+            runner.ingest_pty_bytes(restored, b"NEW_SHELL");
+            finish_replays(&mut runner);
+            assert!(runner.sessions[&restored].machine.vt().at_ground(), "the restored session starts inside an APC");
+            runner.turn += 1;
+            runner.feed_vt_backlogs();
+            let text = cursor_text(&runner, restored);
             assert!(text.contains("BEFORE") && text.contains("NEW_SHELL"), "{text:?}");
         }
     }
@@ -3045,6 +3045,7 @@ mod image_source_shard_tests {
             None,
             None,
         );
+        finish_replays(&mut runner);
         let vt = runner.sessions[&rewound].machine.vt();
         assert_eq!(cursor_text(&runner, rewound), live_text);
         assert_eq!(vt.images(), live_images);
@@ -3093,5 +3094,201 @@ mod image_source_shard_tests {
                 apack_wal::WalRecord::Output(vec![b'c'; 50]),
             ]
         );
+    }
+
+    /// Stream 2's finding on replay: a recording whose records cost the VT engine far more than a
+    /// turn's budget (a `DECCOLM` storm over a full scrollback, then a run of resizes, each a
+    /// reflow) is replayed a slice at a time within the session's VT budget, by a `Rewind`, a
+    /// `Seek`, and a restore alike: each turn feeds some of it and stops once the budget is spent,
+    /// other sessions are fed in full meanwhile, and the screen is the one an unpaced replay gives.
+    /// A restored session being ended stops replaying, and its shell's output follows at once.
+    #[test]
+    fn audit_b3_a_costly_recording_is_replayed_within_the_vt_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rec = tmp.path().join("rec");
+        let (mut runner, _rx) = make_test_runner();
+        let sibling = SessionId::new(60).unwrap();
+        insert_image_session(&mut runner, sibling, false);
+        let kf =
+            super::super::replay::capture_keyframe(&runner.sessions[&sibling].machine, &runner.shared.engine_abi_hash);
+        let mut writer = apack_wal::WalWriter::open_or_create(
+            &rec,
+            [6; 16],
+            1_000,
+            WalConfig::default(),
+            runner.shared.wal_registry.clone(),
+        )
+        .unwrap();
+        writer.start_segment_with_keyframe(1_000, &kf).unwrap();
+        let fill: Vec<u8> = (0..3_000).flat_map(|i| format!("{i}\r\n").into_bytes()).collect();
+        writer.record_output(1_001, &fill, true).unwrap();
+        // Over a 3,000-line scrollback each toggle costs more than a slice's target, so after the
+        // first slice (which may take a whole 4 KiB) the rest is fed a few bytes at a time.
+        let mut storm: Vec<u8> = DECCOLM_UNIT.iter().copied().cycle().take(DECCOLM_UNIT.len() * 512).collect();
+        storm.extend_from_slice(b"STORM_DONE\r\n");
+        writer.record_output(1_002, &storm, true).unwrap();
+        let resizes = 2..202usize;
+        for n in resizes.clone() {
+            let cols = if n % 2 == 0 { 100 } else { 80 };
+            writer.record_resize(1_003, GridSize::new(cols, 24).unwrap(), CellPx { width: 8, height: 16 }).unwrap();
+        }
+        let key = apack_proto::types::MarksKey::parse(b"0123456789abcdef0123456789abcdef").unwrap();
+        writer.record_marks(1_004, Some(key), 9).unwrap();
+        writer.record_output(1_004, b"AFTER_RESIZES", true).unwrap();
+        writer.seal_active().unwrap();
+        drop(writer);
+
+        let reader = WalReader::open(&rec, &runner.shared.wal_registry).unwrap();
+        let slice = reader.latest_segment_records().unwrap().unwrap();
+        let reference = {
+            let engine = super::super::replay::build_keyframe_engine(
+                &slice,
+                &runner.shared.engine_abi_hash,
+                &runner.shared.image_store,
+                DEFAULT_SCROLLBACK_LINES,
+            )
+            .unwrap();
+            let mut machine = SessionMachine::new(
+                SessionId::new(61).unwrap(),
+                engine,
+                ResizePolicy::ExplicitOverride,
+                MarksMode::Claimed,
+                CellPx::default(),
+            );
+            let fresh = super::super::replay::build_keyframe_engine(
+                &slice,
+                &runner.shared.engine_abi_hash,
+                &runner.shared.image_store,
+                DEFAULT_SCROLLBACK_LINES,
+            )
+            .unwrap();
+            super::super::replay::restore_machine_from_slice(&mut machine, fresh, &slice, None, false, &mut Vec::new());
+            let meta = machine.vt().meta();
+            let span = CellSpan {
+                start: CellPos { line: meta.first_active_line, col: 0 },
+                end: CellPos { line: meta.first_active_line + u64::from(meta.size.rows.get()) - 1, col: 79 },
+            };
+            machine.vt().text_of(span, 1 << 16)
+        };
+        assert!(reference.contains("AFTER_RESIZES"), "{reference:?}");
+
+        // Drives the replay of `sid` a turn at a time, feeding the sibling a read each turn; returns
+        // the turns it took, those that ended inside the storm's record, and those that ended inside
+        // the run of resizes.
+        let drive = |runner: &mut ShardRunner, sid: SessionId| -> (u64, u64, u64) {
+            let (mut turns, mut in_storm, mut in_resizes) = (0u64, 0u64, 0u64);
+            while let Some(before) = runner.sessions[&sid].replay.as_ref().map(|r| r.fed()) {
+                turns += 1;
+                assert!(turns < 1_000_000, "the replay must end");
+                runner.turn += 1;
+                runner.feed_replays();
+                runner.ingest_pty_bytes(sibling, b"SIBLING ");
+                assert!(runner.sessions[&sibling].vt_backlog.is_empty(), "the sibling is fed in full");
+                let sess = &runner.sessions[&sid];
+                if let Some(after) = sess.replay.as_ref().map(|r| r.fed()) {
+                    assert!(after > before, "every turn feeds some of the replay");
+                    assert!(sess.vt_budget.exhausted(runner.turn), "a turn stops only once the budget is spent");
+                    in_storm += u64::from(after.0 == 1 && after.1 > 0);
+                    in_resizes += u64::from(resizes.contains(&after.0));
+                }
+            }
+            (turns, in_storm, in_resizes)
+        };
+
+        let rewound = SessionId::new(62).unwrap();
+        let conn = ConnId::new(1).unwrap();
+        runner.handle_rewind(rewound, conn, RequestId::from_raw(1), rec.to_str().unwrap(), None, None);
+        assert!(runner.sessions[&rewound].replay.is_some(), "a rewind replays in later turns");
+        assert_eq!(runner.compute_wait_timeout(crate::now_monotonic_ms()), Duration::ZERO, "which come at once");
+        let (turns, in_storm, in_resizes) = drive(&mut runner, rewound);
+        assert!(turns >= 10, "{turns}");
+        assert!(in_storm >= 5, "one record is fed over turns, a slice at a time: {in_storm}");
+        assert!(in_resizes >= 2, "resizes are charged to the budget too: {in_resizes}");
+        assert!(runner.sessions[&rewound].vt_budget.paused_turns() >= turns - 1);
+        assert_eq!(cursor_text(&runner, rewound), reference);
+        assert_eq!(runner.sessions[&rewound].machine.marks_key(), Some(key), "a rewind keeps the recording's marks");
+
+        runner.handle_seek(rewound, conn, RequestId::from_raw(2), 5_000, None);
+        assert!(runner.sessions[&rewound].replay.is_some(), "a seek replays in later turns");
+        let (turns, _, _) = drive(&mut runner, rewound);
+        assert!(turns >= 10, "{turns}");
+        assert_eq!(cursor_text(&runner, rewound), reference);
+
+        // Restored into a new shell: the shell's output waits behind the replay, and ending the
+        // session ends the replay where it is.
+        let restored = SessionId::new(63).unwrap();
+        insert_image_session(&mut runner, restored, false);
+        let sess = runner.sessions.get_mut(&restored).unwrap();
+        sess.replay = super::super::replay::restore_machine_from_dir(
+            &mut sess.machine,
+            &rec,
+            &runner.shared.wal_registry,
+            &runner.shared.engine_abi_hash,
+            &runner.shared.image_store,
+            DEFAULT_SCROLLBACK_LINES,
+            None,
+            GridSize::new(80, 24).unwrap(),
+            CellPx { width: 8, height: 16 },
+        )
+        .unwrap();
+        runner.ingest_pty_bytes(restored, b"\r\nSHELL_SAYS_BYE");
+        runner.turn += 1;
+        runner.feed_replays();
+        assert!(runner.sessions[&restored].replay.is_some());
+        assert_eq!(runner.sessions[&restored].vt_backlog, b"\r\nSHELL_SAYS_BYE", "the shell's output waits");
+        runner.end_session(restored, End::HangUp);
+        assert!(runner.sessions[&restored].replay.is_none(), "an ending session stops replaying");
+        runner.turn += 1;
+        runner.feed_vt_backlogs();
+        assert!(cursor_text(&runner, restored).contains("SHELL_SAYS_BYE"));
+
+        // A restored session recording itself takes its first keyframe once replayed, not part way,
+        // and a shell that exits during the replay ends only after it.
+        let recorded = SessionId::new(64).unwrap();
+        let rec2 = tmp.path().join("rec2");
+        insert_image_session(&mut runner, recorded, false);
+        let writer = apack_wal::WalWriter::open_or_create(
+            &rec2,
+            [7; 16],
+            1_000,
+            WalConfig::default(),
+            runner.shared.wal_registry.clone(),
+        )
+        .unwrap();
+        let sess = runner.sessions.get_mut(&recorded).unwrap();
+        sess.wal = Some(apack_wal::WalWorker::spawn(writer));
+        sess.pending_wal_rollover = true;
+        sess.replay = super::super::replay::restore_machine_from_dir(
+            &mut sess.machine,
+            &rec,
+            &runner.shared.wal_registry,
+            &runner.shared.engine_abi_hash,
+            &runner.shared.image_store,
+            DEFAULT_SCROLLBACK_LINES,
+            None,
+            GridSize::new(90, 24).unwrap(),
+            CellPx { width: 8, height: 16 },
+        )
+        .unwrap();
+        sess.reaped_exit = Some((Some(0), None));
+        runner.turn += 1;
+        runner.feed_replays();
+        runner.run_tier2(TimestampMs::from_millis(1));
+        let sess = &runner.sessions[&recorded];
+        assert!(sess.replay.is_some() && !sess.wal_has_segment, "no keyframe part way through a replay");
+        runner.try_reap_session(recorded);
+        assert!(runner.sessions.contains_key(&recorded), "the session ended part way through its replay");
+        finish_replays(&mut runner);
+        assert!(runner.sessions[&recorded].wal_has_segment, "the first keyframe is taken once replayed");
+        let machine = &runner.sessions[&recorded].machine;
+        assert_eq!(machine.current_size(), GridSize::new(90, 24).unwrap(), "then sized for the new shell");
+        assert_eq!((machine.marks_key(), machine.marks_last_seq()), (None, 0), "and given its marks mode");
+        runner.try_reap_session(recorded);
+        assert!(!runner.sessions.contains_key(&recorded), "once replayed, the exited session ends");
+        assert!(runner.shared.wal_reaper.drain_bounded(Duration::from_secs(5)));
+        let rewound = SessionId::new(65).unwrap();
+        runner.handle_rewind(rewound, conn, RequestId::from_raw(3), rec2.to_str().unwrap(), None, None);
+        finish_replays(&mut runner);
+        assert!(cursor_text(&runner, rewound).contains("AFTER_RESIZES"), "{:?}", cursor_text(&runner, rewound));
     }
 }

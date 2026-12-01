@@ -115,6 +115,16 @@ impl ShardRunner {
             return;
         }
         sess.ending = Some(Ending::new(end, Instant::now()));
+        // A session being ended stops replaying the recording it was restored from: its shell's
+        // last output and its end are not held behind the rest of a replay (which a recording a
+        // client chose could make last hours of VT time).
+        let mut replay_effects = Vec::new();
+        if super::replay::abandon_replay(sess, &mut replay_effects) {
+            self.apply_effects(session_id, replay_effects);
+        }
+        let Some(sess) = self.sessions.get_mut(&session_id) else {
+            return;
+        };
         // If `libghostty-vt` is currently sitting inside an open APC (either awaiting an off-shard
         // image load or mid-scan), abort it with CAN (0x18) so subsequent teardown output is not
         // swallowed inside the unclosed APC string. Fed like any output, so the recording, whose
@@ -238,7 +248,7 @@ impl ShardRunner {
 
         // Output still waiting for VT budget is fed (in later turns) before the tail is read.
         if let Some(sess) = self.sessions.get_mut(&session_id)
-            && !sess.vt_backlog.is_empty()
+            && (!sess.vt_backlog.is_empty() || sess.replay.is_some())
         {
             sess.reaped_exit = Some((code, signal));
             return;

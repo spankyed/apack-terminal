@@ -72,7 +72,9 @@ pub(crate) use protocol::{ShardCmdPermit, ShardMailboxState, should_pause_pty_in
 #[cfg(all(test, unix))]
 pub(crate) use pty_io::{drain_unix_pty_nonblocking, unix_pty_interest};
 #[cfg(test)]
-pub(crate) use replay::{build_keyframe_engine, capture_keyframe, hydrate_slice_blobs, restore_machine_from_slice};
+pub(crate) use replay::restore_machine_from_slice;
+#[cfg(test)]
+pub(crate) use replay::{build_keyframe_engine, capture_keyframe, hydrate_slice_blobs};
 
 use images::PendingImageLoad;
 #[cfg(windows)]
@@ -302,6 +304,9 @@ pub(crate) struct LiveSession {
     /// PTY output read but not yet fed to the VT engine because the session spent its VT budget: fed
     /// first next turn, before the PTY is read again (at most one read, or one exit's tail drain).
     pub(crate) vt_backlog: Vec<u8>,
+    /// A recording being replayed into the session within its VT budget ([`replay::PendingReplay`]):
+    /// its PTY output waits in `vt_backlog` until the replay is over.
+    pub(crate) replay: Option<replay::PendingReplay>,
 }
 
 /// Bytes a live session's VT engine was fed that its WAL has not yet been given, in the order they
@@ -412,24 +417,26 @@ impl LiveSession {
                 && (self.paused_by_stream || self.paused_by_raw_flow || self.paused_by_pty_inflight))
     }
 
-    /// Replaces the session's VT engine with a freshly built replay engine and resets idle
-    /// scrollback-compression tracking so Tier-2 compression runs on the new uncompressed engine.
+    /// Replaces the session's VT engine with a freshly built replay engine, starts replaying `slice`'s
+    /// records into it within the session's VT budget (replacing any replay still pending,
+    /// [`replay::PendingReplay`]), and resets idle scrollback-compression tracking so Tier-2
+    /// compression runs on the new uncompressed engine.
     pub(crate) fn install_restored_engine(
         &mut self,
         fresh_engine: GhosttyEngine,
-        slice: &apack_wal::SeekSlice,
+        slice: apack_wal::SeekSlice,
         trailing_resize: Option<(apack_proto::types::GridSize, apack_proto::types::CellPx)>,
         emit_status_events: bool,
         effects: &mut Vec<apack_core::session::SessionEffect>,
     ) {
-        replay::restore_machine_from_slice(
+        self.replay = Some(replay::replay_into(
             &mut self.machine,
             fresh_engine,
             slice,
             trailing_resize,
             emit_status_events,
             effects,
-        );
+        ));
         self.compressed_idle = false;
         self.last_activity = Instant::now();
     }
@@ -507,7 +514,9 @@ impl ShardRunner {
                 break;
             }
 
-            // Tier 1: PTY output a session read but had no VT budget left to feed, before any new read.
+            // Tier 1: recordings being replayed, then PTY output a session read but had no VT budget
+            // left to feed, before any new read.
+            self.feed_replays();
             self.feed_vt_backlogs();
 
             // Tier 1: Drain ready PTY output (round-robin, 256 KiB quantum per session) + PTY writes.
@@ -564,8 +573,8 @@ impl ShardRunner {
     pub(crate) fn compute_wait_timeout(&self, now_ms: TimestampMs) -> Duration {
         let mut timeout = Duration::from_secs(5);
         for sess in self.sessions.values() {
-            if !sess.vt_backlog.is_empty() && !sess.is_pty_paused() {
-                // Output still waits to be fed: the next turn must come without waiting.
+            if (!sess.vt_backlog.is_empty() && !sess.is_pty_paused()) || sess.replay.is_some() {
+                // Output (or a recording) still waits to be fed: the next turn must come without waiting.
                 return Duration::ZERO;
             }
             let pty_eof = match &sess.pty {

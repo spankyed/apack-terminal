@@ -31,7 +31,7 @@ use crate::{fill_random, now_unix_ms};
 
 use super::protocol::ShardCmdPermit;
 use super::replay::{
-    build_keyframe_engine, build_machine_from_slice, maybe_rollover_wal, read_moment, restore_machine_from_dir,
+    build_keyframe_engine, maybe_rollover_wal, read_moment, replaying_machine, restore_machine_from_dir,
 };
 use super::{DEFAULT_SCROLLBACK_LINES, End, LivePty, LiveSession, ReactorEvent, ShardRunner};
 
@@ -70,9 +70,11 @@ impl ShardRunner {
         };
         let mut machine = SessionMachine::new(session_id, engine, spec.resize_policy, marks_mode, spec.cell_px);
 
-        // Optional dual-layer restoration through `SessionMachine::restore_from_replay` BEFORE spawning the live shell.
-        if let Some(restore_dir) = &spec.restore_from
-            && let Err(err) = restore_machine_from_dir(
+        // Optional dual-layer restoration BEFORE spawning the live shell: the keyframe now, its
+        // records replayed by the shard within the session's VT budget, the shell's output after them.
+        let mut replay = None;
+        if let Some(restore_dir) = &spec.restore_from {
+            match restore_machine_from_dir(
                 &mut machine,
                 Path::new(restore_dir),
                 &self.shared.wal_registry,
@@ -82,11 +84,21 @@ impl ShardRunner {
                 spec.marks_key,
                 spec.size,
                 spec.cell_px,
-            )
-        {
-            self.emit(ReactorEvent::SpawnOrRewindFailed);
-            self.send_error(conn, StreamId::CONTROL, req_id, ErrorCode::Pty, &format!("restore failed: {err}"), permit);
-            return;
+            ) {
+                Ok(pending) => replay = pending,
+                Err(err) => {
+                    self.emit(ReactorEvent::SpawnOrRewindFailed);
+                    self.send_error(
+                        conn,
+                        StreamId::CONTROL,
+                        req_id,
+                        ErrorCode::Pty,
+                        &format!("restore failed: {err}"),
+                        permit,
+                    );
+                    return;
+                }
+            }
         }
 
         // Optional segmented WAL recording setup.
@@ -232,6 +244,7 @@ impl ShardRunner {
             wait_holds: std::collections::HashMap::new(),
             vt_budget: super::VtBudget::default(),
             vt_backlog: Vec::new(),
+            replay,
         };
 
         // Persist any restored image blobs BEFORE starting segment 0's KeyframeV2 via the unified
@@ -355,7 +368,7 @@ impl ShardRunner {
             }
         };
 
-        let machine = build_machine_from_slice(session_id, fresh_engine, &slice);
+        let (machine, replay) = replaying_machine(session_id, fresh_engine, slice);
         let actual_offset_ms = target_ms.saturating_sub(first_ms);
 
         self.sessions.insert(
@@ -397,6 +410,7 @@ impl ShardRunner {
                 wait_holds: std::collections::HashMap::new(),
                 vt_budget: super::VtBudget::default(),
                 vt_backlog: Vec::new(),
+                replay: Some(replay),
             },
         );
         self.load.store(self.sessions.len(), Ordering::Relaxed);
@@ -488,7 +502,7 @@ impl ShardRunner {
                 }
             };
 
-            sess.install_restored_engine(fresh_engine, &slice, None, true, &mut effects);
+            sess.install_restored_engine(fresh_engine, slice, None, true, &mut effects);
             let actual = target_ms.saturating_sub(first_ms);
             sess.rewind_at_ms = actual;
             actual

@@ -324,6 +324,15 @@ pub struct RestoreKeyframe {
     pub commands: Vec<CommandRecord>,
 }
 
+/// A replay begun ([`SessionMachine::replaying`], [`SessionMachine::restore_replaying`]) and not yet
+/// finished ([`SessionMachine::finish_replay`]).
+#[derive(Debug)]
+pub struct Replay {
+    prev_title: String,
+    min_epoch: u64,
+    emit_status_events: bool,
+}
+
 /// One ordered WAL tail record replayed through [`SessionMachine::restore_from_replay`].
 #[derive(Debug, Clone)]
 pub enum ReplayRecord<'a> {
@@ -610,10 +619,24 @@ impl<V: VtEngine> SessionMachine<V> {
         keyframe: RestoreKeyframe,
         tail: &[ReplayRecord<'_>],
     ) -> Self {
+        let mut ignored = Vec::new();
+        let (mut machine, replay) = Self::replaying(id, vt, resize_policy, keyframe);
+        for rec in tail {
+            machine.replay_record(rec);
+        }
+        machine.finish_replay(replay, &mut ignored);
+        machine
+    }
+
+    /// Creates a new [`SessionMachine`] from a hydrated WAL keyframe engine, its tail still to be
+    /// replayed ([`Self::replay_output_with`], [`Self::replay_record`]) and the replay finished
+    /// ([`Self::finish_replay`]): [`Self::from_replay`] a record (or part of one) at a time.
+    pub fn replaying(id: SessionId, vt: V, resize_policy: ResizePolicy, keyframe: RestoreKeyframe) -> (Self, Replay) {
         let mut machine = Self::new(id, vt, resize_policy, keyframe.marks_mode, keyframe.cell_px);
         let mut ignored = Vec::new();
-        machine.apply_replay_tail(keyframe, tail, false, &mut ignored);
-        machine
+        // A new machine has no engine before this one whose epoch it must move past.
+        let replay = machine.begin_replay(keyframe, 0, false, &mut ignored);
+        (machine, replay)
     }
 
     /// Transactionally replaces the VT engine from a WAL keyframe and replays `tail` through
@@ -622,12 +645,29 @@ impl<V: VtEngine> SessionMachine<V> {
     /// across all attached `SUB_VIEW` subscribers).
     pub fn restore_from_replay(
         &mut self,
-        mut fresh_vt: V,
+        fresh_vt: V,
         keyframe: RestoreKeyframe,
         tail: &[ReplayRecord<'_>],
         emit_status_events: bool,
         effects: &mut Vec<SessionEffect>,
     ) {
+        let replay = self.restore_replaying(fresh_vt, keyframe, emit_status_events, effects);
+        for rec in tail {
+            self.replay_record(rec);
+        }
+        self.finish_replay(replay, effects);
+    }
+
+    /// [`Self::restore_from_replay`] with the tail still to be replayed ([`Self::replay_output_with`],
+    /// [`Self::replay_record`]) and the replay finished ([`Self::finish_replay`]), a record (or part
+    /// of one) at a time: the engine is replaced and the keyframe's marks and statuses applied now.
+    pub fn restore_replaying(
+        &mut self,
+        mut fresh_vt: V,
+        keyframe: RestoreKeyframe,
+        emit_status_events: bool,
+        effects: &mut Vec<SessionEffect>,
+    ) -> Replay {
         let min_epoch = self.vt.meta().epoch.saturating_add(1);
         fresh_vt.ensure_min_epoch(min_epoch);
         self.vt = fresh_vt;
@@ -639,10 +679,144 @@ impl<V: VtEngine> SessionMachine<V> {
         }
         self.sync_hold_started = None;
 
-        self.apply_replay_tail(keyframe, tail, emit_status_events, effects);
+        self.begin_replay(keyframe, min_epoch, emit_status_events, effects)
+    }
+
+    fn begin_replay(
+        &mut self,
+        keyframe: RestoreKeyframe,
+        min_epoch: u64,
+        emit_status_events: bool,
+        effects: &mut Vec<SessionEffect>,
+    ) -> Replay {
+        let prev_title = core::mem::take(&mut self.title);
+
+        self.marks.restore_from_keyframe(
+            keyframe.marks_mode,
+            keyframe.marks_last_seq,
+            keyframe.marks_active_vouched_seq,
+            keyframe.marks_refused,
+            keyframe.commands,
+        );
+
+        let mut cleared_statuses = Vec::new();
+        self.statuses.clear_all(&mut cleared_statuses);
+        if emit_status_events {
+            self.apply_status_effects(cleared_statuses, None, effects);
+        }
+        Replay { prev_title, min_epoch, emit_status_events }
+    }
+
+    /// Replays one tail record through `SessionMachine` (driving VT, marks, statuses, and title
+    /// without broadcasting noisy intermediate events or emitting PTY device responses).
+    pub fn replay_record(&mut self, rec: &ReplayRecord<'_>) {
+        match rec {
+            ReplayRecord::Output { at_ms, bytes } => {
+                if !bytes.is_empty() {
+                    self.replay_output_with(*at_ms, |vt, events| {
+                        vt.feed(bytes, events);
+                        bytes.len()
+                    });
+                }
+            }
+            ReplayRecord::Resize { size, cell_px } => {
+                let mut vt_events = Vec::new();
+                let before_epoch = self.vt.meta().epoch;
+                if self.vt.resize(*size, *cell_px, &mut vt_events) {
+                    self.current_size = *size;
+                    self.current_cell_px = *cell_px;
+                    if self.vt.meta().epoch != before_epoch {
+                        self.marks.on_epoch_change();
+                    }
+                }
+            }
+            ReplayRecord::Marks { key, last_seq } => {
+                self.marks.apply_wal_marks(*key, *last_seq);
+            }
+        }
+    }
+
+    /// Replays recorded output written at `at_ms`: `feed` feeds the VT engine a prefix of it and
+    /// returns how many bytes, which this returns, so a caller can replay a record over several
+    /// calls (within a time budget). What the feed raises drives marks, statuses and the title as
+    /// [`Self::replay_record`] does.
+    pub fn replay_output_with(
+        &mut self,
+        at_ms: WallMs,
+        feed: impl FnOnce(&mut V, &mut Vec<VtEvent>) -> usize,
+    ) -> usize {
+        let mut vt_events = Vec::new();
+        let mut mark_effects = Vec::new();
+        let mut status_effects = Vec::new();
+        let before_epoch = self.vt.meta().epoch;
+        let mut saw_epoch_event = false;
+        let fed = feed(&mut self.vt, &mut vt_events);
+        self.current_size = self.vt.meta().size;
+        for ev in vt_events {
+            match ev {
+                VtEvent::Title(raw) => {
+                    self.title = truncate_utf8(&raw, MAX_EVENT_STRING_BYTES);
+                }
+                VtEvent::Cwd(raw) => {
+                    let _ = self.marks.on_cwd(&raw);
+                }
+                VtEvent::EpochChanged => {
+                    saw_epoch_event = true;
+                    self.marks.on_epoch_change();
+                }
+                VtEvent::Osc133 { payload, cursor_line } => {
+                    mark_effects.clear();
+                    self.marks.on_osc133(&payload, cursor_line, at_ms, &mut mark_effects);
+                    if mark_effects.iter().any(|m| matches!(m, MarkEffect::CommandFinished(_))) {
+                        status_effects.clear();
+                        self.statuses.clear_active_on_command_finished(&mut status_effects);
+                    }
+                }
+                VtEvent::Osc633 { payload, cursor_line } => {
+                    mark_effects.clear();
+                    self.marks.on_osc633(&payload, cursor_line, at_ms, &mut mark_effects);
+                    if mark_effects.iter().any(|m| matches!(m, MarkEffect::CommandFinished(_))) {
+                        status_effects.clear();
+                        self.statuses.clear_active_on_command_finished(&mut status_effects);
+                    }
+                }
+                VtEvent::ProgramStatus(update) => {
+                    status_effects.clear();
+                    self.statuses.ingest_update(update, at_ms, &mut status_effects);
+                }
+                VtEvent::Bell
+                | VtEvent::Clipboard { .. }
+                | VtEvent::Notification { .. }
+                | VtEvent::Progress { .. }
+                | VtEvent::SyncOutput(_)
+                | VtEvent::DeviceResponse(_) => {}
+            }
+        }
+        if !saw_epoch_event && self.vt.meta().epoch != before_epoch {
+            self.marks.on_epoch_change();
+        }
+        fed
+    }
+
+    /// Finishes a replay begun by [`Self::replaying`] or [`Self::restore_replaying`]: settles
+    /// statuses, announces the title and statuses when asked to, keeps the epoch past the one
+    /// replaced, forces a full sync on every view, refreshes every search watch, and marks views
+    /// dirty.
+    pub fn finish_replay(&mut self, replay: Replay, effects: &mut Vec<SessionEffect>) {
+        let _ = self.vt.take_dirty_viewport();
+        self.statuses.finish_replay_verification();
+
+        if replay.emit_status_events {
+            if self.title != replay.prev_title {
+                self.broadcast_event(BrokerMsg::Title { title: self.title.clone() }, effects);
+            }
+            for rec in self.statuses.all() {
+                self.broadcast_event(BrokerMsg::ProgramStatus(Box::new(rec)), effects);
+            }
+        }
 
         // Guarantee monotonic epoch even if `fresh_vt` started below `min_epoch`.
-        self.vt.ensure_min_epoch(min_epoch);
+        self.vt.ensure_min_epoch(replay.min_epoch);
 
         for view in self.views.values_mut() {
             view.needs_full_sync = true;
@@ -664,118 +838,6 @@ impl<V: VtEngine> SessionMachine<V> {
         }
 
         self.notify_views_dirty(effects);
-    }
-
-    fn apply_replay_tail(
-        &mut self,
-        keyframe: RestoreKeyframe,
-        tail: &[ReplayRecord<'_>],
-        emit_status_events: bool,
-        effects: &mut Vec<SessionEffect>,
-    ) {
-        let prev_title = core::mem::take(&mut self.title);
-
-        self.marks.restore_from_keyframe(
-            keyframe.marks_mode,
-            keyframe.marks_last_seq,
-            keyframe.marks_active_vouched_seq,
-            keyframe.marks_refused,
-            keyframe.commands,
-        );
-
-        let mut cleared_statuses = Vec::new();
-        self.statuses.clear_all(&mut cleared_statuses);
-        if emit_status_events {
-            self.apply_status_effects(cleared_statuses, None, effects);
-        }
-
-        // Replay tail records through `SessionMachine` (driving VT, marks, statuses, and title
-        // without broadcasting noisy intermediate events or emitting PTY device responses).
-        let mut vt_events = Vec::new();
-        let mut mark_effects = Vec::new();
-        let mut status_effects = Vec::new();
-        for rec in tail {
-            vt_events.clear();
-            match rec {
-                ReplayRecord::Output { at_ms, bytes } => {
-                    if bytes.is_empty() {
-                        continue;
-                    }
-                    let before_epoch = self.vt.meta().epoch;
-                    let mut saw_epoch_event = false;
-                    self.vt.feed(bytes, &mut vt_events);
-                    self.current_size = self.vt.meta().size;
-                    for ev in vt_events.drain(..) {
-                        match ev {
-                            VtEvent::Title(raw) => {
-                                self.title = truncate_utf8(&raw, MAX_EVENT_STRING_BYTES);
-                            }
-                            VtEvent::Cwd(raw) => {
-                                let _ = self.marks.on_cwd(&raw);
-                            }
-                            VtEvent::EpochChanged => {
-                                saw_epoch_event = true;
-                                self.marks.on_epoch_change();
-                            }
-                            VtEvent::Osc133 { payload, cursor_line } => {
-                                mark_effects.clear();
-                                self.marks.on_osc133(&payload, cursor_line, *at_ms, &mut mark_effects);
-                                if mark_effects.iter().any(|m| matches!(m, MarkEffect::CommandFinished(_))) {
-                                    status_effects.clear();
-                                    self.statuses.clear_active_on_command_finished(&mut status_effects);
-                                }
-                            }
-                            VtEvent::Osc633 { payload, cursor_line } => {
-                                mark_effects.clear();
-                                self.marks.on_osc633(&payload, cursor_line, *at_ms, &mut mark_effects);
-                                if mark_effects.iter().any(|m| matches!(m, MarkEffect::CommandFinished(_))) {
-                                    status_effects.clear();
-                                    self.statuses.clear_active_on_command_finished(&mut status_effects);
-                                }
-                            }
-                            VtEvent::ProgramStatus(update) => {
-                                status_effects.clear();
-                                self.statuses.ingest_update(update, *at_ms, &mut status_effects);
-                            }
-                            VtEvent::Bell
-                            | VtEvent::Clipboard { .. }
-                            | VtEvent::Notification { .. }
-                            | VtEvent::Progress { .. }
-                            | VtEvent::SyncOutput(_)
-                            | VtEvent::DeviceResponse(_) => {}
-                        }
-                    }
-                    if !saw_epoch_event && self.vt.meta().epoch != before_epoch {
-                        self.marks.on_epoch_change();
-                    }
-                }
-                ReplayRecord::Resize { size, cell_px } => {
-                    let before_epoch = self.vt.meta().epoch;
-                    if self.vt.resize(*size, *cell_px, &mut vt_events) {
-                        self.current_size = *size;
-                        self.current_cell_px = *cell_px;
-                        if self.vt.meta().epoch != before_epoch {
-                            self.marks.on_epoch_change();
-                        }
-                    }
-                }
-                ReplayRecord::Marks { key, last_seq } => {
-                    self.marks.apply_wal_marks(*key, *last_seq);
-                }
-            }
-        }
-
-        let _ = self.vt.take_dirty_viewport();
-        self.statuses.finish_replay_verification();
-
-        if emit_status_events {
-            if self.title != prev_title {
-                self.broadcast_event(BrokerMsg::Title { title: self.title.clone() }, effects);
-            }
-            for rec in self.statuses.all() {
-                self.broadcast_event(BrokerMsg::ProgramStatus(Box::new(rec)), effects);
-            }
-        }
     }
 
     /// Returns the earliest pending timer deadline for this session (DEC 2026 hold, search flush, or wait timeout).
