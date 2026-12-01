@@ -372,7 +372,6 @@ impl ShardRunner {
         let now = now_monotonic_ms();
         let turn = self.turn;
         let mut effects = Vec::new();
-        let mut has_raw_subs = false;
         let mut consumed = bytes.len();
         let mut dispatch: Option<(Load, ImageRefusal, Vec<u8>)> = None;
 
@@ -387,72 +386,68 @@ impl ShardRunner {
             }
             sess.last_activity = Instant::now();
             sess.compressed_idle = false;
-            has_raw_subs = !sess.raw_output_subs.is_empty();
 
             sess.vt_budget.enter(turn);
             let mut last = Instant::now();
             let prev_marks_seq = sess.machine.marks_last_seq();
-            let mut wal_scanner_bytes: Option<Vec<u8>> = None;
-            {
-                let budget = &mut sess.vt_budget;
-                let mut pace = |fed: usize| {
-                    let at = Instant::now();
-                    if fed != 0 {
-                        budget.charge_slice(fed, at.saturating_duration_since(last));
-                        last = at;
-                    }
-                    budget.allowance(turn)
-                };
-                if let Some(mut scanner) = sess.image_scanner.take() {
-                    let mut rest = bytes;
-                    consumed = 0;
-                    let mut fed_bytes = if sess.wal.is_some() { Vec::with_capacity(bytes.len()) } else { Vec::new() };
-                    while !rest.is_empty() {
-                        if !scanner.reading() {
-                            let (n, entered_apc) = sess.machine.on_vt_feed_with(now, wall, &mut effects, |vt, evs| {
-                                vt.feed_paced(rest, true, evs, &mut pace)
+            // Asked before every slice: charges the slice before to the session's VT budget and
+            // answers how many bytes the next may take.
+            let mut pace_with = |budget: &mut super::VtBudget, fed: usize| {
+                let at = Instant::now();
+                if fed != 0 {
+                    budget.charge_slice(fed, at.saturating_duration_since(last));
+                    last = at;
+                }
+                budget.allowance(turn)
+            };
+            if let Some(mut scanner) = sess.image_scanner.take() {
+                let mut rest = bytes;
+                consumed = 0;
+                while !rest.is_empty() {
+                    if !scanner.reading() {
+                        let (n, entered_apc) = sess.feed_vt(rest, |machine, budget, input| {
+                            machine.on_vt_feed_with(now, wall, &mut effects, |vt, evs| {
+                                vt.feed_paced(input, true, evs, &mut |fed| pace_with(budget, fed))
+                            })
+                        });
+                        rest = &rest[n..];
+                        consumed = consumed.saturating_add(n);
+                        if entered_apc {
+                            scanner.begin();
+                        } else if !rest.is_empty() {
+                            // The VT budget is spent: the rest waits for the next turn.
+                            break;
+                        }
+                    } else {
+                        let mut passthrough = Vec::new();
+                        let (n, maybe_load) = scanner.read(rest, |b| passthrough.extend_from_slice(b));
+                        debug_assert!(n != 0 || !scanner.reading());
+                        rest = &rest[n..];
+                        consumed = consumed.saturating_add(n);
+                        if !passthrough.is_empty() {
+                            sess.feed_vt(&passthrough, |machine, _, input| {
+                                machine.on_vt_feed_with(now, wall, &mut effects, |vt, evs| vt.feed(input, evs));
+                                (input.len(), ())
                             });
-                            if sess.wal.is_some() {
-                                fed_bytes.extend_from_slice(&rest[..n]);
-                            }
-                            rest = &rest[n..];
-                            consumed = consumed.saturating_add(n);
-                            if entered_apc {
-                                scanner.begin();
-                            } else if !rest.is_empty() {
-                                // The VT budget is spent: the rest waits for the next turn.
-                                break;
-                            }
-                        } else {
-                            let mut passthrough = Vec::new();
-                            let (n, maybe_load) = scanner.read(rest, |b| passthrough.extend_from_slice(b));
-                            debug_assert!(n != 0 || !scanner.reading());
-                            rest = &rest[n..];
-                            consumed = consumed.saturating_add(n);
-                            if !passthrough.is_empty() {
-                                if sess.wal.is_some() {
-                                    fed_bytes.extend_from_slice(&passthrough);
-                                }
-                                sess.machine
-                                    .on_vt_feed_with(now, wall, &mut effects, |vt, evs| vt.feed(&passthrough, evs));
-                            }
-                            if let Some(load) = maybe_load
-                                && let Some(refusal) = probe_named_image_load(&mut sess.machine, &load, &mut effects)
-                            {
-                                dispatch = Some((load, refusal, rest.to_vec()));
-                                break;
-                            }
+                        }
+                        if let Some(load) = maybe_load
+                            && let Some(refusal) = probe_named_image_load(sess, &load, &mut effects)
+                        {
+                            dispatch = Some((load, refusal, rest.to_vec()));
+                            break;
                         }
                     }
-                    sess.image_scanner = Some(scanner);
-                    if sess.wal.is_some() {
-                        wal_scanner_bytes = Some(fed_bytes);
-                    }
-                } else {
-                    consumed = sess.machine.on_vt_feed_with(now, wall, &mut effects, |vt, evs| {
-                        vt.feed_paced(bytes, false, evs, &mut pace).0
-                    });
                 }
+                sess.image_scanner = Some(scanner);
+            } else {
+                consumed = sess
+                    .feed_vt(bytes, |machine, budget, input| {
+                        let n = machine.on_vt_feed_with(now, wall, &mut effects, |vt, evs| {
+                            vt.feed_paced(input, false, evs, &mut |fed| pace_with(budget, fed)).0
+                        });
+                        (n, ())
+                    })
+                    .0;
             }
             // What the feed did once its slices were fed (render refresh, search and wait checks).
             sess.vt_budget.charge(last.elapsed());
@@ -460,25 +455,17 @@ impl ShardRunner {
                 sess.vt_backlog.extend_from_slice(&bytes[consumed..]);
             }
 
-            let committed = &bytes[..consumed];
-            if !committed.is_empty() {
-                let marks_seq = sess.machine.marks_last_seq();
-                let marks_key = sess.machine.marks_key();
-                let at_ground = sess.machine.vt().at_ground();
-                let skip_prefix = std::mem::take(&mut sess.wal_skip_prefix);
+            if consumed != 0 {
                 super::replay::sync_wal_image_blobs(sess, &self.shared.image_store, &self.shared.wal_reaper);
+                sess.flush_wal_output(now_ms);
+                let marks_seq = sess.machine.marks_last_seq();
                 if sess.wal_has_segment
+                    && marks_seq != prev_marks_seq
                     && let Some(wal) = &sess.wal
                 {
-                    let wal_chunk = wal_scanner_bytes.unwrap_or_else(|| committed.to_vec());
-                    let wal_payload = wal_chunk.get(skip_prefix..).unwrap_or(&[]);
-                    if !wal_payload.is_empty() {
-                        let _ = wal.write_output(now_ms, wal_payload.to_vec(), at_ground);
-                    }
-                    if marks_seq != prev_marks_seq {
-                        let _ = wal.write_marks(now_ms, marks_key, marks_seq);
-                    }
+                    let _ = wal.write_marks(now_ms, sess.machine.marks_key(), marks_seq);
                 }
+                let at_ground = sess.machine.vt().at_ground();
                 super::replay::maybe_rollover_wal(
                     sess,
                     now_ms,
@@ -490,18 +477,24 @@ impl ShardRunner {
             }
         }
 
-        let committed = &bytes[..consumed];
-        self.total_pty_bytes = self.total_pty_bytes.saturating_add(committed.len() as u64);
-        if has_raw_subs
-            && !committed.is_empty()
-            && let Some(credit) = self.charge_inflight(session_id, committed.len())
-        {
-            self.emit(ReactorEvent::PublishRawOutput { session: session_id, bytes: committed.to_vec(), credit });
-        }
+        self.publish_pty_output(session_id, &bytes[..consumed]);
         if let Some((load, refusal, tail)) = dispatch {
             self.dispatch_image_load(session_id, load, refusal, &tail);
         }
         self.apply_effects(session_id, effects);
+    }
+
+    /// Counts `bytes` of a session's PTY output as fed to its VT engine, and publishes them to its
+    /// raw-output subscribers, in the order they were read.
+    pub(super) fn publish_pty_output(&mut self, session_id: SessionId, bytes: &[u8]) {
+        self.total_pty_bytes = self.total_pty_bytes.saturating_add(bytes.len() as u64);
+        let has_raw_subs = self.sessions.get(&session_id).is_some_and(|s| !s.raw_output_subs.is_empty());
+        if has_raw_subs
+            && !bytes.is_empty()
+            && let Some(credit) = self.charge_inflight(session_id, bytes.len())
+        {
+            self.emit(ReactorEvent::PublishRawOutput { session: session_id, bytes: bytes.to_vec(), credit });
+        }
     }
 
     /// Charges `bytes` of PTY-driven output to `session_id`'s and this shard's in-flight credit,

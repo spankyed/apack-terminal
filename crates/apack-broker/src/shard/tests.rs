@@ -109,7 +109,7 @@ mod win_shard_tests {
                 created_ms: 0,
                 wal: None,
                 wal_has_segment: false,
-                wal_skip_prefix: 0,
+                wal_stage: Default::default(),
                 pending_wal_rollover: false,
                 wal_images_gen: 0,
                 wal_written_blobs: HashSet::new(),
@@ -376,7 +376,7 @@ mod image_source_shard_tests {
                 created_ms: 0,
                 wal: None,
                 wal_has_segment: false,
-                wal_skip_prefix: 0,
+                wal_stage: Default::default(),
                 pending_wal_rollover: false,
                 wal_images_gen: 0,
                 wal_written_blobs: HashSet::new(),
@@ -1537,13 +1537,29 @@ mod image_source_shard_tests {
     fn pr4_shard_wal_failed_detach_blob_gated_rollover_seal_and_atomic_tf_overflow() {
         use apack_wal::{GapReason, WalReader, WalRecord, WalWorker, WalWriter};
 
-        // 0. Exact boundary checks for `leading_st_len` and `should_shed_wal_image_stream`.
+        // 0. Exact boundary checks for `leading_st_len` and `WalStage`.
         assert_eq!(super::super::images::leading_st_len(b"\x1b\\rest"), 2);
         assert_eq!(super::super::images::leading_st_len(b"\x9crest"), 1);
         assert_eq!(super::super::images::leading_st_len(b"plain"), 0);
-        assert!(!super::super::images::should_shed_wal_image_stream(100, 100));
-        assert!(super::super::images::should_shed_wal_image_stream(101, 100));
-        assert!(super::super::images::should_shed_wal_image_stream(200, 100));
+        // A batch recorded whole sheds past its cap, not at it, and keeps counting what it shed.
+        let mut stage = super::super::WalStage { cap: Some(100), ..Default::default() };
+        stage.push(&[b'a'; 60], false);
+        stage.push(&[b'b'; 40], true);
+        assert!(!stage.shed);
+        assert_eq!(stage.chunks, vec![(vec![b'a'; 60], false), (vec![b'b'; 40], true)]);
+        stage.push(b"c", true);
+        assert!(stage.shed && stage.chunks.is_empty());
+        stage.push(&[b'd'; 99], true);
+        assert_eq!(stage.bytes, 200);
+        assert!(stage.chunks.is_empty());
+        // Without a cap nothing is shed, and chunks with the same ground state are joined.
+        let mut stage = super::super::WalStage::default();
+        stage.push(&[b'a'; 300], true);
+        stage.push(b"", false);
+        stage.push(b"b", true);
+        stage.push(b"c", false);
+        assert_eq!(stage.chunks.len(), 2);
+        assert_eq!((stage.chunks[0].0.len(), stage.chunks[1].0.as_slice()), (301, b"c".as_slice()));
 
         let (mut runner, _rrx) = make_test_runner();
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -2847,6 +2863,235 @@ mod image_source_shard_tests {
             sent_offsets(&rx),
             vec![(oldest_left - 1) * 100],
             "a seek into evicted history lands on the oldest keyframe left"
+        );
+    }
+
+    /// Gives session `sid` a recording in `dir` with its first segment started.
+    fn record_session(runner: &mut ShardRunner, sid: SessionId, dir: &std::path::Path, cfg: WalConfig) {
+        let writer =
+            apack_wal::WalWriter::open_or_create(dir, [9; 16], 1_000, cfg, runner.shared.wal_registry.clone()).unwrap();
+        let sess = runner.sessions.get_mut(&sid).unwrap();
+        let kf = super::super::replay::capture_keyframe(&sess.machine, &runner.shared.engine_abi_hash);
+        let wal = apack_wal::WalWorker::spawn(writer);
+        assert!(wal.start_segment(1_000, kf));
+        sess.wal = Some(wal);
+        sess.wal_has_segment = true;
+    }
+
+    fn engine_text(vt: &GhosttyEngine) -> String {
+        let meta = vt.meta();
+        let span = CellSpan {
+            start: CellPos { line: meta.first_active_line, col: 0 },
+            end: CellPos { line: meta.first_active_line + u64::from(meta.size.rows.get()) - 1, col: 79 },
+        };
+        vt.text_of(span, 1 << 16)
+    }
+
+    /// The output records of `dir`'s latest segment, joined.
+    fn recorded_output(runner: &ShardRunner, dir: &std::path::Path) -> Vec<u8> {
+        let reader = WalReader::open(dir, &runner.shared.wal_registry).unwrap();
+        let slice = reader.latest_segment_records().unwrap().unwrap();
+        slice
+            .tail_records
+            .iter()
+            .filter_map(|r| match &r.record {
+                apack_wal::WalRecord::Output(b) => Some(b.as_slice()),
+                _ => None,
+            })
+            .flatten()
+            .copied()
+            .collect()
+    }
+
+    /// Audit finding 28: a session killed while a Kitty file load is pending (the recording's last
+    /// bytes then opened the command's APC) leaves a recording that holds what the engine was fed
+    /// (the load's probe, then the CAN that ended the APC) and replays to ground: rewound, and
+    /// restored into a new shell, it shows what the session wrote after the kill, if anything, and
+    /// what the restored shell writes next.
+    #[test]
+    fn audit_m28_a_session_killed_during_a_file_load_replays_to_ground_and_shows_later_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let img = tmp.path().join("px.rgba");
+        std::fs::write(&img, [0xaau8; 16]).unwrap();
+        let b64 = String::from_utf8(encoded(img.to_string_lossy().as_bytes())).unwrap();
+        let (mut runner, _rx) = make_test_runner();
+        for (n, after_kill) in [(0u64, &b"AFTER_KILL\r\n"[..]), (1, &b""[..])] {
+            let rec = tmp.path().join(format!("rec-{n}"));
+            let sid = SessionId::new(80 + 3 * n).unwrap();
+            insert_image_session(&mut runner, sid, true);
+            record_session(&mut runner, sid, &rec, WalConfig::default());
+            runner.ingest_pty_bytes(sid, b"BEFORE\r\n");
+            runner.ingest_pty_bytes(sid, format!("\x1b_Ga=T,f=32,s=2,v=2,i=7,t=f;{b64}\x1b\\").as_bytes());
+            assert!(runner.sessions[&sid].pending_image.is_some(), "the load is pending");
+            runner.end_session(sid, End::Kill);
+            runner.ingest_pty_bytes(sid, after_kill);
+            assert!(runner.sessions[&sid].machine.vt().at_ground());
+            runner.finish_and_remove_session(sid, None, Some(String::from("KILL")));
+            assert!(runner.shared.wal_reaper.drain_bounded(Duration::from_secs(5)));
+            let mut fed_last = b";AA==\x1b\\\x1b_\x18".to_vec();
+            fed_last.extend_from_slice(after_kill);
+            assert!(
+                recorded_output(&runner, &rec).ends_with(&fed_last),
+                "the recording ends with the probe, the CAN, and what came after: {:?}",
+                String::from_utf8_lossy(&recorded_output(&runner, &rec))
+            );
+
+            let rewound = SessionId::new(81 + 3 * n).unwrap();
+            runner.handle_rewind(
+                rewound,
+                ConnId::new(1).unwrap(),
+                RequestId::from_raw(1),
+                rec.to_str().unwrap(),
+                None,
+                None,
+            );
+            assert!(runner.sessions[&rewound].machine.vt().at_ground(), "the rewound recording is left inside an APC");
+            let text = cursor_text(&runner, rewound);
+            assert!(text.contains("BEFORE"), "{text:?}");
+            assert_eq!(text.contains("AFTER_KILL"), !after_kill.is_empty(), "{text:?}");
+
+            let mut cfg = GhosttyConfig::new(GridSize::new(80, 24).unwrap());
+            cfg.image_store = Some(Arc::clone(&runner.shared.image_store));
+            let mut restored = SessionMachine::new(
+                SessionId::new(82 + 3 * n).unwrap(),
+                GhosttyEngine::new(cfg).unwrap(),
+                ResizePolicy::LatestActive,
+                MarksMode::Claimed,
+                CellPx { width: 8, height: 16 },
+            );
+            super::super::replay::restore_machine_from_dir(
+                &mut restored,
+                &rec,
+                &runner.shared.wal_registry,
+                &runner.shared.engine_abi_hash,
+                &runner.shared.image_store,
+                100,
+                None,
+                GridSize::new(80, 24).unwrap(),
+                CellPx { width: 8, height: 16 },
+            )
+            .unwrap();
+            assert!(restored.vt().at_ground(), "the restored session starts inside an APC");
+            restored.on_pty_output(
+                b"NEW_SHELL",
+                TimestampMs::from_millis(5),
+                apack_core::time::WallMs::from_millis(5),
+                &mut Vec::new(),
+            );
+            let text = engine_text(restored.vt());
+            assert!(text.contains("BEFORE") && text.contains("NEW_SHELL"), "{text:?}");
+        }
+    }
+
+    /// Audit finding 28: every way output reaches a session's VT engine (PTY reads cut anywhere,
+    /// inline images through the APC scanner, a resolved file load's body and its String
+    /// Terminator, the probes of refused and unasked loads, a query's body) is recorded as it is fed,
+    /// so a rewind of the recording shows the screen and images the live session showed.
+    #[test]
+    fn audit_m28_a_rewound_recording_shows_what_the_live_session_showed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let img = tmp.path().join("px.rgba");
+        std::fs::write(&img, [0x11u8, 0x22, 0x33, 0xff].repeat(4)).unwrap();
+        let path = |p: &std::path::Path| String::from_utf8(encoded(p.to_string_lossy().as_bytes())).unwrap();
+        let (ok, missing) = (path(&img), path(&tmp.path().join("missing.rgba")));
+        let inline = encoded(&[0x44u8, 0x55, 0x66, 0xff].repeat(4));
+        let mut output = b"TEXT_ONE\r\n".to_vec();
+        output.extend(
+            format!("\x1b_Ga=T,f=32,s=2,v=2,i=11,q=2;{}\x1b\\", String::from_utf8(inline).unwrap()).into_bytes(),
+        );
+        output.extend(format!("\x1b_Ga=T,f=32,s=2,v=2,i=12,t=f;{ok}\x1b\\LOADED\r\n").into_bytes());
+        output.extend(format!("\x1b_Ga=T,f=32,s=2,v=2,i=13,t=f;{missing}\x1b\\REFUSED\r\n").into_bytes());
+        output.extend(format!("\x1b_Ga=T,f=32,s=2,v=2,t=f;{missing}\x1b\\UNASKED\r\n").into_bytes());
+        output.extend(format!("\x1b_Ga=q,f=32,s=2,v=2,i=14,t=f;{ok}\x1b\\QUERIED\r\n").into_bytes());
+        output.extend(format!("\x1b_Ga=T,f=32,s=2,v=2,i=15,C=1,t=f;{ok}\x1b\\").into_bytes());
+        output.extend_from_slice(b"END");
+
+        let (mut runner, _rx) = make_test_runner();
+        let rec = tmp.path().join("rec");
+        let sid = SessionId::new(90).unwrap();
+        insert_image_session(&mut runner, sid, true);
+        record_session(&mut runner, sid, &rec, WalConfig::default());
+        let mut seed = 0x51u64;
+        let mut at = 0;
+        while at < output.len() {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let n = (1 + (seed >> 33) as usize % 40).min(output.len() - at);
+            runner.turn += 1;
+            runner.ingest_pty_bytes(sid, &output[at..at + n]);
+            at += n;
+            wait_and_drain_image(&mut runner, sid);
+            while runner.sessions.get(&sid).is_some_and(|s| !s.vt_backlog.is_empty()) {
+                runner.turn += 1;
+                runner.feed_vt_backlogs();
+                wait_and_drain_image(&mut runner, sid);
+            }
+        }
+        let live_text = cursor_text(&runner, sid);
+        for word in ["TEXT_ONE", "LOADED", "REFUSED", "UNASKED", "QUERIED", "END"] {
+            assert!(live_text.contains(word), "{word} missing live: {live_text:?}");
+        }
+        let live_images = runner.sessions[&sid].machine.vt().images();
+        assert_eq!(live_images.len(), 3, "the inline image and the two loaded ones");
+        let live_cursor = runner.sessions[&sid].machine.vt().meta().cursor;
+        runner.finish_and_remove_session(sid, Some(0), None);
+        assert!(runner.shared.wal_reaper.drain_bounded(Duration::from_secs(5)));
+
+        let rewound = SessionId::new(91).unwrap();
+        runner.handle_rewind(
+            rewound,
+            ConnId::new(1).unwrap(),
+            RequestId::from_raw(1),
+            rec.to_str().unwrap(),
+            None,
+            None,
+        );
+        let vt = runner.sessions[&rewound].machine.vt();
+        assert_eq!(cursor_text(&runner, rewound), live_text);
+        assert_eq!(vt.images(), live_images);
+        assert_eq!(vt.meta().cursor, live_cursor);
+        assert!(vt.at_ground());
+    }
+
+    /// Audit finding 28: a batch recorded whole holds at most the WAL's backlog cap while it is
+    /// fed, then is recorded as a gap of its whole size, not cut part way.
+    #[test]
+    fn audit_m28_a_whole_batch_past_the_backlog_cap_is_a_gap_and_is_never_held_whole() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rec = tmp.path().join("rec");
+        let (mut runner, _rx) = make_test_runner();
+        let sid = SessionId::new(92).unwrap();
+        insert_image_session(&mut runner, sid, false);
+        record_session(&mut runner, sid, &rec, WalConfig { max_backlog_bytes: 128, ..WalConfig::default() });
+        let sess = runner.sessions.get_mut(&sid).unwrap();
+        let feed = |sess: &mut LiveSession, bytes: &[u8]| {
+            sess.feed_vt(bytes, |machine, _, input| {
+                machine.vt_mut().feed(input, &mut Vec::new());
+                (input.len(), ())
+            });
+        };
+        sess.wal.as_ref().unwrap().flush_barrier().unwrap();
+        sess.begin_whole_wal_batch();
+        feed(sess, &[b'a'; 100]);
+        assert_eq!(sess.wal_stage.chunks.len(), 1);
+        feed(sess, &[b'b'; 100]);
+        assert!(sess.wal_stage.chunks.is_empty(), "past the cap nothing is held");
+        assert!(!sess.flush_wal_output_whole(10), "not recorded");
+        sess.wal.as_ref().unwrap().flush_barrier().unwrap();
+        sess.begin_whole_wal_batch();
+        feed(sess, &[b'c'; 50]);
+        assert!(sess.flush_wal_output_whole(11), "within the cap it is recorded");
+        let wal = sess.wal.take().unwrap();
+        let _ = wal.seal();
+        wal.shutdown().unwrap();
+        let reader = WalReader::open(&rec, &runner.shared.wal_registry).unwrap();
+        let records: Vec<_> =
+            reader.latest_segment_records().unwrap().unwrap().tail_records.into_iter().map(|r| r.record).collect();
+        assert_eq!(
+            records,
+            vec![
+                apack_wal::WalRecord::Gap { dropped_bytes: 200, reason: apack_wal::GapReason::BacklogOverflow },
+                apack_wal::WalRecord::Output(vec![b'c'; 50]),
+            ]
         );
     }
 }

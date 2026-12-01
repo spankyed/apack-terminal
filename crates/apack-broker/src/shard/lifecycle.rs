@@ -117,10 +117,14 @@ impl ShardRunner {
         sess.ending = Some(Ending::new(end, Instant::now()));
         // If `libghostty-vt` is currently sitting inside an open APC (either awaiting an off-shard
         // image load or mid-scan), abort it with CAN (0x18) so subsequent teardown output is not
-        // swallowed inside the unclosed APC string.
+        // swallowed inside the unclosed APC string. Fed like any output, so the recording, whose
+        // last bytes opened that APC, is closed too.
         if sess.pending_image.is_some() || sess.image_scanner.as_ref().is_some_and(ImageScanner::reading) {
-            let mut evs = Vec::new();
-            sess.machine.vt_mut().feed(&[0x18], &mut evs);
+            sess.feed_vt(&[0x18], |machine, _, input| {
+                machine.vt_mut().feed(input, &mut Vec::new());
+                (input.len(), ())
+            });
+            sess.flush_wal_output(crate::now_unix_ms());
         }
         // Cancel any in-flight named-source read immediately so Kill / teardown never stalls on a
         // stuck mount, and stop scanning new named sources while draining teardown bytes.

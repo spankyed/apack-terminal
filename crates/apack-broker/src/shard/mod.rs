@@ -260,9 +260,8 @@ pub(crate) struct LiveSession {
     /// Prevents output/resize/marks/seal calls from bricking `WalWorker` when initial
     /// keyframe creation was deferred by large restored blobs filling `max_backlog_bytes`.
     wal_has_segment: bool,
-    /// Leading ST bytes (`\x1b\\` / `\x9c`) of `pending_image_tail` already committed atomically
-    /// with a resolved `t=f`/`t=s` WAL batch so `ingest_pty_bytes` does not duplicate them in WAL.
-    wal_skip_prefix: usize,
+    /// What the VT engine was fed and `wal` has not yet been given ([`LiveSession::feed_vt`]).
+    wal_stage: WalStage,
     pending_wal_rollover: bool,
     /// Last `VtGenerations::images` observed when syncing image blobs to `wal`.
     wal_images_gen: u64,
@@ -305,7 +304,101 @@ pub(crate) struct LiveSession {
     pub(crate) vt_backlog: Vec<u8>,
 }
 
+/// Bytes a live session's VT engine was fed that its WAL has not yet been given, in the order they
+/// were fed, each with whether the engine was at ground after it ([`LiveSession::feed_vt`]).
+#[derive(Debug, Default)]
+pub(crate) struct WalStage {
+    chunks: Vec<(Vec<u8>, bool)>,
+    /// Bytes staged since the stage was last given to the WAL, shed ones included.
+    bytes: usize,
+    /// For a batch to be recorded whole or not at all ([`LiveSession::flush_wal_output_whole`]): the
+    /// most it may hold; past it, what it holds is dropped and only its size kept, for a gap.
+    cap: Option<usize>,
+    shed: bool,
+}
+
+impl WalStage {
+    fn push(&mut self, bytes: &[u8], at_ground: bool) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.bytes = self.bytes.saturating_add(bytes.len());
+        if self.shed {
+            return;
+        }
+        if self.cap.is_some_and(|cap| self.bytes > cap) {
+            self.chunks = Vec::new();
+            self.shed = true;
+            return;
+        }
+        match self.chunks.last_mut() {
+            Some((last, last_ground)) if *last_ground == at_ground => last.extend_from_slice(bytes),
+            _ => self.chunks.push((bytes.to_vec(), at_ground)),
+        }
+    }
+
+    fn take(&mut self) -> WalStage {
+        std::mem::take(self)
+    }
+}
+
 impl LiveSession {
+    /// Feeds the session's VT engine: `feed` feeds it a prefix of `input` (given the engine's
+    /// machine and the session's VT budget) and says how many bytes, and exactly those bytes are
+    /// staged for the session's WAL, with whether the engine is at ground after them. Every feed
+    /// of a live session's engine (PTY output, image bodies, probes, the CAN that ends a session's
+    /// open APC) goes through here, so the recording replays to the screen the session shows.
+    /// What is staged is given to the WAL by [`Self::flush_wal_output`] or
+    /// [`Self::flush_wal_output_whole`]; nothing is staged while the session records no segment.
+    pub(crate) fn feed_vt<R>(
+        &mut self,
+        input: &[u8],
+        feed: impl FnOnce(&mut SessionMachine<GhosttyEngine>, &mut VtBudget, &[u8]) -> (usize, R),
+    ) -> (usize, R) {
+        let (n, r) = feed(&mut self.machine, &mut self.vt_budget, input);
+        let fed = &input[..n.min(input.len())];
+        if self.wal_has_segment && self.wal.is_some() {
+            let at_ground = self.machine.vt().at_ground();
+            self.wal_stage.push(fed, at_ground);
+        }
+        (n, r)
+    }
+
+    /// Gives the WAL what [`Self::feed_vt`] staged, chunk by chunk (each shed with a gap if the WAL
+    /// is backlogged).
+    pub(crate) fn flush_wal_output(&mut self, now_ms: u64) {
+        let stage = self.wal_stage.take();
+        if let Some(wal) = &self.wal {
+            for (bytes, at_ground) in stage.chunks {
+                let _ = wal.write_output(now_ms, bytes, at_ground);
+            }
+        }
+    }
+
+    /// Starts a batch of feeds to be recorded whole or not at all ([`Self::flush_wal_output_whole`]):
+    /// an image body that leaves the parser inside its APC between pieces, which a recording cut
+    /// part way would leave open. Nothing is staged when one starts: every feed before it (the
+    /// read that dispatched the load, or the CAN that cancelled one) was given to the WAL.
+    pub(crate) fn begin_whole_wal_batch(&mut self) {
+        debug_assert!(self.wal_stage.chunks.is_empty(), "a whole batch began with output staged");
+        self.wal_stage.cap = self.wal.as_ref().map(WalHandle::max_backlog_bytes);
+    }
+
+    /// Gives the WAL the batch [`Self::begin_whole_wal_batch`] started, whole, or (if it is past the
+    /// WAL's backlog cap, or the WAL is backlogged) records a gap of its size instead. Returns
+    /// `false` when it was not recorded: the next keyframe must then capture what it did.
+    pub(crate) fn flush_wal_output_whole(&mut self, now_ms: u64) -> bool {
+        let stage = self.wal_stage.take();
+        let Some(wal) = &self.wal else {
+            return true;
+        };
+        if stage.shed {
+            let _ = wal.record_backlog_gap(now_ms, stage.bytes as u64);
+            return false;
+        }
+        stage.chunks.is_empty() || wal.write_output_atomic(now_ms, stage.chunks)
+    }
+
     /// `true` when the session's PTY may be read in `turn`: its reads are not paused, it has VT budget
     /// left in `turn`, and nothing it read earlier still waits to be fed.
     pub(crate) fn may_read_pty(&self, turn: u64) -> bool {
