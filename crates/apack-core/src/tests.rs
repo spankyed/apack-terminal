@@ -2367,7 +2367,7 @@ fn pr3_final_frame_delivery_stalled_budget_pacer_precheck_and_inspect_client() {
 
     // Reserve/release stalled frame bytes against MemoryBudget while preserving Control/Event headroom.
     let approx = estimate_frame_approx_bytes(&err.0);
-    assert_eq!(approx, apack_proto::FRAME_HEADER_LEN + 64);
+    assert_eq!(approx, apack_proto::FRAME_HEADER_LEN + 72);
     let used_before = broker.connection_budget_used(conn(1)).unwrap();
     let rem_before = broker.connection_budget_remaining(conn(1));
     assert!(broker.reserve_stalled_frame_bytes(conn(1), approx));
