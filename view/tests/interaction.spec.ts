@@ -1,6 +1,8 @@
 // Pointer, selection, wheel, mouse reporting, links, and zero getBoundingClientRect() on pointermove.
 import { beforeEach, describe, expect, it } from 'vitest'
 import { packRow } from '../src/index.ts'
+import { LINK_DWELL_MS } from '../src/view-pointer.ts'
+import { TestClock } from './_clock.ts'
 import { installFrames } from './_frames.ts'
 import { frame, row } from './_support.ts'
 import { mountedView } from './_view.ts'
@@ -289,11 +291,13 @@ describe('pointer, selection, wheel, links, and layout caching', () => {
     expect(opened).toEqual([])
   })
 
-  it('derives hover from rendered scene on same-epoch mutations, wrapped edits, scroll/folds, and blocks TOCTOU Cmd-click spoofing (M2)', () => {
+  it('resolves hover and Cmd-click from the painted frame, and makes a link output put under a still pointer dwell (H3)', () => {
+    const clock = new TestClock()
     const opened: string[] = []
     const { source, view, painted, point } = mountedView({
       mac: true,
       linkPreview: 'all',
+      clock,
       onLink: (link) => opened.push(link.target),
     })
     const oscRow = (line: number, target: string, text = 'click-here') =>
@@ -302,71 +306,70 @@ describe('pointer, selection, wheel, links, and layout caching', () => {
         links: ['', target],
         runs: [{ colStart: 0, colLen: text.length, text, linkIdx: 1 }],
       })
+    const click = (column: number, at: number) => {
+      point('pointerdown', column, 0, { button: 0, metaKey: true, at })
+      point('pointerup', column, 0, { button: 0, metaKey: true, at: at + 2 })
+    }
 
-    // 1. Same-epoch overwrite under stationary pointer updates title/cursor on paint WITHOUT mouse motion
+    // 1. A link the pointer moved onto, already painted, opens at once.
     source.send(frame({ seq: 1, size: { cols: 20, rows: 4 }, rows: [oscRow(0, 'https://safe.example')] }))
     painted()
     point('pointermove', 2, 0, { at: 10 })
     expect(view.element.title).toBe('https://safe.example')
     expect(view.element.style.cursor).toBe('pointer')
+    click(2, 12)
+    expect(opened).toEqual(['https://safe.example'])
 
-    // Hostile PTY swaps target to evil.example BEFORE paint; Cmd-click without moving mouse MUST NOT open evil!
+    // A swap committed but not yet painted changes neither hover nor what a click opens: what is drawn.
     source.send(frame({ seq: 2, size: { cols: 20, rows: 4 }, rows: [oscRow(0, 'https://evil.example')] }))
-    point('pointerdown', 2, 0, { button: 0, metaKey: true, at: 20 })
-    point('pointerup', 2, 0, { button: 0, metaKey: true, at: 30 })
-    expect(opened).toEqual([])
-    expect(view.element.title).toBe('https://evil.example')
+    point('pointermove', 2, 0, { at: 20, clientX: 26 })
+    expect(view.element.title).toBe('https://safe.example')
+    click(2, 22)
+    expect(opened).toEqual(['https://safe.example', 'https://safe.example'])
 
-    // Second stationary click after the blocked swap MUST ALSO remain blocked (no double-click bypass!)
-    point('pointerdown', 2, 0, { button: 0, metaKey: true, at: 35 })
-    point('pointerup', 2, 0, { button: 0, metaKey: true, at: 37 })
-    expect(opened).toEqual([])
-
-    // Second swap to spoof2.example WITH paint running in between (still zero pointermove!):
-    // paint updates tooltip immediately, and stationary Cmd-click is STILL blocked by TOCTOU guard!
-    source.send(frame({ seq: 3, size: { cols: 20, rows: 4 }, rows: [oscRow(0, 'https://spoof2.example')] }))
+    // Painted under the still pointer, it dwells: a 1 px jitter, a move along it, off it and back on, and
+    // a second click do not let it open.
     painted()
-    expect(view.element.title).toBe('https://spoof2.example')
-    point('pointerdown', 2, 0, { button: 0, metaKey: true, at: 40 })
-    point('pointerup', 2, 0, { button: 0, metaKey: true, at: 50 })
-    expect(opened).toEqual([])
+    expect(view.element.title).toBe('https://evil.example')
+    click(2, 30)
+    point('pointermove', 2, 0, { at: 32, clientX: 27 })
+    point('pointermove', 6, 0, { at: 34 })
+    point('pointermove', 15, 0, { at: 36 })
+    expect(view.element.title).toBe('')
+    point('pointermove', 2, 0, { at: 38 })
+    click(2, 40)
+    click(2, 45)
+    clock.advance(LINK_DWELL_MS - 1)
+    click(2, 50)
+    expect(opened).toEqual(['https://safe.example', 'https://safe.example'])
+    clock.advance(1)
+    click(2, 55)
+    expect(opened.at(-1)).toBe('https://evil.example')
+    expect(opened.length).toBe(3)
 
-    // Explicit pointermove (different pixel) confirms new target -> Cmd-click opens cleanly
-    point('pointermove', 3, 0, { at: 60 })
-    point('pointerdown', 3, 0, { button: 0, metaKey: true, at: 70 })
-    point('pointerup', 3, 0, { button: 0, metaKey: true, at: 80 })
-    expect(opened).toEqual(['https://spoof2.example'])
-
-    // 2-frame clear-and-reinject swap (`spoof2` -> blank + paint -> `evil-reinject` before paint) is blocked!
+    // A 2-frame clear-and-reinject dwells too.
     source.send(frame({ seq: 31, size: { cols: 20, rows: 4 }, rows: [row(0, 'plain text')] }))
     painted()
     expect(view.element.title).toBe('')
     source.send(frame({ seq: 32, size: { cols: 20, rows: 4 }, rows: [oscRow(0, 'https://evil-reinject.example')] }))
-    point('pointerdown', 3, 0, { button: 0, metaKey: true, at: 82 })
-    point('pointerup', 3, 0, { button: 0, metaKey: true, at: 84 })
-    expect(opened).toEqual(['https://spoof2.example'])
-    expect(view.element.title).toBe('https://evil-reinject.example')
-
-    // 1-frame plain-text-to-link injection under a stationary pointer is blocked!
-    source.send(frame({ seq: 33, size: { cols: 20, rows: 4 }, rows: [row(0, 'plain text')] }))
     painted()
-    point('pointermove', 4, 0, { at: 85 })
-    expect(view.element.title).toBe('')
-    source.send(frame({ seq: 34, size: { cols: 20, rows: 4 }, rows: [oscRow(0, 'https://injected.example')] }))
-    point('pointerdown', 4, 0, { button: 0, metaKey: true, at: 87 })
-    point('pointerup', 4, 0, { button: 0, metaKey: true, at: 89 })
-    expect(opened).toEqual(['https://spoof2.example'])
+    expect(view.element.title).toBe('https://evil-reinject.example')
+    click(2, 60)
+    expect(opened.length).toBe(3)
+    clock.advance(LINK_DWELL_MS)
+    click(2, 65)
+    expect(opened.at(-1)).toBe('https://evil-reinject.example')
 
-    // Epoch-reset swap (e.g. alt-screen) refreshes tooltip on paint AND blocks stationary click until motion!
-    point('pointermove', 2, 0, { at: 90 })
-    expect(view.element.title).toBe('https://injected.example')
+    // So does an epoch reset (e.g. alt-screen) that puts a different link under the pointer.
     source.send(frame({ seq: 35, epoch: 2, size: { cols: 20, rows: 4 }, rows: [oscRow(0, 'https://altscreen.example')] }))
     expect(view.element.title).toBe('')
     painted()
     expect(view.element.title).toBe('https://altscreen.example')
-    point('pointerdown', 2, 0, { button: 0, metaKey: true, at: 92 })
-    point('pointerup', 2, 0, { button: 0, metaKey: true, at: 94 })
-    expect(opened).toEqual(['https://spoof2.example'])
+    click(2, 70)
+    expect(opened.at(-1)).toBe('https://evil-reinject.example')
+    clock.advance(LINK_DWELL_MS)
+    click(2, 75)
+    expect(opened.at(-1)).toBe('https://altscreen.example')
 
     // 2. Wrapped plain-text URL: editing neighbor row (line 1) refreshes hover target on paint while hovering line 0
     source.send(
@@ -436,5 +439,136 @@ describe('pointer, selection, wheel, links, and layout caching', () => {
     point('pointercancel', 18, 0, { button: 0, pointerId: 10, at: 370 })
     expect(view.element.style.cursor).toBe('text')
     expect(view.element.title).toBe('')
+  })
+})
+
+describe('Cmd/Ctrl-click opens only what was drawn (H3 audit traces)', () => {
+  const oscRow = (target: string) =>
+    packRow({ line: 0, links: ['', target], runs: [{ colStart: 0, colLen: 10, text: 'click-here', linkIdx: 1 }] })
+
+  it('A1: a swap never painted, then 1 px of jitter and Cmd-click, opens the URL that was drawn', () => {
+    const clock = new TestClock()
+    const opened: string[] = []
+    const { source, view, painted, point } = mountedView({ mac: true, clock, onLink: (l) => opened.push(l.target) })
+    source.send(frame({ seq: 1, size: { cols: 40, rows: 4 }, rows: [row(0, 'https://good.example/x')] }))
+    painted()
+    point('pointermove', 3, 0, { at: 10 })
+    expect(view.element.style.cursor).toBe('pointer')
+
+    source.send(frame({ seq: 2, size: { cols: 40, rows: 4 }, rows: [row(0, 'https://evil.example/x')] }))
+    point('pointermove', 3, 0, { at: 12, clientX: 36 })
+    point('pointerdown', 3, 0, { button: 0, metaKey: true, at: 14, clientX: 36 })
+    point('pointerup', 3, 0, { button: 0, metaKey: true, at: 16, clientX: 36 })
+    expect(opened).toEqual(['https://good.example/x'])
+
+    // Once painted, the hostile URL is under a pointer that did not move onto it: it dwells.
+    painted()
+    point('pointermove', 3, 0, { at: 18, clientX: 37 })
+    point('pointerdown', 3, 0, { button: 0, metaKey: true, at: 20, clientX: 37 })
+    point('pointerup', 3, 0, { button: 0, metaKey: true, at: 22, clientX: 37 })
+    expect(opened).toEqual(['https://good.example/x'])
+  })
+
+  it('A2: a swap painted, then 1 px of jitter, does not open the swapped OSC 8 target with identical text', () => {
+    const clock = new TestClock()
+    const opened: string[] = []
+    const { source, painted, point } = mountedView({ mac: true, linkPreview: 'osc8', clock, onLink: (l) => opened.push(l.target) })
+    source.send(frame({ seq: 1, rows: [oscRow('https://good.example')] }))
+    painted()
+    point('pointermove', 2, 0, { at: 10 })
+    source.send(frame({ seq: 2, rows: [oscRow('https://evil.example')] }))
+    painted()
+    point('pointermove', 2, 0, { at: 11, clientX: 26 })
+    point('pointerdown', 2, 0, { button: 0, metaKey: true, at: 12, clientX: 26 })
+    point('pointerup', 2, 0, { button: 0, metaKey: true, at: 13, clientX: 26 })
+    expect(opened).toEqual([])
+  })
+
+  it('A3: with no pointer move before the click, a link is not opened until it has dwelt', () => {
+    const clock = new TestClock()
+    const opened: string[] = []
+    const { source, view, host, painted, point } = mountedView({ mac: true, clock, onLink: (l) => opened.push(l.target) })
+    source.send(frame({ seq: 1, size: { cols: 40, rows: 4 }, rows: [row(0, 'https://good.example/x')] }))
+    painted()
+    source.send(frame({ seq: 2, size: { cols: 40, rows: 4 }, rows: [row(0, 'https://evil.example/x')] }))
+    point('pointerdown', 3, 0, { button: 0, metaKey: true, at: 14 })
+    point('pointerup', 3, 0, { button: 0, metaKey: true, at: 16 })
+    expect(opened).toEqual([])
+    // Once it has dwelt, a click where the pointer now is known opens what is drawn.
+    clock.advance(LINK_DWELL_MS)
+    point('pointerdown', 3, 0, { button: 0, metaKey: true, at: 1000 })
+    point('pointerup', 3, 0, { button: 0, metaKey: true, at: 1002 })
+    expect(opened).toEqual(['https://good.example/x'])
+
+    // A remount forgets where the pointer was: the first click after it goes through the same rule.
+    painted()
+    clock.advance(LINK_DWELL_MS)
+    view.unmount()
+    view.mount(host)
+    painted()
+    point('pointerdown', 3, 0, { button: 0, metaKey: true, at: 2000 })
+    point('pointerup', 3, 0, { button: 0, metaKey: true, at: 2002 })
+    expect(opened).toEqual(['https://good.example/x'])
+    clock.advance(LINK_DWELL_MS)
+    point('pointerdown', 3, 0, { button: 0, metaKey: true, at: 3000 })
+    point('pointerup', 3, 0, { button: 0, metaKey: true, at: 3002 })
+    expect(opened).toEqual(['https://good.example/x', 'https://evil.example/x'])
+  })
+
+  it('opens a link the pointer swept onto at once, however recently another one dwelt', () => {
+    const clock = new TestClock()
+    const opened: string[] = []
+    const { source, painted, point } = mountedView({ mac: true, clock, onLink: (l) => opened.push(l.target) })
+    source.send(frame({ seq: 1, size: { cols: 40, rows: 4 }, rows: [row(0, 'https://a.example'), row(1, 'https://b.example')] }))
+    painted()
+    point('pointermove', 5, 2, { at: 5 })
+    source.send(frame({ seq: 2, size: { cols: 40, rows: 4 }, rows: [row(2, 'https://c.example')] }))
+    painted()
+    for (let col = 0; col < 12; col += 1) point('pointermove', col, 0, { at: 10 + col })
+    point('pointerdown', 11, 0, { button: 0, metaKey: true, at: 30 })
+    point('pointerup', 11, 0, { button: 0, metaKey: true, at: 31 })
+    point('pointermove', 4, 1, { at: 32 })
+    point('pointerdown', 4, 1, { button: 0, metaKey: true, at: 33 })
+    point('pointerup', 4, 1, { button: 0, metaKey: true, at: 34 })
+    point('pointermove', 5, 2, { at: 35 })
+    point('pointerdown', 5, 2, { button: 0, metaKey: true, at: 36 })
+    point('pointerup', 5, 2, { button: 0, metaKey: true, at: 37 })
+    expect(opened).toEqual(['https://a.example', 'https://b.example'])
+  })
+
+  it('does not open a link whose press and release landed on different painted targets', () => {
+    const clock = new TestClock()
+    const opened: string[] = []
+    const { source, painted, point } = mountedView({ mac: true, linkPreview: 'osc8', clock, onLink: (l) => opened.push(l.target) })
+    source.send(frame({ seq: 1, rows: [oscRow('https://good.example')] }))
+    painted()
+    point('pointermove', 2, 0, { at: 10 })
+    point('pointerdown', 2, 0, { button: 0, metaKey: true, at: 12 })
+    source.send(frame({ seq: 2, rows: [oscRow('https://evil.example')] }))
+    painted()
+    clock.advance(LINK_DWELL_MS)
+    point('pointerup', 2, 0, { button: 0, metaKey: true, at: 900 })
+    expect(opened).toEqual([])
+  })
+
+  it('makes a swap dwell when mouse reporting told the program where the pointer is', () => {
+    const clock = new TestClock()
+    const opened: string[] = []
+    const { source, painted, point } = mountedView({ mac: true, clock, onLink: (l) => opened.push(l.target) })
+    const mouse = { altScreen: false, mouse: true, reverseVideo: false, bracketedPaste: false }
+    source.send(frame({ seq: 1, modes: mouse, size: { cols: 40, rows: 4 }, rows: [row(0, 'https://good.example/x')] }))
+    painted()
+    point('pointermove', 3, 0, { metaKey: true, at: 10 })
+    expect(source.pointers.at(-1)?.action).toBe('motion')
+    source.send(frame({ seq: 2, modes: mouse, size: { cols: 40, rows: 4 }, rows: [row(0, 'https://evil.example/x')] }))
+    painted()
+    // Shift takes the click from the program, so it may open a link: not this one, yet.
+    point('pointerdown', 3, 0, { button: 0, metaKey: true, shiftKey: true, at: 12 })
+    point('pointerup', 3, 0, { button: 0, metaKey: true, shiftKey: true, at: 14 })
+    expect(opened).toEqual([])
+    clock.advance(LINK_DWELL_MS)
+    point('pointerdown', 3, 0, { button: 0, metaKey: true, shiftKey: true, at: 600 })
+    point('pointerup', 3, 0, { button: 0, metaKey: true, shiftKey: true, at: 602 })
+    expect(opened).toEqual(['https://evil.example/x'])
   })
 })

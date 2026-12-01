@@ -1,9 +1,10 @@
+import { type Clock } from './clock.ts'
 import { modifiersOf } from './input.ts'
 import { linkAt, linkRuns, type Detector, type Link, type LinkRun } from './links.ts'
 import { type Painter } from './painter.ts'
 import { type RowStore } from './row-store.ts'
 import { type Granularity, type Selection } from './selection.ts'
-import { type CellPos, type FrameUpdate, type PointerInput, type TerminalSource } from './source.ts'
+import { type CellPos, type FrameUpdate, type PackedRow, type PointerInput, type TerminalSource } from './source.ts'
 import { type Viewport } from './viewport.ts'
 import { sanitizeTitle, type LinkPreview } from './view-types.ts'
 
@@ -12,6 +13,36 @@ const CLICK_AGAIN_MS = 500
 const CLICK_AGAIN_PIXELS = 4
 const THUMB_MIN = 20
 
+/**
+ * How long a link that output put under the pointer must have been on screen before Cmd/Ctrl-click opens
+ * it. A pointer move does not shorten it.
+ */
+export const LINK_DWELL_MS = 400
+
+/** Links under dwell at once; past this the one armed first, nearest to expiry, is let go. */
+const MAX_DWELLING_LINKS = 64
+
+/** What the last paint drew: the rows hover and Cmd/Ctrl-click are resolved against. */
+export interface PaintedView {
+  /** The line drawn on each screen row, top to bottom */
+  readonly lines: readonly number[]
+  /** The viewport's fractional row offset when drawn */
+  readonly offset: number
+  /** Each drawn line's row, by line; a fold header is not a row */
+  readonly rows: ReadonlyMap<number, PackedRow>
+}
+
+interface Hover {
+  readonly key: string
+  readonly link: Link
+  readonly runs: LinkRun[]
+}
+
+/** Who a link is: where it is drawn, on every row, and what it opens. */
+function linkKey(link: Link, runs: readonly LinkRun[]): string {
+  return `${link.kind}\u0000${link.target}\u0000${runs.map((run) => `${run.line}:${run.from}-${run.to}`).join(',')}`
+}
+
 interface Pressed {
   readonly pointerId: number
   readonly button: number
@@ -19,11 +50,8 @@ interface Pressed {
   readonly at: CellPos
   moved: boolean
   readonly block: boolean
-  readonly hadHoverPos: boolean
-  readonly hoveredTarget: string | null
-  readonly hoveredKind: string | null
-  readonly downTarget: string | null
-  readonly downKind: string | null
+  /** The painted link under the press, which the release must still be over to open it */
+  readonly downKey: string | null
 }
 
 interface Point {
@@ -49,12 +77,12 @@ export interface PointerHost {
   readonly gutter: number
   readonly mac: boolean
   readonly detectors: readonly Detector[]
+  readonly clock: Clock
   frame(): FrameUpdate | null
   columns(): number
   rows(): number
   height(): number
   layout(): { first: number; lines: number[] }
-  isFolded(line: number): boolean
   copyOnSelect(): boolean
   linkPreview(): LinkPreview
   onLink(link: Link, event: MouseEvent): void
@@ -73,9 +101,11 @@ export class PointerController {
   private cachedBox: CachedBox | null = null
   private thumbDrawn = { height: 0, top: 0, shown: false }
   private thumbRelease: (() => void) | null = null
-  private hovered: { line: number; link: Link; runs: LinkRun[] } | null = null
+  private hovered: Hover | null = null
   private lastClientPos: Point | null = null
-  private hoverMutatedSinceMove = false
+  private painted: PaintedView | null = null
+  /** Links output put under the pointer, by key, each with the cancel of its dwell timer */
+  private readonly dwelling = new Map<string, () => void>()
   private hoverVer = 0
   private pressed: Pressed | null = null
   private lastPress: { time: number; clientX: number; clientY: number; button: number; count: number } | null = null
@@ -112,12 +142,7 @@ export class PointerController {
 
   resetHover(clearPointer = true): void {
     this.hovered = null
-    if (clearPointer) {
-      this.lastClientPos = null
-      this.hoverMutatedSinceMove = false
-    } else {
-      this.hoverMutatedSinceMove = this.lastClientPos !== null
-    }
+    if (clearPointer) this.lastClientPos = null
     this.hoverVer += 1
     this.host.element.style.cursor = 'text'
     this.host.element.title = ''
@@ -189,6 +214,8 @@ export class PointerController {
     this.thumbRelease?.()
     this.pressed = null
     this.stopDragScroll()
+    for (const cancel of this.dwelling.values()) cancel()
+    this.dwelling.clear()
   }
 
   private readonly wheel = (event: WheelEvent) => {
@@ -312,12 +339,18 @@ export class PointerController {
     this.refreshBox()
     this.host.focus()
     event.preventDefault()
+    if (this.lastClientPos === null) {
+      // Nothing said where the pointer was (no move since it entered, or since a remount), so what is
+      // under it may have just been put there by output: the same rule as a change under a still pointer.
+      this.lastClientPos = { clientX: event.clientX, clientY: event.clientY }
+      this.refreshHover(true)
+      if (this.hovered) this.dwell(this.hovered.key)
+    }
     const at = this.positionOf(event)
     const validButton = event.button >= 0 && event.button <= 2
     const reporting =
       validButton && this.host.frame()?.modes.mouse === true && !event.shiftKey && this.host.viewport.following
     if (!reporting && event.button !== 0) return
-    const downLink = this.linkOn(at)
     this.pressed = {
       pointerId: event.pointerId,
       button: event.button,
@@ -325,11 +358,7 @@ export class PointerController {
       at,
       moved: false,
       block: event.altKey,
-      hadHoverPos: this.lastClientPos !== null,
-      hoveredTarget: this.hovered?.link.target ?? null,
-      hoveredKind: this.hovered?.link.kind ?? null,
-      downTarget: downLink?.target ?? null,
-      downKind: downLink?.kind ?? null,
+      downKey: this.paintedHoverAt(event)?.key ?? null,
     }
     try {
       this.host.element.setPointerCapture?.(event.pointerId)
@@ -381,46 +410,27 @@ export class PointerController {
       }
       return
     }
-    const movedPointer =
-      this.lastClientPos === null
-      || event.clientX !== this.lastClientPos.clientX
-      || event.clientY !== this.lastClientPos.clientY
     this.lastClientPos = { clientX: event.clientX, clientY: event.clientY }
-    this.refreshHover(true, movedPointer)
+    this.refreshHover(true)
   }
 
   private readonly pointerUp = (event: PointerEvent) => {
     const pressed = this.released(event)
     if (!pressed || pressed.reporting) return
     if (pressed.button === 0 && this.host.copyOnSelect() && this.host.selection.span) void this.host.copy()
+    this.lastClientPos = { clientX: event.clientX, clientY: event.clientY }
+    this.refreshHover(true)
     const opening = this.host.mac ? event.metaKey : event.ctrlKey
-    if (pressed.button === 0 && !pressed.moved && opening) {
-      const link = this.linkOn(this.positionOf(event))
-      if (!link) {
-        this.refreshHover(true, false)
-        return
-      }
-      const targetSwapped =
-        this.hoverMutatedSinceMove
-        || (pressed.hadHoverPos
-          ? pressed.hoveredTarget !== link.target || pressed.hoveredKind !== link.kind
-          : pressed.downTarget !== link.target || pressed.downKind !== link.kind)
-        || (this.hovered !== null
-          && (this.hovered.link.target !== link.target || this.hovered.link.kind !== link.kind))
-      if (targetSwapped) {
-        this.lastClientPos = { clientX: event.clientX, clientY: event.clientY }
-        this.refreshHover(true, false)
-        this.hoverMutatedSinceMove = true
-        return
-      }
-      this.host.onLink(link, event)
-    } else {
-      this.refreshHover(true, false)
-    }
+    if (pressed.button !== 0 || pressed.moved || !opening) return
+    // Only what was drawn opens: the painted link under the release, the same one as under the press,
+    // and not one output put under the pointer less than `LINK_DWELL_MS` ago.
+    const hover = this.paintedHoverAt(event)
+    if (!hover || hover.key !== pressed.downKey || this.dwelling.has(hover.key)) return
+    this.host.onLink(hover.link, event)
   }
 
   private readonly pointerLost = (event: PointerEvent) => {
-    if (this.released(event)) this.refreshHover(true, false)
+    if (this.released(event)) this.refreshHover(true)
   }
 
   private released(event: PointerEvent): Pressed | null {
@@ -468,7 +478,6 @@ export class PointerController {
 
   private readonly pointerLeave = () => {
     this.lastClientPos = null
-    this.hoverMutatedSinceMove = false
     this.refreshHover(true)
   }
 
@@ -476,59 +485,70 @@ export class PointerController {
     if (this.host.frame()?.modes.mouse && !event.shiftKey && this.host.viewport.following) event.preventDefault()
   }
 
-  private linkOn(at: CellPos): Link | null {
-    if (this.host.isFolded(at.line)) return null
-    const row = this.host.store.row(at.line)
-    return row ? linkAt(row, at.col, this.host.detectors, (line) => this.host.store.row(line)) : null
+  /** The cell under `point` in the last painted frame, or `null` before anything was painted. */
+  private paintedPositionOf(point: Point): CellPos | null {
+    const painted = this.painted
+    if (!painted || painted.lines.length === 0) return null
+    const { cellWidth, cellHeight } = this.host.painter.metrics
+    const { x, y } = this.pointIn(point)
+    const row = Math.floor(y / cellHeight + painted.offset)
+    return {
+      line: painted.lines[Math.max(0, Math.min(row, painted.lines.length - 1))]!,
+      col: Math.max(0, Math.min(Math.floor(x / cellWidth), Math.max(0, this.host.columns() - 1))),
+    }
+  }
+
+  /** The link drawn under `point` in the last painted frame, resolved from painted rows alone. */
+  private paintedHoverAt(point: Point): Hover | null {
+    const at = this.paintedPositionOf(point)
+    const rows = this.painted?.rows
+    const row = at ? rows?.get(at.line) : undefined
+    if (!at || !rows || !row) return null
+    const rowAt = (line: number) => rows.get(line)
+    const link = linkAt(row, at.col, this.host.detectors, rowAt)
+    if (!link) return null
+    const runs = linkRuns(link, row, at.col, rowAt)
+    return { key: linkKey(link, runs), link, runs }
   }
 
   /**
-   * Derives hovered link state from the current `RowStore`, `Viewport`, and `CommandFolds`
-   * at `lastClientPos`. Invoked on `pointermove` and on render commit before row drawing.
+   * Takes what a paint is about to draw as what hover and clicks resolve against. A link that this puts
+   * under a pointer that did not move (output, a scroll, a fold) dwells: it cannot be opened for
+   * `LINK_DWELL_MS`, whatever the pointer does meanwhile.
    */
-  refreshHover(scheduleIfChanged = false, fromPointerMove = false): void {
-    if (fromPointerMove) this.hoverMutatedSinceMove = false
-    if (this.pressed !== null) return
-    const pos = this.lastClientPos
-    const at = pos !== null ? this.positionOf(pos) : null
-    const row = at ? this.host.store.row(at.line) : undefined
-    const link = at && row ? this.linkOn(at) : null
-    const runs = link && at && row ? linkRuns(link, row, at.col, (line) => this.host.store.row(line)) : []
+  commitPainted(painted: PaintedView): void {
+    this.painted = painted
     const before = this.hovered
-    if (this.sameHover(before, at?.line ?? -1, link, runs)) return
-    if (!fromPointerMove) {
-      this.hoverMutatedSinceMove = true
-    }
-    this.hovered = link && at ? { line: at.line, link, runs } : null
-    this.hoverVer += 1
-    this.host.element.style.cursor = link ? 'pointer' : 'text'
-    this.host.element.title = link && this.previews(link) ? sanitizeTitle(link.target) : ''
-    if (scheduleIfChanged) this.host.schedule()
+    if (!this.refreshHover(false)) return
+    const after: Hover | null = this.hovered
+    if (after && after.key !== before?.key) this.dwell(after.key)
   }
 
-  private sameHover(
-    before: { line: number; link: Link; runs: LinkRun[] } | null,
-    line: number,
-    link: Link | null,
-    runs: readonly LinkRun[],
-  ): boolean {
-    if (!before && !link) return true
-    if (!before || !link) return false
-    if (
-      before.line !== line
-      || before.link.kind !== link.kind
-      || before.link.target !== link.target
-      || before.link.from !== link.from
-      || before.link.to !== link.to
-      || before.runs.length !== runs.length
-    ) {
-      return false
+  private dwell(key: string): void {
+    this.dwelling.get(key)?.()
+    this.dwelling.delete(key)
+    if (this.dwelling.size >= MAX_DWELLING_LINKS) {
+      const [oldest, cancel] = this.dwelling.entries().next().value!
+      cancel()
+      this.dwelling.delete(oldest)
     }
-    for (let i = 0; i < runs.length; i += 1) {
-      const a = before.runs[i]!
-      const b = runs[i]!
-      if (a.line !== b.line || a.from !== b.from || a.to !== b.to) return false
-    }
+    this.dwelling.set(key, this.host.clock.after(LINK_DWELL_MS, () => this.dwelling.delete(key)))
+  }
+
+  /**
+   * Derives the hovered link from the last painted frame at `lastClientPos`, answering whether it changed.
+   * Invoked on pointer moves, releases and leaves, and when a paint commits what it draws.
+   */
+  refreshHover(scheduleIfChanged = false): boolean {
+    if (this.pressed !== null) return false
+    const pos = this.lastClientPos
+    const hover = pos !== null ? this.paintedHoverAt(pos) : null
+    if ((hover?.key ?? null) === (this.hovered?.key ?? null)) return false
+    this.hovered = hover
+    this.hoverVer += 1
+    this.host.element.style.cursor = hover ? 'pointer' : 'text'
+    this.host.element.title = hover && this.previews(hover.link) ? sanitizeTitle(hover.link.target) : ''
+    if (scheduleIfChanged) this.host.schedule()
     return true
   }
 

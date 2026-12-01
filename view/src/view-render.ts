@@ -118,7 +118,13 @@ export class ViewRenderer {
   paint(frame: FrameUpdate): void {
     const { first, lines } = this.host.commands.layout()
     const span = lines.length > 0 ? lines[lines.length - 1]! - first + 1 : 0
-    this.host.pointer.refreshHover(false)
+    // What this paint draws is what hover and Cmd/Ctrl-click resolve against until the next one.
+    const drawn = new Map<number, PackedRow>()
+    for (const line of lines) {
+      const row = this.host.commands.foldStartingAt(line) ? undefined : this.host.store.row(line)
+      if (row) drawn.set(line, row)
+    }
+    this.host.pointer.commitPainted({ lines, offset: this.host.viewport.offset, rows: drawn })
 
     let blinking = false
     for (const line of lines) {

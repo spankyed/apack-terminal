@@ -97,6 +97,13 @@ to force Canvas 2D).
   the view installs its needle again.
 - **`Input` (`view/src/input.ts`):** Encodes keyboard, IME composition, Option-as-Alt, bracketed paste
   confirmation, and SGR mouse events (ignoring unsupported extra buttons safely).
+- **Links (`view/src/links.ts`, `view/src/view-pointer.ts`):** Hover and Cmd/Ctrl-click resolve against the
+  rows of the last paint, never rows committed but not yet drawn, so a click opens what the person saw. A link
+  that output (or a scroll or fold) puts under a pointer that did not move onto it *dwells*: it cannot be opened
+  for `LINK_DWELL_MS` (400 ms), and no pointer move — a jitter, a move off it and back — shortens that. Moving
+  onto a link that is already drawn stays instant. A click with no earlier pointer position (after a remount,
+  or a pointer that never moved) goes through the same rule. Mouse reporting tells the program where the
+  pointer is, but a swap under it still dwells, so that knowledge does not let it win the race.
 - **Accessibility:** Mirrors active viewport text in `[data-terminal-text]`.
 - **Optional `clock`:** Structural `{ after(ms, run): () => void }` injection lets hosts share one timer
   queue across many open views or run deterministic tests with zero runtime dependencies.
