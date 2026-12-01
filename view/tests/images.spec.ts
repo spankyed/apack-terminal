@@ -234,13 +234,15 @@ describe('ImageCache and TerminalView image placements', () => {
     expect(clampedScene.images![0]!.width).toBe(11)
     expect(clampedScene.images![0]!.height).toBe(20)
 
-    // H14: evicting b1 from ImageCache immediately calls painter.releaseImage(hex(b1))
+    // H14: evicting an image from ImageCache immediately calls painter.releaseImage(hex)
     // even when another onEvict listener throws (error isolation prevents bitmap/texture leaks)!
+    // b1 is in view, so the cache keeps it and evicts b2, which nothing wants, to make room for b3.
     const unsubThrow = cache.onEvict(() => { throw new Error('boom') })
     await cache.ensure(source, b2)
     await cache.ensure(source, b3)
     unsubThrow()
-    expect(painter.releasedImages).toEqual([blobHashToHex(b1)])
+    expect(painter.releasedImages).toEqual([blobHashToHex(b2)])
+    expect(cache.get(b1)).toBeDefined()
 
     // M13: when store.imagesChanged increments while fetchRows is in flight, askPage reschedules
     // so doubted placeholder rows are refetched automatically!

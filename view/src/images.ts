@@ -6,6 +6,9 @@
  * - Decodes validated single-frame PNGs off the JS main thread via `createImageBitmap(new Blob(...))`
  *   with zero main-thread RGBA copy loops.
  * - Enforces a hard client-side byte cap (`default 64 MiB`) and closes evicted `ImageBitmap`s.
+ * - Never evicts an image a view asked to keep for its current paint (`retain`): one that does not fit
+ *   is dropped and not fetched again until what is wanted changes, so a view whose images in view exceed
+ *   the cap draws what fits instead of fetching, decoding and repainting forever.
  */
 import { blobHashToHex, type ImageBlobData, type TerminalSource } from './source.ts'
 
@@ -27,11 +30,29 @@ export interface ImageCacheOptions {
 const DEFAULT_MAX_BYTES = 64 * 1024 * 1024
 const MAX_FAILED_PER_SOURCE = 1024
 
+const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+const IHDR = [0x49, 0x48, 0x44, 0x52]
+
+/** The width and height a PNG's IHDR chunk declares, throwing when `bytes` does not start like a PNG. */
+function pngSize(bytes: Uint8Array): { readonly width: number; readonly height: number } {
+  if (bytes.length < 24 || PNG_SIGNATURE.some((b, i) => bytes[i] !== b) || IHDR.some((b, i) => bytes[12 + i] !== b)) {
+    throw new Error('not a PNG')
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, 24)
+  return { width: view.getUint32(16), height: view.getUint32(20) }
+}
+
 async function defaultDecodeBlob(
   blob: ImageBlobData,
+  maxPixelBytes: number,
 ): Promise<{ readonly source: CanvasImageSource; readonly width: number; readonly height: number }> {
   if (blob.encoding !== 'png') {
     throw new Error(`Image encoding '${blob.encoding}' requires a custom decode hook`)
+  }
+  // Bound what decoding would allocate before decoding: a few hundred bytes can declare gigapixels.
+  const size = pngSize(blob.bytes)
+  if (size.width * size.height * 4 > maxPixelBytes) {
+    throw new Error(`PNG ${size.width}x${size.height} cannot fit the image cache`)
   }
   if (typeof createImageBitmap !== 'function') {
     throw new Error('createImageBitmap is unavailable in this environment')
@@ -50,6 +71,10 @@ export class ImageCache {
   private inflightCallbacks = new WeakMap<TerminalSource, Map<string, Set<() => void>>>()
   private failed = new WeakMap<TerminalSource, Set<string>>()
   private readonly evictListeners = new Set<(key: string) => void>()
+  /** What each view asked to keep for its current paint: images in view, and images near it */
+  private readonly wanted = new Map<object, { readonly visible: ReadonlySet<string>; readonly nearby: ReadonlySet<string> }>()
+  /** Wanted keys that did not fit, not fetched again until what is wanted changes */
+  private readonly droppedForSpace = new Set<string>()
   private readonly maxBytes: number
   private readonly decode: NonNullable<ImageCacheOptions['decode']>
   private usedBytes = 0
@@ -58,7 +83,47 @@ export class ImageCache {
   constructor(options: ImageCacheOptions = {}) {
     const rawMax = options.maxBytes ?? DEFAULT_MAX_BYTES
     this.maxBytes = Number.isFinite(rawMax) ? Math.max(1024, rawMax) : DEFAULT_MAX_BYTES
-    this.decode = options.decode ?? defaultDecodeBlob
+    this.decode = options.decode ?? ((blob) => defaultDecodeBlob(blob, this.maxBytes))
+  }
+
+  /**
+   * Says which images `owner` (a view) draws in its current paint and which it prefetches nearby,
+   * replacing what it said before; empty lists release it. An image in view is never evicted, and one
+   * nearby only for an image in view. Any change lets keys dropped for space be tried again.
+   */
+  retain(owner: object, visible: Iterable<Uint8Array>, nearby: Iterable<Uint8Array>): void {
+    if (this.disposed) return
+    const inView = new Set<string>()
+    for (const blob of visible) inView.add(blobHashToHex(blob))
+    const near = new Set<string>()
+    for (const blob of nearby) {
+      const key = blobHashToHex(blob)
+      if (!inView.has(key)) near.add(key)
+    }
+    const before = this.wanted.get(owner)
+    if (inView.size === 0 && near.size === 0) this.wanted.delete(owner)
+    else this.wanted.set(owner, { visible: inView, nearby: near })
+    const same = (a: ReadonlySet<string>, b: ReadonlySet<string>) => a.size === b.size && [...a].every((k) => b.has(k))
+    const empty: ReadonlySet<string> = new Set()
+    if (!same(before?.visible ?? empty, inView) || !same(before?.nearby ?? empty, near)) this.droppedForSpace.clear()
+  }
+
+  /** Whether any view wants `key` in view, nearby, or not at all */
+  private wantOf(key: string): 'visible' | 'nearby' | null {
+    let nearby = false
+    for (const { visible, nearby: near } of this.wanted.values()) {
+      if (visible.has(key)) return 'visible'
+      if (near.has(key)) nearby = true
+    }
+    return nearby ? 'nearby' : null
+  }
+
+  private dropForSpace(key: string): void {
+    this.droppedForSpace.delete(key)
+    this.droppedForSpace.add(key)
+    if (this.droppedForSpace.size > MAX_FAILED_PER_SOURCE) {
+      this.droppedForSpace.delete(this.droppedForSpace.values().next().value!)
+    }
   }
 
   /** Subscribes to key evictions, replacements, and cache disposal so painters can free GPU textures. */
@@ -142,7 +207,7 @@ export class ImageCache {
     const key = blobHashToHex(blob)
     const cached = this.entries.get(key)
     if (cached) return Promise.resolve(cached)
-    if (this.failed.get(source)?.has(key)) return Promise.resolve(null)
+    if (this.failed.get(source)?.has(key) || this.droppedForSpace.has(key)) return Promise.resolve(null)
 
     const sourceInflight = this.inflightFor(source)
     const sourceCallbacks = this.callbacksFor(source)
@@ -163,6 +228,10 @@ export class ImageCache {
       try {
         const data = await source.getImageBlob(blob)
         if (this.disposed) return null
+        if (data.bytes.length > this.maxBytes) {
+          this.recordFailed(source, key)
+          return null
+        }
         const decoded = await this.decode(data)
         if (this.disposed) {
           closeIfBitmap(decoded.source)
@@ -174,7 +243,8 @@ export class ImageCache {
           && decoded.width > 0
           && decoded.height > 0
         const pixelBytes = validDims ? decoded.width * decoded.height * 4 : Number.NaN
-        if (!validDims || !Number.isFinite(pixelBytes) || pixelBytes > Number.MAX_SAFE_INTEGER) {
+        // An image that alone exceeds the cap can never be kept: refused like a failure, not fetched again.
+        if (!validDims || !Number.isFinite(pixelBytes) || pixelBytes > this.maxBytes) {
           closeIfBitmap(decoded.source)
           this.recordFailed(source, key)
           return null
@@ -185,14 +255,15 @@ export class ImageCache {
           entry = existingEntry
         } else {
           const byteSize = Math.max(data.bytes.length, pixelBytes)
-          entry = {
+          const made: DecodedImage = {
             key,
             source: decoded.source,
             width: decoded.width,
             height: decoded.height,
             byteSize,
           }
-          this.insert(entry)
+          if (!this.insert(made)) return null
+          entry = made
         }
         waiting = sourceCallbacks.get(key)
       } catch {
@@ -222,7 +293,11 @@ export class ImageCache {
     return promise
   }
 
-  private insert(entry: DecodedImage): void {
+  /**
+   * Adds `entry`, evicting least-recently-used images no view wants, then (for an image in view) ones
+   * only wanted nearby. When that is not enough, `entry` is not kept: answers whether it was.
+   */
+  private insert(entry: DecodedImage): boolean {
     const prev = this.entries.get(entry.key)
     if (prev) {
       this.usedBytes -= prev.byteSize
@@ -232,15 +307,37 @@ export class ImageCache {
     }
     this.entries.set(entry.key, entry)
     this.usedBytes += entry.byteSize
-    while (this.usedBytes > this.maxBytes && this.entries.size > 1) {
-      const oldestKey = this.entries.keys().next().value
-      if (oldestKey === undefined) break
-      const oldest = this.entries.get(oldestKey)!
-      this.entries.delete(oldestKey)
-      this.usedBytes -= oldest.byteSize
-      this.notifyEvict(oldestKey)
-      closeIfBitmap(oldest.source)
+    const want = this.wantOf(entry.key)
+    while (this.usedBytes > this.maxBytes) {
+      const victim = this.victimFor(entry.key, want)
+      if (victim === undefined) {
+        this.entries.delete(entry.key)
+        this.usedBytes -= entry.byteSize
+        closeIfBitmap(entry.source)
+        this.dropForSpace(entry.key)
+        return false
+      }
+      const evicted = this.entries.get(victim)!
+      this.entries.delete(victim)
+      this.usedBytes -= evicted.byteSize
+      this.notifyEvict(victim)
+      closeIfBitmap(evicted.source)
+      // Still wanted nearby: asking for it again would only evict something else.
+      if (this.wantOf(victim) !== null) this.dropForSpace(victim)
     }
+    return true
+  }
+
+  /** The least recently used image that may make room for `key`, wanted as `want` */
+  private victimFor(key: string, want: 'visible' | 'nearby' | null): string | undefined {
+    let nearby: string | undefined
+    for (const candidate of this.entries.keys()) {
+      if (candidate === key) continue
+      const candidateWant = this.wantOf(candidate)
+      if (candidateWant === null) return candidate
+      if (candidateWant === 'nearby' && want === 'visible') nearby ??= candidate
+    }
+    return nearby
   }
 
   dispose(): void {
@@ -251,6 +348,8 @@ export class ImageCache {
     this.inflight = new WeakMap()
     this.inflightCallbacks = new WeakMap()
     this.failed = new WeakMap()
+    this.wanted.clear()
+    this.droppedForSpace.clear()
     this.usedBytes = 0
     for (const key of keys) this.notifyEvict(key)
     for (const source of sources) closeIfBitmap(source)

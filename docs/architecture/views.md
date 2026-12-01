@@ -86,6 +86,12 @@ to force Canvas 2D).
 - **`TerminalClient` & `BrokerSessionSource` (`view/src/broker/client.ts`):** Multiplexes control RPCs, views,
   incremental `setSearch` subscriptions, and pipelined `64 KiB` `getImageBlob` downloads (with full SHA-256
   verification of the reassembled bytes via `sha256` + `ctEq32`) over one `ByteStream`.
+- **`ImageCache` (`view/src/images.ts`):** Decoded images under a byte cap (default `64 MiB`), shared by any
+  views a host gives it. Each paint tells it which images are in view and which are prefetched nearby
+  (`retain`); an image in view is never evicted, and one nearby only for an image in view. An image that does
+  not fit is dropped and not fetched again until what views want changes, so images in view that exceed the
+  cap draw what fits instead of refetching forever. An image larger than the cap on its own is refused, and the
+  default PNG decoder reads the declared size from IHDR and refuses one that could not fit before decoding.
 - **`RowStore` & `Viewport` (`view/src/row-store.ts`, `view/src/viewport.ts`):** Bounded line cache with
   demand-paged scrollback (`fetchRows`) and atomic epoch reset.
 - **Incremental Search (`view/src/broker/client.ts`, `view/src/view-search.ts`):** Subscribes to broker-side

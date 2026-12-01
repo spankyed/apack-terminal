@@ -531,6 +531,7 @@ export class TerminalView {
         unsub?.()
       } finally {
         this.renderer.cancelMirrorTimer()
+        this.renderer.releasePictures()
         if (this.scheduled !== null) cancelAnimationFrame(this.scheduled)
         this.scheduled = null
         this.pointer.stopDragScroll()
