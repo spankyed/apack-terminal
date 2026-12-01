@@ -57,9 +57,13 @@ pub(crate) use lifecycle::shard_session_wait_timeout;
 #[cfg(test)]
 pub(crate) use lifecycle::{maybe_compress_idle, parse_exit_status};
 #[cfg(test)]
-pub(crate) use protocol::{RAW_OUTPUT_SESSION_LOW_WATER, RAW_OUTPUT_SHARD_LOW_WATER, crossed_raw_low_water};
-pub use protocol::{ReactorEvent, ShardCmd, ShardHandle, ShardShared};
-pub(crate) use protocol::{ShardCmdPermit, ShardMailboxState, should_notify_raw_drained, should_pause_raw_inflight};
+pub(crate) use protocol::should_notify_pty_drained;
+pub use protocol::{InflightCredit, ReactorEvent, ShardCmd, ShardHandle, ShardShared};
+#[cfg(test)]
+pub(crate) use protocol::{
+    PTY_INFLIGHT_SESSION_HIGH_WATER, PTY_INFLIGHT_SESSION_LOW_WATER, PTY_INFLIGHT_SHARD_LOW_WATER, crossed_low_water,
+};
+pub(crate) use protocol::{ShardCmdPermit, ShardMailboxState, should_pause_pty_inflight};
 #[cfg(all(test, unix))]
 pub(crate) use pty_io::{drain_unix_pty_nonblocking, unix_pty_interest};
 #[cfg(test)]
@@ -142,6 +146,17 @@ pub fn spawn_shard(
         }
     })?;
 
+    let drained_mailbox = Arc::clone(&mailbox);
+    let drained_wake = wake.clone();
+    let inflight_drained: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        {
+            let mut state = drained_mailbox.lock().unwrap_or_else(|e| e.into_inner());
+            state.queue.push_back((ShardCmd::PtyInflightDrained, None));
+            state.woken = true;
+        }
+        drained_wake.wake();
+    });
+
     let worker_mailbox = Arc::clone(&mailbox);
     let worker_load = Arc::clone(&load);
     let worker_telemetry = Arc::clone(&telemetry);
@@ -160,7 +175,8 @@ pub fn spawn_shard(
             fg_worker: Some(fg_worker),
             fg_inflight: HashSet::new(),
             fg_pending: HashMap::new(),
-            raw_output_inflight: Arc::new(AtomicUsize::new(0)),
+            pty_inflight: Arc::new(AtomicUsize::new(0)),
+            inflight_drained,
             sessions: HashMap::new(),
             #[cfg(unix)]
             poller,
@@ -226,8 +242,8 @@ pub(crate) struct LiveSession {
     compressed_idle: bool,
     pub(crate) paused_by_stream: bool,
     pub(crate) paused_by_raw_flow: bool,
-    pub(crate) paused_by_raw_inflight: bool,
-    raw_output_inflight: Arc<AtomicUsize>,
+    pub(crate) paused_by_pty_inflight: bool,
+    pty_inflight: Arc<AtomicUsize>,
     terminating_since: Option<Instant>,
     escalated_sigkill: bool,
     /// View attachments currently ready to accept the next `FrameUpdate` (1-slot lossless handshake).
@@ -255,7 +271,7 @@ impl LiveSession {
         self.pending_image.is_some()
             || (self.terminating_since.is_none()
                 && self.exit_drain.is_none()
-                && (self.paused_by_stream || self.paused_by_raw_flow || self.paused_by_raw_inflight))
+                && (self.paused_by_stream || self.paused_by_raw_flow || self.paused_by_pty_inflight))
     }
 
     /// Replaces the session's VT engine with a freshly built replay engine and resets idle
@@ -297,6 +313,7 @@ impl LiveSession {
             pid: self.pid,
             foreground,
             created_ms: self.created_ms,
+            dropped_events: self.machine.dropped_events(),
         }
     }
 }
@@ -314,7 +331,10 @@ pub(crate) struct ShardRunner {
     fg_worker: Option<JoinHandle<()>>,
     fg_inflight: HashSet<SessionId>,
     fg_pending: HashMap<SessionId, BTreeMap<String, (u64, String)>>,
-    raw_output_inflight: Arc<AtomicUsize>,
+    /// Shard-wide PTY-driven bytes in flight to the reactor ([`InflightCredit`]).
+    pty_inflight: Arc<AtomicUsize>,
+    /// Called by an [`InflightCredit`] released below a low-water mark: queues `PtyInflightDrained`.
+    inflight_drained: Arc<dyn Fn() + Send + Sync>,
     pub(crate) sessions: HashMap<SessionId, LiveSession>,
     #[cfg(unix)]
     poller: PtyPoller,
@@ -533,20 +553,20 @@ impl ShardRunner {
                     self.try_publish_dirty_views(session_id);
                 }
             }
-            ShardCmd::RawOutputDrained => {
-                let shard_bytes = self.raw_output_inflight.load(Ordering::Acquire);
+            ShardCmd::PtyInflightDrained => {
+                let shard_bytes = self.pty_inflight.load(Ordering::Acquire);
                 let to_resume: Vec<SessionId> = self
                     .sessions
                     .iter()
                     .filter_map(|(&id, s)| {
-                        (s.paused_by_raw_inflight
-                            && !should_pause_raw_inflight(s.raw_output_inflight.load(Ordering::Acquire), shard_bytes))
+                        (s.paused_by_pty_inflight
+                            && !should_pause_pty_inflight(s.pty_inflight.load(Ordering::Acquire), shard_bytes))
                         .then_some(id)
                     })
                     .collect();
                 for id in to_resume {
                     if let Some(sess) = self.sessions.get_mut(&id) {
-                        sess.paused_by_raw_inflight = false;
+                        sess.paused_by_pty_inflight = false;
                     }
                     self.sync_pty_interest(id);
                 }

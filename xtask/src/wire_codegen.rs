@@ -1928,6 +1928,7 @@ fn message_structs() -> Vec<StructSchema> {
                     })),
                 ),
                 f("createdMs", FieldCodec::VarU64),
+                f("droppedEvents", FieldCodec::VarU64),
             ],
         },
         StructSchema {
@@ -2943,7 +2944,8 @@ fn _assert_exhaustive_apack_proto_coverage(
         image_files,
         kept,
     ));
-    let SessionSummary { id, size, alive, kept, rewound, title, cwd, pid, foreground, created_ms } = sum;
+    let SessionSummary { id, size, alive, kept, rewound, title, cwd, pid, foreground, created_ms, dropped_events } =
+        sum;
     ty::<(
         SessionId,
         GridSize,
@@ -2955,7 +2957,8 @@ fn _assert_exhaustive_apack_proto_coverage(
         Option<SignalTarget>,
         Option<ForegroundProcess>,
         u64,
-    )>((id, size, alive, kept, rewound, title, cwd, pid, foreground, created_ms));
+        u64,
+    )>((id, size, alive, kept, rewound, title, cwd, pid, foreground, created_ms, dropped_events));
     let FrameUpdate {
         seq,
         epoch,

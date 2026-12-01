@@ -592,20 +592,20 @@ fn timeout_and_idle_compression_helpers_unit() {
     assert_eq!(inflight.load(std::sync::atomic::Ordering::Acquire), 0);
 
     // Raw-output in-flight high/low-water backpressure helpers (`H6`)
-    let sess_lo = crate::shard::RAW_OUTPUT_SESSION_LOW_WATER;
-    let shard_lo = crate::shard::RAW_OUTPUT_SHARD_LOW_WATER;
+    let sess_lo = crate::shard::PTY_INFLIGHT_SESSION_LOW_WATER;
+    let shard_lo = crate::shard::PTY_INFLIGHT_SHARD_LOW_WATER;
     assert_eq!(sess_lo, 1_048_576);
     assert_eq!(shard_lo, 4_194_304);
-    assert!(!crate::shard::should_pause_raw_inflight(0, 0));
-    assert!(!crate::shard::should_pause_raw_inflight(2 * 1024 * 1024 - 1, 8 * 1024 * 1024 - 1));
-    assert!(crate::shard::should_pause_raw_inflight(2 * 1024 * 1024, 0));
-    assert!(crate::shard::should_pause_raw_inflight(0, 8 * 1024 * 1024));
-    assert!(crate::shard::crossed_raw_low_water(100, 99, 100));
-    assert!(!crate::shard::crossed_raw_low_water(100, 100, 100));
-    assert!(!crate::shard::crossed_raw_low_water(99, 50, 100));
-    assert!(crate::shard::should_notify_raw_drained(sess_lo, sess_lo - 1, 0, 0));
-    assert!(crate::shard::should_notify_raw_drained(0, 0, shard_lo, shard_lo - 1));
-    assert!(!crate::shard::should_notify_raw_drained(sess_lo, sess_lo, shard_lo, shard_lo));
+    assert!(!crate::shard::should_pause_pty_inflight(0, 0));
+    assert!(!crate::shard::should_pause_pty_inflight(2 * 1024 * 1024 - 1, 8 * 1024 * 1024 - 1));
+    assert!(crate::shard::should_pause_pty_inflight(2 * 1024 * 1024, 0));
+    assert!(crate::shard::should_pause_pty_inflight(0, 8 * 1024 * 1024));
+    assert!(crate::shard::crossed_low_water(100, 99, 100));
+    assert!(!crate::shard::crossed_low_water(100, 100, 100));
+    assert!(!crate::shard::crossed_low_water(99, 50, 100));
+    assert!(crate::shard::should_notify_pty_drained(sess_lo, sess_lo - 1, 0, 0));
+    assert!(crate::shard::should_notify_pty_drained(0, 0, shard_lo, shard_lo - 1));
+    assert!(!crate::shard::should_notify_pty_drained(sess_lo, sess_lo, shard_lo, shard_lo));
 }
 
 #[cfg(unix)]

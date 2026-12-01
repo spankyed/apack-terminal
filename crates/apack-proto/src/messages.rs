@@ -209,6 +209,9 @@ pub struct SessionSummary {
     pub foreground: Option<ForegroundProcess>,
     /// Creation timestamp (ms since Unix epoch).
     pub created_ms: u64,
+    /// Bursty push events (`Bell`, `Notification`, `Clipboard`) the session dropped for exceeding
+    /// its per-window rate limit.
+    pub dropped_events: u64,
 }
 
 impl SessionSummary {
@@ -223,6 +226,7 @@ impl SessionSummary {
         w.opt(self.pid.as_ref(), |w, p| p.encode(w));
         w.opt(self.foreground.as_ref(), |w, f| f.encode(w));
         w.var_u64(self.created_ms);
+        w.var_u64(self.dropped_events);
     }
 
     fn decode(r: &mut Reader<'_>) -> Result<Self, WireError> {
@@ -237,6 +241,7 @@ impl SessionSummary {
             pid: r.opt(SignalTarget::decode)?,
             foreground: r.opt(ForegroundProcess::decode)?,
             created_ms: r.var_u64()?,
+            dropped_events: r.var_u64()?,
         })
     }
 }

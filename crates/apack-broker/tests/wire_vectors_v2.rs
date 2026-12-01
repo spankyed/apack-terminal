@@ -490,6 +490,7 @@ fn build_broker_vectors() -> Vec<BrokerVector> {
                         name: Some(String::from("cargo")),
                     }),
                     created_ms: 1_700_000_000_000,
+                    dropped_events: 12,
                 }],
             },
         },

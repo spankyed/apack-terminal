@@ -59,7 +59,7 @@
     { "name": "lease_ack", "streamId": 0, "msgType": 516, "reqId": 5, "hex": "0c000000000000000402050000006301" },
     { "name": "spawned", "streamId": 0, "msgType": 517, "reqId": 6, "hex": "1000000000000000050206000000070192100000" },
     { "name": "owns_reply", "streamId": 0, "msgType": 518, "reqId": 7, "hex": "0b0000000000000006020700000001" },
-    { "name": "sessions_list", "streamId": 0, "msgType": 519, "reqId": 8, "hex": "3600000000000000070208000000010750001800010000046261736801052f7265706f019210000001931000000105636172676f80d095ffbc31" },
+    { "name": "sessions_list", "streamId": 0, "msgType": 519, "reqId": 8, "hex": "3700000000000000070208000000010750001800010000046261736801052f7265706f019210000001931000000105636172676f80d095ffbc310c" },
     { "name": "rewound", "streamId": 0, "msgType": 520, "reqId": 9, "hex": "0f0000000000000008020900000007e05ddc0b" },
     { "name": "sought", "streamId": 0, "msgType": 521, "reqId": 10, "hex": "0c0000000000000009020a0000008827" },
     { "name": "metrics_reply", "streamId": 0, "msgType": 522, "reqId": 11, "hex": "1a000000000000000a020b00000002010305808040808020fface204b960" },

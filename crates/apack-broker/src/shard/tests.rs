@@ -69,7 +69,8 @@ mod win_shard_tests {
             fg_worker: None,
             fg_inflight: HashSet::new(),
             fg_pending: HashMap::new(),
-            raw_output_inflight: Arc::new(AtomicUsize::new(0)),
+            pty_inflight: Arc::new(AtomicUsize::new(0)),
+            inflight_drained: Arc::new(|| {}),
             sessions: HashMap::new(),
             cond: Arc::clone(&cv),
             total_pty_bytes: 0,
@@ -118,8 +119,8 @@ mod win_shard_tests {
                 compressed_idle: false,
                 paused_by_stream: paused,
                 paused_by_raw_flow: false,
-                paused_by_raw_inflight: false,
-                raw_output_inflight: Arc::new(AtomicUsize::new(0)),
+                paused_by_pty_inflight: false,
+                pty_inflight: Arc::new(AtomicUsize::new(0)),
                 terminating_since: None,
                 escalated_sigkill: false,
                 view_slot_free: HashSet::new(),
@@ -200,11 +201,11 @@ mod win_shard_tests {
         let drain_now = Instant::now();
         live_sess.paused_by_stream = true;
         live_sess.paused_by_raw_flow = true;
-        live_sess.paused_by_raw_inflight = true;
+        live_sess.paused_by_pty_inflight = true;
         assert_eq!(finish_or_begin_win_exit_drain(&mut live_sess, (Some(42), None), drain_now), None);
         assert!(!live_sess.paused_by_stream);
         assert!(!live_sess.paused_by_raw_flow);
-        assert!(!live_sess.paused_by_raw_inflight);
+        assert!(!live_sess.paused_by_pty_inflight);
         let drain_state = live_sess.exit_drain.as_ref().expect("exit_drain set");
         assert_eq!(drain_state.code, Some(42));
         assert_eq!(drain_state.deadline, drain_now + WIN_CONPTY_DRAIN_TIMEOUT);
@@ -319,7 +320,8 @@ mod image_source_shard_tests {
             fg_worker: None,
             fg_inflight: HashSet::new(),
             fg_pending: HashMap::new(),
-            raw_output_inflight: Arc::new(AtomicUsize::new(0)),
+            pty_inflight: Arc::new(AtomicUsize::new(0)),
+            inflight_drained: Arc::new(|| {}),
             sessions: HashMap::new(),
             #[cfg(unix)]
             poller,
@@ -376,8 +378,8 @@ mod image_source_shard_tests {
                 compressed_idle: false,
                 paused_by_stream: false,
                 paused_by_raw_flow: false,
-                paused_by_raw_inflight: false,
-                raw_output_inflight: Arc::new(AtomicUsize::new(0)),
+                paused_by_pty_inflight: false,
+                pty_inflight: Arc::new(AtomicUsize::new(0)),
                 terminating_since: None,
                 escalated_sigkill: false,
                 view_slot_free: HashSet::new(),
@@ -796,58 +798,49 @@ mod image_source_shard_tests {
         );
         assert!(runner.sessions[&sid].view_slot_free.contains(&a2));
 
-        // 3. PublishRawOutput in-flight backpressure pauses PTY at high-water and resumes via RawOutputDrained / Tier 2 (`H6`):
+        // 3. PublishRawOutput in-flight backpressure pauses PTY at high-water and resumes via PtyInflightDrained / Tier 2 (`H6`):
         while rrx.try_recv().is_ok() {}
         // Small chunk below high-water must NOT pause PTY!
         runner.ingest_pty_bytes(sid, b"small");
-        assert!(!runner.sessions[&sid].paused_by_raw_inflight, "small chunk must not pause PTY");
-        while let Ok(ev) = rrx.try_recv() {
-            if let ReactorEvent::PublishRawOutput { bytes, session_inflight, shard_inflight, .. } = ev {
-                session_inflight.fetch_sub(bytes.len(), Ordering::AcqRel);
-                shard_inflight.fetch_sub(bytes.len(), Ordering::AcqRel);
-            }
-        }
+        assert!(!runner.sessions[&sid].paused_by_pty_inflight, "small chunk must not pause PTY");
+        // Dropping each event releases any in-flight credit it carries.
+        while rrx.try_recv().is_ok() {}
         // High-water chunk during termination must NOT pause PTY (prevents ttydrain deadlock)!
         runner.sessions.get_mut(&sid).unwrap().terminating_since = Some(Instant::now());
-        let big_chunk = vec![b'X'; protocol::RAW_OUTPUT_SESSION_HIGH_WATER];
+        let big_chunk = vec![b'X'; protocol::PTY_INFLIGHT_SESSION_HIGH_WATER];
         runner.ingest_pty_bytes(sid, &big_chunk);
-        assert!(!runner.sessions[&sid].paused_by_raw_inflight, "terminating session must not pause PTY");
-        while let Ok(ev) = rrx.try_recv() {
-            if let ReactorEvent::PublishRawOutput { bytes, session_inflight, shard_inflight, .. } = ev {
-                session_inflight.fetch_sub(bytes.len(), Ordering::AcqRel);
-                shard_inflight.fetch_sub(bytes.len(), Ordering::AcqRel);
-            }
-        }
+        assert!(!runner.sessions[&sid].paused_by_pty_inflight, "terminating session must not pause PTY");
+        // Dropping each event releases any in-flight credit it carries.
+        while rrx.try_recv().is_ok() {}
         runner.sessions.get_mut(&sid).unwrap().terminating_since = None;
 
-        // Live session hitting high-water pauses PTY, stays paused under RawOutputDrained & Tier 2 while still >= high-water,
+        // Live session hitting high-water pauses PTY, stays paused under PtyInflightDrained & Tier 2 while still >= high-water,
         // and resumes once counters drop below cap!
         runner.ingest_pty_bytes(sid, &big_chunk);
-        assert!(runner.sessions[&sid].paused_by_raw_inflight, "must pause PTY at raw high-water");
+        assert!(runner.sessions[&sid].paused_by_pty_inflight, "must pause PTY at raw high-water");
         assert!(runner.sessions[&sid].is_pty_paused());
-        runner.handle_cmd(ShardCmd::RawOutputDrained, None);
-        assert!(runner.sessions[&sid].paused_by_raw_inflight, "must stay paused while inflight >= high-water");
+        runner.handle_cmd(ShardCmd::PtyInflightDrained, None);
+        assert!(runner.sessions[&sid].paused_by_pty_inflight, "must stay paused while inflight >= high-water");
         runner.run_tier2(TimestampMs::from_millis(5));
-        assert!(runner.sessions[&sid].paused_by_raw_inflight, "Tier 2 must not unpause while inflight >= high-water");
+        assert!(runner.sessions[&sid].paused_by_pty_inflight, "Tier 2 must not unpause while inflight >= high-water");
 
         let mut saw_raw = false;
         while let Ok(ev) = rrx.try_recv() {
-            if let ReactorEvent::PublishRawOutput { session, bytes, session_inflight, shard_inflight } = ev {
+            if let ReactorEvent::PublishRawOutput { session, bytes, credit } = ev {
                 assert_eq!(session, sid);
                 assert_eq!(bytes.len(), big_chunk.len());
-                session_inflight.fetch_sub(bytes.len(), Ordering::AcqRel);
-                shard_inflight.fetch_sub(bytes.len(), Ordering::AcqRel);
+                assert_eq!(credit.bytes(), big_chunk.len());
                 saw_raw = true;
             }
         }
         assert!(saw_raw);
-        runner.handle_cmd(ShardCmd::RawOutputDrained, None);
-        assert!(!runner.sessions[&sid].paused_by_raw_inflight, "RawOutputDrained must unpause PTY");
+        runner.handle_cmd(ShardCmd::PtyInflightDrained, None);
+        assert!(!runner.sessions[&sid].paused_by_pty_inflight, "PtyInflightDrained must unpause PTY");
 
         // Also verify Tier 2 safety net unpauses if counter dropped below cap.
-        runner.sessions.get_mut(&sid).unwrap().paused_by_raw_inflight = true;
+        runner.sessions.get_mut(&sid).unwrap().paused_by_pty_inflight = true;
         runner.run_tier2(TimestampMs::from_millis(10));
-        assert!(!runner.sessions[&sid].paused_by_raw_inflight, "Tier 2 must unpause drained raw inflight");
+        assert!(!runner.sessions[&sid].paused_by_pty_inflight, "Tier 2 must unpause drained raw inflight");
     }
 
     #[test]
@@ -917,7 +910,7 @@ mod image_source_shard_tests {
             )
         });
         let exit_pos =
-            events.iter().position(|e| matches!(e, ReactorEvent::SendMsg { msg: BrokerMsg::Exited { .. }, .. }));
+            events.iter().position(|e| matches!(e, ReactorEvent::PushEvent { msg: BrokerMsg::Exited { .. }, .. }));
         assert!(frame_pos.is_some(), "expected full_sync final frame containing EXIT_FINAL");
         assert!(exit_pos.is_some(), "expected Exited message");
         assert!(frame_pos.unwrap() < exit_pos.unwrap(), "final frame must precede Exited");

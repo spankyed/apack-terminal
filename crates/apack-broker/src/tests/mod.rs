@@ -1,4 +1,5 @@
 mod core_e2e;
+mod flood_and_fairness;
 mod interactive_e2e;
 mod lifecycle_e2e;
 mod proxy_and_client;

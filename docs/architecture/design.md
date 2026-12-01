@@ -75,6 +75,14 @@ Repeatable throughput, frame-budget, scrollback, WAL, and proxy-RTT benchmarks l
     `apack_os::pty_poller::PtyPoller` (`epoll` on Linux via `pty_poller_epoll.rs`, `poll(2)` on macOS/BSD),
     draining at most `PTY_READ_QUANTUM_BYTES` (`256 KiB`) per session per tick so one flooding session cannot
     starve peer sessions on the same shard.
+  - **PTY in-flight credit:** everything a session's PTY output makes its shard send the reactor unasked —
+    raw output chunks and push events alike — is charged to one byte credit (`InflightCredit`) and released
+    when the reactor has put it in a connection's outbound queue (where the `16 MiB` budget applies). A
+    session's PTY reads pause at `2 MiB` in flight (or the shard's at `8 MiB`) and resume below half that, so
+    nothing a PTY emits can outrun the reactor. Inside `SessionMachine`, state-replacing events (`Title`,
+    `CwdChanged`, `Progress`, `ProgramStatus` per id) are coalesced to the latest per VT feed, and bursty
+    ones (`Bell`, `Notification`, `Clipboard`) are limited to `MAX_BURST_EVENTS_PER_WINDOW = 32` per kind per
+    second, the rest counted in `SessionSummary::dropped_events`.
   - **Windows:** `shard_windows.rs` (`ConPtyBridge`) bridges blocking ConPTY pipe I/O into the shard's
     bounded command channel, using a two-phase `Option<ExitDrainState>` (`None -> Some(ExitDrainState { code, signal, deadline })`)
     so trailing ConPTY bytes flush before `Exited`.

@@ -232,6 +232,7 @@ fn all_broker_messages() -> Vec<BrokerMsg> {
                 pid: Some(sample_pid(1234)),
                 foreground: Some(fg.clone()),
                 created_ms: 1_700_000_000_000,
+                dropped_events: 7,
             }],
         },
         BrokerMsg::Rewound { session: sid, duration_ms: 60_000, at_ms: 12_000 },

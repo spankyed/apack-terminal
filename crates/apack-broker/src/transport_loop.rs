@@ -45,9 +45,7 @@ use interprocess::local_socket::traits::Listener as _;
 use crate::config::BrokerConfig;
 #[cfg(unix)]
 use crate::fill_random;
-use crate::shard::{
-    ReactorEvent, ShardCmd, ShardCmdPermit, ShardHandle, ShardShared, should_notify_raw_drained, spawn_shard,
-};
+use crate::shard::{ReactorEvent, ShardCmd, ShardCmdPermit, ShardHandle, ShardShared, spawn_shard};
 #[cfg(windows)]
 use crate::transport_windows::{
     DrainingWinConn, MAX_WIN_EVENTS_PER_TURN, WIN_EVENT_CHANNEL_CAP, WinConnHandle, WinTransportEvent, clamp_win_wait,
@@ -1478,7 +1476,7 @@ impl ReactorState {
                     self.try_publish_or_stall_frame(conn, stream_id, attachment_id, session, frame, now);
                 }
             }
-            ReactorEvent::PublishRawOutput { session, bytes, session_inflight, shard_inflight } => {
+            ReactorEvent::PublishRawOutput { session, bytes, credit } => {
                 let len = bytes.len();
                 // Scale per confirmed `RAW_OUTPUT` stream on each connection by worst-case 3x
                 // invalid-UTF-8 (`U+FFFD`) expansion + chunk framing overhead.
@@ -1490,17 +1488,18 @@ impl ReactorState {
                     self.finish_evicted_stalled_frames(cid, &evicted);
                 }
                 self.execute_actions(actions, now);
-                let prev_sess = session_inflight.fetch_sub(len, Ordering::AcqRel);
-                let prev_shard = shard_inflight.fetch_sub(len, Ordering::AcqRel);
-                if should_notify_raw_drained(
-                    prev_sess,
-                    prev_sess.saturating_sub(len),
-                    prev_shard,
-                    prev_shard.saturating_sub(len),
-                ) && let Some(&shard_idx) = self.session_shard.get(&session)
-                {
-                    self.shards[shard_idx].send(ShardCmd::RawOutputDrained);
+                // The bytes are now in the connections' outbound queues, under their budgets.
+                drop(credit);
+            }
+            ReactorEvent::PushEvent { conn, stream_id, attachment, priority, msg, credit } => {
+                let active = attachment.is_none_or(|att| {
+                    NonZeroStreamId::new(stream_id.raw())
+                        .is_some_and(|nz| self.core.is_attachment_active(conn, nz, att))
+                });
+                if active {
+                    self.enqueue_message_evicting(conn, stream_id, RequestId::PUSH, priority, msg, now);
                 }
+                drop(credit);
             }
             ReactorEvent::SessionRegistered { session, owner, shard_idx, rewound, kept } => {
                 self.pending_spawns = self.pending_spawns.saturating_sub(1);
@@ -2879,14 +2878,12 @@ mod reactor_unit_tests {
                 reason: FrameStallReason::Pacer,
             },
         );
-        let session_inflight = Arc::new(AtomicUsize::new(50));
-        let shard_inflight = Arc::new(AtomicUsize::new(50));
-        state.handle_shard_event(ReactorEvent::PublishRawOutput {
-            session: sid_keep,
-            bytes: vec![0xFF; 50],
-            session_inflight,
-            shard_inflight,
-        });
+        let session_inflight = Arc::new(AtomicUsize::new(0));
+        let shard_inflight = Arc::new(AtomicUsize::new(0));
+        let on_drained: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let (credit, _) = crate::shard::InflightCredit::charge(50, &session_inflight, &shard_inflight, &on_drained);
+        state.handle_shard_event(ReactorEvent::PublishRawOutput { session: sid_keep, bytes: vec![0xFF; 50], credit });
+        assert_eq!(session_inflight.load(Ordering::Acquire), 0, "the reactor releases the credit once enqueued");
         assert!(state.conns.contains_key(&conn_thrash), "3x UTF-8 fan-out across 2 raw streams must not SlowReader");
         for &(att, expected_need) in &[(att_thrash, 100usize), (att_active, 284usize)] {
             match state.conns[&conn_thrash].stalled_frames.get(&att) {

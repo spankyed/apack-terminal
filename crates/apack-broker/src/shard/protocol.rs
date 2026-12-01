@@ -23,37 +23,100 @@ use apack_proto::types::{
 use apack_vt_ghostty::ImageStore;
 use apack_wal::{RecordingRegistry, WalConfig, WalReaper};
 
-/// Per-session high-water cap (`2 MiB`) on raw PTY output bytes in flight to the Control Reactor.
-pub(crate) const RAW_OUTPUT_SESSION_HIGH_WATER: usize = 2_097_152;
+// One in-flight byte credit covers everything a session's PTY output makes the shard send the
+// Control Reactor without a client asking for it: raw output chunks and push events alike. The
+// reactor applies the per-connection `16 MiB` budget only when it dequeues, so what sits in the
+// shard -> reactor channel is bounded here instead: once a session (or the shard) has this much in
+// flight its PTY reads pause, and they resume when the reactor drains below the low-water mark.
 
-/// Per-session low-water resume threshold (`1 MiB`) for in-flight raw PTY output bytes.
-pub(crate) const RAW_OUTPUT_SESSION_LOW_WATER: usize = 1_048_576;
+/// Per-session high-water cap (`2 MiB`) on PTY-driven bytes (raw output and push events) in flight
+/// to the Control Reactor.
+pub(crate) const PTY_INFLIGHT_SESSION_HIGH_WATER: usize = 2_097_152;
 
-/// Per-shard aggregate high-water cap (`8 MiB`) on raw PTY output bytes in flight to the Control Reactor.
-pub(crate) const RAW_OUTPUT_SHARD_HIGH_WATER: usize = 8_388_608;
+/// Per-session low-water resume threshold (`1 MiB`) for PTY-driven bytes in flight.
+pub(crate) const PTY_INFLIGHT_SESSION_LOW_WATER: usize = 1_048_576;
 
-/// Per-shard aggregate low-water resume threshold (`4 MiB`) for in-flight raw PTY output bytes.
-pub(crate) const RAW_OUTPUT_SHARD_LOW_WATER: usize = 4_194_304;
+/// Per-shard aggregate high-water cap (`8 MiB`) on PTY-driven bytes in flight to the Control Reactor.
+pub(crate) const PTY_INFLIGHT_SHARD_HIGH_WATER: usize = 8_388_608;
 
-/// Returns `true` when in-flight `PublishRawOutput` bytes hit either the per-session or per-shard cap.
-pub(crate) const fn should_pause_raw_inflight(session_bytes: usize, shard_bytes: usize) -> bool {
-    session_bytes >= RAW_OUTPUT_SESSION_HIGH_WATER || shard_bytes >= RAW_OUTPUT_SHARD_HIGH_WATER
+/// Per-shard aggregate low-water resume threshold (`4 MiB`) for PTY-driven bytes in flight.
+pub(crate) const PTY_INFLIGHT_SHARD_LOW_WATER: usize = 4_194_304;
+
+/// Returns `true` when in-flight PTY-driven bytes hit either the per-session or per-shard cap.
+pub(crate) const fn should_pause_pty_inflight(session_bytes: usize, shard_bytes: usize) -> bool {
+    session_bytes >= PTY_INFLIGHT_SESSION_HIGH_WATER || shard_bytes >= PTY_INFLIGHT_SHARD_HIGH_WATER
 }
 
-/// Returns `true` when draining `PublishRawOutput` crossed from `>= low_water` to `< low_water`.
-pub(crate) const fn crossed_raw_low_water(prev_bytes: usize, next_bytes: usize, low_water: usize) -> bool {
+/// Returns `true` when draining crossed from `>= low_water` to `< low_water`.
+pub(crate) const fn crossed_low_water(prev_bytes: usize, next_bytes: usize, low_water: usize) -> bool {
     prev_bytes >= low_water && next_bytes < low_water
 }
 
-/// Returns `true` when draining `PublishRawOutput` crossed either the per-session or per-shard low-water mark.
-pub(crate) const fn should_notify_raw_drained(
+/// Returns `true` when draining crossed either the per-session or per-shard low-water mark.
+pub(crate) const fn should_notify_pty_drained(
     prev_sess: usize,
     next_sess: usize,
     prev_shard: usize,
     next_shard: usize,
 ) -> bool {
-    crossed_raw_low_water(prev_sess, next_sess, RAW_OUTPUT_SESSION_LOW_WATER)
-        || crossed_raw_low_water(prev_shard, next_shard, RAW_OUTPUT_SHARD_LOW_WATER)
+    crossed_low_water(prev_sess, next_sess, PTY_INFLIGHT_SESSION_LOW_WATER)
+        || crossed_low_water(prev_shard, next_shard, PTY_INFLIGHT_SHARD_LOW_WATER)
+}
+
+/// Bytes of PTY-driven output charged against a session's and its shard's in-flight credit.
+///
+/// Created by the shard when it sends the reactor a raw output chunk or a push event, and released
+/// when the reactor drops it, which it does once the message is in the connection's outbound queue
+/// (or discarded). Releasing below a low-water mark calls `on_drained`, which tells the shard to
+/// resume paused PTY reads.
+pub struct InflightCredit {
+    bytes: usize,
+    session: Arc<AtomicUsize>,
+    shard: Arc<AtomicUsize>,
+    on_drained: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl fmt::Debug for InflightCredit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InflightCredit").field("bytes", &self.bytes).finish()
+    }
+}
+
+impl InflightCredit {
+    /// Charges `bytes` to `session` and `shard`, returning the credit and whether the session's PTY
+    /// reads must now pause ([`should_pause_pty_inflight`]).
+    pub(crate) fn charge(
+        bytes: usize,
+        session: &Arc<AtomicUsize>,
+        shard: &Arc<AtomicUsize>,
+        on_drained: &Arc<dyn Fn() + Send + Sync>,
+    ) -> (Self, bool) {
+        let session_after = session.fetch_add(bytes, Ordering::AcqRel).saturating_add(bytes);
+        let shard_after = shard.fetch_add(bytes, Ordering::AcqRel).saturating_add(bytes);
+        let credit =
+            Self { bytes, session: Arc::clone(session), shard: Arc::clone(shard), on_drained: Arc::clone(on_drained) };
+        (credit, should_pause_pty_inflight(session_after, shard_after))
+    }
+
+    /// Bytes this credit holds.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+impl Drop for InflightCredit {
+    fn drop(&mut self) {
+        let prev_sess = self.session.fetch_sub(self.bytes, Ordering::AcqRel);
+        let prev_shard = self.shard.fetch_sub(self.bytes, Ordering::AcqRel);
+        if should_notify_pty_drained(
+            prev_sess,
+            prev_sess.saturating_sub(self.bytes),
+            prev_shard,
+            prev_shard.saturating_sub(self.bytes),
+        ) {
+            (self.on_drained)();
+        }
+    }
 }
 
 /// RAII permit bounding concurrent in-flight shard commands and shard->reactor replies per client.
@@ -151,10 +214,23 @@ pub enum ReactorEvent {
         session: SessionId,
         /// Raw output bytes.
         bytes: Vec<u8>,
-        /// Per-session in-flight byte counter decremented on reactor drain.
-        session_inflight: Arc<AtomicUsize>,
-        /// Per-shard aggregate in-flight byte counter decremented on reactor drain.
-        shard_inflight: Arc<AtomicUsize>,
+        /// In-flight credit for `bytes`, released when the reactor drops the event.
+        credit: InflightCredit,
+    },
+    /// Enqueue an unsolicited push event (`req_id == PUSH`) a session raised for one subscriber.
+    PushEvent {
+        /// Destination connection.
+        conn: ConnId,
+        /// Destination wire stream.
+        stream_id: StreamId,
+        /// Attachment lifecycle ID of the subscriber.
+        attachment: Option<StreamAttachmentId>,
+        /// Outbound priority tier.
+        priority: OutboundPriority,
+        /// Event message.
+        msg: BrokerMsg,
+        /// In-flight credit for the event's encoded size, released when the reactor drops the event.
+        credit: InflightCredit,
     },
     /// Confirm a session was spawned or rewound and registered on `shard_idx`.
     SessionRegistered {
@@ -352,8 +428,8 @@ pub enum ShardCmd {
         /// deferred frame had to be dropped under `MemoryBudget` pressure).
         force_full_sync: bool,
     },
-    /// Notify the shard that in-flight `PublishRawOutput` bytes drained below low-water mark.
-    RawOutputDrained,
+    /// Notify the shard that in-flight PTY-driven bytes ([`InflightCredit`]) drained below a low-water mark.
+    PtyInflightDrained,
     /// Engage or release `BACKPRESSURE_PTY` pause on `session_id`.
     SetPtyPaused {
         /// Target session ID.

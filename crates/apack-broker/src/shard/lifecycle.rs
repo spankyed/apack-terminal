@@ -51,7 +51,7 @@ impl ShardRunner {
         // exiting child in `?Es` state waiting for unread master PTY bytes!
         sess.paused_by_stream = false;
         sess.paused_by_raw_flow = false;
-        sess.paused_by_raw_inflight = false;
+        sess.paused_by_pty_inflight = false;
         #[cfg(unix)]
         let raw_pid = sess.pid.map(|p| p.pid() as u32);
         self.sync_pty_interest(session_id);
@@ -293,15 +293,15 @@ impl ShardRunner {
         for id in ids {
             // 0. Liveness safety check: if in-flight raw-output bytes drained below caps, unpause PTY.
             let should_resume_raw = self.sessions.get(&id).is_some_and(|s| {
-                s.paused_by_raw_inflight
-                    && !super::protocol::should_pause_raw_inflight(
-                        s.raw_output_inflight.load(Ordering::Acquire),
-                        self.raw_output_inflight.load(Ordering::Acquire),
+                s.paused_by_pty_inflight
+                    && !super::protocol::should_pause_pty_inflight(
+                        s.pty_inflight.load(Ordering::Acquire),
+                        self.pty_inflight.load(Ordering::Acquire),
                     )
             });
             if should_resume_raw {
                 if let Some(sess) = self.sessions.get_mut(&id) {
-                    sess.paused_by_raw_inflight = false;
+                    sess.paused_by_pty_inflight = false;
                 }
                 self.sync_pty_interest(id);
                 // Wake the shard (crucial on Windows, where Tier 2 runs after Tier 1 ConPTY drain)

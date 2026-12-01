@@ -268,6 +268,7 @@ export interface SessionSummary {
   readonly pid: number | null
   readonly foreground: ForegroundProcess | null
   readonly createdMs: number
+  readonly droppedEvents: number
 }
 
 function encodeSessionSummary(w: WireWriter, v: SessionSummary): void {
@@ -282,6 +283,7 @@ function encodeSessionSummary(w: WireWriter, v: SessionSummary): void {
     w.opt(v.pid, encodeSignalTarget)
     w.opt(v.foreground, encodeForegroundProcess)
     w.varU64(v.createdMs)
+    w.varU64(v.droppedEvents)
   })
 }
 function decodeSessionSummary(r: WireReader): SessionSummary {
@@ -296,6 +298,7 @@ function decodeSessionSummary(r: WireReader): SessionSummary {
     pid: r.opt(decodeSignalTarget),
     foreground: r.opt(decodeForegroundProcess),
     createdMs: r.varU64(),
+    droppedEvents: r.varU64(),
   }
 }
 

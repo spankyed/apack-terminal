@@ -1411,11 +1411,13 @@ fn pr3_e2e_final_exit_frame_under_pacer_backpressure_pipelined_kill_fin_and_idle
             pid: None,
             foreground: None,
             created_ms: 0,
+            dropped_events: 41,
         }],
         metrics: report.metrics,
     };
     let rendered = format_report(&exited_report, false);
     assert!(rendered.contains("exited"), "exited session must be labeled 'exited', got: {rendered}");
+    assert!(rendered.contains("dropped=41"), "dropped push events must be shown, got: {rendered}");
 
     // 2. Final exit `full_sync` frame must be delivered strictly before `Exited` even when the
     //    client's FramePacer window is completely full (max_frames = 1, initial frame unacked!).

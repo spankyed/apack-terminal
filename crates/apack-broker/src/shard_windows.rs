@@ -28,7 +28,7 @@ pub(crate) fn finish_or_begin_win_exit_drain(
         // EOF promptly instead of stalling behind a paused stream for the full 2s drain window.
         sess.paused_by_stream = false;
         sess.paused_by_raw_flow = false;
-        sess.paused_by_raw_inflight = false;
+        sess.paused_by_pty_inflight = false;
         bridge.close_master_async();
         sess.exit_drain =
             Some(ExitDrainState { code: parsed.0, signal: parsed.1, deadline: now + WIN_CONPTY_DRAIN_TIMEOUT });
