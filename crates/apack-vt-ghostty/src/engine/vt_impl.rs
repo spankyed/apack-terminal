@@ -10,7 +10,7 @@ use ghostty_vt_rs_sys as sys;
 use crate::MAX_IMAGE_PLACEMENTS;
 use crate::input::{encode_focus, encode_paste};
 use crate::placeholders::PLACEHOLDER;
-use crate::rows::extract_row;
+use crate::rows::{LinkReader, extract_row};
 
 use super::GhosttyEngine;
 use super::ffi_queries::{
@@ -137,36 +137,54 @@ impl VtEngine for GhosttyEngine {
         self.ensure_images_synced();
         let cols = self.size.cols.get();
         let mut resolver = |img_id, pid| self.resolve_virtual(img_id, pid);
+        let mut links = LinkReader::default();
         for &r in rows {
             if r >= self.size.rows.get() {
                 continue;
             }
             let abs = self.first_active_line.saturating_add(u64::from(r));
-            if let Some(packed) =
-                extract_row(self.handle, sys::PointTag::ACTIVE, u32::from(r), cols, abs, self.cell_px, &mut resolver)
-            {
+            if let Some(packed) = extract_row(
+                self.handle,
+                sys::PointTag::ACTIVE,
+                u32::from(r),
+                cols,
+                abs,
+                self.cell_px,
+                &mut resolver,
+                &mut links,
+            ) {
                 out.push(packed);
             }
         }
+        self.extract_uri_reads.set(self.extract_uri_reads.get().saturating_add(links.new_reads));
     }
 
     fn extract_history_rows(&self, from_line: u64, count: u32, max_bytes: usize, out: &mut Vec<PackedRow>) {
         self.ensure_images_synced();
         let cols = self.size.cols.get();
         let mut resolver = |img_id, pid| self.resolve_virtual(img_id, pid);
+        let mut links = LinkReader::default();
         let (mut scratch, mut used_bytes, initial_len) = (apack_proto::codec::Writer::new(), 32usize, out.len());
         for offset in 0..u64::from(count) {
             let abs = from_line.saturating_add(offset);
             let Some(screen_y) = self.epoch_to_screen_row(abs) else {
                 break;
             };
-            if let Some(packed) =
-                extract_row(self.handle, sys::PointTag::SCREEN, screen_y, cols, abs, self.cell_px, &mut resolver)
-                && !push_row_within_budget(packed, initial_len, &mut used_bytes, max_bytes, &mut scratch, out)
+            if let Some(packed) = extract_row(
+                self.handle,
+                sys::PointTag::SCREEN,
+                screen_y,
+                cols,
+                abs,
+                self.cell_px,
+                &mut resolver,
+                &mut links,
+            ) && !push_row_within_budget(packed, initial_len, &mut used_bytes, max_bytes, &mut scratch, out)
             {
                 break;
             }
         }
+        self.extract_uri_reads.set(self.extract_uri_reads.get().saturating_add(links.new_reads));
     }
 
     fn word_at(&self, pos: CellPos, delimiters: &str) -> Option<CellSpan> {

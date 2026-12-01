@@ -2209,3 +2209,55 @@ fn snapshot_decode_holds_at_most_its_cap_whatever_the_snapshot_declares() {
     dst.feed(&lines, &mut ev);
     assert!(screen_text(&dst).contains("line 4999"));
 }
+
+/// Audit M7 (`hyperlink_scroll_cost`): a viewport refresh hashes each hyperlink URI once per run of
+/// cells under it, not once per cell, and extracting rows decodes it once per run too; a URI that
+/// changes from one cell to the next is still read as a new one.
+#[test]
+fn audit_m7_hyperlink_uris_are_hashed_and_decoded_once_per_run() {
+    let (cols, rows) = (80u16, 24u16);
+    let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(cols, rows))).unwrap();
+    let mut ev = Vec::new();
+    let uri = format!("http://x/{}", "A".repeat(2000));
+    let mut fill = format!("\x1b]8;;{uri}\x07").into_bytes();
+    fill.extend(std::iter::repeat_n(b'L', usize::from(cols) * usize::from(rows)));
+    vt.feed(&fill, &mut ev);
+    let mut line = b"\r\n".to_vec();
+    line.extend(std::iter::repeat_n(b'L', usize::from(cols)));
+    for _ in 0..3 {
+        vt.feed(&line, &mut ev);
+        let _ = vt.take_dirty_viewport();
+    }
+    // One scrolled line refreshes every row; each row is one run under the one link.
+    let before = vt.uri_reads();
+    vt.feed(&line, &mut ev);
+    let d = vt.take_dirty_viewport();
+    assert_eq!(d.scroll_delta, 1);
+    let read = vt.uri_reads() - before;
+    assert!(
+        (1..=u64::from(rows)).contains(&read),
+        "{read} URIs hashed for one refresh of {rows} rows under one link (cells: {})",
+        u32::from(cols) * u32::from(rows)
+    );
+
+    let before = vt.uri_reads();
+    let mut out = Vec::new();
+    vt.extract_viewport_rows(&(0..rows).collect::<Vec<_>>(), &mut out);
+    let read = vt.uri_reads() - before;
+    assert!((1..=u64::from(rows)).contains(&read), "{read} URIs decoded extracting {rows} rows under one link");
+    assert!(out.iter().all(|r| r.links.get(1).is_some_and(|l| *l == uri)), "every row keeps its link");
+
+    // Alternating links: every cell starts a run, and each one is read.
+    let mut alt = GhosttyEngine::new(GhosttyConfig::new(grid(8, 2))).unwrap();
+    let mut bytes = Vec::new();
+    for k in 0..8 {
+        bytes.extend(format!("\x1b]8;;http://{}\x07X", if k % 2 == 0 { "a" } else { "b" }).into_bytes());
+    }
+    alt.feed(&bytes, &mut ev);
+    let before = alt.uri_reads();
+    let mut out = Vec::new();
+    alt.extract_viewport_rows(&[0], &mut out);
+    assert_eq!(alt.uri_reads() - before, 8, "each change of link is read");
+    let idx: Vec<u16> = out[0].runs.iter().map(|r| r.link_idx).collect();
+    assert_eq!(idx, vec![1, 2, 1, 2, 1, 2, 1, 2]);
+}

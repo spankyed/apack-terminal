@@ -6,7 +6,7 @@ use apack_proto::types::{BlobHash, ImagePlacement, PaletteOverrides, Rgb};
 use ghostty_vt_rs_sys as sys;
 
 use crate::error::GhosttyError;
-use crate::rows::{ROW_LINK_BYTES, pack_color, pack_style_flags};
+use crate::rows::{LinkRead, LinkReader, pack_color, pack_style_flags};
 
 use super::callbacks::percent_decode;
 
@@ -16,7 +16,9 @@ const CLUSTER_CODEPOINTS: usize = 16;
 
 /// Hashes all visually observable state of viewport row `row` (wrap/prompt flags, cells, AND
 /// side-table styles, grapheme continuations, and hyperlink URIs guarded by fast row-level flags).
-pub(super) fn hash_viewport_row(handle: sys::Terminal, row: u32, cols: u16) -> u64 {
+///
+/// A run of cells under one hyperlink hashes its URI once ([`LinkReader`]).
+pub(super) fn hash_viewport_row(handle: sys::Terminal, row: u32, cols: u16, links: &mut LinkReader) -> u64 {
     const PRIME: u64 = 0x0000_0100_0000_01b3;
     let point = sys::Point {
         tag: sys::PointTag::ACTIVE,
@@ -46,7 +48,8 @@ pub(super) fn hash_viewport_row(handle: sys::Terminal, row: u32, cols: u16) -> u
     let mut h: u64 =
         0xcbf2_9ce4_8422_2325u64.wrapping_add(u64::from(wrapped)).wrapping_mul(PRIME).wrapping_add(u64::from(prompt));
     let safe_cols = safe_row_col_limit(handle, sys::PointTag::ACTIVE, row, cols);
-    let mut link_scratch: Vec<u8> = Vec::new();
+    links.forget();
+    let mut link_digest = 0u64;
     for col in 0..safe_cols {
         grid_ref.x = col;
         let mut cell: sys::Cell = 0;
@@ -93,36 +96,14 @@ pub(super) fn hash_viewport_row(handle: sys::Terminal, row: u32, cols: u16) -> u
             // SAFETY: `HAS_HYPERLINK` writes a `bool`.
             let _ = unsafe { sys::ghostty_cell_get(cell, sys::CellData::HAS_HYPERLINK, (&raw mut linked).cast()) };
             if linked {
-                let mut short = [0u8; 256];
-                let mut written = 0usize;
-                // SAFETY: `short` is valid for `short.len()` bytes.
-                let res = unsafe {
-                    sys::ghostty_grid_ref_hyperlink_uri(
-                        &raw const grid_ref,
-                        short.as_mut_ptr(),
-                        short.len(),
-                        &raw mut written,
-                    )
-                };
-                let slice: &[u8] = match res {
-                    sys::Result::SUCCESS => &short[..written.min(short.len())],
-                    sys::Result::OUT_OF_SPACE => {
-                        link_scratch.resize(written.min(ROW_LINK_BYTES), 0);
-                        // SAFETY: `link_scratch` has `link_scratch.len()` bytes.
-                        let r2 = unsafe {
-                            sys::ghostty_grid_ref_hyperlink_uri(
-                                &raw const grid_ref,
-                                link_scratch.as_mut_ptr(),
-                                link_scratch.len(),
-                                &raw mut written,
-                            )
-                        };
-                        if r2 == sys::Result::SUCCESS { &link_scratch[..written.min(link_scratch.len())] } else { &[] }
+                match links.read(&grid_ref) {
+                    LinkRead::None => {}
+                    LinkRead::Same => h = h.wrapping_mul(PRIME).wrapping_add(link_digest),
+                    LinkRead::New(uri) => {
+                        link_digest =
+                            uri.iter().fold(0xcbf2_9ce4_8422_2325u64, |d, &b| (d ^ u64::from(b)).wrapping_mul(PRIME));
+                        h = h.wrapping_mul(PRIME).wrapping_add(link_digest);
                     }
-                    _ => &[],
-                };
-                for &b in slice {
-                    h = h.wrapping_mul(PRIME).wrapping_add(u64::from(b));
                 }
             }
         }

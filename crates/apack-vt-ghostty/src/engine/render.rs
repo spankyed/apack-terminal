@@ -194,7 +194,7 @@ impl GhosttyEngine {
             self.scroll_delta = 0;
             self.gens.grid += 1;
             for r in 0..rows_count {
-                self.viewport_hashes[r] = hash_viewport_row(self.handle, r as u32, cols_count);
+                self.viewport_hashes[r] = hash_viewport_row(self.handle, r as u32, cols_count, &mut self.link_reader);
             }
         } else if dirty == sys::RenderStateDirty::FULL {
             // `libghostty-vt` reports FULL on viewport scroll; preserve scroll-blit delta by
@@ -204,7 +204,7 @@ impl GhosttyEngine {
             self.viewport_hashes.copy_within(shift..rows_count, 0);
             let keep = rows_count - shift;
             for r in 0..rows_count {
-                let h = hash_viewport_row(self.handle, r as u32, cols_count);
+                let h = hash_viewport_row(self.handle, r as u32, cols_count, &mut self.link_reader);
                 if r >= keep || h != self.viewport_hashes[r] {
                     self.dirty_rows.insert(r as u16);
                     self.viewport_hashes[r] = h;
@@ -236,7 +236,8 @@ impl GhosttyEngine {
                     if is_dirty {
                         self.dirty_rows.insert(row_idx);
                         if let Some(slot) = self.viewport_hashes.get_mut(usize::from(row_idx)) {
-                            *slot = hash_viewport_row(self.handle, u32::from(row_idx), cols_count);
+                            *slot =
+                                hash_viewport_row(self.handle, u32::from(row_idx), cols_count, &mut self.link_reader);
                         }
                         self.gens.grid += 1;
                     }

@@ -236,6 +236,10 @@ pub struct GhosttyEngine {
     restore_alloc: Option<alloc::CappedAllocator>,
     /// Image cache syncs run so far.
     image_syncs: Cell<u64>,
+    /// Reads viewport rows' hyperlink URIs when their hashes are refreshed.
+    link_reader: crate::rows::LinkReader,
+    /// URIs read anew while extracting rows ([`crate::rows::LinkReader::new_reads`]).
+    extract_uri_reads: Cell<u64>,
     /// Kitty storage generation last checked against [`crate::MAX_IMAGE_PLACEMENTS`].
     placement_cap_gen: u64,
     /// Set when the screen holds more placements than the cap and the parser was not at ground to
@@ -349,6 +353,8 @@ impl GhosttyEngine {
             sync_output_held: false,
             restore_alloc: None,
             image_syncs: Cell::new(0),
+            link_reader: crate::rows::LinkReader::default(),
+            extract_uri_reads: Cell::new(0),
             placement_cap_gen: 0,
             placement_cap_pending: false,
             callbacks,
@@ -449,6 +455,12 @@ impl GhosttyEngine {
     #[cfg(test)]
     pub(crate) fn image_syncs(&self) -> u64 {
         self.image_syncs.get()
+    }
+
+    /// Hyperlink URIs read anew (hashed or decoded) by refreshes and extraction so far.
+    #[cfg(test)]
+    pub(crate) fn uri_reads(&self) -> u64 {
+        self.link_reader.new_reads + self.extract_uri_reads.get()
     }
 
     /// Kitty placements the active screen holds, per image ID.
