@@ -204,7 +204,11 @@ pub fn spawn_shard(
             tearing_down_all: false,
             detached_before_attach: HashSet::new(),
         };
-        runner.run();
+        // A panic is a bug in handling one input. It fails this shard alone (`ShardRunner::fail`):
+        // aborting the process would also end every other shard's sessions, kept ones included.
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runner.run())).is_err() {
+            runner.fail();
+        }
     })?;
 
     Ok(ShardHandle { mailbox, wake, load, telemetry, thread: Some(thread), exited })
@@ -688,6 +692,82 @@ impl ShardRunner {
             ShardCmd::Shutdown => {
                 self.running = false;
             }
+            #[cfg(test)]
+            ShardCmd::PanicForTest => panic!("shard panic requested by a test"),
+        }
+    }
+
+    /// Takes over after `run` panicked: the shard is marked failed so no new session is placed on it
+    /// while another shard is usable, its sessions are torn down and reported ended (so the reactor
+    /// stops routing to them and their clients see the streams close), and until `Shutdown` every
+    /// command still routed to it is refused rather than left without an answer.
+    fn fail(&mut self) {
+        let ids: Vec<SessionId> = self.sessions.keys().copied().collect();
+        for id in ids {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.force_drop_session(id)));
+            self.sessions.remove(&id);
+            self.emit(ReactorEvent::SessionEnded { session: id });
+        }
+        // Set after the sessions are gone: ending one stores the session count.
+        self.load.store(usize::MAX, Ordering::Relaxed);
+        #[cfg(unix)]
+        for (token, _) in self.token_to_session.drain() {
+            let _ = self.poller.deregister(token);
+        }
+        self.running = true;
+        while self.running {
+            loop {
+                let entry = self.mailbox.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+                let Some((cmd, permit)) = entry else {
+                    break;
+                };
+                self.refuse(cmd, permit);
+            }
+            if !self.running {
+                break;
+            }
+            #[cfg(unix)]
+            {
+                let mut events = Vec::new();
+                let _ = self.poller.poll(&mut events, None);
+            }
+            #[cfg(windows)]
+            crate::shard_windows::wait_for_win_mailbox(&self.mailbox, &self.cond, Duration::from_secs(3_600));
+        }
+        self.fg_tx.take();
+        if let Some(worker) = self.fg_worker.take() {
+            let _ = worker.join();
+        }
+    }
+
+    /// Answers a command sent to a failed shard (`fail`) with a refusal.
+    fn refuse(&mut self, cmd: ShardCmd, permit: Option<Arc<ShardCmdPermit>>) {
+        match cmd {
+            ShardCmd::Shutdown => self.running = false,
+            ShardCmd::Spawn { conn, req_id, .. } | ShardCmd::Rewind { conn, req_id, .. } => {
+                self.emit(ReactorEvent::SpawnOrRewindFailed);
+                self.send_error(conn, StreamId::CONTROL, req_id, ErrorCode::Busy, "shard failed", permit);
+            }
+            ShardCmd::Kill { conn, req_id, .. }
+            | ShardCmd::Signal { conn, req_id, .. }
+            | ShardCmd::Owns { conn, req_id, .. }
+            | ShardCmd::SetKept { conn, req_id, .. }
+            | ShardCmd::Wait { conn, req_id, .. }
+            | ShardCmd::Seek { conn, req_id, .. }
+            | ShardCmd::Attach { conn, req_id, .. } => self.send_no_such_session(conn, req_id, permit),
+            ShardCmd::StreamMsg { conn, stream_id, attachment_id, req_id, .. } => self.send_stream_error(
+                conn,
+                stream_id.as_stream_id(),
+                Some(attachment_id),
+                req_id,
+                ErrorCode::NoSuchSession,
+                "no such session",
+                permit,
+            ),
+            ShardCmd::ListSessions { list_id, .. } => {
+                self.emit(ReactorEvent::SessionListPart { list_id, sessions: Vec::new(), permit });
+            }
+            _ => {}
         }
     }
 

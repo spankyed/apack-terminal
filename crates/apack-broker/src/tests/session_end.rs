@@ -236,3 +236,103 @@ fn audit_h4_a_shell_exiting_by_itself_takes_nothing_with_it() {
     drop(c);
     let _ = handle.shutdown();
 }
+
+/// Audit LOW (shard-thread panic): a panic fails that shard alone. Its sessions are torn down and
+/// reported ended, new sessions are placed on other shards, and every command still routed to it
+/// is refused instead of left unanswered, until it is shut down.
+#[test]
+fn audit_low_a_panicking_shard_fails_alone_and_keeps_answering() {
+    use apack_core::lease::ConnId;
+
+    let shared = ShardShared {
+        image_store: std::sync::Arc::new(std::sync::Mutex::new(apack_vt_ghostty::ImageStore::default())),
+        wal_registry: apack_wal::RecordingRegistry::new(),
+        wal_reaper: apack_wal::WalReaper::new(),
+        wal_config: apack_wal::WalConfig::default(),
+        idle_compress_after: Duration::from_secs(60),
+        kill_escalate_after: Duration::from_millis(200),
+        engine_abi_hash: engine_abi_hash(),
+    };
+    let (tx, rx) = std::sync::mpsc::channel::<ReactorEvent>();
+    let shard = spawn_shard(0, shared, tx, std::sync::Arc::new(|| {})).unwrap();
+    let session_id = SessionId::new(1).unwrap();
+    let conn = ConnId::new(1).unwrap();
+    shard.send(ShardCmd::Spawn {
+        session_id,
+        conn,
+        req_id: RequestId::from_raw(1),
+        spec: Box::new(sh_spec(String::from("sleep 10"))),
+    });
+    let next = |want: &dyn Fn(&ReactorEvent) -> bool| -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while let Ok(ev) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            if want(&ev) {
+                return true;
+            }
+        }
+        false
+    };
+    assert!(next(&|ev| matches!(ev, ReactorEvent::SessionRegistered { .. })));
+
+    shard.send(ShardCmd::PanicForTest);
+    assert!(
+        next(&|ev| matches!(ev, ReactorEvent::SessionEnded { session } if *session == session_id)),
+        "a failed shard's sessions must be reported ended"
+    );
+    assert_eq!(shard.session_load(), usize::MAX, "a failed shard must not be chosen for new sessions");
+    let (healthy, _mailbox) = crate::shard::ShardHandle::dummy_for_test();
+    let shards = [shard, healthy];
+    assert_eq!(pick_least_loaded_shard(&shards), 1, "new sessions go to a healthy shard");
+    let started = Instant::now();
+    drop(shards);
+    assert!(started.elapsed() < crate::shard::SHARD_JOIN_TIMEOUT, "a failed shard still exits on Shutdown");
+
+    // A second shard, failed before any session, still answers what is routed to it.
+
+    let (tx, rx) = std::sync::mpsc::channel::<ReactorEvent>();
+    let shared = ShardShared {
+        image_store: std::sync::Arc::new(std::sync::Mutex::new(apack_vt_ghostty::ImageStore::default())),
+        wal_registry: apack_wal::RecordingRegistry::new(),
+        wal_reaper: apack_wal::WalReaper::new(),
+        wal_config: apack_wal::WalConfig::default(),
+        idle_compress_after: Duration::from_secs(60),
+        kill_escalate_after: Duration::from_millis(200),
+        engine_abi_hash: engine_abi_hash(),
+    };
+    let mut shard = spawn_shard(0, shared, tx, std::sync::Arc::new(|| {})).unwrap();
+    shard.send(ShardCmd::PanicForTest);
+    shard.send(ShardCmd::Owns {
+        session_id,
+        conn,
+        req_id: RequestId::from_raw(2),
+        pid: SignalTarget::new(4242).unwrap(),
+    });
+    shard.send(ShardCmd::Spawn {
+        session_id: SessionId::new(2).unwrap(),
+        conn,
+        req_id: RequestId::from_raw(3),
+        spec: Box::new(sh_spec(String::from("sleep 10"))),
+    });
+    shard.send(ShardCmd::ListSessions { list_id: 9, conn });
+    let mut refused_owns = false;
+    let mut refused_spawn = false;
+    let mut listed = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !(refused_owns && refused_spawn && listed) {
+        let Ok(ev) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) else {
+            break;
+        };
+        match ev {
+            ReactorEvent::SendMsg { req_id, msg: BrokerMsg::Error { .. }, .. } if req_id == RequestId::from_raw(2) => {
+                refused_owns = true;
+            }
+            ReactorEvent::SpawnOrRewindFailed => refused_spawn = true,
+            ReactorEvent::SessionListPart { list_id: 9, sessions, .. } => listed = sessions.is_empty(),
+            _ => {}
+        }
+    }
+    assert!(refused_owns && refused_spawn && listed, "a failed shard must refuse what is routed to it");
+    let started = Instant::now();
+    shard.shutdown();
+    assert!(started.elapsed() < crate::shard::SHARD_JOIN_TIMEOUT, "a failed shard still exits on Shutdown");
+}

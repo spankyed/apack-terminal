@@ -83,6 +83,9 @@ Repeatable throughput, frame-budget, scrollback, WAL, and proxy-RTT benchmarks l
     every two batches, so one client pipelining expensive requests delays its own replies, not other
     sessions. When a connection closes, its queued commands are dropped (a queued `Spawn` or `Rewind` still
     runs). The reactor waits at most `SHARD_JOIN_TIMEOUT = 5 s` for shard threads at exit.
+  - **A panicking shard fails alone:** the shard thread catches a panic, tears down its sessions and reports
+    them ended, marks itself so new sessions go to other shards, and refuses every command still routed to
+    it until shutdown. Aborting instead would end every other shard's sessions too, kept ones included.
   - **PTY in-flight credit:** everything a session's PTY output makes its shard send the reactor unasked —
     raw output chunks and push events alike — is charged to one byte credit (`InflightCredit`) and released
     when the reactor has put it in a connection's outbound queue (where the `16 MiB` budget applies). A

@@ -485,6 +485,9 @@ pub enum ShardCmd {
     },
     /// Gracefully tear down all sessions and exit the shard thread.
     Shutdown,
+    /// Panics the shard thread (tests of the shard-failure path only).
+    #[cfg(test)]
+    PanicForTest,
 }
 
 /// Which queue of a shard's mailbox a command waits in.
@@ -528,6 +531,8 @@ impl ShardCmd {
             | Self::ForegroundVerified { .. }
             | Self::ImageSourceLoaded { .. }
             | Self::Shutdown => Lane::Priority,
+            #[cfg(test)]
+            Self::PanicForTest => Lane::Priority,
         }
     }
 }
@@ -597,7 +602,6 @@ impl ShardMailboxState {
     }
 
     /// Takes the next command in the order a turn runs them: priority lane first, then clients.
-    #[cfg(test)]
     pub(crate) fn pop_front(&mut self) -> Option<QueuedCmd> {
         self.pop_priority().or_else(|| self.pop_client())
     }
@@ -732,6 +736,9 @@ impl ShardHandle {
     /// running at the deadline (stuck in one expensive command) is left to finish on its own, so a
     /// broker shutting down never waits on it without bound. Returns `true` if the thread exited.
     pub fn join_until(&mut self, deadline: Instant) -> bool {
+        if self.thread.is_none() {
+            return true;
+        }
         if !self.exited.wait_until(deadline) {
             self.thread.take();
             return false;
