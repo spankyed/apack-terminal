@@ -1929,7 +1929,8 @@ mod image_source_shard_tests {
         runner.finish_and_remove_session(sid_m5, Some(0), None);
         assert!(runner.shared.wal_reaper.drain_bounded(Duration::from_secs(3)));
 
-        // 2b. Verify `close_session_wal` skips `wal.seal()` when active blobs remain unpersisted.
+        // 2b. Verify `close_session_wal` commits no final keyframe when its blobs remain unpersisted,
+        //     and still seals the segment it was recording (audit finding 26).
         let sid_unsealed = SessionId::new(74).unwrap();
         insert_image_session(&mut runner, sid_unsealed, false);
         let unsealed_dir = tmp.path().join("unsealed-blob-gate");
@@ -1973,7 +1974,7 @@ mod image_source_shard_tests {
             1,
             "must not start a new segment when active blobs did not persist"
         );
-        assert!(!unsealed_reader.segments()[0].sealed, "wal.seal() must be skipped when active blobs did not persist");
+        assert!(unsealed_reader.segments()[0].sealed, "the segment being recorded is sealed");
         drop(unsealed_reader);
 
         // 2c. Verify a resolved `t=f` load while `wal_has_segment == false` never writes to WAL or bricks it.

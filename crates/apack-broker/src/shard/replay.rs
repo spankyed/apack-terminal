@@ -229,7 +229,10 @@ fn maybe_rollover_wal_inner(
 /// 2. If a rollover keyframe (e.g. from a shed `> 16 MiB` `t=f`/`t=s` image or deferred initial
 ///    segment) is pending and all referenced blobs are persisted, commits one terminal keyframe via
 ///    `start_segment_on_close` so short-lived image commands are never lost.
-/// 3. Seals the active segment iff a segment exists and all referenced blobs were persisted.
+/// 3. Seals the active segment if there is one (sealing none is a no-op), whether or not that
+///    keyframe could be committed: the active segment's own keyframe had its blobs persisted when
+///    it was started, and the records after it carry their images as output, so sealing it only
+///    commits what is there.
 /// 4. Hands the worker thread to `wal_reaper` without blocking the shard thread.
 pub(super) fn close_session_wal(
     sess: &mut LiveSession,
@@ -272,9 +275,7 @@ pub(crate) fn close_session_wal_with(
         }
     }
     if let Some(wal) = sess.wal.take() {
-        if sess.wal_has_segment && all_refs_persisted {
-            let _ = wal.seal();
-        }
+        let _ = wal.seal();
         wal_reaper.close_async(wal);
     }
     sess.wal_has_segment = false;
@@ -1057,5 +1058,49 @@ mod tests {
         close_session_wal(&mut sess, &[0u8; 32], &store, &reaper);
         assert!(reaper.drain_bounded(std::time::Duration::from_secs(5)));
         assert_eq!(std::fs::read_dir(rec_dir.join("blobs")).map(|d| d.count()).unwrap_or(0), 0);
+    }
+
+    /// Audit finding 26 (replay): a session that ends while its final keyframe cannot be committed
+    /// (a blob it references cannot be written) still seals the segment it was recording: that
+    /// segment's own keyframe had its blobs written when it started, and the records after it carry
+    /// their images as output.
+    #[test]
+    fn audit_m26_the_last_segment_is_sealed_when_the_final_keyframe_cannot_be_committed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rec_dir = tmp.path().join("rec");
+        let reg = RecordingRegistry::new();
+        let store = Arc::new(Mutex::new(ImageStore::new(16 << 20)));
+        let reaper = WalReaper::new();
+        let mut cfg = GhosttyConfig::new(GridSize::new(20, 4).unwrap());
+        cfg.image_store = Some(store.clone());
+        let machine = SessionMachine::new(
+            SessionId::new(95).unwrap(),
+            GhosttyEngine::new(cfg).unwrap(),
+            ResizePolicy::LatestActive,
+            MarksMode::Claimed,
+            CellPx::default(),
+        );
+        let writer = WalWriter::open_or_create(&rec_dir, [5; 16], 1, WalConfig::default(), reg.clone()).unwrap();
+        let mut sess = live_session(machine, WalWorker::spawn(writer));
+        maybe_rollover_wal(&mut sess, 10, true, &[0u8; 32], &store, &reaper);
+        assert!(sess.wal_has_segment);
+        let png = encode_png_rgba(1, 1, &[1, 2, 3, 255]).unwrap();
+        let b64 = apack_os::image_sources::encoded(&png);
+        let cmd = format!("\x1b_Ga=T,f=100,i=4,q=2;{}\x1b\\", std::str::from_utf8(&b64).unwrap());
+        let mut fx = Vec::new();
+        sess.machine.on_pty_output(
+            cmd.as_bytes(),
+            apack_core::time::TimestampMs::from_millis(20),
+            now_wall_ms(),
+            &mut fx,
+        );
+        let _ = sess.wal.as_ref().unwrap().write_output(20, cmd.into_bytes(), true);
+        sess.pending_wal_rollover = true;
+        close_session_wal_with(&mut sess, &[0u8; 32], &store, &reaper, |_, _, _| false);
+        assert!(reaper.drain_bounded(std::time::Duration::from_secs(5)));
+        let reader = WalReader::open(&rec_dir, &reg).unwrap();
+        assert_eq!(reader.segments().len(), 1, "the final keyframe was not committed");
+        assert!(reader.segments()[0].sealed, "the segment being recorded is sealed");
+        assert_eq!(reader.latest_segment_records().unwrap().unwrap().tail_records.len(), 1);
     }
 }
