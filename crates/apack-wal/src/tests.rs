@@ -3056,3 +3056,68 @@ fn audit_h2_live_blob_sets_through_the_worker() {
     let _ = release.send(());
     drop(blocked);
 }
+
+/// Audit H2: how many kept keyframes reference each blob is rebuilt when a recording is opened
+/// again, so evicting a keyframe then deletes the blobs only it referenced and keeps the ones a
+/// kept keyframe still references.
+#[test]
+fn audit_h2_a_reopened_recording_keeps_the_blobs_a_kept_keyframe_references() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("rec");
+    let reg = RecordingRegistry::new();
+    let roomy = WalConfig {
+        segment_target_bytes: 4096,
+        budget_bytes: 1 << 20,
+        max_backlog_bytes: 1 << 20,
+        max_non_ground_bytes: 1 << 20,
+    };
+    let mut w = WalWriter::open_or_create(&dir, [1; 16], 1, roomy, reg.clone()).unwrap();
+    let a = w.write_blob(ImageEncoding::Png, &numbered_blob(1, 1000)).unwrap();
+    let b = w.write_blob(ImageEncoding::ZstdRgba, &numbered_blob(2, 3000)).unwrap();
+    w.start_segment_with_keyframe(1, &sample_keyframe(Some(a), Some(b), None)).unwrap();
+    w.start_segment_with_keyframe(2, &sample_keyframe(Some(a), None, None)).unwrap();
+    w.seal_active().unwrap();
+    let segments = w.total_segment_bytes();
+    drop(w);
+
+    // One byte over: evicting the oldest keyframe, and the blob only it referenced, fits.
+    let tight = WalConfig { budget_bytes: segments + 4000 - 1, ..roomy };
+    let mut w = WalWriter::open_or_create(&dir, [1; 16], 1, tight, reg.clone()).unwrap();
+    w.evict_to_budget().unwrap();
+    assert_eq!(w.segment_count(), 1);
+    let blobs = dir.join("blobs");
+    assert!(blobs.join(blob_filename(a, ImageEncoding::Png)).exists(), "the kept keyframe still references it");
+    assert!(!blobs.join(blob_filename(b, ImageEncoding::ZstdRgba)).exists(), "nothing references it");
+    assert_eq!(w.blob_bytes(), 1000);
+}
+
+/// Audit M17: a recording directory the lock file cannot be created in is refused with why, not
+/// as a lock file that is not there.
+#[cfg(unix)]
+#[test]
+fn audit_t3_a_lock_that_cannot_be_created_is_refused_with_why() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("ro");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let writable = fs::File::create(dir.join("probe")).is_ok();
+    let got = crate::directory::lock_recording_dir(&dir);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    if writable {
+        return; // Run as a user the permission does not stop (root).
+    }
+    assert!(matches!(got, Err(WalError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied));
+}
+
+/// Audit M16: a segment whose file cannot be looked at (here a path through a file) is an error,
+/// not a segment eviction has taken.
+#[cfg(unix)]
+#[test]
+fn audit_t2_a_segment_that_cannot_be_looked_at_is_an_error_not_evicted() {
+    let tmp = tempdir().unwrap();
+    let file = tmp.path().join("file");
+    fs::write(&file, b"x").unwrap();
+    let got = RecordingRegistry::new().pin_if_present(tmp.path(), 1, &file.join("seg"));
+    assert!(matches!(got, Err(WalError::Io(_))));
+}

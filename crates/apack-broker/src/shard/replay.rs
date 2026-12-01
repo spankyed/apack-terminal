@@ -646,7 +646,8 @@ pub(super) fn feed_replay(sess: &mut LiveSession, turn: u64, effects: &mut Vec<S
                         vt.feed_paced(rest, false, events, &mut pace).0
                     });
                     pending.offset += fed;
-                    if pending.offset < bytes.len() {
+                    // Not all of it was fed: the budget ran out, and the rest waits for a turn.
+                    if pending.offset != bytes.len() {
                         continue;
                     }
                 }
