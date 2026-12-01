@@ -104,7 +104,12 @@ export interface AttachOptions {
   readonly initialViewport?: ViewportHint | null
   readonly initialOutputCredit?: number
   readonly initialFrameCredit?: FrameCredit
-  /** Maximum in-flight frames when visible (default `2` local / up to `4` over high-RTT SSH). */
+  /**
+   * Maximum in-flight frames when visible. When set (here or as `initialFrameCredit.maxFrames`), every
+   * `FrameAck` advertises exactly this many, whatever the frame interval. When omitted, the client
+   * advertises `2` and scales up to `4` as the smoothed frame interval grows (`3` from 40 ms, `4` from
+   * 80 ms), as over a high-RTT SSH link.
+   */
   readonly maxInFlightFrames?: number
   /** Maximum in-flight frame payload bytes (default `262_144` = 256 KiB). */
   readonly maxInFlightBytes?: number
@@ -131,6 +136,8 @@ type InboxItem =
 const INBOX_COMPACT_AT = 1024
 
 const DEFAULT_MAX_FRAMES = 2
+/** The most frames the adaptive default (`maxInFlightFrames` omitted) ever advertises. */
+const ADAPTIVE_MAX_FRAMES = 4
 const DEFAULT_MAX_BYTES = 262_144
 const IMAGE_PIPELINE_WINDOW = 8
 const MAX_IMAGE_BLOB_BYTES = 65 * 1024 * 1024
@@ -677,7 +684,8 @@ export class TerminalClient {
   async attachSession(session: number, options: AttachOptions = {}): Promise<BrokerSessionSource> {
     const streamId = this.allocStreamId()
     const flags = options.flags ?? (SubFlags.VIEW | SubFlags.EVENTS)
-    const rawMaxFrames = options.maxInFlightFrames ?? options.initialFrameCredit?.maxFrames ?? DEFAULT_MAX_FRAMES
+    const configuredFrames = options.maxInFlightFrames ?? options.initialFrameCredit?.maxFrames
+    const rawMaxFrames = configuredFrames ?? DEFAULT_MAX_FRAMES
     const maxFrames = Number.isFinite(rawMaxFrames)
       ? Math.min(0xffff, Math.max(0, Math.floor(rawMaxFrames)))
       : DEFAULT_MAX_FRAMES
@@ -695,6 +703,7 @@ export class TerminalClient {
       visible,
       this.nowMs,
       this.onCallbackError,
+      configuredFrames === undefined,
     )
     this.streams.set(streamId, source.handler((flags & SubFlags.RAW_OUTPUT) !== 0))
 
@@ -819,6 +828,8 @@ export class BrokerSessionSource implements TerminalSource {
     visible: boolean,
     private readonly nowMs: () => number,
     private readonly onCallbackError: (error: unknown) => void = defaultOnCallbackError,
+    /** Whether `maxFrames` was left to the default, so the credit may scale with the frame interval. */
+    private readonly adaptiveFrames = false,
   ) {
     this.visible = visible
     this.everGrantedCredit = visible && maxFrames > 0
@@ -846,8 +857,15 @@ export class BrokerSessionSource implements TerminalSource {
   /** Current byte-bounded BDP credit advertised in `FrameAck` (`maxFrames = 0` when hidden). */
   currentCredit(): FrameCredit {
     if (!this.visible) return { maxFrames: 0, maxBytes: this.maxBytes }
-    // Scale frames smoothly between 1 (tight local) and configured maxFrames (high-RTT SSH)
-    const desiredFrames = this.ewmaIntervalMs >= 40 ? Math.min(4, Math.max(2, this.maxFrames)) : this.maxFrames
+    // A configured maximum is advertised exactly; only the default scales, from 2 locally up to 4 when
+    // frames arrive slowly (high-RTT SSH).
+    const desiredFrames = !this.adaptiveFrames
+      ? this.maxFrames
+      : this.ewmaIntervalMs >= 80
+        ? ADAPTIVE_MAX_FRAMES
+        : this.ewmaIntervalMs >= 40
+          ? ADAPTIVE_MAX_FRAMES - 1
+          : DEFAULT_MAX_FRAMES
     const boundedFrames = this.subs.size === 0 ? Math.min(desiredFrames, MAX_BUFFERED_FRAMES) : desiredFrames
     return { maxFrames: boundedFrames, maxBytes: this.maxBytes }
   }
@@ -933,10 +951,7 @@ export class BrokerSessionSource implements TerminalSource {
       while (!this.disposed) {
         if (this.subs.size > 0 && this.bufferedFrames.length > 0) {
           const frame = this.bufferedFrames.shift()!
-          this.forEachActiveSub((sub) => {
-            if (sub.manualAck) sub.owedAckSeq = Math.max(sub.owedAckSeq, frame.seq)
-            sub.sink.onFrame(frame)
-          })
+          this.forEachActiveSub((sub) => this.deliverFrame(sub, frame))
           continue
         }
         if (this.subs.size > 0) {
@@ -960,10 +975,7 @@ export class BrokerSessionSource implements TerminalSource {
         switch (item.kind) {
           case 'frame':
             if (this.subs.size > 0) {
-              this.forEachActiveSub((sub) => {
-                if (sub.manualAck) sub.owedAckSeq = Math.max(sub.owedAckSeq, item.frame.seq)
-                sub.sink.onFrame(item.frame)
-              })
+              this.forEachActiveSub((sub) => this.deliverFrame(sub, item.frame))
             } else {
               this.pushBufferedFrame(item.frame)
             }
@@ -1000,6 +1012,16 @@ export class BrokerSessionSource implements TerminalSource {
       this.draining = false
     }
     this.reconcileFrameCredit()
+  }
+
+  /**
+   * Hands `frame` to one subscriber. A `manualAck` subscriber owes an ack for it only once `onFrame`
+   * has returned: one that threw did not take the frame and will not ack it, so recording the debt
+   * first would hold the stream's credit forever.
+   */
+  private deliverFrame(sub: Subscription, frame: FrameUpdate): void {
+    sub.sink.onFrame(frame)
+    if (sub.manualAck) sub.owedAckSeq = Math.max(sub.owedAckSeq, frame.seq)
   }
 
   /**
@@ -1143,7 +1165,12 @@ export class BrokerSessionSource implements TerminalSource {
       this.reconcileFrameCredit()
     }
     this.subs.add(sub)
-    options?.onSubscribed?.(unsub)
+    try {
+      options?.onSubscribed?.(unsub)
+    } catch (err) {
+      unsub()
+      throw err
+    }
     this.drainBuffered()
     return unsub
   }

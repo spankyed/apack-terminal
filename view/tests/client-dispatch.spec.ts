@@ -199,3 +199,85 @@ describe('TerminalClient dispatch on a synchronous transport', () => {
     expect(errors.length).toBe(1)
   })
 })
+
+describe('BrokerSessionSource frame credit', () => {
+  it('returns credit for a frame a manualAck subscriber threw on, since that subscriber will not ack it', async () => {
+    const pipe = new SyncPipe()
+    const errors: unknown[] = []
+    const client = await TerminalClient.connect(pipe.stream, { onCallbackError: (e) => errors.push(e) })
+    const source = await client.attachSession(1)
+    source.subscribe({ ...noSearch, onFrame: () => { throw new Error('boom') } }, { manualAck: true })
+
+    pipe.push(source.streamId, PUSH_REQ_ID, { kind: 'frame', frame: frame(1) })
+    pipe.push(source.streamId, PUSH_REQ_ID, { kind: 'frame', frame: frame(2) })
+
+    expect(errors.length).toBe(2)
+    expect(pipe.acks(source.streamId).at(-1)).toBe(2)
+  })
+
+  it('still waits for a manualAck subscriber that took the frame, and for one that acks from inside onFrame', async () => {
+    const pipe = new SyncPipe()
+    const client = await TerminalClient.connect(pipe.stream)
+    const source = await client.attachSession(1)
+    source.subscribe({ ...noSearch, onFrame: () => {} }, { manualAck: true })
+    pipe.push(source.streamId, PUSH_REQ_ID, { kind: 'frame', frame: frame(1) })
+    expect(pipe.acks(source.streamId)).toEqual([])
+    source.ackFrame(1)
+    expect(pipe.acks(source.streamId)).toEqual([1])
+
+    const eager = await client.attachSession(2)
+    eager.subscribe({ ...noSearch, onFrame: (f) => eager.ackFrame(f.seq) }, { manualAck: true })
+    pipe.push(eager.streamId, PUSH_REQ_ID, { kind: 'frame', frame: frame(1) })
+    pipe.push(eager.streamId, PUSH_REQ_ID, { kind: 'frame', frame: frame(2) })
+    expect(pipe.acks(eager.streamId)).toEqual([1, 2])
+  })
+
+  it('holds an explicit maxInFlightFrames exactly, and scales the default from 2 up to 4 as frames slow', async () => {
+    let now = 0
+    const pipe = new SyncPipe()
+    const client = await TerminalClient.connect(pipe.stream, { nowMs: () => now })
+    const one = await client.attachSession(1, { maxInFlightFrames: 1 })
+    const eight = await client.attachSession(2, { maxInFlightFrames: 8 })
+    const auto = await client.attachSession(3)
+    for (const s of [one, eight, auto]) s.subscribe({ ...noSearch, onFrame: () => {} })
+
+    const credits = () => [one, eight, auto].map((s) => s.currentCredit().maxFrames)
+    expect(credits()).toEqual([1, 8, 2])
+    const feed = (seq: number, gapMs: number) => {
+      now += gapMs
+      for (const s of [one, eight, auto]) pipe.push(s.streamId, PUSH_REQ_ID, { kind: 'frame', frame: frame(seq) })
+    }
+    for (let seq = 1; seq <= 4; seq += 1) feed(seq, 8)
+    expect(credits()).toEqual([1, 8, 2])
+    for (let seq = 5; seq <= 12; seq += 1) feed(seq, 250)
+    expect(auto.estimatedFrameIntervalMs).toBeGreaterThan(100)
+    expect(credits()).toEqual([1, 8, 4])
+    // Every FrameAck the broker saw for an explicit stream advertised exactly what was configured.
+    const advertised = (streamId: number) => pipe.sent
+      .filter((s) => s.streamId === streamId && s.msg.kind === 'frameAck')
+      .map((s) => (s.msg as Extract<ClientMsg, { kind: 'frameAck' }>).credit.maxFrames)
+    expect(new Set(advertised(one.streamId))).toEqual(new Set([1]))
+    expect(new Set(advertised(eight.streamId))).toEqual(new Set([8]))
+    expect(Math.max(...advertised(auto.streamId))).toBe(4)
+  })
+
+  it('does not keep a subscription whose onSubscribed threw', async () => {
+    const pipe = new SyncPipe()
+    const client = await TerminalClient.connect(pipe.stream)
+    const source = await client.attachSession(1)
+    const seen: number[] = []
+    expect(() => source.subscribe(
+      { ...noSearch, onFrame: (f) => seen.push(f.seq) },
+      { manualAck: true, onSubscribed: () => { throw new Error('host failed') } },
+    )).toThrow('host failed')
+    const later: number[] = []
+    source.subscribe({ ...noSearch, onFrame: (f) => later.push(f.seq) })
+
+    pipe.push(source.streamId, PUSH_REQ_ID, { kind: 'frame', frame: frame(1) })
+
+    expect(seen).toEqual([])
+    expect(later).toEqual([1])
+    // The abandoned manualAck subscription owes nothing, so the frame's credit comes straight back.
+    expect(pipe.acks(source.streamId)).toEqual([1])
+  })
+})
