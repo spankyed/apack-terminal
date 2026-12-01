@@ -1353,3 +1353,44 @@ fn audit_m3_proxy_stdin_eof_after_wait_still_gets_the_answer() {
     proxy_thread.join().unwrap().expect("the proxy exits cleanly once the broker closes");
     let _ = handle.shutdown();
 }
+
+/// Audit LOW (`audit_proxy_exit_status_when_never_answered`): a proxy whose broker accepts and hangs
+/// up without ever answering (on the first connection and on the reconnect) reports a failure, so
+/// `apack-terminal proxy` exits non-zero as v1 did; one that was asked nothing still succeeds.
+#[cfg(unix)]
+#[test]
+fn audit_low_proxy_fails_when_the_broker_never_answers() {
+    use interprocess::local_socket::traits::Listener as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let tmp = tempdir().unwrap();
+    let sock = unique_endpoint(tmp.path(), "never-answers");
+    apack_os::transport::ensure_private_directory(&sock).unwrap();
+    let listener = apack_os::transport::bind_local_listener(&sock).unwrap();
+    let accepts = std::sync::Arc::new(AtomicU64::new(0));
+    let counted = std::sync::Arc::clone(&accepts);
+    std::thread::spawn(move || {
+        while let Ok(mut s) = listener.accept() {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let mut drain = [0u8; 64];
+            let _ = s.read(&mut drain);
+            let _ = apack_os::transport::hang_up(&s);
+        }
+    });
+
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    tx.send(b"client-request-bytes".to_vec()).unwrap();
+    let mut out = Vec::new();
+    let path = sock.clone();
+    let res = run_proxy_over(ChanReader { rx, buf: Vec::new(), pos: 0 }, &mut out, move || {
+        apack_os::transport::connect_local_stream(&path)
+    });
+    assert!(res.is_err(), "a broker that never answered must fail the proxy, got {res:?}");
+    assert!(out.is_empty());
+    assert!(accepts.load(Ordering::SeqCst) >= 1);
+    drop(tx);
+
+    assert!(crate::proxy::broker_never_answered(true, false));
+    assert!(!crate::proxy::broker_never_answered(true, true));
+    assert!(!crate::proxy::broker_never_answered(false, false), "nothing asked, nothing owed");
+}
