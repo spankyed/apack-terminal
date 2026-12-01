@@ -28,6 +28,7 @@ apack-proto = { path = "crates/apack-proto" }
 
 [dev-dependencies]
 apack-core = { path = "crates/apack-core" }
+apack-sim = { path = "crates/apack-sim" }
 apack-vt-ghostty = { path = "crates/apack-vt-ghostty" }
 apack-wal = { path = "crates/apack-wal" }
 tempfile = "3.27.0"

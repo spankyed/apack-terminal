@@ -20,7 +20,7 @@ anything, and the document that owns the area you are changing — [`protocol.md
 | `node/` | `@apackdev/terminal` npm package: `brokerBinary()` locator (`index.js`, `index.d.ts`), **generated** `node/wire-vectors-v2.json`, and release packing/smoke scripts (`node/release/`) |
 | `view/` | `@apackdev/terminal-view` npm package: v2 binary wire codec (`src/wire/`, where `constants.ts`, `types.ts`, and `messages.ts` are **generated** by `cargo xtask generate`), multiplexed `TerminalClient` & `BrokerSessionSource` (`src/broker/client.ts`), `RowStore`, `Viewport`, `Input`, `Selection`, `links.ts`, `CanvasPainter`, `WebGL2AtlasPainter`, `ShelfPacker`, `createPainter` |
 | `xtask/` | workspace tasks (`pre-push`, `generate`, `check-generated`, `check-safety`, `check-cfg-hygiene`, `check-versions`, `check-workflows`, `check-windows`, `notices`, `check-notices`, `check-exclusions`, `mutants-selection`, `clear-mutants`, `fuzz-smoke`, `bench`, `vt-prebuilt`) |
-| `fuzz/` | standalone libFuzzer workspace (`v2_wire`, `v2_wal`, `v2_vt`, `v2_kitty_apc`) run on PRs/pushes via `fuzz-smoke` in `.github/workflows/ci.yml` and nightly by `.github/workflows/fuzz.yml` |
+| `fuzz/` | standalone libFuzzer workspace (`v2_wire`, `v2_wal`, `v2_vt`, `v2_kitty_apc`, `v2_snapshot`, `v2_marks`) run on PRs/pushes via `fuzz-smoke` in `.github/workflows/ci.yml` and nightly by `.github/workflows/fuzz.yml` |
 | `windows/conpty/`, `crates/apack-os/build.rs` | bundled Microsoft ConPTY (`conpty.dll`, `OpenConsole.exe`) copied beside Windows binaries & test executables by `crates/apack-os/build.rs` |
 | `about.toml`, `about.hbs`, `licenses/` | third-party license config and verbatim non-crate notices used by `cargo xtask notices` |
 | `THIRD-PARTY-NOTICES`, `COPYRIGHT-rust-library.html` | **generated** by `cargo xtask notices`; shipped beside every platform binary in `binaries.yml` |
@@ -65,7 +65,7 @@ cargo xtask check-notices                                # fail if notices drift
 cargo xtask check-exclusions                             # fail if any mutants exclusion matches nothing
 cargo xtask mutants-selection DIFF                       # signal-target mutants, against tests that send no signal
 cargo xtask clear-mutants                                # clean temp dirs from aborted mutant runs
-cargo xtask fuzz-smoke                                   # run short ASan libFuzzer smoke across all 4 fuzz targets
+cargo xtask fuzz-smoke                                   # run short ASan libFuzzer smoke across every fuzz target
 npm --prefix view test                                   # view unit & golden wire vector suite
 npm --prefix view run typecheck && npm --prefix view run build
 npm --prefix node test                                   # @apackdev/terminal & release packing tests

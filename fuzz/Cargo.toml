@@ -22,6 +22,9 @@ path = "../crates/apack-os"
 [dependencies.apack-wal]
 path = "../crates/apack-wal"
 
+[dependencies.apack-sim]
+path = "../crates/apack-sim"
+
 [dependencies.apack-vt-ghostty]
 path = "../crates/apack-vt-ghostty"
 
@@ -53,6 +56,20 @@ bench = false
 [[bin]]
 name = "v2_kitty_apc"
 path = "fuzz_targets/v2_kitty_apc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "v2_snapshot"
+path = "fuzz_targets/v2_snapshot.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "v2_marks"
+path = "fuzz_targets/v2_marks.rs"
 test = false
 doc = false
 bench = false
