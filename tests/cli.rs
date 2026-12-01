@@ -288,7 +288,7 @@ fn an_empty_auth_key_is_a_startup_error() {
     #[cfg(unix)]
     let sock = tmp.path().join("empty-key.sock").to_string_lossy().into_owned();
     #[cfg(windows)]
-    let sock = format!(r"\\.\pipe\apack-v2-cli-empty-key-{}", std::process::id());
+    let sock = format!(r"\\.\pipe\apack-v2-cli-empty-key-{}", tmp.path().file_name().unwrap().to_string_lossy());
     for args in [vec!["serve", "--socket", sock.as_str()], vec!["inspect", "--socket", sock.as_str()]] {
         let out = Command::new(bin)
             .args(&args)
