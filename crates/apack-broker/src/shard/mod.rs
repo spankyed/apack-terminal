@@ -406,8 +406,11 @@ impl ShardRunner {
                     Duration::ZERO
                 };
                 poll_events.clear();
-                if self.poller.poll(&mut poll_events, Some(timeout)).is_ok() {
+                let polled = self.poller.poll(&mut poll_events, Some(timeout));
+                if polled.is_ok() {
                     self.handle_unix_poll_events(&poll_events);
+                } else if let Some(pause) = crate::transport_loop::poll_error_backoff(&polled) {
+                    thread::sleep(pause);
                 }
             }
 
@@ -702,13 +705,14 @@ impl ShardRunner {
     /// stops routing to them and their clients see the streams close), and until `Shutdown` every
     /// command still routed to it is refused rather than left without an answer.
     fn fail(&mut self) {
+        self.load.store(usize::MAX, Ordering::Relaxed);
         let ids: Vec<SessionId> = self.sessions.keys().copied().collect();
         for id in ids {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.force_drop_session(id)));
             self.sessions.remove(&id);
             self.emit(ReactorEvent::SessionEnded { session: id });
         }
-        // Set after the sessions are gone: ending one stores the session count.
+        // Again, now the sessions are gone: ending one stores the session count.
         self.load.store(usize::MAX, Ordering::Relaxed);
         #[cfg(unix)]
         for (token, _) in self.token_to_session.drain() {

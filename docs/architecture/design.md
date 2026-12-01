@@ -261,7 +261,10 @@ through `safe_fs` (`O_NOFOLLOW | O_NONBLOCK` + regular-file verification):
 - **Graceful process shutdown (`crates/apack-os/src/transport.rs`, `crates/apack-broker/src/runtime.rs`):**
   `BrokerServer::run` installs async-signal-safe `SIGINT`/`SIGTERM` handlers (self-pipe on Unix) and a
   Windows `SetConsoleCtrlHandler` hook so operator termination triggers graceful `TeardownAll`, seals active
-  WAL segments, and removes the broker socket cleanly.
+  WAL segments, and removes the broker socket cleanly. The socket is unlinked as shutdown begins, so a client
+  connecting while sessions are still ending fails at once. A broker no lifecycle client has reached exits
+  once its start grace has passed and no connection is open: a client accepted within the grace keeps it up
+  while it handshakes (judged on accept, as in v1).
 - **Optional mutual HMAC-SHA256 authentication (`apack-core/src/auth.rs`, `apack-broker/src/config.rs`):**
   Local transport defaults to `AuthConfig::None` (relying on OS peer UID / pipe owner verification); setting
   `APACK_TERMINAL_AUTH_KEY` derives a 32-byte `AuthSecret` via SHA-256 and enforces the `Hello -> HelloOk -> AuthProof -> AuthOk`

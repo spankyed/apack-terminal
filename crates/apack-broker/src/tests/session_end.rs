@@ -279,7 +279,10 @@ fn audit_low_a_panicking_shard_fails_alone_and_keeps_answering() {
         next(&|ev| matches!(ev, ReactorEvent::SessionEnded { session } if *session == session_id)),
         "a failed shard's sessions must be reported ended"
     );
-    assert_eq!(shard.session_load(), usize::MAX, "a failed shard must not be chosen for new sessions");
+    assert!(
+        eventually(Duration::from_secs(1), || shard.session_load() == usize::MAX),
+        "a failed shard must not be chosen for new sessions"
+    );
     let (healthy, _mailbox) = crate::shard::ShardHandle::dummy_for_test();
     let shards = [shard, healthy];
     assert_eq!(pick_least_loaded_shard(&shards), 1, "new sessions go to a healthy shard");
@@ -335,4 +338,33 @@ fn audit_low_a_panicking_shard_fails_alone_and_keeps_answering() {
     let started = Instant::now();
     shard.shutdown();
     assert!(started.elapsed() < crate::shard::SHARD_JOIN_TIMEOUT, "a failed shard still exits on Shutdown");
+}
+
+/// Audit LOW (start grace, v1 parity): a client that connected within the start grace but only
+/// handshakes after it is not hung up, and an idle `inspect` connection keeps the broker up past
+/// the grace; once it leaves with no lifecycle client ever seen, the broker exits.
+#[test]
+fn audit_low_start_grace_is_judged_on_accept() {
+    let tmp = tempdir().unwrap();
+    let sock = unique_endpoint(tmp.path(), "grace");
+    let mut cfg = BrokerConfig::for_socket(&sock);
+    cfg.shard_count = 1;
+    cfg.start_grace = Duration::from_millis(300);
+    let handle = BrokerServer::bind(cfg).unwrap().spawn().unwrap();
+
+    // An inspect client connects and handshakes within the grace, then idles past it.
+    let mut inspect =
+        BrokerClient::connect(handle.socket_path(), &AuthConfig::None, apack_core::broker::INSPECT_CLIENT_NAME)
+            .unwrap();
+    // A second client is accepted within the grace and handshakes only after it.
+    let slow = apack_os::transport::connect_local_stream(handle.socket_path()).unwrap();
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(inspect.list_sessions().is_ok(), "an inspect client mid-use must not be hung up by the start grace");
+    let slow = BrokerClient::handshake(slow, &AuthConfig::None, "slow").expect("a client accepted in the grace");
+    drop(slow);
+    drop(inspect);
+    assert!(
+        eventually(Duration::from_secs(5), || handle.is_finished()),
+        "the broker exits once its last client leaves"
+    );
 }

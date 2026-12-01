@@ -153,6 +153,55 @@ pub(crate) fn pick_least_loaded_shard(shards: &[ShardHandle]) -> usize {
     shards.iter().enumerate().min_by_key(|(_, s)| s.session_load()).map_or(0, |(idx, _)| idx)
 }
 
+/// What a failed `accept()` means for the listener.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AcceptErrorAction {
+    /// The failure was this one connection's (`EINTR`, `ECONNABORTED`): accept the next.
+    Retry,
+    /// Nothing more is waiting (`EWOULDBLOCK`).
+    Done,
+    /// The listener itself is failing (`EMFILE`, `ENFILE`, or any other error): stop polling it
+    /// for [`ACCEPT_EMFILE_BACKOFF`] so a persistent error cannot spin the reactor.
+    BackOff,
+}
+
+/// Classifies a failed `accept()` ([`AcceptErrorAction`]).
+#[cfg(unix)]
+pub(crate) fn accept_error_action(err: &io::Error) -> AcceptErrorAction {
+    if is_fd_exhaustion_error(err) {
+        return AcceptErrorAction::BackOff;
+    }
+    match err.kind() {
+        io::ErrorKind::WouldBlock => AcceptErrorAction::Done,
+        io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted => AcceptErrorAction::Retry,
+        _ => AcceptErrorAction::BackOff,
+    }
+}
+
+/// Pause after a failed `poll()` (other than `EINTR`) before polling again (`50 ms`), so a
+/// persistent poll error cannot spin a reactor or shard thread.
+#[cfg(unix)]
+pub(crate) const POLL_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+
+/// Returns how long to pause after a `poll()` returned `result`: nothing on success or `EINTR`,
+/// [`POLL_ERROR_BACKOFF`] on any other error.
+#[cfg(unix)]
+pub(crate) fn poll_error_backoff<T>(result: &io::Result<T>) -> Option<Duration> {
+    match result {
+        Err(err) if err.kind() != io::ErrorKind::Interrupted => Some(POLL_ERROR_BACKOFF),
+        _ => None,
+    }
+}
+
+/// Returns `true` when the start grace should end the broker: no lifecycle client ever completed
+/// its handshake, the grace has passed, and no connection is open or draining. A client that
+/// connected within the grace (still handshaking, or an `inspect` mid-request) keeps the broker
+/// up until its connection closes, as v1 judged the grace on accept.
+pub(crate) fn start_grace_expired(ever_connected: bool, grace_passed: bool, no_connections: bool) -> bool {
+    !ever_connected && grace_passed && no_connections
+}
+
 /// Computes the next reactor poll/condvar wait duration from deadlines, start grace, and shutdown.
 pub(crate) fn reactor_wait_timeout(
     next_deadline: Option<TimestampMs>,
@@ -165,7 +214,9 @@ pub(crate) fn reactor_wait_timeout(
     if let Some(dl) = next_deadline {
         timeout = timeout.min(Duration::from_millis(dl.saturating_sub(now)));
     }
-    if !ever_connected {
+    // Once the grace has passed, what ends it is a connection closing (an event), not a timer: a
+    // zero wait here would spin while a client keeps its connection open.
+    if !ever_connected && !start_grace_rem.is_zero() {
         timeout = timeout.min(start_grace_rem);
     }
     if shutting_down {
@@ -510,6 +561,8 @@ pub(crate) fn run_control_reactor(
         #[cfg(unix)]
         listener,
         #[cfg(unix)]
+        socket_path: config.socket_path.clone(),
+        #[cfg(unix)]
         poller,
         #[cfg(unix)]
         token_to_conn: HashMap::new(),
@@ -557,8 +610,12 @@ pub(crate) fn run_control_reactor(
         state.core.poll_timers(now, &mut actions);
         state.execute_actions(actions, now);
 
-        // 4. Check start_grace (exit cleanly if no client ever connected).
-        if !state.ever_connected && state.started_at.elapsed() >= state.start_grace {
+        // 4. Check start_grace (exit cleanly if no client ever connected and none is connected now).
+        if start_grace_expired(
+            state.ever_connected,
+            state.started_at.elapsed() >= state.start_grace,
+            state.conns.is_empty() && !state.has_draining_conns(),
+        ) {
             state.begin_shutdown();
         }
 
@@ -597,8 +654,11 @@ pub(crate) fn run_control_reactor(
         #[cfg(unix)]
         {
             poll_events.clear();
-            if state.poller.poll(&mut poll_events, Some(wait_for)).is_ok() {
+            let polled = state.poller.poll(&mut poll_events, Some(wait_for));
+            if polled.is_ok() {
                 state.handle_unix_events(&poll_events);
+            } else if let Some(pause) = poll_error_backoff(&polled) {
+                std::thread::sleep(pause);
             }
         }
 
@@ -624,10 +684,6 @@ pub(crate) fn run_control_reactor(
     // Give healthy closing WAL workers a bounded window to finish their final segment seal on
     // broker shutdown without ever hanging on stalled storage (e.g. disconnected NFS/USB).
     let _ = wal_reaper.drain_bounded(Duration::from_secs(2));
-    #[cfg(unix)]
-    {
-        let _ = std::fs::remove_file(&config.socket_path);
-    }
     #[cfg(windows)]
     {
         // Drop our Arc<Listener> FIRST so if `accept_thread` already exited the pipe disappears
@@ -667,6 +723,8 @@ pub(crate) struct ReactorState {
     wake_reactor: Arc<dyn Fn() + Send + Sync>,
     #[cfg(unix)]
     listener: Listener,
+    #[cfg(unix)]
+    socket_path: String,
     #[cfg(unix)]
     poller: PtyPoller,
     #[cfg(unix)]
@@ -739,13 +797,20 @@ impl ReactorState {
         self.reap_draining_win_conns();
     }
 
+    /// Starts shutting down, once: later calls do nothing.
     fn begin_shutdown(&mut self) {
+        if self.shutting_down {
+            return;
+        }
         self.shutting_down = true;
         self.shutdown_deadline
             .get_or_insert_with(|| compute_shutdown_deadline(Instant::now(), self.kill_escalate_after));
         self.shutdown_flag.store(true, Ordering::Release);
         #[cfg(unix)]
         {
+            // Unlinked now, not at exit, so a client connecting while sessions end fails at once
+            // (and `proxy` autostart starts a new broker) instead of waiting on a closed listener.
+            let _ = std::fs::remove_file(&self.socket_path);
             let _ = self.poller.deregister(LISTENER_TOKEN);
             for (tok, d) in self.draining_unix.drain() {
                 let _ = self.poller.deregister(tok);
@@ -900,17 +965,15 @@ impl ReactorState {
                         },
                     );
                 }
-                Err(err) => {
-                    if is_fd_exhaustion_error(&err) {
+                Err(err) => match accept_error_action(&err) {
+                    AcceptErrorAction::Retry => continue,
+                    AcceptErrorAction::Done => break,
+                    AcceptErrorAction::BackOff => {
                         let _ = self.poller.deregister(LISTENER_TOKEN);
                         self.accept_backoff_until = Some(compute_accept_backoff_deadline(Instant::now()));
                         break;
                     }
-                    match classify_nonblocking_err(&err) {
-                        NonBlockErr::Interrupted => continue,
-                        NonBlockErr::WouldBlock | NonBlockErr::Fatal => break,
-                    }
-                }
+                },
             }
         }
     }
@@ -1986,6 +2049,7 @@ mod reactor_unit_tests {
             shutdown_flag: Arc::new(AtomicBool::new(false)),
             wake_reactor: Arc::new(|| {}),
             listener,
+            socket_path: sock.clone(),
             poller,
             token_to_conn: HashMap::new(),
             draining_unix: HashMap::new(),
@@ -3126,5 +3190,61 @@ mod reactor_unit_tests {
             "L6: 1-byte split read must have evicted sibling Buffered frame"
         );
         drop(p_split);
+    }
+
+    /// Audit LOWs (start grace, shutdown): `begin_shutdown` runs once however often it is called, and
+    /// unlinks the socket as it starts, so connects fail at once while sessions are still ending.
+    #[cfg(unix)]
+    #[test]
+    fn audit_low_begin_shutdown_is_idempotent_and_unlinks_the_socket_at_once() {
+        let (_tmp, sock, mut state, mailbox) = make_test_reactor(1 << 20);
+        assert!(std::path::Path::new(&sock).exists());
+        state.begin_shutdown();
+        assert!(!std::path::Path::new(&sock).exists(), "the socket must be unlinked when shutdown begins");
+        state.begin_shutdown();
+        state.begin_shutdown();
+        let mut teardowns = 0;
+        while let Some((cmd, _)) = mailbox.lock().unwrap().pop_front() {
+            if matches!(cmd, ShardCmd::TeardownAll) {
+                teardowns += 1;
+            }
+        }
+        assert_eq!(teardowns, 1, "TeardownAll must be sent once, not on every call");
+    }
+
+    /// Audit LOWs: start grace waits for open connections, the wait never collapses to zero once
+    /// the grace has passed, and accept/poll errors back off instead of spinning.
+    #[cfg(unix)]
+    #[test]
+    fn audit_low_start_grace_and_error_backoff_decisions() {
+        assert!(start_grace_expired(false, true, true));
+        assert!(!start_grace_expired(false, true, false), "a connection still open keeps the broker up");
+        assert!(!start_grace_expired(false, false, true), "not before the grace has passed");
+        assert!(!start_grace_expired(true, true, true), "a lifecycle client came: the grace no longer applies");
+
+        let now = TimestampMs::from_millis(0);
+        assert_eq!(
+            reactor_wait_timeout(None, now, false, Duration::from_millis(300), false),
+            Duration::from_millis(300)
+        );
+        assert_eq!(
+            reactor_wait_timeout(None, now, false, Duration::ZERO, false),
+            Duration::from_secs(1),
+            "a passed grace must not make the reactor wait zero"
+        );
+
+        // `EMFILE` (24) and `ENFILE` (23) have the same numbers on Linux and macOS.
+        let raw = io::Error::from_raw_os_error;
+        let kind = io::Error::from;
+        assert_eq!(accept_error_action(&raw(24)), AcceptErrorAction::BackOff);
+        assert_eq!(accept_error_action(&raw(23)), AcceptErrorAction::BackOff);
+        assert_eq!(accept_error_action(&kind(io::ErrorKind::InvalidInput)), AcceptErrorAction::BackOff);
+        assert_eq!(accept_error_action(&kind(io::ErrorKind::WouldBlock)), AcceptErrorAction::Done);
+        assert_eq!(accept_error_action(&kind(io::ErrorKind::Interrupted)), AcceptErrorAction::Retry);
+        assert_eq!(accept_error_action(&kind(io::ErrorKind::ConnectionAborted)), AcceptErrorAction::Retry);
+
+        assert_eq!(poll_error_backoff(&Ok::<bool, io::Error>(true)), None);
+        assert_eq!(poll_error_backoff(&Err::<bool, _>(kind(io::ErrorKind::Interrupted))), None);
+        assert_eq!(poll_error_backoff(&Err::<bool, _>(kind(io::ErrorKind::InvalidInput))), Some(POLL_ERROR_BACKOFF));
     }
 }
