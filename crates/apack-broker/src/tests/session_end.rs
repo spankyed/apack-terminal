@@ -48,6 +48,7 @@ fn eventually(within: Duration, mut cond: impl FnMut() -> bool) -> bool {
     }
 }
 
+/// Reads a PID a job wrote to `path` (written once the job is set up, e.g. after its `setsid()`).
 fn read_pid(path: &std::path::Path) -> i32 {
     assert!(eventually(Duration::from_secs(5), || std::fs::read_to_string(path)
         .is_ok_and(|s| s.trim().parse::<i32>().is_ok())));
@@ -137,7 +138,7 @@ fn audit_h4_hang_up_spares_nohup_and_setsid_jobs_and_lists_them() {
     let setsid_file = tmp.path().join("setsid.pid");
     let script = format!(
         "nohup sleep 30 >/dev/null 2>&1 & echo $! > {n}; \
-         perl -e 'use POSIX; POSIX::setsid(); sleep 30' >/dev/null 2>&1 & echo $! > {s}; \
+         perl -e 'use POSIX; POSIX::setsid(); open(F, \">\", $ARGV[0]); print F $$; close F; sleep 30' {s} >/dev/null 2>&1 & \
          printf 'READY\\r\\n'; sleep 30",
         n = nohup_file.display(),
         s = setsid_file.display()
@@ -174,7 +175,7 @@ fn audit_h4_kill_ends_nohup_and_setsid_descendants_within_the_grace() {
     let setsid_file = tmp.path().join("setsid.pid");
     let script = format!(
         "nohup sleep 30 >/dev/null 2>&1 & echo $! > {n}; \
-         perl -e 'use POSIX; POSIX::setsid(); $SIG{{HUP}} = q(IGNORE); sleep 30' >/dev/null 2>&1 & echo $! > {s}; \
+         perl -e 'use POSIX; POSIX::setsid(); $SIG{{HUP}} = q(IGNORE); open(F, \">\", $ARGV[0]); print F $$; close F; sleep 30' {s} >/dev/null 2>&1 & \
          printf 'READY\\r\\n'; sleep 30",
         n = nohup_file.display(),
         s = setsid_file.display()

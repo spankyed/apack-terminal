@@ -342,8 +342,9 @@ pub enum Reach {
     Tree,
 }
 
-/// A process found in a session's tree, remembered by its PID together with its start time and
-/// session, so it is never mistaken later for an unrelated process that reused the PID.
+/// A process found in a session's tree, remembered by its PID together with its start time, so it is
+/// never mistaken later for an unrelated process that reused the PID, and with the session it was in
+/// when found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Member {
     pid: u32,
@@ -415,8 +416,8 @@ pub fn tree_members(leader: u32, reach: Reach) -> Vec<Member> {
     }
 }
 
-/// Keeps only the members still running as the same process (same PID, start time and session,
-/// and not a zombie).
+/// Keeps only the members still running as the same process (same PID and start time, and not a
+/// zombie). A member that has since moved to another session with `setsid()` is still the same process.
 pub fn retain_running(members: &mut Vec<Member>) {
     #[cfg(not(unix))]
     {
@@ -440,15 +441,13 @@ pub fn retain_running(members: &mut Vec<Member>) {
 
 #[cfg(unix)]
 fn is_same_running(member: &Member, proc: &sysinfo::Process) -> bool {
-    proc.status() != sysinfo::ProcessStatus::Zombie
-        && proc.start_time() == member.started
-        && proc.session_id().map(|s| s.as_u32()) == member.sid
+    proc.status() != sysinfo::ProcessStatus::Zombie && proc.start_time() == member.started
 }
 
 /// Sends `kind` to `member` if it is still the same process, returning whether it was sent.
 ///
 /// The PID is validated by [`KillTarget`] (never `0`, `-1` or `1`), and the process is checked to
-/// be the one that was found (start time and session) before the signal goes; on Linux the check
+/// be the one that was found (same start time) before the signal goes; on Linux the check
 /// and the signal go through one `pidfd`, so the PID cannot be reused between them.
 pub fn signal_member(member: &Member, kind: SignalKind) -> Result<bool, OsError> {
     #[cfg(not(unix))]

@@ -135,7 +135,7 @@ Session lifetimes are explicitly modeled by `SessionLifetime` (`Kept`, `LeaseBou
   making the child the leader of its own session and process group. A session's tree is read with
   `tree_members(leader, Reach)` while the leader is alive (`Reach::Session`: `sid == leader`;
   `Reach::Tree`: also `setsid()` descendants still linked through the parent chain) and each member is
-  remembered by PID, start time and session, so `signal_member` signals it later only if it is still that
+  remembered by PID and start time, so `signal_member` signals it later only if it is still that
   process (through a `pidfd` on Linux). Teardown probes exit via `waitid(P_PID, pid, ..., WEXITED | WNOHANG |
   WNOWAIT)`, which only pins the exited leader's PID as a zombie until the ending is over; it never triggers a
   signal. (As with standard POSIX process-tree tracking without OS-specific cgroups or subreapers, a
