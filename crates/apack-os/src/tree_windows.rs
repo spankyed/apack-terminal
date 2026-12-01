@@ -7,9 +7,8 @@
 
 use std::io;
 use std::mem::{offset_of, size_of};
-use std::os::windows::io::{AsRawHandle, BorrowedHandle};
 
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA, FALSE, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA, FALSE, GetLastError, HANDLE};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_PROCESS_ID_LIST,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation,
@@ -36,20 +35,14 @@ unsafe impl Send for JobGuard {}
 // only runs in `Drop` when no shared references remain.
 unsafe impl Sync for JobGuard {}
 
-/// Returns `true` when `handle` is neither null nor `INVALID_HANDLE_VALUE` (`-1`, which Win32
-/// interprets as the `GetCurrentProcess()` pseudo-handle).
-fn is_valid_process_handle(handle: HANDLE) -> bool {
-    !handle.is_null() && handle != INVALID_HANDLE_VALUE
-}
-
 impl JobGuard {
     /// Creates a `KILL_ON_JOB_CLOSE` Job Object without assigning any process yet.
-    fn create_kill_on_close_job() -> Option<HANDLE> {
+    fn create_kill_on_close_job() -> io::Result<HANDLE> {
         // SAFETY: Every handle returned by Win32 is null-checked and closed on failure paths.
         unsafe {
             let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
             if job.is_null() {
-                return None;
+                return Err(io::Error::last_os_error());
             }
             let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
             limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -60,38 +53,28 @@ impl JobGuard {
                 size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
             );
             if set == 0 {
+                let err = io::Error::last_os_error();
                 CloseHandle(job);
-                return None;
+                return Err(err);
             }
-            Some(job)
+            Ok(job)
         }
     }
 
-    /// Creates a `KILL_ON_JOB_CLOSE` Job Object and assigns the borrowed pinned child process
-    /// handle directly, eliminating `OpenProcess(pid)` PID-reuse TOCTOU races.
-    ///
-    /// Rejects null handles and `INVALID_HANDLE_VALUE` (`-1`, which Win32 interprets as the
-    /// `GetCurrentProcess()` pseudo-handle and would otherwise kill the broker itself on drop).
-    pub fn attach_handle(process_handle: BorrowedHandle<'_>) -> Option<Self> {
-        let raw = process_handle.as_raw_handle() as HANDLE;
-        if !is_valid_process_handle(raw) {
-            return None;
-        }
-        let job = Self::create_kill_on_close_job()?;
-        // SAFETY: `job` is a valid newly created Job Object handle and `raw` comes from a live
-        // `BorrowedHandle<'_>` that is neither null nor `INVALID_HANDLE_VALUE`.
-        let assigned = unsafe { AssignProcessToJobObject(job, raw) };
-        if assigned == 0 {
-            // SAFETY: `job` was created above and is unused on failure.
-            unsafe { CloseHandle(job) };
-            return None;
-        }
-        Some(Self { job })
+    /// Creates an empty `KILL_ON_JOB_CLOSE` Job Object for a process to be created inside
+    /// (`PROC_THREAD_ATTRIBUTE_JOB_LIST`, `crate::conpty_windows`), so the process is never outside it.
+    pub(crate) fn create() -> io::Result<Self> {
+        Self::create_kill_on_close_job().map(|job| Self { job })
+    }
+
+    /// The job's handle, valid for as long as `self`.
+    pub(crate) fn raw(&self) -> HANDLE {
+        self.job
     }
 
     /// Creates a `KILL_ON_JOB_CLOSE` Job Object and assigns `pid` to it.
     pub fn attach(pid: u32) -> Option<Self> {
-        let job = Self::create_kill_on_close_job()?;
+        let job = Self::create_kill_on_close_job().ok()?;
         // SAFETY: `job` is valid; `process` is null-checked and closed before returning.
         unsafe {
             let process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, FALSE, pid);
@@ -115,11 +98,44 @@ impl JobGuard {
         self.owns_with_capacity(pid, INITIAL_PID_CAPACITY)
     }
 
+    /// The PIDs of the processes now in this Job Object.
+    #[cfg(test)]
+    pub(crate) fn pids(&self) -> io::Result<Vec<u32>> {
+        self.pids_with_capacity(INITIAL_PID_CAPACITY)
+    }
+
+    /// How many processes have ever been in this Job Object, those that have exited included
+    /// (`JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::TotalProcesses`).
+    #[cfg(test)]
+    pub(crate) fn total_processes(&self) -> io::Result<u32> {
+        use windows_sys::Win32::System::JobObjects::{
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation,
+        };
+        // SAFETY: `self.job` is a live job handle and `info` a correctly sized, aligned out-buffer.
+        unsafe {
+            let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = std::mem::zeroed();
+            if QueryInformationJobObject(
+                self.job,
+                JobObjectBasicAccountingInformation,
+                std::ptr::from_mut(&mut info).cast(),
+                size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(info.TotalProcesses)
+        }
+    }
+
     fn owns_with_capacity(&self, pid: u32, initial_capacity: usize) -> io::Result<bool> {
         if pid == 0 {
             return Ok(false);
         }
-        let target = pid as usize;
+        Ok(self.pids_with_capacity(initial_capacity)?.contains(&pid))
+    }
+
+    fn pids_with_capacity(&self, initial_capacity: usize) -> io::Result<Vec<u32>> {
         let header_bytes = offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList);
         let mut capacity = initial_capacity.max(1);
 
@@ -165,7 +181,7 @@ impl JobGuard {
                 // SAFETY: `QueryInformationJobObject` initialized `count` `usize` entries at `base`
                 // within `buffer`'s live allocation.
                 let pids = unsafe { std::slice::from_raw_parts(base, count) };
-                return Ok(pids.contains(&target));
+                return Ok(pids.iter().filter_map(|&pid| u32::try_from(pid).ok()).collect());
             }
 
             // SAFETY: `GetLastError` reads the calling thread's last Win32 error code.
@@ -183,25 +199,6 @@ impl JobGuard {
     }
 }
 
-/// Attaches a `KILL_ON_JOB_CLOSE` Job Object to a newly spawned `portable_pty::Child`.
-///
-/// When `child.as_raw_handle()` is available, attaches exclusively via that pinned Win32 process
-/// `HANDLE` (never falling back to `OpenProcess(pid)`, which would re-introduce PID-reuse TOCTOU
-/// if the child already exited). Falls back to `JobGuard::attach(pid)` only when `as_raw_handle()`
-/// returns `None`.
-pub(crate) fn attach_child_job(child: &dyn portable_pty::Child, pid: u32) -> Option<JobGuard> {
-    if let Some(handle) = child.as_raw_handle() {
-        if !is_valid_process_handle(handle as HANDLE) {
-            return None;
-        }
-        // SAFETY: `child` owns this Win32 process handle for the duration of this borrow, and we
-        // verified it is neither null nor `INVALID_HANDLE_VALUE`.
-        let borrowed = unsafe { BorrowedHandle::borrow_raw(handle) };
-        return JobGuard::attach_handle(borrowed);
-    }
-    JobGuard::attach(pid)
-}
-
 impl Drop for JobGuard {
     fn drop(&mut self) {
         // SAFETY: `self.job` was created by `CreateJobObjectW` in `attach` and is closed once here.
@@ -213,47 +210,47 @@ impl Drop for JobGuard {
 mod tests {
     use super::*;
 
-    #[test]
-    fn job_guard_owns_assigned_child_grows_on_more_data_and_kills_on_drop() {
-        use std::os::windows::io::AsHandle;
-
-        assert!(!is_valid_process_handle(std::ptr::null_mut()));
-        assert!(!is_valid_process_handle(INVALID_HANDLE_VALUE));
-        assert!(is_valid_process_handle(4usize as HANDLE));
-
-        // SAFETY: testing explicit rejection of `INVALID_HANDLE_VALUE` (`GetCurrentProcess()`).
-        // `mem::forget` any erroneously returned guard before panicking so `KILL_ON_JOB_CLOSE`
-        // cannot terminate this test process with exit code 0 and mask a mutant failure.
-        let pseudo = unsafe { BorrowedHandle::borrow_raw(INVALID_HANDLE_VALUE as std::os::windows::io::RawHandle) };
-        if let Some(guard) = JobGuard::attach_handle(pseudo) {
-            std::mem::forget(guard);
-            panic!("JobGuard::attach_handle must reject INVALID_HANDLE_VALUE");
+    struct ReapGuard(std::process::Child);
+    impl Drop for ReapGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
         }
+    }
 
-        struct ReapGuard(std::process::Child);
-        impl Drop for ReapGuard {
-            fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
-        }
-
-        let mut child = ReapGuard(
+    fn long_child() -> ReapGuard {
+        ReapGuard(
             std::process::Command::new("cmd.exe")
                 .args(["/C", "ping -n 30 127.0.0.1 >nul"])
                 .spawn()
                 .expect("spawn child"),
-        );
-        let child_pid = child.0.id();
+        )
+    }
 
-        let guard = JobGuard::attach_handle(child.0.as_handle()).expect("attach job via pinned handle");
-        // Give `cmd.exe` a brief moment to spawn `ping.exe` so the Job Object has >= 2 processes,
-        // exercising the `ERROR_MORE_DATA` growth path when queried with `initial_capacity = 1`.
-        std::thread::sleep(std::time::Duration::from_millis(200));
+    #[test]
+    fn job_guard_owns_assigned_child_grows_on_more_data_and_kills_on_drop() {
+        let empty = JobGuard::create().expect("create empty job");
+        assert!(!empty.raw().is_null());
+        assert_eq!(empty.pids().expect("pids of an empty job"), Vec::<u32>::new());
+        assert_eq!(empty.total_processes().expect("accounting"), 0);
+        drop(empty);
+
+        let mut child = long_child();
+        let child_pid = child.0.id();
+        let guard = JobGuard::attach(child_pid).expect("attach job via pid");
+        // Wait for `cmd.exe` to start `ping.exe` so the Job Object has >= 2 processes, exercising
+        // the `ERROR_MORE_DATA` growth path when queried with `initial_capacity = 1`.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while guard.pids().expect("pids").len() < 2 {
+            assert!(std::time::Instant::now() < deadline, "cmd.exe never started ping.exe");
+            std::thread::yield_now();
+        }
         assert!(guard.owns_with_capacity(child_pid, 1).expect("query with cap 1"));
+        assert!(guard.pids_with_capacity(1).expect("pids with cap 1").len() >= 2);
         assert!(guard.owns(child_pid).expect("query child pid"));
         assert!(!guard.owns(0).expect("pid 0 never owned"));
         assert!(!guard.owns(std::process::id()).expect("broker process not in child job"));
+        assert!(guard.total_processes().expect("accounting") >= 2);
 
         // Dropping the JobGuard must terminate the 30-second ping child promptly via
         // `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Poll with `try_wait` so a broken `Drop` fails
@@ -270,67 +267,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         };
         assert!(exited, "child outlived JobGuard drop instead of being killed by KILL_ON_JOB_CLOSE");
-        drop(child);
-
-        // Also exercise `JobGuard::attach(pid)` and `attach_child_job` directly (handle path,
-        // null/INVALID_HANDLE_VALUE non-fallback, and `None` handle fallback to `JobGuard::attach`).
-        #[derive(Debug)]
-        struct FakeChild(Option<usize>);
-        impl portable_pty::ChildKiller for FakeChild {
-            fn kill(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-            fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
-                Box::new(FakeChild(None))
-            }
-        }
-        impl portable_pty::Child for FakeChild {
-            fn try_wait(&mut self) -> io::Result<Option<portable_pty::ExitStatus>> {
-                Ok(None)
-            }
-            fn wait(&mut self) -> io::Result<portable_pty::ExitStatus> {
-                Ok(portable_pty::ExitStatus::with_exit_code(0))
-            }
-            fn process_id(&self) -> Option<u32> {
-                None
-            }
-            fn as_raw_handle(&self) -> Option<std::os::windows::io::RawHandle> {
-                self.0.map(|h| h as std::os::windows::io::RawHandle)
-            }
-        }
 
         assert!(JobGuard::attach(0).is_none());
-        assert!(attach_child_job(&FakeChild(None), 0).is_none());
-        assert!(attach_child_job(&FakeChild(None), 1).is_none());
-
-        let mut child2 = ReapGuard(
-            std::process::Command::new("cmd.exe")
-                .args(["/C", "ping -n 30 127.0.0.1 >nul"])
-                .spawn()
-                .expect("spawn child2"),
-        );
-        assert!(attach_child_job(&FakeChild(Some(0)), child2.0.id()).is_none());
-        if let Some(guard) = attach_child_job(&FakeChild(Some(INVALID_HANDLE_VALUE as usize)), child2.0.id()) {
-            std::mem::forget(guard);
-            panic!("attach_child_job must reject INVALID_HANDLE_VALUE");
-        }
-        let guard2 =
-            attach_child_job(&FakeChild(Some(child2.0.as_raw_handle() as usize)), 0).expect("attach via child handle");
-        assert!(guard2.owns(child2.0.id()).expect("owns child2"));
-        drop(guard2);
-        let _ = child2.0.wait();
-        drop(child2);
-
-        let mut child3 = ReapGuard(
-            std::process::Command::new("cmd.exe")
-                .args(["/C", "ping -n 30 127.0.0.1 >nul"])
-                .spawn()
-                .expect("spawn child3"),
-        );
-        let guard3 = attach_child_job(&FakeChild(None), child3.0.id()).expect("fallback attach via pid");
-        assert!(guard3.owns(child3.0.id()).expect("owns child3"));
-        drop(guard3);
-        let _ = child3.0.wait();
-        drop(child3);
     }
 }

@@ -1,0 +1,843 @@
+//! Windows ConPTY session spawning, owned end to end.
+//!
+//! `portable-pty` started the child with a plain `CreateProcessW` and left the caller to put it in a
+//! Job Object afterwards, so the child ran, and could start processes, before it was in the job; a
+//! grandchild started in that window escaped teardown, and a child that exited first left its session
+//! with no tree at all. Here the child is created inside its session's `KILL_ON_JOB_CLOSE` job
+//! (`PROC_THREAD_ATTRIBUTE_JOB_LIST`): no instruction of it runs outside the job, and a job that cannot
+//! be assigned fails the spawn.
+//!
+//! What `portable-pty` did otherwise is kept: the same pseudoconsole flags, `bInheritHandles = FALSE`,
+//! `STARTF_USESTDHANDLES` with invalid standard handles, its command-line quoting and program search,
+//! its environment (process environment merged with the registry's, through its `CommandBuilder`), and
+//! `ClosePseudoConsole` before the master's own pipe ends are closed. The pseudoconsole itself comes from
+//! the bundled `conpty.dll` beside the executable, loaded by its full path, never by bare name.
+//!
+//! Listed in `.cargo/windows-only` so Linux mutation shards skip it and Windows CI mutates it.
+
+#![cfg(windows)]
+
+use std::ffi::OsStr;
+use std::io;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+use portable_pty::{Child, ChildKiller, CommandBuilder, ExitStatus, MasterPty, PtySize};
+use windows_sys::Win32::Foundation::{HANDLE, HMODULE, INVALID_HANDLE_VALUE, S_OK, WAIT_OBJECT_0};
+use windows_sys::Win32::System::Console::{COORD, HPCON};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+    LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW, SetDefaultDllDirectories,
+};
+use windows_sys::Win32::System::Pipes::CreatePipe;
+use windows_sys::Win32::System::Threading::{
+    CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+    GetExitCodeProcess, GetProcessId, INFINITE, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
+    STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+};
+
+use crate::OsError;
+use crate::pty::{PtyMaster, PtySpawnConfig, SpawnedPty, command_for, to_pty_size};
+use crate::tree::TreeGuard;
+use crate::tree_windows::JobGuard;
+
+/// The flags `portable-pty` created its pseudoconsole with, kept so the session behaves as before:
+/// `PSEUDOCONSOLE_INHERIT_CURSOR` (documented, <https://learn.microsoft.com/en-us/windows/console/createpseudoconsole>),
+/// and the bundled ConPTY's `PSEUDOCONSOLE_RESIZE_QUIRK` (`0x2`) and `PSEUDOCONSOLE_WIN32_INPUT_MODE` (`0x4`).
+const PSEUDOCONSOLE_FLAGS: u32 = 0x1 | 0x2 | 0x4;
+
+/// The ConPTY DLL shipped beside every executable that links this crate (`crates/apack-os/build.rs`).
+const BUNDLED_CONPTY: &str = "conpty.dll";
+
+// SAFETY: (types only) the documented `WINAPI` signatures of the three exports; calls through them
+// are `unsafe` and each states its own contract.
+type CreatePseudoConsoleFn = unsafe extern "system" fn(COORD, HANDLE, HANDLE, u32, *mut HPCON) -> i32;
+// SAFETY: (type only) see above.
+type ResizePseudoConsoleFn = unsafe extern "system" fn(HPCON, COORD) -> i32;
+// SAFETY: (type only) see above.
+type ClosePseudoConsoleFn = unsafe extern "system" fn(HPCON);
+// SAFETY: (type only) what `GetProcAddress` returns inside its `FARPROC` option.
+type ExportFn = unsafe extern "system" fn() -> isize;
+
+/// The three pseudoconsole entry points of the bundled `conpty.dll`, which stays loaded for the life
+/// of the process.
+struct ConPtyApi {
+    create: CreatePseudoConsoleFn,
+    resize: ResizePseudoConsoleFn,
+    close: ClosePseudoConsoleFn,
+}
+
+static CONPTY: OnceLock<Result<ConPtyApi, String>> = OnceLock::new();
+
+/// Returns `<directory of the running executable>\conpty.dll`.
+fn bundled_conpty_path() -> io::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    let dir = exe.parent().ok_or_else(|| io::Error::other("the running executable has no parent directory"))?;
+    Ok(dir.join(BUNDLED_CONPTY))
+}
+
+fn to_wide_nul(text: &OsStr) -> Vec<u16> {
+    text.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// Loads `conpty.dll` from `path` and resolves its pseudoconsole entry points.
+///
+/// By full path with `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32`: the DLL itself is
+/// never searched for, and its own imports resolve only beside it or from System32
+/// (<https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-loadlibraryexw>).
+/// `portable-pty` loaded it by bare name, which the standard search order looks for in the current
+/// directory and on `PATH` too, and fell back to the inbox ConPTY, which strips Kitty graphics and OSC 52.
+fn load_conpty_from(path: &Path) -> Result<ConPtyApi, String> {
+    if !path.is_file() {
+        return Err(format!(
+            "{} is missing: the broker ships its own ConPTY beside its executable and will not run without it",
+            path.display()
+        ));
+    }
+    let wide = to_wide_nul(path.as_os_str());
+    // SAFETY: `wide` is a NUL-terminated UTF-16 path that outlives the call; `hFile` must be null.
+    let module: HMODULE = unsafe {
+        LoadLibraryExW(
+            wide.as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    };
+    if module.is_null() {
+        return Err(format!("loading {}: {}", path.display(), io::Error::last_os_error()));
+    }
+    let resolve = |name: &'static [u8]| {
+        // SAFETY: `module` is a loaded module that is never freed, and `name` is a NUL-terminated
+        // ASCII export name.
+        unsafe { GetProcAddress(module, name.as_ptr()) }.ok_or_else(|| {
+            format!("{} does not export {}", path.display(), String::from_utf8_lossy(&name[..name.len() - 1]))
+        })
+    };
+    let create = resolve(b"CreatePseudoConsole\0")?;
+    let resize = resolve(b"ResizePseudoConsole\0")?;
+    let close = resolve(b"ClosePseudoConsole\0")?;
+    // SAFETY: each pointer is the export of that name, whose signature is documented
+    // (<https://learn.microsoft.com/en-us/windows/console/createpseudoconsole>, `resizepseudoconsole`,
+    // `closepseudoconsole`): `HRESULT(COORD, HANDLE, HANDLE, DWORD, HPCON*)`, `HRESULT(HPCON, COORD)`
+    // and `void(HPCON)`, all `WINAPI` (`extern "system"`). The module is never unloaded.
+    unsafe {
+        Ok(ConPtyApi {
+            create: std::mem::transmute::<ExportFn, CreatePseudoConsoleFn>(create),
+            resize: std::mem::transmute::<ExportFn, ResizePseudoConsoleFn>(resize),
+            close: std::mem::transmute::<ExportFn, ClosePseudoConsoleFn>(close),
+        })
+    }
+}
+
+fn conpty() -> io::Result<&'static ConPtyApi> {
+    CONPTY
+        .get_or_init(|| bundled_conpty_path().map_err(|err| err.to_string()).and_then(|path| load_conpty_from(&path)))
+        .as_ref()
+        .map_err(|msg| io::Error::new(io::ErrorKind::NotFound, msg.clone()))
+}
+
+/// Prepares this process to host ConPTY sessions; the broker calls it before it binds.
+///
+/// - `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)`: from
+///   here on a DLL loaded by name is looked for beside the executable and in System32 only, never in the
+///   current directory (a broker started from inside a cloned repository) or on `PATH`
+///   (<https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-setdefaultdlldirectories>).
+/// - Loads the bundled `conpty.dll` now, so a missing one fails the broker at start, by name, rather
+///   than every session later.
+pub fn prepare_conpty_host() -> io::Result<()> {
+    // SAFETY: takes a flags value only; documented to affect only this process's later loads.
+    if unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    conpty().map(|_| ())
+}
+
+/// An open pseudoconsole, closed with `ClosePseudoConsole` on drop.
+struct PseudoConsole {
+    api: &'static ConPtyApi,
+    handle: HPCON,
+}
+
+impl PseudoConsole {
+    fn new(api: &'static ConPtyApi, size: COORD, input: &OwnedHandle, output: &OwnedHandle) -> io::Result<Self> {
+        let mut handle: HPCON = 0;
+        // SAFETY: `input` and `output` are open synchronous pipe ends that outlive the call (ConPTY
+        // duplicates what it keeps), and `handle` is a valid out-pointer.
+        let hr = unsafe {
+            (api.create)(
+                size,
+                input.as_raw_handle() as HANDLE,
+                output.as_raw_handle() as HANDLE,
+                PSEUDOCONSOLE_FLAGS,
+                &mut handle,
+            )
+        };
+        if hr != S_OK {
+            return Err(io::Error::other(format!("CreatePseudoConsole failed: HRESULT {hr:#010x}")));
+        }
+        Ok(Self { api, handle })
+    }
+
+    fn resize(&self, size: COORD) -> io::Result<()> {
+        // SAFETY: `self.handle` is a live pseudoconsole until `drop`.
+        let hr = unsafe { (self.api.resize)(self.handle, size) };
+        if hr != S_OK {
+            return Err(io::Error::other(format!("ResizePseudoConsole failed: HRESULT {hr:#010x}")));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PseudoConsole {
+    fn drop(&mut self) {
+        // SAFETY: `self.handle` came from `CreatePseudoConsole` and is closed exactly once, here.
+        unsafe { (self.api.close)(self.handle) };
+    }
+}
+
+fn coord(size: &PtySize) -> io::Result<COORD> {
+    let x = i16::try_from(size.cols).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many columns"))?;
+    let y = i16::try_from(size.rows).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many rows"))?;
+    Ok(COORD { X: x, Y: y })
+}
+
+/// Creates an anonymous pipe, returning `(read, write)`; neither end is inheritable.
+fn pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
+    let mut read: HANDLE = std::ptr::null_mut();
+    let mut write: HANDLE = std::ptr::null_mut();
+    // SAFETY: both out-pointers are valid; null security attributes make both ends non-inheritable.
+    if unsafe { CreatePipe(&mut read, &mut write, std::ptr::null(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `CreatePipe` succeeded, so both are fresh handles owned by nothing else.
+    unsafe { Ok((OwnedHandle::from_raw_handle(read as RawHandle), OwnedHandle::from_raw_handle(write as RawHandle))) }
+}
+
+/// A process/thread attribute list carrying the pseudoconsole and the job the child is created in.
+///
+/// `UpdateProcThreadAttribute` keeps pointers to the values it is given, which "must persist until the
+/// attribute list is destroyed using `DeleteProcThreadAttributeList`"
+/// (<https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute>).
+/// The pseudoconsole's value is the `HPCON` itself, and the job list is `jobs`, a boxed array whose
+/// address does not move with the struct and which is freed only after `Drop` has deleted the list.
+struct AttributeList {
+    /// `usize`-aligned storage for the opaque list (a `Vec<u8>` would not be pointer-aligned).
+    storage: Vec<usize>,
+    jobs: Box<[HANDLE; 1]>,
+    initialized: bool,
+}
+
+impl AttributeList {
+    fn new(console: HPCON, job: HANDLE) -> io::Result<Self> {
+        const ATTRIBUTES: u32 = 2;
+        let mut bytes: usize = 0;
+        // SAFETY: the sizing call takes a null list and writes the required size to `bytes`.
+        unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), ATTRIBUTES, 0, &mut bytes) };
+        if bytes == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut list = Self {
+            storage: vec![0usize; bytes.div_ceil(size_of::<usize>())],
+            jobs: Box::new([job]),
+            initialized: false,
+        };
+        // SAFETY: `storage` holds at least `bytes` bytes, pointer-aligned, and is not moved while the
+        // list lives (only the `Vec` header moves with `Self`).
+        if unsafe { InitializeProcThreadAttributeList(list.as_ptr(), ATTRIBUTES, 0, &mut bytes) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        list.initialized = true;
+        // SAFETY: `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE` takes the `HPCON` value itself as `lpValue`
+        // with `cbSize = sizeof(HPCON)` (<https://learn.microsoft.com/en-us/windows/console/creating-a-pseudoconsole-session>);
+        // the pseudoconsole outlives the list.
+        if unsafe {
+            UpdateProcThreadAttribute(
+                list.as_ptr(),
+                0,
+                PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
+                console as *const core::ffi::c_void,
+                size_of::<HPCON>(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `PROC_THREAD_ATTRIBUTE_JOB_LIST` takes a pointer to an array of job handles and its
+        // size in bytes; `jobs` is boxed, so the pointer stays valid until `Drop` deletes the list.
+        if unsafe {
+            UpdateProcThreadAttribute(
+                list.as_ptr(),
+                0,
+                PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
+                list.jobs.as_ptr().cast(),
+                size_of::<[HANDLE; 1]>(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(list)
+    }
+
+    fn as_ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+        self.storage.as_mut_ptr().cast()
+    }
+}
+
+impl Drop for AttributeList {
+    fn drop(&mut self) {
+        if self.initialized {
+            // SAFETY: the list was initialized by `InitializeProcThreadAttributeList` and is deleted
+            // once, before `storage` and `jobs` are freed.
+            unsafe { DeleteProcThreadAttributeList(self.as_ptr()) };
+        }
+    }
+}
+
+/// What `CreateProcessW` is given, each buffer NUL-terminated as it requires.
+struct Launch {
+    application: Vec<u16>,
+    command_line: Vec<u16>,
+    environment: Vec<u16>,
+    current_directory: Option<Vec<u16>>,
+}
+
+impl Launch {
+    fn from_command(cmd: &CommandBuilder) -> io::Result<Self> {
+        let (application, command_line) = command_line(cmd)?;
+        Ok(Self {
+            application,
+            command_line,
+            environment: environment_block(cmd),
+            current_directory: current_directory(cmd),
+        })
+    }
+}
+
+/// Creates the child attached to `console` and already inside `job`, returning its process handle and
+/// PID. Fails, creating nothing, when the job cannot be assigned.
+fn create_in_job(launch: &mut Launch, console: &PseudoConsole, job: HANDLE) -> io::Result<(OwnedHandle, u32)> {
+    let mut attributes = AttributeList::new(console.handle, job)?;
+    // SAFETY: an all-zero `STARTUPINFOEXW` is a valid empty value; the fields set below are the only
+    // ones read.
+    let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+    startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+    // Invalid standard handles, as `portable-pty` set them: without `STARTF_USESTDHANDLES` the child
+    // could pick up the broker's own redirected standard handles instead of the pseudoconsole.
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = INVALID_HANDLE_VALUE;
+    startup.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
+    startup.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
+    startup.lpAttributeList = attributes.as_ptr();
+    // SAFETY: an all-zero `PROCESS_INFORMATION` is a valid out-value.
+    let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    let current_directory = launch.current_directory.as_ref().map_or(std::ptr::null(), |dir| dir.as_ptr());
+    // SAFETY: every buffer is NUL-terminated (the environment double-NUL-terminated, as
+    // `CREATE_UNICODE_ENVIRONMENT` requires) and outlives the call; `command_line` is mutable as
+    // `CreateProcessW` requires; `startup` carries an initialized attribute list that outlives the call;
+    // `bInheritHandles` is FALSE, so no handle of the broker reaches the child.
+    let created = unsafe {
+        CreateProcessW(
+            launch.application.as_ptr(),
+            launch.command_line.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+            launch.environment.as_ptr().cast(),
+            current_directory,
+            &startup.StartupInfo,
+            &mut info,
+        )
+    };
+    if created == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    drop(attributes);
+    // SAFETY: `CreateProcessW` succeeded, so both handles are fresh and owned by nothing else; the
+    // thread handle is closed at once, as nothing here uses it.
+    let process = unsafe {
+        drop(OwnedHandle::from_raw_handle(info.hThread as RawHandle));
+        OwnedHandle::from_raw_handle(info.hProcess as RawHandle)
+    };
+    Ok((process, info.dwProcessId))
+}
+
+/// Spawns `config` in a fresh pseudoconsole, inside a fresh `KILL_ON_JOB_CLOSE` job from its first
+/// instruction.
+pub(crate) fn spawn(config: &PtySpawnConfig) -> Result<SpawnedPty, OsError> {
+    let size = to_pty_size(config.size, config.cell_px);
+    let cmd = command_for(config);
+    let mut launch = Launch::from_command(&cmd).map_err(|err| OsError::io("building the shell command line", err))?;
+    let api = conpty().map_err(|err| OsError::io("loading the bundled ConPTY", err))?;
+    let (input_read, input_write) = pipe().map_err(|err| OsError::io("creating the ConPTY input pipe", err))?;
+    let (output_read, output_write) = pipe().map_err(|err| OsError::io("creating the ConPTY output pipe", err))?;
+    let console = PseudoConsole::new(
+        api,
+        coord(&size).map_err(|err| OsError::io("sizing the pseudoconsole", err))?,
+        &input_read,
+        &output_write,
+    )
+    .map_err(|err| OsError::io("opening pty", err))?;
+    let job = JobGuard::create().map_err(|err| OsError::io("creating the session job", err))?;
+    let (process, pid) = create_in_job(&mut launch, &console, job.raw()).map_err(|err| {
+        OsError::io(
+            "spawning shell",
+            io::Error::new(
+                err.kind(),
+                format!("CreateProcessW `{}`: {err}", String::from_utf16_lossy(&launch.command_line)),
+            ),
+        )
+    })?;
+    // The pseudoconsole's ends of the pipes are closed once the child is created: ConPTY holds its own
+    // copies, and the master sees the output pipe break only when no copy of its write end is left
+    // (<https://learn.microsoft.com/en-us/windows/console/creating-a-pseudoconsole-session>).
+    drop(input_read);
+    drop(output_write);
+    // From here an error drops `job`, whose `KILL_ON_JOB_CLOSE` ends the child.
+    let killer_handle = process.try_clone().map_err(|err| OsError::io("duplicating the child process handle", err))?;
+    let master = ConPtyMaster {
+        inner: Mutex::new(MasterInner { console, readable: output_read, writable: Some(input_write), size }),
+    };
+    Ok(SpawnedPty {
+        pid,
+        tree: Some(TreeGuard { inner: job }),
+        master: PtyMaster { master: Box::new(master) },
+        child: Box::new(ConPtyChild { process }),
+        killer: Box::new(ConPtyKiller { process: Some(killer_handle) }),
+    })
+}
+
+/// The master side of a ConPTY session.
+struct ConPtyMaster {
+    inner: Mutex<MasterInner>,
+}
+
+/// Fields drop in declaration order: the pseudoconsole is closed before the master's own pipe ends,
+/// the order `portable-pty`'s `Inner` had.
+struct MasterInner {
+    console: PseudoConsole,
+    readable: OwnedHandle,
+    writable: Option<OwnedHandle>,
+    size: PtySize,
+}
+
+impl ConPtyMaster {
+    fn lock(&self) -> std::sync::MutexGuard<'_, MasterInner> {
+        self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl MasterPty for ConPtyMaster {
+    fn resize(&self, size: PtySize) -> anyhow::Result<()> {
+        let mut inner = self.lock();
+        inner.console.resize(coord(&size)?)?;
+        inner.size = size;
+        Ok(())
+    }
+
+    fn get_size(&self) -> anyhow::Result<PtySize> {
+        Ok(self.lock().size)
+    }
+
+    fn try_clone_reader(&self) -> anyhow::Result<Box<dyn io::Read + Send>> {
+        Ok(Box::new(std::fs::File::from(self.lock().readable.try_clone()?)))
+    }
+
+    fn take_writer(&self) -> anyhow::Result<Box<dyn io::Write + Send>> {
+        let writer = self.lock().writable.take().ok_or_else(|| anyhow::anyhow!("writer already taken"))?;
+        Ok(Box::new(std::fs::File::from(writer)))
+    }
+}
+
+/// Reads the exit code of a process that has exited.
+fn exit_status(process: &OwnedHandle) -> io::Result<ExitStatus> {
+    let mut code: u32 = 0;
+    // SAFETY: `process` is a live process handle with query access and `code` a valid out-pointer.
+    if unsafe { GetExitCodeProcess(process.as_raw_handle() as HANDLE, &mut code) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(ExitStatus::with_exit_code(code))
+}
+
+/// Waits up to `millis` for `process` to exit; returns whether it has.
+fn has_exited(process: &OwnedHandle, millis: u32) -> io::Result<bool> {
+    // SAFETY: `process` is a live process handle with `SYNCHRONIZE` access.
+    match unsafe { WaitForSingleObject(process.as_raw_handle() as HANDLE, millis) } {
+        WAIT_OBJECT_0 => Ok(true),
+        windows_sys::Win32::Foundation::WAIT_TIMEOUT => Ok(false),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+fn terminate(process: &OwnedHandle) -> io::Result<()> {
+    // SAFETY: `process` is a live process handle with `PROCESS_TERMINATE` access.
+    if unsafe { TerminateProcess(process.as_raw_handle() as HANDLE, 1) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// The session's leader process.
+#[derive(Debug)]
+struct ConPtyChild {
+    process: OwnedHandle,
+}
+
+impl ChildKiller for ConPtyChild {
+    fn kill(&mut self) -> io::Result<()> {
+        terminate(&self.process)
+    }
+
+    fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+        Box::new(ConPtyKiller { process: self.process.try_clone().ok() })
+    }
+}
+
+impl Child for ConPtyChild {
+    /// Asks whether the process has exited by waiting on it for no time, rather than by comparing
+    /// its exit code with `STILL_ACTIVE`, which a process can exit with.
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        if has_exited(&self.process, 0)? { exit_status(&self.process).map(Some) } else { Ok(None) }
+    }
+
+    fn wait(&mut self) -> io::Result<ExitStatus> {
+        has_exited(&self.process, INFINITE)?;
+        exit_status(&self.process)
+    }
+
+    fn process_id(&self) -> Option<u32> {
+        // SAFETY: `self.process` is a live process handle.
+        let pid = unsafe { GetProcessId(self.process.as_raw_handle() as HANDLE) };
+        (pid != 0).then_some(pid)
+    }
+
+    fn as_raw_handle(&self) -> Option<RawHandle> {
+        Some(self.process.as_raw_handle())
+    }
+}
+
+/// An independent kill handle; `None` when the process handle could not be duplicated.
+#[derive(Debug)]
+struct ConPtyKiller {
+    process: Option<OwnedHandle>,
+}
+
+impl ChildKiller for ConPtyKiller {
+    fn kill(&mut self) -> io::Result<()> {
+        match &self.process {
+            Some(process) => terminate(process),
+            None => Err(io::Error::other("the child process handle could not be duplicated")),
+        }
+    }
+
+    fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+        Box::new(Self { process: self.process.as_ref().and_then(|process| process.try_clone().ok()) })
+    }
+}
+
+/// The program to run and the full command line, as `portable-pty`'s `CommandBuilder::cmdline` built
+/// them: the default program is `%ComSpec%` (else `cmd.exe`); a named one is looked for on the child's
+/// `PATH` with its `PATHEXT` extensions; each argument is quoted by [`append_quoted`].
+fn command_line(cmd: &CommandBuilder) -> io::Result<(Vec<u16>, Vec<u16>)> {
+    let argv = cmd.get_argv();
+    let exe: std::ffi::OsString = match argv.first() {
+        None => cmd.get_env("ComSpec").unwrap_or(OsStr::new("cmd.exe")).to_owned(),
+        Some(program) => search_path(cmd, program),
+    };
+    let mut line = Vec::new();
+    append_quoted(&exe, &mut line);
+    for arg in argv.iter().skip(1) {
+        if arg.encode_wide().any(|unit| unit == 0) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("argument {arg:?} contains a NUL")));
+        }
+        line.push(u16::from(b' '));
+        append_quoted(arg, &mut line);
+    }
+    line.push(0);
+    Ok((to_wide_nul(&exe), line))
+}
+
+/// `portable-pty`'s program search, kept as it was: the name as given in each `PATH` directory, then
+/// with each `PATHEXT` extension replacing its own; the bare name when nothing matches.
+fn search_path(cmd: &CommandBuilder, exe: &OsStr) -> std::ffi::OsString {
+    if let Some(path) = cmd.get_env("PATH") {
+        let extensions = cmd.get_env("PATHEXT").unwrap_or(OsStr::new(".EXE"));
+        for dir in std::env::split_paths(path) {
+            let candidate = dir.join(exe);
+            if candidate.exists() {
+                return candidate.into_os_string();
+            }
+            for ext in std::env::split_paths(extensions) {
+                let Some(ext) = ext.to_str().and_then(|e| e.strip_prefix('.')) else {
+                    continue;
+                };
+                let with_ext = dir.join(exe).with_extension(ext);
+                if with_ext.exists() {
+                    return with_ext.into_os_string();
+                }
+            }
+        }
+    }
+    exe.to_owned()
+}
+
+/// Appends `arg` quoted for `CommandLineToArgvW` / the MSVC runtime, exactly as `portable-pty` did
+/// (after `ArgvQuote`): bare when it has no space, tab, newline, vertical tab or quote and is not
+/// empty; otherwise in quotes, with each run of backslashes before a quote or the closing quote doubled.
+fn append_quoted(arg: &OsStr, line: &mut Vec<u16>) {
+    let needs_quotes = arg.is_empty() || arg.encode_wide().any(|c| b" \t\n\x0b\"".iter().any(|&b| c == u16::from(b)));
+    if !needs_quotes {
+        line.extend(arg.encode_wide());
+        return;
+    }
+    let backslash = u16::from(b'\\');
+    let quote = u16::from(b'"');
+    line.push(quote);
+    let units: Vec<u16> = arg.encode_wide().collect();
+    let mut i = 0;
+    while i < units.len() {
+        let mut backslashes = 0;
+        while i < units.len() && units[i] == backslash {
+            i += 1;
+            backslashes += 1;
+        }
+        if i == units.len() {
+            line.extend(std::iter::repeat_n(backslash, backslashes * 2));
+            break;
+        }
+        if units[i] == quote {
+            line.extend(std::iter::repeat_n(backslash, backslashes * 2 + 1));
+        } else {
+            line.extend(std::iter::repeat_n(backslash, backslashes));
+        }
+        line.push(units[i]);
+        i += 1;
+    }
+    line.push(quote);
+}
+
+/// The child's environment block: `CommandBuilder`'s full environment (the process's, merged with the
+/// registry's as `portable-pty` does), in its case-insensitive key order, each `KEY=VALUE` NUL-terminated,
+/// and the block terminated by one more NUL. A variable whose name or value is not valid Unicode cannot be
+/// read back out of `CommandBuilder` and is left out.
+fn environment_block(cmd: &CommandBuilder) -> Vec<u16> {
+    let mut block = Vec::new();
+    for (key, value) in cmd.iter_full_env_as_str() {
+        block.extend(key.encode_utf16());
+        block.push(u16::from(b'='));
+        block.extend(value.encode_utf16());
+        block.push(0);
+    }
+    if block.is_empty() {
+        // An empty block is still two NULs.
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
+/// The child's working directory as `portable-pty` chose it: the configured one if it is a directory,
+/// else `%USERPROFILE%` if that is, made absolute against the broker's own; `None` (the broker's) otherwise.
+fn current_directory(cmd: &CommandBuilder) -> Option<Vec<u16>> {
+    let is_dir = |dir: &&OsStr| Path::new(dir).is_dir();
+    let home = cmd.get_env("USERPROFILE").filter(is_dir);
+    let configured = cmd.get_cwd().map(std::ffi::OsString::as_os_str).filter(is_dir);
+    let dir = configured.or(home)?;
+    let absolute = if Path::new(dir).is_relative() {
+        std::env::current_dir().map_or_else(|_| PathBuf::from(dir), |base| base.join(dir))
+    } else {
+        PathBuf::from(dir)
+    };
+    Some(to_wide_nul(absolute.as_os_str()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+
+    use apack_proto::types::{CellPx, GridSize};
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{CreateEventW, OpenProcess, PROCESS_SYNCHRONIZE};
+
+    use super::*;
+
+    fn quoted(arg: &str) -> String {
+        let mut line = Vec::new();
+        append_quoted(OsStr::new(arg), &mut line);
+        String::from_utf16(&line).expect("utf-16")
+    }
+
+    #[test]
+    fn arguments_are_quoted_as_portable_pty_quoted_them() {
+        assert_eq!(quoted("plain"), "plain");
+        assert_eq!(quoted(r"C:\no\spaces\"), r"C:\no\spaces\");
+        assert_eq!(quoted(""), r#""""#);
+        assert_eq!(quoted("two words"), r#""two words""#);
+        assert_eq!(quoted("tab\there"), "\"tab\there\"");
+        assert_eq!(quoted(r#"say "hi""#), r#""say \"hi\"""#);
+        assert_eq!(quoted(r"trailing slash\ x\"), r#""trailing slash\ x\\""#);
+        assert_eq!(quoted(r#"a\"b"#), r#""a\\\"b""#);
+        assert_eq!(quoted(r"dir\\ two"), r#""dir\\ two""#);
+    }
+
+    #[test]
+    fn command_line_environment_and_directory_follow_the_command() {
+        let mut cmd = CommandBuilder::new("cmd.exe");
+        cmd.arg("/C");
+        cmd.arg("echo two words");
+        let (exe, line) = command_line(&cmd).expect("command line");
+        let exe = String::from_utf16(&exe[..exe.len() - 1]).expect("exe");
+        assert!(exe.to_ascii_lowercase().ends_with("cmd.exe"), "unexpected program: {exe}");
+        let line = String::from_utf16(&line).expect("line");
+        assert!(line.ends_with(" /C \"echo two words\"\0"), "unexpected command line: {line:?}");
+
+        let mut bad = CommandBuilder::new("cmd.exe");
+        bad.arg("nul\0inside");
+        assert_eq!(command_line(&bad).map(|_| ()).expect_err("NUL").kind(), io::ErrorKind::InvalidInput);
+
+        let mut env_cmd = CommandBuilder::new("cmd.exe");
+        env_cmd.env_clear();
+        assert_eq!(environment_block(&env_cmd), vec![0, 0], "an empty block is two NULs");
+        env_cmd.env("B_VAR", "2");
+        env_cmd.env("a_var", "1");
+        env_cmd.env("A_VAR", "one");
+        let block = String::from_utf16(&environment_block(&env_cmd)).expect("block");
+        assert_eq!(block, "A_VAR=one\0B_VAR=2\0\0", "case-insensitive keys, last write wins, sorted, double NUL");
+
+        let dir = std::env::temp_dir();
+        let mut cwd_cmd = CommandBuilder::new("cmd.exe");
+        cwd_cmd.cwd(&dir);
+        let got = current_directory(&cwd_cmd).expect("cwd");
+        assert_eq!(String::from_utf16(&got[..got.len() - 1]).expect("cwd"), dir.to_string_lossy());
+        let mut missing = CommandBuilder::new("cmd.exe");
+        missing.env_clear();
+        missing.cwd(r"C:\apack\definitely\not\here");
+        assert_eq!(current_directory(&missing), None, "no usable directory leaves the broker's own");
+    }
+
+    #[test]
+    fn missing_bundled_conpty_fails_by_name() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join(BUNDLED_CONPTY);
+        let err = load_conpty_from(&missing).err().expect("must refuse a missing conpty.dll");
+        assert!(err.contains("conpty.dll") && err.contains("missing"), "unhelpful error: {err}");
+        assert!(bundled_conpty_path().expect("path").ends_with(BUNDLED_CONPTY));
+        prepare_conpty_host().expect("the bundled conpty.dll sits beside this test executable");
+    }
+
+    fn config(args: &[&str]) -> PtySpawnConfig {
+        PtySpawnConfig {
+            size: GridSize::new(80, 24).expect("grid"),
+            cell_px: CellPx { width: 8, height: 16 },
+            shell: Some("cmd.exe".to_owned()),
+            args: args.iter().map(|a| (*a).to_owned()).collect(),
+            env: vec![],
+            unset: vec![],
+            cwd: None,
+        }
+    }
+
+    /// Drains a session's output on a thread so ConPTY never blocks writing (its cursor query
+    /// included); the thread ends when the output pipe breaks.
+    fn drain(master: &PtyMaster) {
+        let mut reader = master.master.try_clone_reader().expect("reader");
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while matches!(reader.read(&mut buf), Ok(n) if n > 0) {}
+        });
+    }
+
+    /// Medium 21: the child is in its session's job from creation, so a process it starts at once
+    /// is in the job too, and closing the tree ends both.
+    #[test]
+    fn child_and_its_first_grandchild_are_in_the_job_and_die_with_it() {
+        let mut spawned = spawn(&config(&["/C", "ping -n 30 127.0.0.1 >nul"])).expect("spawn");
+        drain(&spawned.master);
+        let tree = spawned.tree.take().expect("a Windows session always has a tree");
+        assert!(tree.owns(spawned.pid).expect("query job"), "the child must be in its job as it is created");
+
+        // Wait for `cmd.exe` to start `ping.exe`, which it does as its first act.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let grandchild = loop {
+            let pids = tree.inner.pids().expect("job pids");
+            if let Some(&pid) = pids.iter().find(|&&pid| pid != spawned.pid) {
+                break pid;
+            }
+            assert!(Instant::now() < deadline, "cmd.exe never started ping.exe inside the job: {pids:?}");
+            std::thread::yield_now();
+        };
+        // SAFETY: opens the grandchild for waiting only; the handle is closed below.
+        let grandchild_handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, grandchild) };
+        assert!(!grandchild_handle.is_null(), "open grandchild: {}", io::Error::last_os_error());
+        // SAFETY: `grandchild_handle` was just opened and is owned here.
+        let grandchild_handle = unsafe { OwnedHandle::from_raw_handle(grandchild_handle as RawHandle) };
+
+        drop(tree);
+        assert!(has_exited(&grandchild_handle, 10_000).expect("wait grandchild"), "grandchild outlived its tree");
+        // The job ended the leader too (ping's 30 s would outlast the test's deadline otherwise).
+        spawned.child.wait().expect("wait child");
+    }
+
+    /// Medium 21: a child that exits at once still had its tree: it was in the job from its first
+    /// instruction, so the job's accounting has counted it, and the spawn returned a tree.
+    #[test]
+    fn a_child_that_exits_at_once_was_still_in_its_job() {
+        for _ in 0..10 {
+            let mut spawned = spawn(&config(&["/C", "exit 7"])).expect("spawn");
+            drain(&spawned.master);
+            let status = spawned.child.wait().expect("wait");
+            assert_eq!(status.exit_code(), 7);
+            let tree = spawned.tree.as_ref().expect("tree for a child that exited at once");
+            assert!(tree.inner.total_processes().expect("accounting") >= 1, "the child was never in its job");
+        }
+    }
+
+    /// Medium 21: a job that cannot be assigned fails the spawn instead of running the child outside
+    /// any tree. A handle that is not a job (an event) stands in for one Windows refuses.
+    #[test]
+    fn a_job_that_cannot_be_assigned_fails_the_spawn() {
+        let api = conpty().expect("bundled conpty");
+        let (input_read, _input_write) = pipe().expect("pipe");
+        let (_output_read, output_write) = pipe().expect("pipe");
+        let console = PseudoConsole::new(api, COORD { X: 80, Y: 24 }, &input_read, &output_write).expect("console");
+        let mut launch = Launch::from_command(&command_for(&config(&["/C", "exit 0"]))).expect("launch");
+        // SAFETY: creates an unnamed manual-reset event; the handle is closed below.
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        assert!(!event.is_null());
+        let created = create_in_job(&mut launch, &console, event);
+        // SAFETY: `event` was created above and is closed once.
+        unsafe { CloseHandle(event) };
+        if let Ok((process, _)) = &created {
+            let _ = terminate(process);
+        }
+        assert!(created.is_err(), "CreateProcessW must refuse a job list holding a handle that is not a job");
+    }
+
+    #[test]
+    fn master_resizes_reports_size_and_hands_out_one_writer() {
+        let mut spawned = spawn(&config(&["/C", "exit 0"])).expect("spawn");
+        drain(&spawned.master);
+        let master = &spawned.master.master;
+        assert_eq!(master.get_size().expect("size").cols, 80);
+        master.resize(PtySize { rows: 30, cols: 100, pixel_width: 0, pixel_height: 0 }).expect("resize");
+        let size = master.get_size().expect("size");
+        assert_eq!((size.cols, size.rows), (100, 30));
+        assert!(master.resize(PtySize { rows: 30, cols: u16::MAX, pixel_width: 0, pixel_height: 0 }).is_err());
+        assert!(master.take_writer().is_ok());
+        assert!(master.take_writer().is_err(), "the writer is handed out once");
+        assert_eq!(spawned.child.process_id(), Some(spawned.pid));
+        assert!(spawned.child.as_raw_handle().is_some());
+        assert!(spawned.child.wait().expect("wait").success());
+        assert!(spawned.child.try_wait().expect("try_wait").is_some());
+        assert!(ConPtyKiller { process: None }.kill().is_err());
+    }
+}

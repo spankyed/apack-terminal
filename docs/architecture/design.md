@@ -182,9 +182,11 @@ Session lifetimes are explicitly modeled by `SessionLifetime` (`Kept`, `LeaseBou
   signal. (As with standard POSIX process-tree tracking without OS-specific cgroups or subreapers, a
   grandchild that calls `setsid()` and whose intermediate parent exits before discovery—reparenting it to
   PID 1 under a new SID—cannot be traced back to the session.)
-- On Windows (`crates/apack-os/src/tree_windows.rs`), every spawned ConPTY process is attached to a dedicated
-  Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` via its OS child `HANDLE`. Closing
-  the handle terminates the entire process tree in the kernel.
+- On Windows (`crates/apack-os/src/tree_windows.rs`, `conpty_windows.rs`), every ConPTY session's process is
+  created inside a dedicated Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
+  (`PROC_THREAD_ATTRIBUTE_JOB_LIST` on its own `CreateProcessW`), so no instruction of it, and no process it
+  starts, runs outside the job; a job that cannot be assigned fails the spawn. Closing the handle terminates the
+  entire process tree in the kernel.
 
 ### Ending a Session: Two Verbs
 
@@ -213,7 +215,12 @@ hang-up cannot spare anything there.
 ### Windows ConPTY
 
 Windows sessions run against the bundled Microsoft ConPTY (`windows/conpty/conpty.dll` + `OpenConsole.exe`),
-copied beside built binaries and test executables by `crates/apack-os/build.rs`. `crates/apack-os/src/pty_windows.rs` handles ConPTY-specific quirks
+copied beside built binaries and test executables by `crates/apack-os/build.rs`. `crates/apack-os/src/conpty_windows.rs`
+owns the spawn: it loads that `conpty.dll` by its full path (never by bare name, and never falling back to the
+inbox ConPTY), opens the pseudoconsole and calls `CreateProcessW` itself, keeping `portable-pty`'s command-line
+quoting, program search and environment. Before it binds, the broker restricts every later DLL load to its own
+directory and System32 (`SetDefaultDllDirectories`) and loads the bundled ConPTY, failing at start, by name, if it
+is missing. `crates/apack-os/src/pty_windows.rs` handles ConPTY-specific quirks
 explicitly: `ClosePseudoConsole` teardown sequencing, input `\r\n` normalization, and bounded drain behavior
 without hanging on missing EOF.
 

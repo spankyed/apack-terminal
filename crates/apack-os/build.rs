@@ -2,8 +2,8 @@
 //! and test executables (`target/<profile>/deps/`) (`windows/conpty/README.md`).
 //!
 //! **Beside every executable that links `apack-os`, because that is the one place it is looked for.**
-//! `portable-pty` loads `conpty.dll` by name, which Windows resolves from the executable's own
-//! directory first, and that DLL starts the `OpenConsole.exe` beside it. Placing this build script in
+//! `crates/apack-os/src/conpty_windows.rs` loads `conpty.dll` by its full path in the executable's own
+//! directory and refuses to run without it, and that DLL starts the `OpenConsole.exe` beside it. Placing this build script in
 //! `crates/apack-os` ensures standalone `apack-broker` / `apack-os` test binaries and Windows
 //! `cargo mutants` runs load the bundled ConPTY rather than falling back to Windows' inbox ConPTY
 //! (which strips Kitty graphics APCs, mouse mode requests, and OSC 52 clipboard queries).

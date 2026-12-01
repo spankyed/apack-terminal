@@ -45,6 +45,7 @@ dependencies = [
 name = "apack-os"
 version = "0.2.0"
 dependencies = [
+ "anyhow",
  "apack-proto",
  "interprocess",
  "libc",

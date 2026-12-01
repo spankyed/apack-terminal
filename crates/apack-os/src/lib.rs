@@ -21,6 +21,8 @@
 //!   with left-to-right symlink resolution, mount-device refusal, and per-session stuck-I/O circuit
 //!   breaker.
 
+#[cfg(windows)]
+mod conpty_windows;
 pub mod image_sources;
 pub mod pty;
 #[cfg(unix)]
