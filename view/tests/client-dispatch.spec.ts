@@ -281,3 +281,18 @@ describe('BrokerSessionSource frame credit', () => {
     expect(pipe.acks(source.streamId)).toEqual([1])
   })
 })
+
+describe('BrokerSessionSource search', () => {
+  it('keeps delivering search pushes after a SetSearch that never reached the broker', async () => {
+    const pipe = new SyncPipe()
+    const client = await TerminalClient.connect(pipe.stream)
+    const source = await client.attachSession(1)
+    const deltas: number[] = []
+    source.subscribe({ onFrame: () => {}, onSearchMatches: () => {}, onSearchDelta: (p) => deltas.push(p.fromLine) })
+
+    await expect(source.setSearch('x'.repeat(5000), false)).rejects.toThrow(/search query/)
+    pipe.push(source.streamId, PUSH_REQ_ID, { kind: 'searchDelta', epoch: 1, fromLine: 3, toLine: 4, added: [], truncated: false })
+
+    expect(deltas).toEqual([3])
+  })
+})

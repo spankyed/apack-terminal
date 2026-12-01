@@ -146,9 +146,12 @@ export class FakeSource implements TerminalSource {
     return typeof this.remoteRectAnswer === 'function' ? this.remoteRectAnswer(span) : this.remoteRectAnswer
   }
 
+  /** Answers at once and, as `BrokerSessionSource` does, delivers the reply to the sink before resolving. */
   async setSearch(query: string, caseSensitive: boolean): Promise<SearchSnapshot> {
     this.searches.push({ query, caseSensitive })
-    return { ...this.searchResult, epoch: this.epoch }
+    const snapshot = { ...this.searchResult, epoch: this.epoch }
+    this.sink?.onSearchMatches(snapshot)
+    return snapshot
   }
 
   async commands(): Promise<readonly CommandRecord[]> {

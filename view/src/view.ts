@@ -486,7 +486,7 @@ export class TerminalView {
     const unsub = this.source.subscribe(
       {
         onFrame: (frame) => this.take(frame),
-        onSearchMatches: (snapshot) => this.search.applySnapshot(snapshot, false),
+        onSearchMatches: (snapshot) => this.search.applySnapshot(snapshot),
         onSearchDelta: (patch) => this.search.applyDelta(patch),
         onEvent: (event) => this.handleEvent(event),
       },
@@ -510,6 +510,8 @@ export class TerminalView {
       this.fetchCommands()
       if (this.frame) this.renderer.syncFrameImages(this.frame)
       this.renderer.wantPicturesInView()
+      // Search pushes sent while nothing was subscribed were dropped: ask for the watch's state again.
+      this.search.resync()
     }
     if (!this.emitIfCurrent(gen, () => this.followingMayHaveChanged())) return
     this.blink.resetCursor()
@@ -625,6 +627,8 @@ export class TerminalView {
       if (!this.emitIfCurrent(gen, () => this.options.onCommands?.(this.commandFolds.commands))) return
       if (searchCleared && !this.emitIfCurrent(gen, () => this.options.onFound?.(this.search.found))) return
       this.fetchCommands()
+      // The broker's pushes for this epoch may have arrived before its frame and been dropped.
+      this.search.resync()
     }
     this.renderer.syncFrameImages(frame)
     if (resized) {

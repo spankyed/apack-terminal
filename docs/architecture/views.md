@@ -88,9 +88,13 @@ to force Canvas 2D).
   verification of the reassembled bytes via `sha256` + `ctEq32`) over one `ByteStream`.
 - **`RowStore` & `Viewport` (`view/src/row-store.ts`, `view/src/viewport.ts`):** Bounded line cache with
   demand-paged scrollback (`fetchRows`) and atomic epoch reset.
-- **Incremental Search (`view/src/broker/client.ts`):** Subscribes to broker-side `SearchMatches` /
-  `SearchDelta` updates (coalesced at `150 ms` on the shard) while preserving the active needle across screen
-  epoch changes.
+- **Incremental Search (`view/src/broker/client.ts`, `view/src/view-search.ts`):** Subscribes to broker-side
+  `SearchMatches` / `SearchDelta` updates (coalesced at `150 ms` on the shard) while preserving the active needle
+  across screen epoch changes. The `SetSearch` reply reaches the view through the same ordered path as the
+  pushes, so a view applies exactly the reply of its latest request and the pushes after it; pushes that arrive
+  while a request is unanswered belong to the watch it replaces and are dropped. Whenever pushes may have been
+  missed — an epoch reset (the new epoch's pushes can outrun its frame) or a remount (nothing was subscribed) —
+  the view installs its needle again.
 - **`Input` (`view/src/input.ts`):** Encodes keyboard, IME composition, Option-as-Alt, bracketed paste
   confirmation, and SGR mouse events (ignoring unsupported extra buttons safely).
 - **Accessibility:** Mirrors active viewport text in `[data-terminal-text]`.

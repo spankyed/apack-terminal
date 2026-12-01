@@ -119,6 +119,8 @@ interface PendingRpc {
   readonly streamId: number
   readonly resolve: (msg: BrokerMsg) => void
   readonly reject: (err: Error) => void
+  /** Runs when the reply is dispatched, in wire order with every other frame, before the promise settles. */
+  readonly onReply?: (msg: BrokerMsg) => void
 }
 
 interface AttachedStream {
@@ -428,6 +430,14 @@ export class TerminalClient {
 
   /** Sends a correlated RPC and resolves with its reply `BrokerMsg` (rejecting on `BrokerError` or close). */
   request(streamId: number, msg: ClientMsg): Promise<BrokerMsg> {
+    return this.requestOrdered(streamId, msg)
+  }
+
+  /**
+   * @internal Like `request`, and calls `onReply` with the reply when it is dispatched: synchronously, in
+   * wire order, before any frame that followed it. The promise settles a microtask later, after such frames.
+   */
+  requestOrdered(streamId: number, msg: ClientMsg, onReply?: (msg: BrokerMsg) => void): Promise<BrokerMsg> {
     if (this.closed) return Promise.reject(new DisconnectedError())
     let reqId: number
     let bytes: Uint8Array
@@ -438,7 +448,7 @@ export class TerminalClient {
       return Promise.reject(err instanceof Error ? err : new Error(String(err)))
     }
     return new Promise<BrokerMsg>((resolve, reject) => {
-      this.pending.set(reqId, { streamId, resolve, reject })
+      this.pending.set(reqId, { streamId, resolve, reject, onReply })
       try {
         this.stream.write(bytes)
       } catch (err) {
@@ -527,10 +537,14 @@ export class TerminalClient {
           return
         }
         this.pending.delete(reqId)
-        if (msg.kind === 'error') {
-          entry.reject(new BrokerError(msg.code, msg.message))
-        } else {
-          entry.resolve(msg)
+        try {
+          entry.onReply?.(msg)
+        } finally {
+          if (msg.kind === 'error') {
+            entry.reject(new BrokerError(msg.code, msg.message))
+          } else {
+            entry.resolve(msg)
+          }
         }
         return
       }
@@ -816,6 +830,11 @@ export class BrokerSessionSource implements TerminalSource {
   private visible: boolean
   private everGrantedCredit: boolean
   private disposed = false
+  /**
+   * `SetSearch` requests sent and not yet answered. While any is, search pushes belong to a watch being
+   * replaced and are dropped: subscribers see exactly the reply of the latest request and the pushes after it.
+   */
+  private searchesInFlight = 0
   private endedEvent: SessionEvent | null = null
   private _initialStatuses: readonly StatusRecord[] = []
 
@@ -1065,17 +1084,16 @@ export class BrokerSessionSource implements TerminalSource {
         break
       }
       case 'searchMatches':
-        if (this.subs.size > 0 || this.draining) {
-          this.liveQueue.push({
+        if (this.searchesInFlight === 0) {
+          this.deliverSearch({
             kind: 'searchMatches',
             snapshot: { epoch: msg.epoch, matches: msg.matches, truncated: msg.truncated },
           })
-          if (!this.draining) this.drainBuffered()
         }
         break
       case 'searchDelta':
-        if (this.subs.size > 0 || this.draining) {
-          this.liveQueue.push({
+        if (this.searchesInFlight === 0) {
+          this.deliverSearch({
             kind: 'searchDelta',
             patch: {
               epoch: msg.epoch,
@@ -1085,7 +1103,6 @@ export class BrokerSessionSource implements TerminalSource {
               truncated: msg.truncated,
             },
           })
-          if (!this.draining) this.drainBuffered()
         }
         break
       case 'title':
@@ -1131,6 +1148,13 @@ export class BrokerSessionSource implements TerminalSource {
       default:
         break
     }
+  }
+
+  /** Queues a search update for subscribers in wire order; with none, there is no one to keep it for. */
+  private deliverSearch(item: Extract<QueuedDelivery, { kind: 'searchMatches' | 'searchDelta' }>): void {
+    if (this.disposed || (this.subs.size === 0 && !this.draining)) return
+    this.liveQueue.push(item)
+    if (!this.draining) this.drainBuffered()
   }
 
   subscribe(
@@ -1282,11 +1306,31 @@ export class BrokerSessionSource implements TerminalSource {
     return reply.text
   }
 
-  async setSearch(query: string, caseSensitive: boolean): Promise<{ readonly epoch: number; readonly matches: readonly CellSpan[]; readonly truncated: boolean }> {
+  /**
+   * Installs (or clears, with `''`) the stream's `SearchWatch`. The reply is also delivered to subscribers'
+   * `onSearchMatches`, in wire order, before any push that follows it, and the promise resolves with that
+   * same snapshot object. Pushes that arrive while a request is unanswered belong to the watch it replaces
+   * and are dropped, as is the reply to a request a later one has already superseded.
+   */
+  async setSearch(query: string, caseSensitive: boolean): Promise<SearchSnapshot> {
     this.ensureActive()
-    const reply = await this.client.request(this.streamId, { kind: 'setSearch', query, caseSensitive })
-    if (reply.kind !== 'searchMatches') throw new WireError('InvalidTag', `expected searchMatches, got ${reply.kind}`)
-    return { epoch: reply.epoch, matches: reply.matches, truncated: reply.truncated }
+    let installed: SearchSnapshot | null = null
+    let answered = false
+    this.searchesInFlight += 1
+    try {
+      const reply = await this.client.requestOrdered(this.streamId, { kind: 'setSearch', query, caseSensitive }, (msg) => {
+        answered = true
+        this.searchesInFlight -= 1
+        if (msg.kind !== 'searchMatches') return
+        installed = { epoch: msg.epoch, matches: msg.matches, truncated: msg.truncated }
+        if (this.searchesInFlight === 0) this.deliverSearch({ kind: 'searchMatches', snapshot: installed })
+      })
+      if (reply.kind !== 'searchMatches') throw new WireError('InvalidTag', `expected searchMatches, got ${reply.kind}`)
+      // `onReply` ran before the promise settled, so `installed` is the snapshot subscribers were given.
+      return installed as unknown as SearchSnapshot
+    } finally {
+      if (!answered) this.searchesInFlight -= 1
+    }
   }
 
   async commands(): Promise<readonly CommandRecord[]> {

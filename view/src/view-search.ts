@@ -21,8 +21,9 @@ export class SearchController {
   private moreMatches = false
   private currentMatch = -1
   private finding = 0
-  private searchPending = false
   private matchVersion = 0
+  /** The snapshot applied last, so `install` can tell whether its source already delivered the reply in order. */
+  private lastSnapshot: SearchSnapshot | null = null
 
   constructor(private readonly host: SearchHost) {}
 
@@ -38,41 +39,71 @@ export class SearchController {
     return { current: this.currentMatch + 1, total: this.matches.length, more: this.moreMatches }
   }
 
-  async find(needle: string, options: { matchCase?: boolean } = {}): Promise<number> {
+  find(needle: string, options: { matchCase?: boolean } = {}): Promise<number> {
+    return this.install(needle, options.matchCase ?? false, true)
+  }
+
+  /**
+   * Installs the active needle again, for when pushes may have been missed: an epoch reset (the broker's
+   * pushes for the new epoch can outrun its frame) or a remount (nothing was subscribed in between).
+   * Leaves the viewport where it is.
+   */
+  resync(): void {
+    if (this.needle === '' || this.host.isDisposed()) return
+    void this.install(this.needle, this.matchCase, false)
+  }
+
+  /**
+   * Installs `needle` as the stream's `SearchWatch`. A source that keeps its contract delivers the reply
+   * to the sink in wire order, followed by the watch's pushes, before this continues; for one that does
+   * not, the reply is applied here.
+   */
+  private async install(needle: string, matchCase: boolean, reveal: boolean): Promise<number> {
     if (this.host.isDisposed()) return 0
     const asked = (this.finding += 1)
     this.needle = needle
-    this.matchCase = options.matchCase ?? false
+    this.matchCase = matchCase
     if (needle === '') {
-      this.searchPending = false
-      this.matches = []
-      this.moreMatches = false
-      this.currentMatch = -1
-      this.matchVersion += 1
-      this.host.onFound(this.found)
-      this.host.schedule()
+      this.clear()
       void this.host.source.setSearch('', this.matchCase).catch(() => {})
       return 0
     }
-    this.searchPending = true
     try {
       const snapshot = await this.host.source.setSearch(needle, this.matchCase)
       if (this.host.isDisposed() || asked !== this.finding) return this.matches.length
-      this.searchPending = false
-      this.applySnapshot(snapshot, true)
+      if (this.lastSnapshot !== snapshot) this.applySnapshot(snapshot)
+      const epoch = this.host.epoch()
+      if (epoch >= 0 && snapshot.epoch !== epoch) {
+        // The broker's epoch is ahead of the frames shown: what is held belongs to the needle before this
+        // one. The frame for that epoch resets the matches and resyncs.
+        this.clear()
+        return 0
+      }
+      if (reveal) this.reveal()
       return this.matches.length
     } catch {
-      if (!this.host.isDisposed() && asked === this.finding) {
-        this.searchPending = false
-        this.matches = []
-        this.moreMatches = false
-        this.currentMatch = -1
-        this.matchVersion += 1
-        this.host.onFound(this.found)
-        this.host.schedule()
-      }
+      if (!this.host.isDisposed() && asked === this.finding) this.clear()
       return 0
     }
+  }
+
+  private clear(): void {
+    this.matches = []
+    this.moreMatches = false
+    this.currentMatch = -1
+    this.matchVersion += 1
+    this.host.onFound(this.found)
+    this.host.schedule()
+  }
+
+  /** Makes the newest match current and shows it. */
+  private reveal(): void {
+    const before = this.found
+    this.currentMatch = this.matches.length > 0 ? 0 : -1
+    this.matchVersion += 1
+    this.host.showMatch(this.matches[this.currentMatch])
+    const after = this.found
+    if (after.current !== before.current) this.host.onFound(after)
   }
 
   findNext(direction: -1 | 1 = 1): void {
@@ -82,52 +113,29 @@ export class SearchController {
     this.host.showMatch(this.matches[this.currentMatch])
   }
 
-  applySnapshot(snapshot: SearchSnapshot, resetCurrent: boolean): void {
-    if (this.needle === '' || this.searchPending) return
+  applySnapshot(snapshot: SearchSnapshot): void {
+    this.lastSnapshot = snapshot
+    if (this.needle === '') return
     const epoch = this.host.epoch()
     if (epoch >= 0 && snapshot.epoch !== epoch) return
-    const prev = this.matches[this.currentMatch]
     const sorted = sortMatchesNewestFirst(snapshot.matches)
-    const held = sorted.slice(0, MATCH_HIGHLIGHTS)
-    const more = snapshot.truncated || sorted.length > MATCH_HIGHLIGHTS
-    let current: number
-    if (held.length === 0) {
-      current = -1
-    } else if (resetCurrent) {
-      current = 0
-    } else {
-      const still = prev
-        ? held.findIndex((m) => m.start.line === prev.start.line && m.start.col === prev.start.col)
-        : -1
-      current = still !== -1 ? still : Math.max(0, Math.min(this.currentMatch, held.length - 1))
-    }
-    const before = this.found
-    this.matches = held
-    this.moreMatches = more
-    this.currentMatch = current
-    this.matchVersion += 1
-    const after = this.found
-    if (resetCurrent) {
-      this.host.showMatch(this.matches[this.currentMatch])
-    } else {
-      this.host.schedule()
-    }
-    if (after.current !== before.current || after.total !== before.total || after.more !== before.more) {
-      this.host.onFound(after)
-    }
+    this.replace(sorted.slice(0, MATCH_HIGHLIGHTS), snapshot.truncated || sorted.length > MATCH_HIGHLIGHTS)
   }
 
   applyDelta(patch: SearchPatch): void {
-    if (this.needle === '' || this.searchPending) return
+    if (this.needle === '') return
     const epoch = this.host.epoch()
     if (epoch >= 0 && patch.epoch !== epoch) return
-    const prev = this.matches[this.currentMatch]
     const kept = this.matches.filter(
       (m) => m.end.line < patch.fromLine || m.start.line >= patch.toLine,
     )
     const merged = sortMatchesNewestFirst([...kept, ...patch.added])
-    const held = merged.slice(0, MATCH_HIGHLIGHTS)
-    const more = patch.truncated || merged.length > MATCH_HIGHLIGHTS
+    this.replace(merged.slice(0, MATCH_HIGHLIGHTS), patch.truncated || merged.length > MATCH_HIGHLIGHTS)
+  }
+
+  /** Replaces the held matches, keeping the current one current when it is still there. */
+  private replace(held: CellSpan[], more: boolean): void {
+    const prev = this.matches[this.currentMatch]
     let current: number
     if (held.length === 0) {
       current = -1
