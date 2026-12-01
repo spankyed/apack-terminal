@@ -228,6 +228,7 @@ impl GhosttyEngine {
         let mut finished = false;
         let mut decode_err: Option<GhosttyError> = None;
         for _ in 0..=snapshot.len() {
+            // SAFETY: `decoder` and the `new_handle` it restores into are both live until the free below.
             let next_res = unsafe { sys::ghostty_snapshot_decoder_next(decoder) };
             if next_res == sys::Result::NO_VALUE {
                 finished = true;

@@ -2,17 +2,14 @@
 //! holds. An `unsafe fn` may say so in its doc comment's `# Safety` section instead.
 //!
 //! The scan is by line, so it reads a keyword in code and not in a string or a comment, and it does not mistake
-//! `allow_unsafe` (an identifier) for one. A justification counts only if it is between this site and the one
-//! before it, so one comment cannot cover two blocks. A scan that found no `unsafe` at all fails, rather than
-//! passing over nothing.
+//! `allow_unsafe` (an identifier) for one. A justification is a `// SAFETY: <reason>` comment on the site's line
+//! or in the comment block directly above its statement, so a comment cannot cover a site past a statement or
+//! block between them, nor two blocks. A scan that found no `unsafe` at all fails, rather than passing over nothing.
 
 use std::path::{Path, PathBuf};
 
 /// The trees and files scanned, relative to the repository root.
 pub const ROOTS: [&str; 6] = ["src", "crates", "tests", "xtask", "fuzz/src", "fuzz/fuzz_targets"];
-
-/// How many lines above a site a justification may sit.
-const WINDOW: usize = 8;
 
 /// Checks every `unsafe` under [`ROOTS`]: a failure names each site without a justification.
 pub fn check(root: &Path) -> Result<(), String> {
@@ -244,22 +241,41 @@ fn is_unsafe_fn_decl(code: &str) -> bool {
     })
 }
 
-/// Whether the site at `index` has a justification above it: a `SAFETY:` comment, or a `# Safety` doc section
-/// (for an `unsafe fn` declaration), within [`WINDOW`] lines and before the previous site.
+/// A `// SAFETY: <reason>` comment: the marker first, and something after it.
+fn is_safety_comment(comment: &str) -> bool {
+    comment
+        .trim_start()
+        .strip_prefix("//")
+        .map(|rest| rest.trim_start_matches('/').trim_start())
+        .and_then(|rest| rest.strip_prefix("SAFETY:"))
+        .is_some_and(|reason| !reason.trim().is_empty())
+}
+
+/// Whether the site at `index` has a justification: a trailing `// SAFETY: <reason>` on its own line, or one in
+/// the comment block directly above it (attributes such as `#[allow(unsafe_code)]` may sit between). An
+/// `unsafe fn` declaration may instead have a `# Safety` section in that block's doc comment. A comment that
+/// only mentions `SAFETY:`, one with nothing after the marker, and one separated from the site by code do
+/// not count.
 fn justified(lines: &[&str], stripped: &[StrippedLine<'_>], index: usize) -> bool {
-    if stripped[index].trailing_comment.is_some_and(|comment| comment.contains("SAFETY:")) {
+    if stripped[index].trailing_comment.is_some_and(is_safety_comment) {
         return true;
     }
     let fn_decl = is_unsafe_fn_decl(&stripped[index].code);
-    let lowest = index.saturating_sub(WINDOW);
-    for at in (lowest..index).rev() {
-        if contains_word(&stripped[at].code, "unsafe") {
-            return false;
-        }
+    for at in (0..index).rev() {
         let trimmed = lines[at].trim_start();
-        if trimmed.starts_with("//")
-            && (trimmed.contains("SAFETY:") || (fn_decl && trimmed.starts_with("///") && trimmed.contains("# Safety")))
-        {
+        if trimmed.starts_with("#[") || trimmed.starts_with("#![") {
+            continue;
+        }
+        if !trimmed.starts_with("//") {
+            // A line of the same statement (`let rc =` above a wrapped `unsafe { ... }`) is passed over;
+            // a statement or block that ends there is code between the comment and the site.
+            let code = stripped[at].code.trim_end();
+            if code.is_empty() || code.ends_with(';') || code.ends_with('{') || code.ends_with('}') {
+                return false;
+            }
+            continue;
+        }
+        if is_safety_comment(trimmed) || (fn_decl && trimmed.starts_with("///") && trimmed.contains("# Safety")) {
             return true;
         }
     }
@@ -311,6 +327,29 @@ mod tests {
         let shared = ["// SAFETY: the first", "let a = unsafe { f() };", "let b = unsafe { g() };"];
         assert!(is_justified(&shared, 1));
         assert!(!is_justified(&shared, 2));
+
+        // Only a `// SAFETY: <reason>` directly above counts: not one past code, not an empty one, and not
+        // a comment that merely mentions the marker
+        let past_code = ["// SAFETY: far away", "let y = 1;", "let x = unsafe { f() };"];
+        assert!(!is_justified(&past_code, 2));
+        let empty = ["// SAFETY:", "let x = unsafe { f() };"];
+        assert!(!is_justified(&empty, 1));
+        let empty_trailing = ["let x = unsafe { f() }; // SAFETY:   "];
+        assert!(!is_justified(&empty_trailing, 0));
+        let mention = ["// see the SAFETY: note below", "let x = unsafe { f() };"];
+        assert!(!is_justified(&mention, 1));
+        let block = [
+            "// SAFETY: the handle is live,",
+            "// and nothing else holds it.",
+            "#[allow(unsafe_code)]",
+            "let x = unsafe { f() };",
+        ];
+        assert!(is_justified(&block, 3));
+        // A statement wrapped by rustfmt is one statement; a loop header between is not
+        let wrapped = ["// SAFETY: the handle is live", "let rc =", "    unsafe { f() };"];
+        assert!(is_justified(&wrapped, 2));
+        let past_loop = ["// SAFETY: the handle is live", "for _ in 0..n {", "    let r = unsafe { f() };"];
+        assert!(!is_justified(&past_loop, 2));
 
         // `# Safety` justifies an `unsafe fn` declaration, not an `unsafe {}` block inside a safe fn
         let doc = ["/// # Safety", "/// The caller holds the lock.", "pub unsafe fn f() {}"];

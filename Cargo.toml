@@ -58,3 +58,8 @@ opt-level = 1
 [profile.mutants]
 inherits = "dev"
 debug = false
+
+# Every `unsafe` block says why it holds in a `// SAFETY:` comment directly above it (`cargo xtask check-safety`
+# holds the same of every `unsafe` site, `unsafe fn` and `unsafe impl` included)
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

@@ -690,9 +690,10 @@ pub fn prepare_detached_daemon(redirect_stderr: bool) {
                 libc::sigemptyset(&raw mut sa.sa_mask);
                 libc::sigaction(libc::SIGHUP, &sa, std::ptr::null_mut());
             }
-            // SAFETY: `isatty(STDERR_FILENO)` is safe on any fd; `open("/dev/null")` + `dup2`
-            // atomically replaces fd 2 and closes any inherited startup stderr pipe write end.
+            // `open("/dev/null")` + `dup2` atomically replaces fd 2 and closes any inherited startup
+            // stderr pipe write end.
             if redirect_stderr
+                // SAFETY: `isatty(STDERR_FILENO)` only reads the descriptor's type, and is safe on any fd.
                 && unsafe { libc::isatty(libc::STDERR_FILENO) } == 0
                 && let Ok(devnull) = std::fs::OpenOptions::new().write(true).open("/dev/null")
             {
