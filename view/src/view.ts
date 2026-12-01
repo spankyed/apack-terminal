@@ -68,6 +68,8 @@ export class TerminalView {
   private focused = false
   private wasFollowing = true
   private disposed = false
+  /** Set for the whole of `dispose()`, so a callback it fires cannot re-enter it or see an event */
+  private disposing = false
   private wasSelected = false
   private copyOnSelect: boolean
   private cursorInactive: CursorShape
@@ -352,6 +354,7 @@ export class TerminalView {
   }
 
   clear(): void {
+    if (this.disposed) return
     this.source.sendKey({
       action: 'press', code: 'KeyL', modifiers: Modifier.ctrl, text: '', unshiftedCodepoint: 108, composed: false,
     })
@@ -359,7 +362,11 @@ export class TerminalView {
 
   focus(): void { this.input.field.focus({ preventScroll: true }) }
   async copyCommand(command: CommandRecord): Promise<boolean> { return this.selectOutput(command) ? this.copy() : false }
-  typeText(text: string): void { this.source.sendText(text); this.typed() }
+  typeText(text: string): void {
+    if (this.disposed) return
+    this.source.sendText(text)
+    this.typed()
+  }
 
   async paste(text: string): Promise<void> {
     if (this.disposed) return
@@ -385,7 +392,13 @@ export class TerminalView {
     host.appendChild(this.element)
     const sized = this.display.attach(host)
     if (this.disposed || !this.display.mounted) return
-    this.resume()
+    try {
+      this.resume()
+    } catch (err) {
+      // Subscribing threw: leave the view unmounted and not listening, so mounting it again subscribes.
+      this.unmount()
+      throw err
+    }
     if (sized && !this.disposed && this.listening) this.schedule()
   }
 
@@ -450,7 +463,8 @@ export class TerminalView {
   }
 
   dispose(): void {
-    if (this.disposed) return
+    if (this.disposed || this.disposing) return
+    this.disposing = true
     try {
       this.unmount()
     } finally {
@@ -542,7 +556,7 @@ export class TerminalView {
   }
 
   private handleEvent(event: SessionEvent): void {
-    if (this.disposed || !this.listening) return
+    if (this.disposed || this.disposing || !this.listening) return
     const gen = this.listenGen
     switch (event.kind) {
       case 'commandStarted':
