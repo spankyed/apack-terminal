@@ -2168,3 +2168,44 @@ fn audit_b2_the_image_cache_syncs_when_read_not_per_feed() {
     vt.extract_viewport_rows(&[0, 1], &mut rows);
     assert_eq!(vt.image_syncs(), before + 1, "and not again until an image changes");
 }
+
+/// Stream 5's `v2_snapshot` fuzz find: a 1.7 KB snapshot whose header makes the decoder ask for
+/// `malloc(2,942,293,935)`. Whatever a snapshot declares, its decode holds at most
+/// `SNAPSHOT_DECODE_MAX_BYTES` at once, refusing the rest, and the restore fails leaving the
+/// engine as it was; a real snapshot restores within the cap.
+#[test]
+fn snapshot_decode_holds_at_most_its_cap_whatever_the_snapshot_declares() {
+    let hostile = include_bytes!("testdata/snapshot_decode_oom.bin");
+    let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(80, 24))).unwrap();
+    let mut ev = Vec::new();
+    vt.feed(b"still here", &mut ev);
+    let (res, (peak, refused)) = vt.restore_snapshot_capped(hostile, crate::engine::SNAPSHOT_DECODE_MAX_BYTES);
+    assert!(res.is_err(), "a snapshot asking for gigabytes must not restore");
+    assert!(refused >= 1, "the decode must have been refused what it asked for past the cap");
+    assert!(peak <= crate::engine::SNAPSHOT_DECODE_MAX_BYTES, "held {peak} bytes");
+    assert!(vt.restore_snapshot(hostile).is_err());
+    assert!(screen_text(&vt).contains("still here"), "a failed restore leaves the engine as it was");
+
+    // Any cap holds: a small one refuses a real snapshot too, which then fails cleanly.
+    let mut src_cfg = GhosttyConfig::new(grid(80, 24));
+    src_cfg.scrollback_lines = 10_000;
+    let mut src = GhosttyEngine::new(src_cfg.clone()).unwrap();
+    let lines: Vec<u8> = (0..5_000).flat_map(|i| format!("\x1b[3{}mline {i}\x1b[m\r\n", i % 8).into_bytes()).collect();
+    src.feed(&lines, &mut ev);
+    src.feed(format!("\x1b_Ga=T,f=32,s=1,v=1,i=1,q=2;{}\x1b\\", kitty_px([1, 2, 3, 255])).as_bytes(), &mut ev);
+    let snap = src.export_snapshot(8 << 20).unwrap();
+    let mut small = GhosttyEngine::new(src_cfg.clone()).unwrap();
+    let (res, (peak, refused)) = small.restore_snapshot_capped(&snap, 64 * 1024);
+    assert!(res.is_err() && refused >= 1 && peak <= 64 * 1024, "peak {peak}, refused {refused}");
+
+    // Within the real cap it restores, and keeps working past the cap once decoded.
+    let mut dst = GhosttyEngine::new(src_cfg).unwrap();
+    let (res, (peak, refused)) = dst.restore_snapshot_capped(&snap, crate::engine::SNAPSHOT_DECODE_MAX_BYTES);
+    assert!(res.is_ok(), "{res:?}");
+    assert_eq!(refused, 0);
+    assert!(peak > 0, "the decoded terminal allocates through the capped allocator");
+    eprintln!("a {}-byte snapshot of 5,000 lines and an image held {peak} bytes while decoded", snap.len());
+    assert_eq!(screen_text(&dst), screen_text(&src));
+    dst.feed(&lines, &mut ev);
+    assert!(screen_text(&dst).contains("line 4999"));
+}

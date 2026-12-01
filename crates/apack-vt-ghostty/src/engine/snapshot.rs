@@ -8,6 +8,7 @@ use crate::error::GhosttyError;
 use crate::input::query_mode;
 use crate::{SESSION_IMAGE_STORAGE_BYTES, UNKNOWN_OSC_MAX_BYTES};
 
+use super::alloc::CappedAllocator;
 use super::callbacks::{
     cb_bell, cb_clipboard_write, cb_notification, cb_program_status, cb_progress, cb_pwd_changed, cb_render_hold,
     cb_semantic_prompt, cb_size, cb_title_changed, cb_unknown_sequence, cb_write_pty, ffi_guard,
@@ -64,11 +65,41 @@ impl GhosttyEngine {
     /// All-or-nothing: validates geometry, decodes all records, re-applies hardened broker settings
     /// (preserving restored DEC mode 12 cursor blink state), and swaps handles only after every step
     /// succeeds, leaving `self` completely intact on any error.
+    ///
+    /// Whatever sizes the snapshot declares, decoding it holds at most
+    /// [`SNAPSHOT_DECODE_MAX_BYTES`](super::alloc::SNAPSHOT_DECODE_MAX_BYTES) (a decode that would
+    /// hold more fails with `OUT_OF_MEMORY`).
     pub fn restore_snapshot(&mut self, snapshot: &[u8]) -> Result<(), GhosttyError> {
+        self.restore_snapshot_capped(snapshot, super::alloc::SNAPSHOT_DECODE_MAX_BYTES).0
+    }
+
+    /// [`Self::restore_snapshot`] decoding within `max_bytes`; also returns the most bytes the
+    /// decode held at once and the allocations it was refused.
+    pub(crate) fn restore_snapshot_capped(
+        &mut self,
+        snapshot: &[u8],
+        max_bytes: usize,
+    ) -> (Result<(), GhosttyError>, (usize, u64)) {
+        // Declared first so it is dropped last: after the decoder and any terminal using it are freed.
+        let alloc = CappedAllocator::new(max_bytes);
+        let res = self.restore_snapshot_with(snapshot, &alloc);
+        let usage = alloc.usage();
+        if res.is_ok() {
+            // The decode is over: the terminal is held to the engine's own limits from here. The old
+            // handle's allocator, if it had one, goes now: the old handle is already freed.
+            alloc.uncap();
+            self.restore_alloc = Some(alloc);
+        }
+        (res, usage)
+    }
+
+    fn restore_snapshot_with(&mut self, snapshot: &[u8], alloc: &CappedAllocator) -> Result<(), GhosttyError> {
         let mut decoder: sys::SnapshotDecoder = std::ptr::null_mut();
-        // SAFETY: `decoder` is a valid out-pointer; `snapshot` outlives the decoder below.
+        // SAFETY: `decoder` is a valid out-pointer; `snapshot` outlives the decoder below, and `alloc`
+        // outlives the decoder and the terminal it returns (kept in `self.restore_alloc` on success,
+        // dropped by the caller only after both are freed on failure).
         GhosttyError::check("ghostty_snapshot_decoder_new_buf", unsafe {
-            sys::ghostty_snapshot_decoder_new_buf(std::ptr::null(), &raw mut decoder, snapshot.as_ptr(), snapshot.len())
+            sys::ghostty_snapshot_decoder_new_buf(alloc.as_ptr(), &raw mut decoder, snapshot.as_ptr(), snapshot.len())
         })?;
         let image_limit: u64 = if self.allow_images { SESSION_IMAGE_STORAGE_BYTES } else { 0 };
         let continuation_cap: usize = CONTINUATION_MAX_BYTES;

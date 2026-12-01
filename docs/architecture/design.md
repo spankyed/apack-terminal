@@ -269,6 +269,10 @@ through `safe_fs` (`O_NOFOLLOW | O_NONBLOCK` + regular-file verification):
      cursor, modes, palette, image placements, `MarksKey` state, and command history (sanitized on fallback).
   2. Optional `EngineCheckpoint` — ABI-hashed `libghostty-vt` binary snapshot (`<= 8 MiB`) enabling lossless
      restore on matching builds with automatic graceful fallback to `VisualKeyframe` across VT upgrades.
+     The decoder and the terminal it builds allocate through a byte-capped allocator: whatever sizes a
+     snapshot declares, its decode holds at most `448 MiB` (what a live session's terminal may hold:
+     scrollback, both screens' images, and `64 MiB` more), and one that would hold more fails like any
+     other bad checkpoint. The cap is lifted once the snapshot is decoded.
 - **Principled overload accounting:** Continuous non-ground escape runs (`DEFAULT_MAX_NON_GROUND_BYTES = 4 MiB`)
   or slow-disk backlogs (`DEFAULT_MAX_BACKLOG_BYTES = 16 MiB`) emit explicit `WalRecord::Gap` records rather
   than silently dropping bytes or stalling PTY ingestion.

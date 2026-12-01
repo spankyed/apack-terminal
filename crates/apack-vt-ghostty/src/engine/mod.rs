@@ -1,5 +1,6 @@
 //! [`GhosttyEngine`] implementing [`apack_core::vt::VtEngine`] on unmodified `ghostty-vt-rs-sys`.
 
+mod alloc;
 mod callbacks;
 mod ffi_queries;
 mod render;
@@ -19,6 +20,8 @@ use crate::error::GhosttyError;
 use crate::image_store::{ImageStore, install_png_decoder};
 use crate::input::InputEncoders;
 
+#[cfg(test)]
+pub(crate) use alloc::SNAPSHOT_DECODE_MAX_BYTES;
 #[cfg(test)]
 pub(crate) use callbacks::{escape_osc633_field, ffi_guard, sanitize_osc633_body};
 #[cfg(test)]
@@ -197,7 +200,7 @@ struct ImageSyncCache {
 /// `libghostty-vt` terminal emulator implementing [`VtEngine`].
 ///
 /// Field safety: `Drop` explicitly frees `active_top`, `render_rows`, `render_state`, and
-/// `handle` strictly BEFORE Rust drops the `callbacks` [`CallbackBox`] field.
+/// `handle` strictly BEFORE Rust drops the `callbacks` [`CallbackBox`] and `restore_alloc` fields.
 pub struct GhosttyEngine {
     handle: sys::Terminal,
     render_state: sys::RenderState,
@@ -229,6 +232,8 @@ pub struct GhosttyEngine {
     viewport_hashes: Vec<u64>,
     cursor_defaults: Option<(CursorShape, bool)>,
     sync_output_held: bool,
+    /// The allocator `handle` uses when it was decoded from a snapshot (freed after `handle`).
+    restore_alloc: Option<alloc::CappedAllocator>,
     /// Image cache syncs run so far.
     image_syncs: Cell<u64>,
     /// Kitty storage generation last checked against [`crate::MAX_IMAGE_PLACEMENTS`].
@@ -342,6 +347,7 @@ impl GhosttyEngine {
             viewport_hashes: vec![0u64; usize::from(config.size.rows.get())],
             cursor_defaults: None,
             sync_output_held: false,
+            restore_alloc: None,
             image_syncs: Cell::new(0),
             placement_cap_gen: 0,
             placement_cap_pending: false,
