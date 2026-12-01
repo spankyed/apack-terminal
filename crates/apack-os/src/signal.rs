@@ -208,17 +208,24 @@ pub(crate) fn try_open_pidfd(pid: i32) -> std::io::Result<std::os::fd::OwnedFd> 
     Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as std::os::fd::RawFd) })
 }
 
-#[cfg(target_os = "linux")]
+/// What a failed `pidfd_open` means for delivering a signal.
+#[cfg(any(target_os = "linux", all(test, unix)))]
 #[derive(Debug)]
 enum PidfdOpenFailure {
+    /// `pidfd_open` is unavailable here; signal by PID after the ancestry check, as before pidfds.
     FallbackLegacyKill,
+    /// The process is gone or the error is real; return it.
     Return(OsError),
 }
 
-#[cfg(target_os = "linux")]
+/// Classifies a `pidfd_open` error. `ENOSYS` (an old kernel) and `EPERM` (a seccomp sandbox that
+/// refuses the syscall, as some container runtimes do) both mean pidfds are unavailable, not that
+/// the process may not be signalled, so both fall back to the PID-based path rather than leaving
+/// teardown unable to signal anything.
+#[cfg(any(target_os = "linux", all(test, unix)))]
 fn classify_pidfd_open_error(err: std::io::Error, leader: u32, pid: u32) -> PidfdOpenFailure {
     match err.raw_os_error() {
-        Some(libc::ENOSYS) => PidfdOpenFailure::FallbackLegacyKill,
+        Some(libc::ENOSYS | libc::EPERM) => PidfdOpenFailure::FallbackLegacyKill,
         Some(libc::ESRCH) => PidfdOpenFailure::Return(OsError::OutsideSession { leader, pid }),
         _ => PidfdOpenFailure::Return(OsError::io("opening pidfd for session process", err)),
     }
@@ -243,7 +250,7 @@ pub(crate) fn pidfd_send_signal_raw(pidfd: &std::os::fd::OwnedFd, sig: libc::c_i
 ///   [`crate::tree::TreeGuard`]).
 /// - On Unix: validates [`kill_target`]; for [`SignalScope::Pid`], verifies [`inside_tree`]
 ///   (pinning via `pidfd_open` on Linux to defeat PID reuse, falling back to `libc::kill` only
-///   when `pidfd_open` is unsupported with `ENOSYS`) before signaling.
+///   when `pidfd_open` is unavailable: `ENOSYS`, or `EPERM` from a sandbox) before signaling.
 pub fn deliver_signal(leader: u32, kind: SignalKind, scope: SignalScope) -> Result<(), OsError> {
     #[cfg(not(unix))]
     {
@@ -859,6 +866,28 @@ mod tests {
         assert_eq!(find_descendant_leader(lookup, &[100], 103, session), None);
     }
 
+    /// Audit (Linux, run here as a pure function): a sandbox refusing `pidfd_open` with `EPERM` must
+    /// not disable teardown signalling; it falls back to the PID path like `ENOSYS`. Any other error
+    /// is returned.
+    #[cfg(unix)]
+    #[test]
+    fn audit_pidfd_open_eperm_falls_back_like_enosys() {
+        for errno in [libc::ENOSYS, libc::EPERM] {
+            assert!(matches!(
+                classify_pidfd_open_error(std::io::Error::from_raw_os_error(errno), 10, 20),
+                PidfdOpenFailure::FallbackLegacyKill
+            ));
+        }
+        assert!(matches!(
+            classify_pidfd_open_error(std::io::Error::from_raw_os_error(libc::ESRCH), 10, 20),
+            PidfdOpenFailure::Return(OsError::OutsideSession { leader: 10, pid: 20 })
+        ));
+        assert!(matches!(
+            classify_pidfd_open_error(std::io::Error::from_raw_os_error(libc::EMFILE), 10, 20),
+            PidfdOpenFailure::Return(OsError::Io { .. })
+        ));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn pidfd_open_and_zero_signal_on_self() {
@@ -871,10 +900,6 @@ mod tests {
         assert!(matches!(
             classify_pidfd_open_error(std::io::Error::from_raw_os_error(libc::ESRCH), 10, 20),
             PidfdOpenFailure::Return(OsError::OutsideSession { leader: 10, pid: 20 })
-        ));
-        assert!(matches!(
-            classify_pidfd_open_error(std::io::Error::from_raw_os_error(libc::EPERM), 10, 20),
-            PidfdOpenFailure::Return(OsError::Io { .. })
         ));
         let fd = try_open_pidfd(std::process::id() as i32).expect("pidfd_open on self");
         pidfd_send_signal_raw(&fd, 0).expect("pidfd_send_signal(0) liveness probe");
