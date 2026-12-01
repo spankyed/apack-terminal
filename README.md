@@ -98,7 +98,7 @@ See the [docs map](docs/README.md):
 ## Develop
 
 ```sh
-cargo xtask pre-push                         # every CI check + mutation testing on the diff
+cargo xtask pre-push                         # this platform's CI checks + mutation testing on the diff (no fuzz, ASan, e2e)
 cargo nextest run --workspace                # full Rust test suite (each test in its own process)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check

@@ -27,8 +27,12 @@ anything, and the document that owns the area you are changing — [`protocol.md
 
 ## Checks
 
-**Run `cargo xtask pre-push` before every push.** It runs every check CI fails a change on, including
-`cargo mutants` on the diff, cheapest first, and refuses a dirty working tree. Any surviving mutant must be
+**Run `cargo xtask pre-push` before every push.** It runs, cheapest first, this platform's checks from CI's
+`checks`, `platforms`, `view` and `node` jobs (format, clippy, the repository checks, the suite, the view and
+node suites, the release build) and `cargo mutants` on the diff, and refuses a dirty working tree. It does not
+run what needs another platform or a nightly toolchain, which only CI runs: the other platforms' suites and
+Windows clippy (`cargo xtask check-windows` cross-checks Windows locally), the libFuzzer `fuzz-smoke`
+(`cargo xtask fuzz-smoke`), the AddressSanitizer suite, and the Playwright `view-e2e`. Any surviving mutant must be
 killed by a test or excluded in `.cargo/mutants.toml` with a concrete reason verified by `cargo xtask check-exclusions`.
 
 **Process-control mutation safety.** Because the test suite executes real process signals, mutating a signal
