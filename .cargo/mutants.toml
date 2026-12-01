@@ -39,7 +39,7 @@ exclude_re = [
     #    `check-exclusions` holds this pattern to the one that pass runs.
     '^crates/apack-os/src/signal\.rs:[0-9]+:[0-9]+: replace (find_descendant_leader|still_running|kill_target|KillTarget::at) .*|^crates/apack-os/src/signal\.rs:.* in (find_descendant_leader|still_running|kill_target|KillTarget::at)$',
     # 2. Disjoint single-bit POSIX/Win32/Ghostty flags produce identical bitmasks under `|` and `^`.
-    "crates/apack-vt-ghostty/src/engine/render.rs:.*replace \\| with \\^ in GhosttyEngine::feed_inner",
+    "crates/apack-vt-ghostty/src/engine/render.rs:.*replace \\| with \\^ in GhosttyEngine::feed_paced",
     "crates/apack-os/src/signal.rs:.*replace \\| with \\^ in probe_child_exit_unreaped",
     "crates/apack-os/src/transport.rs:.*replace \\| with \\^ in acquire_socket_hold",
     "crates/apack-os/src/image_sources/posix.rs:.*replace \\| with \\^$",
