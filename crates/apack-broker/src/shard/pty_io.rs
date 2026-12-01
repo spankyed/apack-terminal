@@ -226,9 +226,7 @@ impl ShardRunner {
             .collect();
         {
             let mut state = self.mailbox.lock().unwrap_or_else(|e| e.into_inner());
-            state
-                .queue
-                .push_back((super::ShardCmd::ForegroundVerified { session_id, results, from_worker: false }, None));
+            state.push_back(super::ShardCmd::ForegroundVerified { session_id, results, from_worker: false }, None);
             state.woken = true;
         }
         self.self_wake.wake();

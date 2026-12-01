@@ -36,7 +36,7 @@ mod win_shard_tests {
         )));
 
         // 2. maybe_wait_win_mailbox skips wait when exhausted_quantum == true, waits when false
-        let mb = Arc::new(Mutex::new(ShardMailboxState { queue: VecDeque::new(), woken: false }));
+        let mb = Arc::new(Mutex::new(ShardMailboxState::default()));
         let cv = Arc::new(Condvar::new());
         let t_skip = Instant::now();
         maybe_wait_win_mailbox(true, &mb, &cv, Duration::from_secs(2));
@@ -76,6 +76,7 @@ mod win_shard_tests {
             total_pty_bytes: 0,
             running: true,
             tearing_down_all: false,
+            detached_before_attach: HashSet::new(),
         };
         assert!(!runner.drain_windows_ptys(1));
 
@@ -336,6 +337,7 @@ mod image_source_shard_tests {
             total_pty_bytes: 0,
             running: true,
             tearing_down_all: false,
+            detached_before_attach: HashSet::new(),
         };
         (runner, rrx)
     }
@@ -686,7 +688,7 @@ mod image_source_shard_tests {
             runner.fg_pending.contains_key(&sid2),
             "Full fg_tx must retain pending items instead of faking Unknown"
         );
-        assert!(runner.mailbox.lock().unwrap().queue.is_empty(), "Full fg_tx must NOT queue fallback Unknown");
+        assert!(runner.mailbox.lock().unwrap().is_empty(), "Full fg_tx must NOT queue fallback Unknown");
 
         // Drain slot-a from fg_rx:
         let first = fg_rx.try_recv().expect("first fg verify queued");
@@ -735,7 +737,7 @@ mod image_source_shard_tests {
         drop(fg_rx2);
         runner.fg_pending.entry(sid).or_default().insert(String::new(), (9, String::from("sh")));
         runner.flush_pending_fg_verify(sid);
-        let fb = runner.mailbox.lock().unwrap().queue.pop_front().expect("disconnected fg_tx queues fallback").0;
+        let fb = runner.mailbox.lock().unwrap().pop_front().expect("disconnected fg_tx queues fallback").0;
         assert!(matches!(
             fb,
             ShardCmd::ForegroundVerified { session_id, ref results, from_worker: false }
@@ -2078,5 +2080,162 @@ mod image_source_shard_tests {
         sess.install_restored_engine(fresh_engine, &slice, None, true, &mut fx);
         assert!(!sess.compressed_idle, "installing a fresh restored engine must reset compressed_idle");
         assert!(sess.last_activity > stale, "installing a fresh restored engine must refresh last_activity");
+    }
+
+    /// Audit M1: Tier 0 runs lifecycle commands ahead of any client backlog, serves clients
+    /// round-robin in bounded batches, and drops what a closed connection still has queued.
+    #[test]
+    fn audit_m1_tier0_runs_lifecycle_first_and_bounds_client_batches_fairly() {
+        let (mut runner, rrx) = make_test_runner();
+        let missing = SessionId::new(999).unwrap();
+        let a = ConnId::new(1).unwrap();
+        let b = ConnId::new(2).unwrap();
+        let owns = |conn, n| ShardCmd::Owns {
+            session_id: missing,
+            conn,
+            req_id: RequestId::from_raw(n),
+            pid: SignalTarget::new(1234).unwrap(),
+        };
+        let replies_to = |rrx: &mpsc::Receiver<ReactorEvent>| -> Vec<ConnId> {
+            std::iter::from_fn(|| rrx.try_recv().ok())
+                .filter_map(|e| match e {
+                    ReactorEvent::SendMsg { conn, .. } => Some(conn),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // One connection's backlog of 1000 commands, then one command from another connection.
+        {
+            let mut mb = runner.mailbox.lock().unwrap();
+            for n in 0..1000 {
+                mb.push_back(owns(a, n), None);
+            }
+            mb.push_back(owns(b, 5000), None);
+        }
+        runner.drain_mailbox();
+        let first_turn = replies_to(&rrx);
+        assert!(
+            !first_turn.is_empty() && first_turn.len() <= MAX_CLIENT_CMDS_PER_TURN,
+            "{} commands in one turn",
+            first_turn.len()
+        );
+        assert!(first_turn.contains(&b), "the second connection is served in the first turn, not behind the backlog");
+
+        // A lifecycle command queued behind the backlog runs first in the next turn.
+        runner.mailbox.lock().unwrap().push_back(ShardCmd::Shutdown, None);
+        runner.drain_mailbox();
+        assert!(!runner.running, "Shutdown must run in the turn after it is queued");
+        assert!(replies_to(&rrx).is_empty(), "no client command may run ahead of a queued Shutdown");
+
+        // The connection closes: what it still has queued is dropped, a queued Spawn excepted.
+        runner.running = true;
+        {
+            let mut mb = runner.mailbox.lock().unwrap();
+            mb.push_back(
+                ShardCmd::Spawn {
+                    session_id: SessionId::new(7).unwrap(),
+                    conn: a,
+                    req_id: RequestId::from_raw(9000),
+                    spec: Box::new(apack_proto::messages::SpawnSpec {
+                        argv: vec![String::from("/nonexistent/apack-test-binary")],
+                        cwd: None,
+                        env: Vec::new(),
+                        size: GridSize::new(80, 24).unwrap(),
+                        cell_px: CellPx::default(),
+                        scrollback_limit: 10,
+                        marks_key: None,
+                        resize_policy: ResizePolicy::LatestActive,
+                        record_dir: None,
+                        restore_from: None,
+                        image_files: false,
+                        kept: true,
+                    }),
+                },
+                None,
+            );
+            mb.push_back(ShardCmd::CancelConnWaiters { conn: a }, None);
+        }
+        runner.drain_mailbox();
+        let after_close: Vec<ReactorEvent> = std::iter::from_fn(|| rrx.try_recv().ok()).collect();
+        assert!(
+            !after_close.iter().any(|e| matches!(
+                e,
+                ReactorEvent::SendMsg { msg: BrokerMsg::Error { code: ErrorCode::NoSuchSession, .. }, .. }
+            )),
+            "a closed connection's queued requests must not run"
+        );
+        assert!(
+            after_close
+                .iter()
+                .any(|e| matches!(e, ReactorEvent::SpawnOrRewindFailed | ReactorEvent::SessionRegistered { .. })),
+            "a closed connection's queued Spawn still runs"
+        );
+        assert!(runner.mailbox.lock().unwrap().is_empty());
+    }
+
+    /// Audit M1: a `Detach` (priority lane) that overtakes its own still-queued `Attach` (client
+    /// lane) leaves the stream detached, and the `Attach` is still answered.
+    #[test]
+    fn audit_m1_detach_overtaking_its_attach_leaves_the_stream_detached() {
+        use apack_proto::types::{NonZeroStreamId, SubFlags};
+
+        let (mut runner, rrx) = make_test_runner();
+        let sid = SessionId::new(30).unwrap();
+        insert_image_session(&mut runner, sid, false);
+        let conn = ConnId::new(1).unwrap();
+        let stream_id = NonZeroStreamId::new(1).unwrap();
+        let attachment_id = StreamAttachmentId::new(5).unwrap();
+        {
+            let mut mb = runner.mailbox.lock().unwrap();
+            mb.push_back(
+                ShardCmd::Attach {
+                    session_id: sid,
+                    conn,
+                    req_id: RequestId::from_raw(1),
+                    stream_id,
+                    attachment_id,
+                    flags: SubFlags::from_bits(SubFlags::VIEW | SubFlags::EVENTS).unwrap(),
+                    initial_viewport: None,
+                },
+                None,
+            );
+            mb.push_back(ShardCmd::Detach { session_id: sid, conn, stream_id, attachment_id }, None);
+        }
+        runner.drain_mailbox();
+        let events: Vec<ReactorEvent> = std::iter::from_fn(|| rrx.try_recv().ok()).collect();
+        assert!(
+            events.iter().any(|e| matches!(e, ReactorEvent::SendMsg { msg: BrokerMsg::Attached { .. }, .. })),
+            "the overtaken Attach is still answered"
+        );
+        let sess = &runner.sessions[&sid];
+        assert_eq!(sess.machine.attachment_of((conn, stream_id)), None, "the stream must end up detached");
+        assert!(!sess.view_slot_free.contains(&attachment_id));
+        assert!(runner.detached_before_attach.is_empty());
+    }
+
+    /// Audit M1: joining a shard thread is bounded; a thread still running at the deadline is left.
+    #[cfg(unix)]
+    #[test]
+    fn audit_m1_shard_join_is_bounded() {
+        let (mut handle, _mailbox) = ShardHandle::dummy_for_test();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let exited = Arc::clone(&handle.exited);
+        handle.thread = Some(std::thread::spawn(move || {
+            let _exited = protocol::ExitedOnDrop(exited);
+            let _ = release_rx.recv();
+        }));
+        let started = Instant::now();
+        assert!(!handle.join_until(Instant::now() + Duration::from_millis(100)), "a stuck shard is not waited for");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(handle.thread.is_none());
+        drop(release_tx);
+
+        let (mut handle, _mailbox) = ShardHandle::dummy_for_test();
+        let exited = Arc::clone(&handle.exited);
+        handle.thread = Some(std::thread::spawn(move || {
+            let _exited = protocol::ExitedOnDrop(exited);
+        }));
+        assert!(handle.join_until(Instant::now() + Duration::from_secs(5)), "an exiting shard is joined");
     }
 }

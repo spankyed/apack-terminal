@@ -45,7 +45,7 @@ use interprocess::local_socket::traits::Listener as _;
 use crate::config::BrokerConfig;
 #[cfg(unix)]
 use crate::fill_random;
-use crate::shard::{ReactorEvent, ShardCmd, ShardCmdPermit, ShardHandle, ShardShared, spawn_shard};
+use crate::shard::{ReactorEvent, SHARD_JOIN_TIMEOUT, ShardCmd, ShardCmdPermit, ShardHandle, ShardShared, spawn_shard};
 #[cfg(windows)]
 use crate::transport_windows::{
     DrainingWinConn, MAX_WIN_EVENTS_PER_TURN, WIN_EVENT_CHANNEL_CAP, WinConnHandle, WinTransportEvent, clamp_win_wait,
@@ -604,9 +604,15 @@ pub(crate) fn run_control_reactor(
     #[cfg(windows)]
     drop(win_ev_rx);
 
-    // Tear down all shards cleanly (sealing recordings and terminating remaining trees).
+    // Tear down all shards cleanly (sealing recordings and terminating remaining trees). Every
+    // shard is told first and all are waited for against one deadline, so a shard stuck in one
+    // long command cannot hold the broker's exit for longer than `SHARD_JOIN_TIMEOUT`.
+    for shard in &state.shards {
+        shard.request_shutdown();
+    }
+    let join_deadline = Instant::now() + SHARD_JOIN_TIMEOUT;
     for mut shard in state.shards.drain(..) {
-        shard.shutdown();
+        shard.join_until(join_deadline);
     }
     // Give healthy closing WAL workers a bounded window to finish their final segment seal on
     // broker shutdown without ever hanging on stalled storage (e.g. disconnected NFS/USB).
@@ -1696,7 +1702,7 @@ impl ReactorState {
                         PendingList { conn, req_id, remaining_shards: self.shards.len(), collected: Vec::new() },
                     );
                     for shard in &self.shards {
-                        shard.send_with_permit(ShardCmd::ListSessions { list_id }, Some(Arc::clone(&permit)));
+                        shard.send_with_permit(ShardCmd::ListSessions { list_id, conn }, Some(Arc::clone(&permit)));
                     }
                 }
                 BrokerAction::RewindRecording { conn, req_id, record_dir, at_ms } => {
@@ -2077,7 +2083,7 @@ mod reactor_unit_tests {
             state.conns[&conn2].stalled_frames.get(&att2),
             Some(StalledFrame::DeferredResync { reason: FrameStallReason::OutboundOrBudget, .. })
         ));
-        assert!(mailbox.lock().unwrap().queue.is_empty());
+        assert!(mailbox.lock().unwrap().is_empty());
 
         // When pacer closes (`max_frames = 0`) and not in queued_frame_streams, retry updates reason to Pacer!
         let mut ack_wire = Vec::new();
@@ -2112,7 +2118,7 @@ mod reactor_unit_tests {
         assert!(state.conns[&conn2].stalled_frames.contains_key(&att2), "skip=Some(att2) must skip att2");
         state.retry_budget_stalled_frames(conn2, None, now);
         assert!(!state.conns[&conn2].stalled_frames.contains_key(&att2));
-        let cmd = mailbox.lock().unwrap().queue.pop_front().expect("ViewSlotFree sent").0;
+        let cmd = mailbox.lock().unwrap().pop_front().expect("ViewSlotFree sent").0;
         assert!(
             matches!(cmd, ShardCmd::ViewSlotFree { attachment_id, force_full_sync: true, .. } if attachment_id == att2)
         );
@@ -2130,7 +2136,7 @@ mod reactor_unit_tests {
             },
         );
         state.retry_stalled_frame(conn2, stale_att, now);
-        assert!(mailbox.lock().unwrap().queue.is_empty());
+        assert!(mailbox.lock().unwrap().is_empty());
 
         // OutboundOrBudget buffered frame (P1 slot already occupied -> parks Buffered { OutboundOrBudget }),
         // then once P1 frame pops, retry_budget_stalled_frames publishes it!
@@ -2267,11 +2273,11 @@ mod reactor_unit_tests {
                 stalled_remaining: 512 - used_with_parked,
             },
         );
-        mailbox.lock().unwrap().queue.clear();
+        mailbox.lock().unwrap().clear();
         state.handle_shard_event(ReactorEvent::SessionEnded { session: sid });
         assert!(state.conns[&conn_end].stalled_frames.is_empty());
         assert_eq!(state.core.connection_budget_used(conn_end).unwrap(), 0);
-        let sib_cmd = mailbox.lock().unwrap().queue.pop_front().expect("SessionEnded must retry sibling resync").0;
+        let sib_cmd = mailbox.lock().unwrap().pop_front().expect("SessionEnded must retry sibling resync").0;
         assert!(
             matches!(sib_cmd, ShardCmd::ViewSlotFree { attachment_id, force_full_sync: true, .. } if attachment_id == att_sib)
         );
@@ -2281,7 +2287,7 @@ mod reactor_unit_tests {
         let (conn_iso, st_iso, att_iso, mut peer_iso) =
             attach_conn_stream(&sock, &mut state, sid_keep, FrameCredit { max_frames: 1, max_bytes: 65_536 });
         set_stream_nonblocking(&peer_iso, true).unwrap();
-        mailbox.lock().unwrap().queue.clear();
+        mailbox.lock().unwrap().clear();
         state.conns[&conn_iso].inflight_shard_cmds.store(MAX_INFLIGHT_SHARD_CMDS_PER_CONN, Ordering::SeqCst);
         // Bulk RPC (`Commands`) is rejected with Busy while interactive `Text` is still admitted!
         state.execute_actions(
@@ -2305,9 +2311,9 @@ mod reactor_unit_tests {
             ],
             now,
         );
-        let dispatched_input = mailbox.lock().unwrap().queue.pop_front().expect("interactive input admitted").0;
+        let dispatched_input = mailbox.lock().unwrap().pop_front().expect("interactive input admitted").0;
         assert!(matches!(dispatched_input, ShardCmd::StreamMsg { msg: ClientMsg::Text { .. }, .. }));
-        assert!(mailbox.lock().unwrap().queue.is_empty(), "saturated bulk RPC must not be dispatched");
+        assert!(mailbox.lock().unwrap().is_empty(), "saturated bulk RPC must not be dispatched");
         // Verify Busy error was flushed to peer for the bulk RPC.
         let mut busy_bytes = [0u8; 256];
         let n = peer_iso.read(&mut busy_bytes).expect("Busy reply for saturated bulk RPC");
@@ -2336,9 +2342,9 @@ mod reactor_unit_tests {
             ],
             now,
         );
-        let dispatched_bulk = mailbox.lock().unwrap().queue.pop_front().expect("bulk RPC admitted").0;
+        let dispatched_bulk = mailbox.lock().unwrap().pop_front().expect("bulk RPC admitted").0;
         assert!(matches!(dispatched_bulk, ShardCmd::StreamMsg { msg: ClientMsg::Commands, .. }));
-        assert!(mailbox.lock().unwrap().queue.is_empty(), "saturated interactive input must not be dispatched");
+        assert!(mailbox.lock().unwrap().is_empty(), "saturated interactive input must not be dispatched");
 
         // 7. `poll_draining_unix` flushes queued tail bytes to peer and removes the draining entry.
         let mut drain_peer = connect_local_stream(&sock).unwrap();
@@ -2484,11 +2490,11 @@ mod reactor_unit_tests {
             make_frame(&"Z".repeat(260)),
             now,
         );
-        mailbox.lock().unwrap().queue.clear();
+        mailbox.lock().unwrap().clear();
         // Retry with unchanged remaining: MUST stay parked (zero ViewSlotFree thrashing).
         state.retry_budget_stalled_frames(conn_thrash, None, now);
         assert!(
-            mailbox.lock().unwrap().queue.is_empty(),
+            mailbox.lock().unwrap().is_empty(),
             "DeferredResync must not thrash while remaining == stalled_remaining"
         );
         assert!(state.conns[&conn_thrash].stalled_frames.contains_key(&att_thrash));
@@ -2518,7 +2524,7 @@ mod reactor_unit_tests {
         assert!(state.core.pop_outbound(conn_thrash).is_some());
         state.retry_budget_stalled_frames(conn_thrash, None, now);
         assert!(!state.conns[&conn_thrash].stalled_frames.contains_key(&att_thrash));
-        let woke = mailbox.lock().unwrap().queue.pop_front().expect("growth above stalled_remaining must wake").0;
+        let woke = mailbox.lock().unwrap().pop_front().expect("growth above stalled_remaining must wake").0;
         assert!(
             matches!(woke, ShardCmd::ViewSlotFree { attachment_id, force_full_sync: true, .. } if attachment_id == att_thrash)
         );
@@ -2559,8 +2565,7 @@ mod reactor_unit_tests {
         assert!(state.core.pop_outbound(conn_thrash).is_some());
         assert!(state.core.pop_outbound(conn_thrash).is_some());
         state.retry_budget_stalled_frames(conn_thrash, None, now);
-        let woke_b =
-            mailbox.lock().unwrap().queue.pop_front().expect("burst drain must wake transitioned Pacer stall").0;
+        let woke_b = mailbox.lock().unwrap().pop_front().expect("burst drain must wake transitioned Pacer stall").0;
         assert!(
             matches!(woke_b, ShardCmd::ViewSlotFree { attachment_id, force_full_sync: true, .. } if attachment_id == att_thrash)
         );

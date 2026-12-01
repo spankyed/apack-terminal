@@ -6,7 +6,8 @@
 //! - On Windows, each live session wraps [`apack_os::pty_windows::ConPtyBridge`] waking the
 //!   shard's `Condvar` via bounded channels and dropping its master handle off-shard on exit.
 //! - Every shard turn executes strictly:
-//!   1. **Tier 0** (control/interactive mailbox: input, resize, attach/detach, kill, signal, seek)
+//!   1. **Tier 0** (mailbox: the priority lane in full, then a bounded round-robin batch of client
+//!      commands; see [`ShardRunner::drain_mailbox`])
 //!   2. **Tier 1** (live PTY output round-robin, capped at `256 KiB` per session per turn)
 //!   3. **Tier 2** (session timers, child reap, 2 s kill escalation, cooperative idle compression)
 
@@ -41,7 +42,7 @@ use apack_os::pty_poller::{PollEvent, PollToken, PtyPoller};
 use apack_os::pty_windows::ConPtyBridge;
 use apack_os::tree::TreeGuard;
 use apack_proto::messages::{BrokerMsg, SessionSummary};
-use apack_proto::types::{BlobHash, ErrorCode, RequestId, SessionId, SignalTarget, StreamId};
+use apack_proto::types::{BlobHash, ErrorCode, NonZeroStreamId, RequestId, SessionId, SignalTarget, StreamId};
 use apack_vt_ghostty::GhosttyEngine;
 use apack_wal::{WalHandle, WalReader};
 
@@ -58,7 +59,7 @@ pub(crate) use lifecycle::shard_session_wait_timeout;
 pub(crate) use lifecycle::{maybe_compress_idle, parse_exit_status};
 #[cfg(test)]
 pub(crate) use protocol::should_notify_pty_drained;
-pub use protocol::{InflightCredit, ReactorEvent, ShardCmd, ShardHandle, ShardShared};
+pub use protocol::{InflightCredit, ReactorEvent, SHARD_JOIN_TIMEOUT, ShardCmd, ShardHandle, ShardShared};
 #[cfg(test)]
 pub(crate) use protocol::{
     PTY_INFLIGHT_SESSION_HIGH_WATER, PTY_INFLIGHT_SESSION_LOW_WATER, PTY_INFLIGHT_SHARD_LOW_WATER, crossed_low_water,
@@ -70,7 +71,7 @@ pub(crate) use pty_io::{drain_unix_pty_nonblocking, unix_pty_interest};
 pub(crate) use replay::{build_keyframe_engine, capture_keyframe, hydrate_slice_blobs, restore_machine_from_slice};
 
 use images::PendingImageLoad;
-use protocol::{FgVerifyReq, ShardTelemetryAtomics, ShardWake};
+use protocol::{ExitedOnDrop, FgVerifyReq, ShardTelemetryAtomics, ShardWake, ThreadExited};
 
 /// Per-session PTY read cap per shard turn (`256 KiB`) preventing one flood from starving siblings.
 pub const PTY_READ_QUANTUM_BYTES: usize = 262_144;
@@ -91,6 +92,12 @@ const TERMINATE_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Default scrollback line cap when a caller passes `scrollback_limit == 0` on `SpawnSpec`.
 const DEFAULT_SCROLLBACK_LINES: usize = 10_000;
+
+/// Most client commands one Tier 0 pass runs before PTY output and timers get their turn.
+pub(crate) const MAX_CLIENT_CMDS_PER_TURN: usize = 64;
+
+/// Tier 0 takes no further client command once its batch has run this long (`8 ms`).
+const TIER0_CLIENT_BUDGET: Duration = Duration::from_millis(8);
 
 /// Bounded queue depth for off-shard OSC 7501 foreground-process verification requests.
 const FG_VERIFY_QUEUE_CAP: usize = 64;
@@ -136,10 +143,10 @@ pub fn spawn_shard(
                 .collect();
             {
                 let mut state = fg_mailbox.lock().unwrap_or_else(|e| e.into_inner());
-                state.queue.push_back((
+                state.push_back(
                     ShardCmd::ForegroundVerified { session_id: req.session_id, results, from_worker: true },
                     None,
-                ));
+                );
                 state.woken = true;
             }
             fg_wake.wake();
@@ -151,7 +158,7 @@ pub fn spawn_shard(
     let inflight_drained: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         {
             let mut state = drained_mailbox.lock().unwrap_or_else(|e| e.into_inner());
-            state.queue.push_back((ShardCmd::PtyInflightDrained, None));
+            state.push_back(ShardCmd::PtyInflightDrained, None);
             state.woken = true;
         }
         drained_wake.wake();
@@ -161,7 +168,10 @@ pub fn spawn_shard(
     let worker_load = Arc::clone(&load);
     let worker_telemetry = Arc::clone(&telemetry);
     let worker_wake = wake.clone();
+    let exited = Arc::new(ThreadExited::default());
+    let worker_exited = Arc::clone(&exited);
     let thread = thread::Builder::new().name(format!("apack-shard-{shard_idx}")).spawn(move || {
+        let _exited = ExitedOnDrop(worker_exited);
         let mut runner = ShardRunner {
             shard_idx,
             shared,
@@ -191,11 +201,12 @@ pub fn spawn_shard(
             total_pty_bytes: 0,
             running: true,
             tearing_down_all: false,
+            detached_before_attach: HashSet::new(),
         };
         runner.run();
     })?;
 
-    Ok(ShardHandle { mailbox, wake, load, telemetry, thread: Some(thread) })
+    Ok(ShardHandle { mailbox, wake, load, telemetry, thread: Some(thread), exited })
 }
 
 pub(crate) enum LivePty {
@@ -349,6 +360,9 @@ pub(crate) struct ShardRunner {
     total_pty_bytes: u64,
     running: bool,
     tearing_down_all: bool,
+    /// Attachments whose `Detach` (priority lane) overtook their still-queued `Attach` (client
+    /// lane): the `Attach` is answered as usual and then detached at once.
+    detached_before_attach: HashSet<(ConnId, StreamAttachmentId)>,
 }
 
 impl ShardRunner {
@@ -377,10 +391,13 @@ impl ShardRunner {
             // Wait until next PTY readiness, mailbox wakeup, or earliest deadline.
             #[cfg(unix)]
             {
-                // Skip blocking poll if new mailbox commands arrived during Tier 1/2.
-                if !self.mailbox.lock().unwrap_or_else(|e| e.into_inner()).queue.is_empty() {
-                    continue;
-                }
+                // With commands still queued, poll without blocking: PTY output is read (Tier 1)
+                // between every two Tier 0 batches, however many commands are waiting.
+                let timeout = if self.mailbox.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+                    timeout
+                } else {
+                    Duration::ZERO
+                };
                 poll_events.clear();
                 if self.poller.poll(&mut poll_events, Some(timeout)).is_ok() {
                     self.handle_unix_poll_events(&poll_events);
@@ -442,14 +459,37 @@ impl ShardRunner {
         timeout
     }
 
-    fn drain_mailbox(&mut self) {
-        while self.running {
-            let entry = {
-                let mut state = self.mailbox.lock().unwrap_or_else(|e| e.into_inner());
-                state.queue.pop_front()
-            };
+    /// Tier 0: runs the priority lane in full (what was queued when the turn began), then a bounded
+    /// batch of client commands round-robin across connections: at most
+    /// [`MAX_CLIENT_CMDS_PER_TURN`], and no more once [`TIER0_CLIENT_BUDGET`] has passed or a
+    /// priority command has arrived. At least one client command runs per turn, so a backlog always
+    /// moves, and PTY reads and timers run between every two batches however long one command takes.
+    pub(crate) fn drain_mailbox(&mut self) {
+        let priority = self.mailbox.lock().unwrap_or_else(|e| e.into_inner()).priority_len();
+        for _ in 0..priority {
+            if !self.running {
+                return;
+            }
+            let entry = self.mailbox.lock().unwrap_or_else(|e| e.into_inner()).pop_priority();
             let Some((cmd, permit)) = entry else {
                 break;
+            };
+            self.handle_cmd(cmd, permit);
+        }
+        let started = Instant::now();
+        for ran in 0..MAX_CLIENT_CMDS_PER_TURN {
+            if !self.running {
+                return;
+            }
+            let entry = {
+                let mut state = self.mailbox.lock().unwrap_or_else(|e| e.into_inner());
+                if ran != 0 && (state.priority_len() != 0 || started.elapsed() >= TIER0_CLIENT_BUDGET) {
+                    return;
+                }
+                state.pop_client()
+            };
+            let Some((cmd, permit)) = entry else {
+                return;
             };
             self.handle_cmd(cmd, permit);
         }
@@ -507,20 +547,27 @@ impl ShardRunner {
             }
             ShardCmd::Attach { session_id, conn, req_id, stream_id, attachment_id, flags, initial_viewport } => {
                 self.handle_attach(session_id, conn, req_id, stream_id, attachment_id, flags, initial_viewport, permit);
-            }
-            ShardCmd::Detach { session_id, conn, stream_id, attachment_id } => {
-                let key = (conn, stream_id);
-                let mut effects = Vec::new();
-                if let Some(sess) = self.sessions.get_mut(&session_id) {
-                    sess.view_slot_free.remove(&attachment_id);
-                    sess.raw_output_subs.remove(&attachment_id);
-                    if sess.machine.attachment_of(key) == Some(attachment_id) {
-                        sess.machine.detach_stream(key, &mut effects);
-                        self.apply_effects(session_id, effects);
-                    }
+                if self.detached_before_attach.remove(&(conn, attachment_id)) {
+                    self.detach(session_id, conn, stream_id, attachment_id);
                 }
             }
+            ShardCmd::Detach { session_id, conn, stream_id, attachment_id } => {
+                let attached = self
+                    .sessions
+                    .get(&session_id)
+                    .is_some_and(|s| s.machine.attachment_of((conn, stream_id)) == Some(attachment_id));
+                if !attached
+                    && self.mailbox.lock().unwrap_or_else(|e| e.into_inner()).has_queued_attach(conn, attachment_id)
+                {
+                    self.detached_before_attach.insert((conn, attachment_id));
+                }
+                self.detach(session_id, conn, stream_id, attachment_id);
+            }
             ShardCmd::CancelConnWaiters { conn } => {
+                // The connection is gone: what it still has queued answers nobody.
+                let dropped = self.mailbox.lock().unwrap_or_else(|e| e.into_inner()).take_client_commands(conn);
+                drop(dropped);
+                self.detached_before_attach.retain(|(c, _)| *c != conn);
                 for sess in self.sessions.values_mut() {
                     sess.machine.cancel_waiters_for_conn(conn);
                 }
@@ -577,7 +624,7 @@ impl ShardRunner {
                     self.sync_pty_interest(session_id);
                 }
             }
-            ShardCmd::ListSessions { list_id } => {
+            ShardCmd::ListSessions { list_id, conn: _ } => {
                 let sessions = self.sessions.values().map(LiveSession::summary).collect();
                 self.emit(ReactorEvent::SessionListPart { list_id, sessions, permit });
             }
@@ -631,6 +678,26 @@ impl ShardRunner {
             }
             ShardCmd::Shutdown => {
                 self.running = false;
+            }
+        }
+    }
+
+    /// Detaches `(conn, stream_id)` from `session_id` if it is still bound to `attachment_id`.
+    fn detach(
+        &mut self,
+        session_id: SessionId,
+        conn: ConnId,
+        stream_id: NonZeroStreamId,
+        attachment_id: StreamAttachmentId,
+    ) {
+        let key = (conn, stream_id);
+        let mut effects = Vec::new();
+        if let Some(sess) = self.sessions.get_mut(&session_id) {
+            sess.view_slot_free.remove(&attachment_id);
+            sess.raw_output_subs.remove(&attachment_id);
+            if sess.machine.attachment_of(key) == Some(attachment_id) {
+                sess.machine.detach_stream(key, &mut effects);
+                self.apply_effects(session_id, effects);
             }
         }
     }

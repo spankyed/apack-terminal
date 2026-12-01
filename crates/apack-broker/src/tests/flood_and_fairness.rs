@@ -126,3 +126,115 @@ fn audit_b1_pty_event_flood_is_bounded_in_flight_to_the_reactor() {
         flood_into_a_reactor_that_never_drains(r#"yes "$(printf '\033]9;x\007')""#, SubFlags::EVENTS, SUBSCRIBERS);
     assert!(bytes <= PTY_INFLIGHT_BOUND, "{bytes} bytes of notifications piled up in flight");
 }
+
+/// Lets one shared Unix socket be read by one thread while another writes it.
+#[cfg(unix)]
+struct SharedStream(std::sync::Arc<interprocess::local_socket::Stream>);
+
+#[cfg(unix)]
+impl Read for SharedStream {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        let mut s: &interprocess::local_socket::Stream = &self.0;
+        s.read(b)
+    }
+}
+
+#[cfg(unix)]
+impl Write for SharedStream {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        let mut s: &interprocess::local_socket::Stream = &self.0;
+        s.write(b)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Audit M1 (`audit_mailbox_flood_starves_sibling_session`): one client pipelining expensive
+/// stream requests (`SetSearch` over a 50,000-line scrollback) on a one-shard broker must not
+/// freeze another client's session on that shard: the victim's output still arrives and its
+/// `Wait` is answered in time.
+///
+/// Timing: the victim's marker is printed 1 s after spawn and its wait allows 3 s, so the bound
+/// holds with 2 s to spare however slow each `SetSearch` is, as long as one runs per turn.
+#[cfg(unix)]
+#[test]
+fn audit_m1_a_client_flooding_expensive_requests_does_not_freeze_its_shard() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let tmp = tempdir().unwrap();
+    let sock = unique_endpoint(tmp.path(), "m1-starve");
+    let mut cfg = BrokerConfig::for_socket(&sock);
+    cfg.shard_count = 1;
+    let mut handle = BrokerServer::bind(cfg).unwrap().spawn().unwrap();
+
+    let mut victim = BrokerClient::connect(handle.socket_path(), &AuthConfig::None, "victim").unwrap();
+    let _ = victim.acquire_lease(LeaseKind::BrokerImmediate).unwrap();
+
+    let raw = Arc::new(apack_os::transport::connect_local_stream(handle.socket_path()).unwrap());
+    let mut attacker = BrokerClient::handshake(SharedStream(Arc::clone(&raw)), &AuthConfig::None, "attacker").unwrap();
+    let mut spec = echo_command_spec("ATTACKER", None, None);
+    spec.argv = vec![
+        String::from("/bin/sh"),
+        String::from("-c"),
+        String::from("seq 1 60000; printf 'FILLED_OK\\r\\n'; sleep 60"),
+    ];
+    spec.scrollback_limit = 50_000;
+    let (attacker_session, _) = attacker.spawn(spec).unwrap();
+    assert_eq!(
+        attacker.wait(attacker_session, WaitCondition::Text(String::from("FILLED_OK")), 15_000).unwrap(),
+        WaitOutcome::Met
+    );
+    let st = NonZeroStreamId::new(1).unwrap();
+    attacker
+        .attach(
+            attacker_session,
+            st,
+            SubFlags::from_bits(SubFlags::VIEW).unwrap(),
+            None,
+            0,
+            FrameCredit { max_frames: 1, max_bytes: 1024 },
+        )
+        .unwrap();
+
+    // Flood: batches of 512 pipelined `SetSearch` frames, written as fast as the broker reads them,
+    // with a reader draining the replies so the attacker is never closed as a slow reader.
+    let mut batch = Vec::new();
+    let search = ClientMsg::SetSearch { query: String::from("zq-no-such-needle"), case_sensitive: true };
+    for i in 0..512u32 {
+        search.encode_to_frame(st.as_stream_id(), RequestId::from_raw(1000 + i), &mut batch).unwrap();
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let (raw, stop) = (Arc::clone(&raw), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            let mut tx: &interprocess::local_socket::Stream = &raw;
+            while !stop.load(Ordering::Relaxed) && tx.write_all(&batch).is_ok() {}
+        })
+    };
+    let reader = {
+        let raw = Arc::clone(&raw);
+        std::thread::spawn(move || {
+            let mut rx: &interprocess::local_socket::Stream = &raw;
+            let mut buf = vec![0u8; 1 << 16];
+            while rx.read(&mut buf).is_ok_and(|n| n != 0) {}
+        })
+    };
+
+    let mut victim_spec = echo_command_spec("x", None, None);
+    victim_spec.argv = vec![
+        String::from("/bin/sh"),
+        String::from("-c"),
+        String::from("sleep 1; printf 'MARKER_LATE\\r\\n'; sleep 30"),
+    ];
+    let (victim_session, _) = victim.spawn(victim_spec).unwrap();
+    let outcome = victim.wait(victim_session, WaitCondition::Text(String::from("MARKER_LATE")), 3_000).unwrap();
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = apack_os::transport::hang_up(&raw);
+    let _ = writer.join();
+    let _ = reader.join();
+    let _ = handle.shutdown();
+    assert_eq!(outcome, WaitOutcome::Met, "a sibling's flood of expensive requests froze the victim's session");
+}

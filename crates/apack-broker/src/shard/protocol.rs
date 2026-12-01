@@ -1,13 +1,11 @@
 //! Shard mailbox command/event protocol, wake primitives, and shared broker handles.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
-#[cfg(windows)]
-use std::sync::Condvar;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use apack_core::flow::OutboundPriority;
 use apack_core::lease::ConnId;
@@ -441,6 +439,8 @@ pub enum ShardCmd {
     ListSessions {
         /// Broker-allocated aggregation ID.
         list_id: u64,
+        /// Requesting connection.
+        conn: ConnId,
     },
     /// Tear down all non-kept sessions whose IDs are NOT in `pinned`.
     TeardownNonKept {
@@ -484,12 +484,152 @@ pub enum ShardCmd {
     Shutdown,
 }
 
-/// Mailbox queue paired with a `woken` flag under the same mutex so Windows `ConPtyBridge`
-/// notifications can never be lost between draining output and waiting on `Condvar`.
+/// Which queue of a shard's mailbox a command waits in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lane {
+    /// Lifecycle commands and the shard's own feedback: cheap, never more of them than sessions,
+    /// connections or permits allow, and run in full at the start of every turn.
+    Priority,
+    /// A client's own requests: one FIFO per connection, served round-robin, a bounded batch per turn.
+    Client(ConnId),
+}
+
+impl ShardCmd {
+    /// The mailbox lane this command waits in.
+    ///
+    /// `SetKept` rides the priority lane so a client's "keep this" can never be overtaken by the
+    /// teardown its own disconnect triggers; `Detach` does so that a client leaving a stream stops
+    /// its queued work at once (`ShardRunner::detach` handles a `Detach` that overtakes its `Attach`).
+    pub(crate) fn lane(&self) -> Lane {
+        match self {
+            Self::Spawn { conn, .. }
+            | Self::Rewind { conn, .. }
+            | Self::Seek { conn, .. }
+            | Self::Signal { conn, .. }
+            | Self::Owns { conn, .. }
+            | Self::Wait { conn, .. }
+            | Self::Attach { conn, .. }
+            | Self::StreamMsg { conn, .. }
+            | Self::ViewSlotFree { conn, .. }
+            | Self::ListSessions { conn, .. } => Lane::Client(*conn),
+            Self::Kill { .. }
+            | Self::SetKept { .. }
+            | Self::Detach { .. }
+            | Self::CancelConnWaiters { .. }
+            | Self::PtyInflightDrained
+            | Self::SetPtyPaused { .. }
+            | Self::TeardownNonKept { .. }
+            | Self::TeardownAll
+            | Self::SessionUnpinned { .. }
+            | Self::TeardownSession { .. }
+            | Self::ForegroundVerified { .. }
+            | Self::ImageSourceLoaded { .. }
+            | Self::Shutdown => Lane::Priority,
+        }
+    }
+}
+
+/// One queued mailbox entry: a command and the permit (if any) it holds.
+pub(crate) type QueuedCmd = (ShardCmd, Option<Arc<ShardCmdPermit>>);
+
+/// A shard's mailbox: a priority lane and one client lane per connection, paired with a `woken`
+/// flag under the same mutex so Windows `ConPtyBridge` notifications can never be lost between
+/// draining output and waiting on `Condvar`.
 #[derive(Default)]
 pub(crate) struct ShardMailboxState {
-    pub(crate) queue: VecDeque<(ShardCmd, Option<Arc<ShardCmdPermit>>)>,
+    priority: VecDeque<QueuedCmd>,
+    clients: HashMap<ConnId, VecDeque<QueuedCmd>>,
+    /// Round-robin order of the connections with queued client commands (each listed once).
+    client_order: VecDeque<ConnId>,
     pub(crate) woken: bool,
+}
+
+impl ShardMailboxState {
+    /// Queues `cmd` in its lane ([`ShardCmd::lane`]).
+    pub(crate) fn push_back(&mut self, cmd: ShardCmd, permit: Option<Arc<ShardCmdPermit>>) {
+        match cmd.lane() {
+            Lane::Priority => self.priority.push_back((cmd, permit)),
+            Lane::Client(conn) => {
+                let queue = self.clients.entry(conn).or_default();
+                if queue.is_empty() {
+                    self.client_order.push_back(conn);
+                }
+                queue.push_back((cmd, permit));
+            }
+        }
+    }
+
+    /// Returns `true` when no command is queued in any lane.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.priority.is_empty() && self.clients.is_empty()
+    }
+
+    /// Number of commands waiting in the priority lane.
+    pub(crate) fn priority_len(&self) -> usize {
+        self.priority.len()
+    }
+
+    /// Takes the oldest priority command.
+    pub(crate) fn pop_priority(&mut self) -> Option<QueuedCmd> {
+        self.priority.pop_front()
+    }
+
+    /// Takes the next client command, round-robin across connections.
+    pub(crate) fn pop_client(&mut self) -> Option<QueuedCmd> {
+        while let Some(conn) = self.client_order.pop_front() {
+            let Some(queue) = self.clients.get_mut(&conn) else {
+                continue;
+            };
+            let entry = queue.pop_front();
+            if queue.is_empty() {
+                self.clients.remove(&conn);
+            } else {
+                self.client_order.push_back(conn);
+            }
+            if entry.is_some() {
+                return entry;
+            }
+        }
+        None
+    }
+
+    /// Takes the next command in the order a turn runs them: priority lane first, then clients.
+    #[cfg(test)]
+    pub(crate) fn pop_front(&mut self) -> Option<QueuedCmd> {
+        self.pop_priority().or_else(|| self.pop_client())
+    }
+
+    /// Drops every queued command.
+    #[cfg(test)]
+    pub(crate) fn clear(&mut self) {
+        self.priority.clear();
+        self.clients.clear();
+        self.client_order.clear();
+    }
+
+    /// Removes and returns every queued client command of `conn` except `Spawn` and `Rewind`, which
+    /// stay queued: what they start outlives the request (a kept session) and the reactor counts
+    /// them until they report back.
+    pub(crate) fn take_client_commands(&mut self, conn: ConnId) -> Vec<QueuedCmd> {
+        let Some(queue) = self.clients.remove(&conn) else {
+            return Vec::new();
+        };
+        let (kept, taken): (VecDeque<QueuedCmd>, VecDeque<QueuedCmd>) =
+            queue.into_iter().partition(|(cmd, _)| matches!(cmd, ShardCmd::Spawn { .. } | ShardCmd::Rewind { .. }));
+        if kept.is_empty() {
+            self.client_order.retain(|c| *c != conn);
+        } else {
+            self.clients.insert(conn, kept);
+        }
+        taken.into_iter().collect()
+    }
+
+    /// Returns `true` if an `Attach` for `attachment_id` from `conn` is still queued.
+    pub(crate) fn has_queued_attach(&self, conn: ConnId, attachment_id: StreamAttachmentId) -> bool {
+        self.clients.get(&conn).is_some_and(|queue| {
+            queue.iter().any(|(cmd, _)| matches!(cmd, ShardCmd::Attach { attachment_id: a, .. } if *a == attachment_id))
+        })
+    }
 }
 
 /// Platform-neutral wake handle for notifying a sleeping shard thread.
@@ -532,6 +672,7 @@ pub struct ShardHandle {
     pub(super) load: Arc<AtomicUsize>,
     pub(super) telemetry: Arc<ShardTelemetryAtomics>,
     pub(super) thread: Option<JoinHandle<()>>,
+    pub(super) exited: Arc<ThreadExited>,
 }
 
 impl ShardHandle {
@@ -545,6 +686,7 @@ impl ShardHandle {
             load: Arc::new(AtomicUsize::new(0)),
             telemetry: Arc::new(ShardTelemetryAtomics::default()),
             thread: None,
+            exited: Arc::new(ThreadExited::default()),
         };
         (handle, mailbox)
     }
@@ -572,18 +714,75 @@ impl ShardHandle {
     pub fn send_with_permit(&self, cmd: ShardCmd, permit: Option<Arc<ShardCmdPermit>>) {
         {
             let mut state = self.mailbox.lock().unwrap_or_else(|e| e.into_inner());
-            state.queue.push_back((cmd, permit));
+            state.push_back(cmd, permit);
             state.woken = true;
         }
         self.wake.wake();
     }
 
-    /// Signals shutdown and joins the shard thread cleanly.
-    pub fn shutdown(&mut self) {
+    /// Asks the shard to tear down its sessions and exit, without waiting.
+    pub fn request_shutdown(&self) {
         self.send(ShardCmd::Shutdown);
+    }
+
+    /// Waits until `deadline` for the shard thread to exit, joining it if it did. A shard still
+    /// running at the deadline (stuck in one expensive command) is left to finish on its own, so a
+    /// broker shutting down never waits on it without bound. Returns `true` if the thread exited.
+    pub fn join_until(&mut self, deadline: Instant) -> bool {
+        if !self.exited.wait_until(deadline) {
+            self.thread.take();
+            return false;
+        }
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
+        true
+    }
+
+    /// Signals shutdown and joins the shard thread, waiting at most [`SHARD_JOIN_TIMEOUT`].
+    pub fn shutdown(&mut self) {
+        self.request_shutdown();
+        self.join_until(Instant::now() + SHARD_JOIN_TIMEOUT);
+    }
+}
+
+/// Longest a broker shutting down waits for a shard thread to exit (`5 s`).
+pub const SHARD_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Set when a shard thread exits, whether it returned or unwound, so a join can be bounded.
+#[derive(Default)]
+pub(crate) struct ThreadExited {
+    done: Mutex<bool>,
+    cond: Condvar,
+}
+
+impl ThreadExited {
+    /// Marks the thread exited.
+    pub(crate) fn set(&self) {
+        *self.done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.cond.notify_all();
+    }
+
+    /// Waits until the thread exits or `deadline` passes, returning whether it exited.
+    pub(crate) fn wait_until(&self, deadline: Instant) -> bool {
+        let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            done = self.cond.wait_timeout(done, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        true
+    }
+}
+
+/// Marks a [`ThreadExited`] when dropped, which happens on return and on unwind alike.
+pub(crate) struct ExitedOnDrop(pub(crate) Arc<ThreadExited>);
+
+impl Drop for ExitedOnDrop {
+    fn drop(&mut self) {
+        self.0.set();
     }
 }
 

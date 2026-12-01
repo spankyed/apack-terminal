@@ -61,7 +61,7 @@ pub(crate) fn drain_conpty_quantum(
 /// lost wakeups from `ConPtyBridge` output pushes), or `timeout` elapses.
 pub(crate) fn wait_for_win_mailbox(mailbox: &Mutex<ShardMailboxState>, cond: &Condvar, timeout: Duration) {
     let mut state = mailbox.lock().unwrap_or_else(|e| e.into_inner());
-    if state.queue.is_empty() && !state.woken {
+    if state.is_empty() && !state.woken {
         let (guard, _) = cond.wait_timeout(state, timeout).unwrap_or_else(|e| e.into_inner());
         state = guard;
     }
