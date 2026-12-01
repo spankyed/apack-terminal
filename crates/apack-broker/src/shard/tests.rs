@@ -2553,6 +2553,46 @@ mod image_source_shard_tests {
         assert_eq!(paced, cursor_text(&runner, reference), "paced feeding must leave the same screen");
     }
 
+    /// Audit B3: cheap output that grows a session's slices back to their largest buys no costly
+    /// slice. The `DECCOLM` storm after it is fed at most four sequences a slice, and a turn feeds
+    /// only what its slices hold, round after round.
+    #[test]
+    fn audit_b3_cheap_output_buys_no_costly_slice() {
+        let (mut runner, _rx) = make_test_runner();
+        let sid = SessionId::new(1).unwrap();
+        insert_filled_session(&mut runner, sid, false, 10_000);
+        let storm: Vec<u8> = DECCOLM_UNIT.iter().copied().cycle().take(4096).collect();
+        let mut turn = 0u64;
+        for round in 0..3 {
+            // Cheap output (and what is left of the last storm) until the slice is at its largest.
+            loop {
+                turn += 1;
+                assert!(turn < 100_000, "round {round}: the slice must grow back");
+                runner.turn = turn;
+                runner.feed_vt_backlogs();
+                let sess = &runner.sessions[&sid];
+                if sess.vt_backlog.is_empty() && sess.vt_budget.slice() == VT_SLICE_MAX_BYTES {
+                    break;
+                }
+                if sess.vt_backlog.is_empty() {
+                    runner.ingest_pty_bytes(sid, &[b'a'; 64]);
+                }
+            }
+            turn += 1;
+            runner.turn = turn;
+            runner.ingest_pty_bytes(sid, &storm);
+            let sess = &runner.sessions[&sid];
+            let fed = storm.len() - sess.vt_backlog.len();
+            let escapes = storm[..fed].iter().filter(|&&b| b == 0x1b).count();
+            let slices = sess.vt_budget.slices() as usize;
+            assert!(slices >= 1, "round {round}");
+            assert!(
+                escapes <= slices * apack_vt_ghostty::MAX_FEED_SLICE_ESCAPES,
+                "round {round}: {escapes} sequences fed in {slices} slices"
+            );
+        }
+    }
+
     /// Audit B3: with `image_files`, the APC scanner path keeps to the same budget.
     #[test]
     fn audit_b3_the_image_scanner_path_keeps_to_the_vt_budget() {

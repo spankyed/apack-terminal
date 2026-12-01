@@ -23,7 +23,8 @@ use crate::input::consumed;
 use crate::placeholders::{PLACEHOLDER, PlaceholderRun, Said, fit};
 use crate::rows::{ROW_LINK_BYTES, fits_row_text, intern_link};
 use crate::{
-    GLOBAL_IMAGE_STORE_BYTES, GLOBAL_SCROLLBACK_PRESSURE_BYTES, SESSION_IMAGE_STORAGE_BYTES, UNKNOWN_OSC_MAX_BYTES,
+    GLOBAL_IMAGE_STORE_BYTES, GLOBAL_SCROLLBACK_PRESSURE_BYTES, MAX_FEED_SLICE_ESCAPES, SESSION_IMAGE_STORAGE_BYTES,
+    UNKNOWN_OSC_MAX_BYTES, escape_capped_len,
 };
 
 fn grid(cols: u16, rows: u16) -> GridSize {
@@ -2092,6 +2093,45 @@ fn audit_b3_feed_paced_slices_as_told_and_stops_where_told() {
     let with_apc = b"ab\x1b_Gi=1;AAAA\x1b\\cd";
     let (consumed, entered) = apc_vt.feed_paced(with_apc, true, &mut Vec::new(), &mut |_| 1);
     assert_eq!((consumed, entered), (4, true), "stops right after the APC introducer");
+}
+
+/// Audit B3: a slice holds at most four `ESC` bytes however large `pace` lets it be, so cheap
+/// output cannot make room for a slice of hundreds of costly sequences (`DECCOLM`), and where the
+/// slices are cut leaves the terminal as one whole feed would.
+#[test]
+fn audit_b3_a_slice_holds_at_most_four_escapes() {
+    assert_eq!(MAX_FEED_SLICE_ESCAPES, 4);
+    assert_eq!(escape_capped_len(b""), 0);
+    assert_eq!(escape_capped_len(b"plain text"), 10);
+    assert_eq!(escape_capped_len(b"\x1b\x1b\x1b\x1b"), 4, "four is one slice");
+    assert_eq!(escape_capped_len(b"\x1b\x1b\x1b\x1b\x1b"), 4, "the fifth starts the next");
+    assert_eq!(escape_capped_len(b"a\x1b[1mb\x1b[0mc\x1b[2md\x1b[0me\x1b[1mf"), 21);
+    assert_eq!(escape_capped_len(b"\x9b?3h\x9b?3h\x9b?3h\x9b?3h\x9b?3h"), 20, "an 8-bit CSI at ground is text");
+
+    let mut bytes = vec![b'a'; 4000];
+    for _ in 0..50 {
+        bytes.extend_from_slice(b"\x1b[?40h\x1b[?3h\x1b[?3l");
+    }
+    bytes.extend_from_slice(b"\x1b[1mbold\x1b[0m done");
+    let mut whole = GhosttyEngine::new(GhosttyConfig::new(grid(40, 5))).unwrap();
+    whole.feed(&bytes, &mut Vec::new());
+
+    let mut paced = GhosttyEngine::new(GhosttyConfig::new(grid(40, 5))).unwrap();
+    let mut told = Vec::new();
+    let (consumed, _) = paced.feed_paced(&bytes, false, &mut Vec::new(), &mut |fed| {
+        told.push(fed);
+        usize::MAX
+    });
+    assert_eq!(consumed, bytes.len());
+    let mut at = 0;
+    for &n in &told[1..] {
+        let escapes = bytes[at..at + n].iter().filter(|&&b| b == 0x1b).count();
+        assert!(escapes <= MAX_FEED_SLICE_ESCAPES, "a slice of {n} bytes at {at} holds {escapes}");
+        at += n;
+    }
+    assert_eq!(at, bytes.len());
+    assert!(told[1..].len() >= 150 / MAX_FEED_SLICE_ESCAPES, "{} slices", told.len() - 1);
+    assert_eq!(screen_text(&paced), screen_text(&whole));
 }
 
 fn kitty_px(rgba: [u8; 4]) -> String {

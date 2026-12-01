@@ -10,7 +10,7 @@ use ghostty_vt_rs_sys as sys;
 use crate::image_store::encode_png_pixels;
 use crate::input::query_mode;
 use crate::rows::VirtualImageInfo;
-use crate::{KITTY_TRANSFER_MAX_BYTES, MAX_FEED_SLICE_BYTES, MAX_IMAGE_PLACEMENTS};
+use crate::{KITTY_TRANSFER_MAX_BYTES, MAX_FEED_SLICE_BYTES, MAX_IMAGE_PLACEMENTS, escape_capped_len};
 
 use super::ffi_queries::{
     copy_kitty_pixels, handle_at_ground, hash_viewport_row, image_bytes_per_screen, placement_counts, query_alt_screen,
@@ -711,7 +711,7 @@ impl GhosttyEngine {
     /// the slice before took (`0` before the first); answering `0` stops the feed there, so fewer
     /// than `bytes.len()` may be consumed. It is asked once more after the last slice, to be told
     /// what that slice took, and that answer is ignored. A slice ends early at an OSC end (and at an
-    /// APC introducer when `stop_on_apc`).
+    /// APC introducer when `stop_on_apc`), and before an `ESC` past [`crate::MAX_FEED_SLICE_ESCAPES`].
     pub fn feed_paced(
         &mut self,
         bytes: &[u8],
@@ -735,6 +735,7 @@ impl GhosttyEngine {
                 break;
             }
             let window = &rest[..rest.len().min(allowed).min(MAX_FEED_SLICE_BYTES)];
+            let window = &window[..escape_capped_len(window)];
             let screen = usize::from(self.alt_screen);
             // An APC just opened is classified by its first byte, before it is written.
             if self.kitty.apc == ApcState::Opened {

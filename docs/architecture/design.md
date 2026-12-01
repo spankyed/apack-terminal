@@ -82,7 +82,12 @@ Repeatable throughput, frame-budget, scrollback, WAL, and proxy-RTT benchmarks l
     has spent `4 ms` of VT time in a turn, what it read and has not fed waits in its backlog, its PTY
     is not read again that turn, and the backlog is fed first next turn. A slice costing more than
     `500 µs` shrinks the session's next slices to fit that at the rate it showed (down to one byte),
-    and cheap slices double them back, so a turn overruns the budget by at most one slice. A session
+    and cheap slices double them back, so a turn overruns the budget by at most one slice. A slice
+    also ends before its fifth `ESC` (`MAX_FEED_SLICE_ESCAPES`): every sequence leaves ground with
+    an `ESC`, so a slice runs at most four sequences, each bounded by its own cap, however cheap the
+    output before it was (sizing alone let 64 bytes of text grow the slice back for 4 KiB of
+    `DECCOLM`, hundreds of reflows in one slice). Where a slice is cut never changes the terminal:
+    `libghostty-vt` parses every byte as it would in one write. A session
     that exits ends once its backlog is fed, and its PTY's tail is read only behind it. No option in
     the shipped `libghostty-vt` headers pins mode 40 off (`MODE_DEFAULT` sets a reset default the
     program can still change); pinning it would need an upstream option.

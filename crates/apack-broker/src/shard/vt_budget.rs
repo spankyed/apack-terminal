@@ -7,7 +7,12 @@
 //! and its PTY is not read again until the next turn, so every other session on the shard gets its
 //! turn whatever one session's output costs. A slice that alone costs more than [`VT_SLICE_TARGET`]
 //! shrinks that session's next slices to fit the target at the rate it showed; cheap slices double
-//! them back up to [`VT_SLICE_MAX_BYTES`]. So a turn overruns the budget by at most one slice.
+//! them back up to [`VT_SLICE_MAX_BYTES`]. So a turn overruns the budget by at most one slice, and
+//! a slice is bounded however cheap the output before it was: it holds at most
+//! [`apack_vt_ghostty::MAX_FEED_SLICE_ESCAPES`] escape sequences, each bounded by its own cap (a
+//! `DECCOLM` is one reflow of a scrollback capped at 10,000 lines). Sizing alone would not do: a
+//! session can grow its slices back with cheap output and then fill a 4 KiB slice with hundreds of
+//! `DECCOLM`s.
 
 use std::time::Duration;
 
