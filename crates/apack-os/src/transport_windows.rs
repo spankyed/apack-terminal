@@ -30,7 +30,7 @@ use windows_sys::Win32::System::Console::{
 };
 use windows_sys::Win32::System::IO::CancelIoEx;
 use windows_sys::Win32::System::Pipes::{DisconnectNamedPipe, WaitNamedPipeW};
-use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS};
+use windows_sys::Win32::System::Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS};
 
 /// How long a client waits for a pipe instance of the broker's name to become free before giving up.
 ///
@@ -61,6 +61,28 @@ const WINDOWS_DETACHED_FLAGS: u32 = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
 pub fn configure_detached_command(cmd: &mut std::process::Command) {
     use std::os::windows::process::CommandExt;
     cmd.creation_flags(WINDOWS_DETACHED_FLAGS);
+}
+
+/// Spawns `cmd` detached from the caller's console and, where the caller's job allows it, out of
+/// that job too.
+///
+/// A proxy started by a terminal or IDE is often in a job that ends with it (Windows Terminal and VS
+/// Code use `KILL_ON_JOB_CLOSE`), and a broker left in that job dies with the proxy that started it,
+/// sessions and all. `CREATE_BREAKAWAY_FROM_JOB` takes it out, but "if the calling process is
+/// associated with a job, the job must set the `JOB_OBJECT_LIMIT_BREAKAWAY_OK` limit"
+/// (<https://learn.microsoft.com/en-us/windows/win32/procthread/process-creation-flags>), and
+/// `CreateProcess` refuses with `ERROR_ACCESS_DENIED` when it does not. Then the broker is started as
+/// before, inside the job.
+pub fn spawn_detached(cmd: &mut std::process::Command) -> io::Result<std::process::Child> {
+    use std::os::windows::process::CommandExt;
+    cmd.creation_flags(WINDOWS_DETACHED_FLAGS | CREATE_BREAKAWAY_FROM_JOB);
+    match cmd.spawn() {
+        Err(err) if err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+            cmd.creation_flags(WINDOWS_DETACHED_FLAGS);
+            cmd.spawn()
+        }
+        spawned => spawned,
+    }
 }
 
 fn should_close_old_stderr(old: HANDLE, stdin: HANDLE, stdout: HANDLE, new_handle: HANDLE) -> bool {
@@ -921,6 +943,104 @@ mod tests {
         stuck.complete();
         assert!(stuck.wait(Duration::ZERO), "a completed latch does not wait");
         assert!(!is_terminating_event(0) && !is_terminating_event(1) && !is_terminating_event(3));
+    }
+
+    /// LOW: a detached broker leaves the proxy's job when that job allows breakaway, and is still
+    /// started (inside the job) when it does not.
+    #[test]
+    fn spawn_detached_breaks_away_from_a_job_that_allows_it_and_falls_back_otherwise() {
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, QueryInformationJobObject,
+            SetInformationJobObject,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        struct ReapGuard(std::process::Child);
+        impl Drop for ReapGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        /// A job with `limits`, owned; the test process is put in it, which nothing undoes (each
+        /// test runs in a process of its own under nextest).
+        fn job_with(limits: u32) -> OwnedHandle {
+            // SAFETY: creates an unnamed job and sets its extended limits from a zeroed, correctly
+            // sized structure; the handle is checked and owned immediately.
+            unsafe {
+                let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                assert!(!job.is_null(), "CreateJobObjectW: {}", io::Error::last_os_error());
+                let job = OwnedHandle::from_raw_handle(job as RawHandle);
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                info.BasicLimitInformation.LimitFlags = limits;
+                assert_ne!(
+                    SetInformationJobObject(
+                        job.as_raw_handle() as HANDLE,
+                        JobObjectExtendedLimitInformation,
+                        std::ptr::from_ref(&info).cast(),
+                        size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                    ),
+                    0
+                );
+                assert_ne!(AssignProcessToJobObject(job.as_raw_handle() as HANDLE, GetCurrentProcess()), 0);
+                job
+            }
+        }
+
+        fn in_job(child: &std::process::Child, job: &OwnedHandle) -> bool {
+            let mut result = 0;
+            // SAFETY: both handles are live; `result` is a valid out-pointer.
+            assert_ne!(
+                unsafe { IsProcessInJob(child.as_raw_handle() as HANDLE, job.as_raw_handle() as HANDLE, &mut result) },
+                0
+            );
+            result != 0
+        }
+
+        fn sleeper() -> std::process::Command {
+            let mut cmd = std::process::Command::new("cmd.exe");
+            cmd.args(["/C", "ping -n 30 127.0.0.1 >nul"]);
+            cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null());
+            cmd.stderr(std::process::Stdio::null());
+            cmd
+        }
+
+        // A job this test process was already in (a CI runner's) decides breakaway too; read it first.
+        // SAFETY: `GetCurrentProcess` is a pseudo-handle; a null job asks about any job; `outer` and
+        // `info` are valid out-pointers, and a null job handle queries the caller's own job.
+        let outer_forbids_breakaway = unsafe {
+            let mut outer = 0;
+            assert_ne!(IsProcessInJob(GetCurrentProcess(), std::ptr::null_mut(), &mut outer), 0);
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            outer != 0
+                && QueryInformationJobObject(
+                    std::ptr::null_mut(),
+                    JobObjectExtendedLimitInformation,
+                    std::ptr::from_mut(&mut info).cast(),
+                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                    std::ptr::null_mut(),
+                ) != 0
+                && info.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_BREAKAWAY_OK == 0
+        };
+
+        let permissive = job_with(JOB_OBJECT_LIMIT_BREAKAWAY_OK);
+        let broke_away = ReapGuard(spawn_detached(&mut sleeper()).expect("spawn in a job that allows breakaway"));
+        if outer_forbids_breakaway {
+            eprintln!(
+                "note: this test process was already in a job that forbids breakaway; only the fallback is checked"
+            );
+            assert!(in_job(&broke_away.0, &permissive), "fallback must still start the broker");
+        } else {
+            assert!(!in_job(&broke_away.0, &permissive), "a job that allows breakaway must not keep the broker");
+        }
+
+        let strict = job_with(0);
+        let kept =
+            ReapGuard(spawn_detached(&mut sleeper()).expect("a job that forbids breakaway must not stop the spawn"));
+        assert!(in_job(&kept.0, &strict), "without breakaway the broker starts inside the job, as before");
+        drop((broke_away, kept));
     }
 
     #[test]

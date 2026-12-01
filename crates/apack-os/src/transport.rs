@@ -668,6 +668,21 @@ pub fn configure_detached_command(cmd: &mut std::process::Command) {
     }
 }
 
+/// Spawns a background broker detached as [`configure_detached_command`] does, and on Windows also out
+/// of the caller's job where that job allows breakaway (falling back to staying in it), so the broker
+/// does not die with the terminal or IDE that started the proxy.
+pub fn spawn_detached(cmd: &mut std::process::Command) -> io::Result<std::process::Child> {
+    configure_detached_command(cmd);
+    #[cfg(windows)]
+    {
+        crate::transport_windows::spawn_detached(cmd)
+    }
+    #[cfg(unix)]
+    {
+        cmd.spawn()
+    }
+}
+
 /// Prepares an already-bound background broker daemon (`serve`):
 /// - On Unix (when stdin is not a TTY): ignores `SIGHUP` so closing the caller's PTY cannot kill
 ///   the daemon, and when `redirect_stderr` is `true` (explicit `serve --detached` from `proxy`

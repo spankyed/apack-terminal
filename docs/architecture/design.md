@@ -424,6 +424,9 @@ through `safe_fs` (`O_NOFOLLOW | O_NONBLOCK` + regular-file verification):
   buffer for idle-exit races and universal 4-byte `FIN_FRAME` on stdin EOF), allowing
   `ssh host apack-terminal proxy` to multiplex any number of remote control RPCs, views, raw feeds, and image
   fetches over a single SSH channel.
+  On Windows the autostarted broker is also started out of the proxy's job (`CREATE_BREAKAWAY_FROM_JOB`) when
+  that job allows breakaway, so it does not die with the terminal or IDE that started the proxy; where the job
+  forbids it, the broker is started inside it as before.
 
 ## How a Consumer Gets the Broker
 
