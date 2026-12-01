@@ -125,6 +125,16 @@ pub const AUTH_TOKEN_LEN: usize = 32;
 /// Maximum length in bytes of `ClientMsg::Hello::client_name`.
 pub const MAX_CLIENT_NAME_BYTES: usize = 256;
 
+/// Largest value of any `u64` on the wire (`2^53 - 1`, JavaScript's `Number.MAX_SAFE_INTEGER`).
+///
+/// Every `u64` field is written as a `var_u64` and a TypeScript peer decodes each into a `number`,
+/// so this is the wire's u64 domain on both sides: [`codec::Reader::var_u64`] refuses a larger value
+/// as `view/src/wire/codec.ts` does, and [`codec::Writer::var_u64`] saturates to it, so no value the
+/// broker holds can reach the wire out of range. Sources that take a u64 from outside (OSC 633
+/// sequence numbers, recordings) bound it here first, so the saturation is never what holds an id
+/// apart.
+pub const MAX_WIRE_U64: u64 = (1 << 53) - 1;
+
 /// Maximum frame payload permitted before `Hello` completes (4 KiB).
 pub const MAX_HELLO_FRAME_PAYLOAD: usize = 4_096;
 

@@ -568,7 +568,7 @@ fn codec_primitives_varints_bounds_and_display() {
     for v in [0u32, 1, 127, 128, 16_383, 16_384, 1 << 28, u32::MAX] {
         w.var_u32(v);
     }
-    for v in [0u64, 1, 127, 128, 1 << 28, 1 << 56, 1 << 63, u64::MAX] {
+    for v in [0u64, 1, 127, 128, 1 << 28, (1 << 53) - 1] {
         w.var_u64(v);
     }
     w.bytes(b"xyz");
@@ -587,7 +587,7 @@ fn codec_primitives_varints_bounds_and_display() {
     for v in [0u32, 1, 127, 128, 16_383, 16_384, 1 << 28, u32::MAX] {
         assert_eq!(r.var_u32(), Ok(v));
     }
-    for v in [0u64, 1, 127, 128, 1 << 28, 1 << 56, 1 << 63, u64::MAX] {
+    for v in [0u64, 1, 127, 128, 1 << 28, (1 << 53) - 1] {
         assert_eq!(r.var_u64(), Ok(v));
     }
     assert_eq!(r.bytes(), Ok(b"xyz".to_vec()));
@@ -601,7 +601,10 @@ fn codec_primitives_varints_bounds_and_display() {
     assert_eq!(Reader::new(&[0xFF, 0xFF, 0xFF, 0xFF, 0x0F]).var_u32(), Ok(u32::MAX));
     assert_eq!(Reader::new(&[0xFF, 0xFF, 0xFF, 0xFF, 0x10]).var_u32(), Err(WireError::VarintOverflow));
     assert_eq!(Reader::new(&[0x80, 0x80, 0x80, 0x80, 0x80]).var_u32(), Err(WireError::VarintOverflow));
-    assert_eq!(Reader::new(&[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01]).var_u64(), Ok(u64::MAX));
+    assert_eq!(
+        Reader::new(&[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01]).var_u64(),
+        Err(WireError::LimitExceeded("u64 above the wire's 2^53 - 1"))
+    );
     assert_eq!(
         Reader::new(&[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x02]).var_u64(),
         Err(WireError::VarintOverflow)
@@ -1730,4 +1733,31 @@ fn clamp_linear_span_enforces_inversion_and_oob_boundaries() {
     assert_eq!(span(1, 1, 1, 99).clamp_linear(0, 5, 4), Some(span(1, 1, 1, 3)));
     assert_eq!(span(5, 1, 5, 2).clamp_linear(5, 5, 4), Some(span(5, 1, 5, 2)));
     assert_eq!(span(1, 3, 2, 1).clamp_linear(0, 5, 4), Some(span(1, 3, 2, 1)));
+}
+
+/// Every `var_u64` on the wire is a u64 a TypeScript peer decodes into a `number`, so the wire's u64
+/// domain is `0..=2^53 - 1` on both sides: Rust refuses what TS would refuse, and the encoder never
+/// writes a value TS would refuse.
+#[test]
+fn audit15_wire_u64_domain_is_js_safe_integers() {
+    const JS_MAX_SAFE: u64 = (1 << 53) - 1;
+    assert_eq!(crate::MAX_WIRE_U64, JS_MAX_SAFE);
+
+    let encode = |v: u64| {
+        let mut w = Writer::new();
+        w.var_u64(v);
+        w.into_bytes()
+    };
+    // The largest value round-trips.
+    assert_eq!(Reader::new(&encode(JS_MAX_SAFE)).var_u64(), Ok(JS_MAX_SAFE));
+    // One past it is refused on decode, as `view/src/wire/codec.ts` refuses it.
+    let over = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x10];
+    assert_eq!(Reader::new(&over).var_u64(), Err(WireError::LimitExceeded("u64 above the wire's 2^53 - 1")));
+    // The encoder saturates, so no value it is given reaches the wire out of range.
+    for v in [JS_MAX_SAFE + 1, 1 << 60, u64::MAX] {
+        assert_eq!(encode(v), encode(JS_MAX_SAFE), "{v}");
+        assert_eq!(Reader::new(&encode(v)).var_u64(), Ok(JS_MAX_SAFE), "{v}");
+    }
+    // At most 8 bytes per wire u64 (53 bits in 7-bit groups).
+    assert_eq!(encode(JS_MAX_SAFE).len(), 8);
 }
