@@ -70,9 +70,9 @@ pub const RECORD_FLAG_ZLIB: u8 = 0x01;
 
 /// Largest timestamp a recording may hold (`2^53 - 1`, the largest integer a JavaScript number
 /// holds exactly): `created_ms` in `meta.apkm`, `first_ms` / `last_ms` in a segment footer, and every
-/// record's `at_ms`. A larger one is refused where it is read, since it reaches TypeScript peers.
-/// The same value as stream 5's `apack_proto::MAX_WIRE_U64`, which is to replace it.
-pub const MAX_WAL_TIMESTAMP_MS: u64 = (1 << 53) - 1;
+/// record's `at_ms`. A larger one is refused where it is read, since it reaches TypeScript peers:
+/// it is the wire's own bound, [`apack_proto::MAX_WIRE_U64`].
+pub const MAX_WAL_TIMESTAMP_MS: u64 = apack_proto::MAX_WIRE_U64;
 
 const KIND_KEYFRAME_V2: u8 = 1;
 const KIND_OUTPUT: u8 = 2;
