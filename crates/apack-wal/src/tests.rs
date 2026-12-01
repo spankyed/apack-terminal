@@ -2544,3 +2544,59 @@ fn pr114_round6_write_meta_atomic_symlink_and_tail_unlink_error() {
         }
     }
 }
+
+/// Audit (routed from finding 15): every timestamp a recording holds reaches TypeScript peers, so
+/// one past `2^53 - 1` is refused where it is read (`meta.apkm`, a footer, a record), and the writer
+/// never writes one, whatever clock it is given.
+#[test]
+fn audit_wal_timestamps_past_2_pow_53_are_refused_and_never_written() {
+    assert_eq!(crate::MAX_WAL_TIMESTAMP_MS, 9_007_199_254_740_991);
+    let max = crate::MAX_WAL_TIMESTAMP_MS;
+
+    let meta = RecordingMeta::new(max, [7; 16]);
+    assert_eq!(RecordingMeta::decode(&meta.encode()).unwrap().created_ms, max);
+    assert!(matches!(
+        RecordingMeta::decode(&RecordingMeta::new(max + 1, [7; 16]).encode()),
+        Err(WalError::InvalidFormat(_))
+    ));
+
+    let footer = |first_ms, last_ms| SegmentFooter {
+        first_ms,
+        last_ms,
+        records_end_offset: 64,
+        record_count: 1,
+        records_sha256: [1; 32],
+    };
+    assert_eq!(SegmentFooter::decode(&footer(max, max).encode()).unwrap(), footer(max, max));
+    assert!(matches!(SegmentFooter::decode(&footer(max, max + 1).encode()), Err(WalError::CorruptSegment(_))));
+    assert!(matches!(SegmentFooter::decode(&footer(max + 1, max + 1).encode()), Err(WalError::CorruptSegment(_))));
+
+    let record = |at_ms| {
+        let mut out = Vec::new();
+        encode_framed_record(at_ms, &WalRecord::Output(b"x".to_vec()), &mut out).unwrap();
+        out
+    };
+    assert_eq!(decode_one_record(&record(max)).unwrap().0.at_ms, max);
+    assert!(matches!(decode_one_record(&record(max + 1)), Err(WalError::InvalidFormat(_))));
+    assert!(matches!(decode_one_record(&record(u64::MAX)), Err(WalError::InvalidFormat(_))));
+
+    // A writer given a clock past the bound writes the bound, and its recording reads back.
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("rec");
+    let reg = RecordingRegistry::new();
+    let mut w = WalWriter::open_or_create(&dir, [1; 16], u64::MAX, WalConfig::default(), reg.clone()).unwrap();
+    assert_eq!(w.meta().created_ms, max);
+    w.start_segment_with_keyframe(u64::MAX, &sample_keyframe(None, None, None)).unwrap();
+    w.record_output(u64::MAX, b"late", true).unwrap();
+    w.start_segment_with_keyframe(u64::MAX, &sample_keyframe(None, None, None)).unwrap();
+    w.record_output(5, b"clock went back", true).unwrap();
+    w.seal_active().unwrap();
+    drop(w);
+    let r = WalReader::open(&dir, &reg).unwrap();
+    assert_eq!(r.meta().created_ms, max);
+    assert_eq!(r.span(), Some((max, max)));
+    let slice = r.latest_segment_records().unwrap().unwrap();
+    assert_eq!(slice.keyframe_at_ms, max);
+    assert!(slice.tail_records.iter().all(|t| t.at_ms == max));
+    assert_eq!(slice.tail_records.len(), 1);
+}

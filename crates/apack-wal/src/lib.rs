@@ -48,9 +48,9 @@ pub use blobs::{WalBlob, blob_filename, hash_blob, parse_blob_filename, read_blo
 pub use directory::{PinGuard, RecordingRegistry, WRITER_SETTLE_TIMEOUT, WriterClaim};
 pub use format::{
     EngineCheckpoint, FORMAT_VERSION, GapReason, KeyframeV2, MAX_ENGINE_SNAPSHOT_BYTES, MAX_KEYFRAME_HISTORY_ROWS,
-    MAX_KEYFRAME_UNCOMPRESSED, MAX_RECORD_PAYLOAD, META_LEN, META_MAGIC, RECORD_HEADER_LEN, RECORD_TRAILER_LEN,
-    RecordingMeta, SEGMENT_FOOTER_LEN, SEGMENT_FOOTER_MAGIC, SegmentFooter, TimedRecord, VisualKeyframe, WalRecord,
-    hash_segment_records,
+    MAX_KEYFRAME_UNCOMPRESSED, MAX_RECORD_PAYLOAD, MAX_WAL_TIMESTAMP_MS, META_LEN, META_MAGIC, RECORD_HEADER_LEN,
+    RECORD_TRAILER_LEN, RecordingMeta, SEGMENT_FOOTER_LEN, SEGMENT_FOOTER_MAGIC, SegmentFooter, TimedRecord,
+    VisualKeyframe, WalRecord, hash_segment_records,
 };
 pub use reader::{SeekSlice, SegmentSummary, WalReader};
 pub use reaper::{MAX_REAP_HANDLES, WalReaper};

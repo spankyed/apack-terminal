@@ -30,8 +30,8 @@ use crate::directory::{
     prepare_claimed_recording_dir, segment_filename, write_meta_atomic,
 };
 use crate::format::{
-    GapReason, KeyframeV2, MAX_RECORD_PAYLOAD, RecordingMeta, SegmentFooter, WalRecord, encode_framed_record,
-    hash_segment_records, scan_segment,
+    GapReason, KeyframeV2, MAX_RECORD_PAYLOAD, MAX_WAL_TIMESTAMP_MS, RecordingMeta, SegmentFooter, WalRecord,
+    encode_framed_record, hash_segment_records, scan_segment,
 };
 use crate::reader::read_sealed_header_and_footer;
 use crate::reaper::{WalReaper, global_reaper};
@@ -186,7 +186,7 @@ impl WalWriter {
         let meta = match existing_meta {
             Some(m) => m,
             None => {
-                let m = RecordingMeta::new(created_ms, session_uuid);
+                let m = RecordingMeta::new(created_ms.min(MAX_WAL_TIMESTAMP_MS), session_uuid);
                 write_meta_atomic(&dir, &m)?;
                 m
             }
@@ -411,7 +411,7 @@ impl WalWriter {
         max_file_bytes: u64,
     ) -> Result<EvictionReport, WalError> {
         // Validate & encode keyframe BEFORE sealing the active segment or creating any file on disk.
-        let effective_at_ms = at_ms.max(self.last_at_ms);
+        let effective_at_ms = at_ms.min(MAX_WAL_TIMESTAMP_MS).max(self.last_at_ms);
         let mut encoded_kf = Vec::new();
         encode_framed_record(effective_at_ms, &WalRecord::Keyframe(Box::new(keyframe.clone())), &mut encoded_kf)?;
 
@@ -749,8 +749,10 @@ impl WalWriter {
         live
     }
 
+    /// Clamps `at_ms` to at least the last timestamp written and at most [`MAX_WAL_TIMESTAMP_MS`]
+    /// (which a reader refuses past), and makes it the last timestamp written.
     fn monotonic_ms(&mut self, at_ms: u64) -> u64 {
-        let clamped = at_ms.max(self.last_at_ms);
+        let clamped = at_ms.min(MAX_WAL_TIMESTAMP_MS).max(self.last_at_ms);
         self.last_at_ms = clamped;
         clamped
     }

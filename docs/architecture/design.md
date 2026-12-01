@@ -293,6 +293,9 @@ through `safe_fs` (`O_NOFOLLOW | O_NONBLOCK` + regular-file verification):
   bytes inside a record can never spoof a sealed footer), and syncs the directory. Sealed historical segments
   verify via their SHA-256 footer; the tail/active segment and any live claimed directory always verify
   sequentially and truncate torn tails cleanly at `valid_records_end`.
+- **Timestamps a TypeScript peer reads exactly:** `created_ms` in `meta.apkm`, a footer's `first_ms` and
+  `last_ms`, and every record's `at_ms` are refused past `MAX_WAL_TIMESTAMP_MS` (`2^53 - 1`) when read, and the
+  writer clamps the clock it is given to that bound, so it never writes a recording it cannot read back.
 - **$O(1)$ budget eviction:** When total size exceeds `DEFAULT_BUDGET_BYTES` (`32 MiB`), oldest unpinned
   sealed segments are unlinked directly (zero full-file rewrites, zero Windows rename-sharing failures) and
   unreferenced blobs are swept.
