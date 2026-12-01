@@ -795,4 +795,18 @@ mod tests {
         assert_eq!(rec.started_ms, Some(WIRE_MAX));
         assert!(round_trips(rec), "{rec:?}");
     }
+
+    /// A WAL marks checkpoint moves command ids past its sequence number, and never past the wire's range.
+    #[test]
+    fn wal_marks_checkpoint_moves_ids_past_its_sequence_within_the_wire() {
+        for (last_seq, expected) in [(10, 11), (WIRE_MAX - 1, WIRE_MAX), (WIRE_MAX, 1)] {
+            let mut t = MarksTracker::new(MarksMode::Claimed);
+            t.apply_wal_marks(None, last_seq);
+            let mut fx = Vec::new();
+            t.on_osc633("C", 0, WallMs::from_millis(1), &mut fx);
+            let [MarkEffect::CommandStarted(rec)] = fx.as_slice() else { panic!("{fx:?}") };
+            assert_eq!(rec.id, expected, "after a checkpoint at {last_seq}");
+            assert!(round_trips(rec), "{rec:?}");
+        }
+    }
 }

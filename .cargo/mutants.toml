@@ -29,6 +29,10 @@ exclude_re = [
     #    image, so these defense-in-depth guards are always true for accepted inputs.
     "crates/apack-vt-ghostty/src/image_store.rs:.*replace match guard frame.buffer_size\\(\\) == pixels \\* (4|2) with true in decode_png_into",
 
+    # **`apack-core` proven-equivalent exclusion:** `WallMs::from_millis` saturates at `MAX_WIRE_U64`, and at
+    #    `ms == MAX_WIRE_U64` both arms of `>` / `>=` give `MAX_WIRE_U64` (a `const fn` has no `min` to use instead).
+    "crates/apack-core/src/time.rs:.*replace > with >= in WallMs::from_millis",
+
     # **`apack-os` lethal-broadcast safety & proven-equivalent exclusions:**
     # 1. Not run with this suite: what chooses the processes a signal goes to. A mutant of `KillTarget::at`
     #    or `kill_target` can aim a signal at `0` or `-1` (the caller's group, every process), and one of
