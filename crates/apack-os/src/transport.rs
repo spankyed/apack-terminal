@@ -403,8 +403,7 @@ pub fn bind_local_listener(socket: &str) -> Result<Listener, OsError> {
 /// Connects to an existing local broker socket or named pipe.
 ///
 /// On Windows the wait for a busy pipe is bounded by `transport_windows::PIPE_CONNECT_TIMEOUT` (2 s)
-/// rather than forever; a
-/// Unix `connect(2)` to a local socket does not wait for the server at all.
+/// rather than forever; a Unix `connect(2)` to a local socket does not wait for the server at all.
 pub fn connect_local_stream(socket: &str) -> io::Result<Stream> {
     #[cfg(windows)]
     {
