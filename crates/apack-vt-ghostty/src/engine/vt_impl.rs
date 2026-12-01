@@ -134,6 +134,7 @@ impl VtEngine for GhosttyEngine {
     }
 
     fn extract_viewport_rows(&self, rows: &[u16], out: &mut Vec<PackedRow>) {
+        self.ensure_images_synced();
         let cols = self.size.cols.get();
         let mut resolver = |img_id, pid| self.resolve_virtual(img_id, pid);
         for &r in rows {
@@ -150,6 +151,7 @@ impl VtEngine for GhosttyEngine {
     }
 
     fn extract_history_rows(&self, from_line: u64, count: u32, max_bytes: usize, out: &mut Vec<PackedRow>) {
+        self.ensure_images_synced();
         let cols = self.size.cols.get();
         let mut resolver = |img_id, pid| self.resolve_virtual(img_id, pid);
         let (mut scratch, mut used_bytes, initial_len) = (apack_proto::codec::Writer::new(), 32usize, out.len());
@@ -397,9 +399,11 @@ pub(crate) fn coalesce_feed_events(raw: Vec<VtEvent>, out: &mut Vec<VtEvent>) {
 
 impl GhosttyEngine {
     pub(crate) fn images_capped(&self, max_placements: usize) -> Vec<ImagePlacement> {
+        self.ensure_images_synced();
         let Some(graphics) = query_graphics(self.handle) else {
             return Vec::new();
         };
+        let cache = self.image_cache.borrow();
         let mut iter: sys::KittyGraphicsPlacementIterator = std::ptr::null_mut();
         // SAFETY: `iter` is a valid out-pointer; freed below.
         if unsafe { sys::ghostty_kitty_graphics_placement_iterator_new(std::ptr::null(), &raw mut iter) }
@@ -431,7 +435,7 @@ impl GhosttyEngine {
                     continue;
                 }
                 let img_gen = query_image_generation(img);
-                let Some(&(blob, _img_w, _img_h)) = self.image_cache.blobs.get(&(id, img_gen)) else {
+                let Some(&(blob, _img_w, _img_h)) = cache.blobs.get(&(id, img_gen)) else {
                     continue;
                 };
                 let mut rect = sys::Selection::default();
@@ -520,8 +524,10 @@ impl GhosttyEngine {
     /// Returns all content hashes currently cached for live Kitty images (both direct placements
     /// and virtual `U=1` Unicode placeholder placements).
     pub fn active_image_blobs(&self) -> Vec<apack_proto::types::BlobHash> {
-        let mut out = Vec::with_capacity(self.image_cache.blobs.len());
-        for &(blob, _, _) in self.image_cache.blobs.values() {
+        self.ensure_images_synced();
+        let cache = self.image_cache.borrow();
+        let mut out = Vec::with_capacity(cache.blobs.len());
+        for &(blob, _, _) in cache.blobs.values() {
             if !out.contains(&blob) {
                 out.push(blob);
             }

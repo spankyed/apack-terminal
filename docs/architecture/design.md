@@ -205,9 +205,21 @@ Everything written into a PTY is treated as **hostile untrusted bytes**:
   safe symlinks (e.g., macOS `/var -> /private/var`) while refusing `/proc`/`/sys`/`/dev` (except `/dev/shm`),
   symlink loops, special filesystems, and non-regular files. Otherwise only inline payloads (`t=d`) are
   accepted.
-- **Push-synced image cache & content-addressed `ImageStore` (`256 MiB` LRU cap):** `GhosttyEngine` pushes
-  decoded Kitty image metadata into its bounded local cache on `&mut self` mutations (`feed` / `restore_snapshot`)
-  so viewport/history/placement reads are lock-free. Views (`@apackdev/terminal-view`) key WebGL2 GPU textures
+- **Kitty placement cap:** a screen keeps at most `MAX_IMAGE_PLACEMENTS = 4096` placements (the most one
+  `Images` reply carries), whatever the session's settings. The engine writes its input to `libghostty-vt`
+  in slices of at most `4 KiB` and counts the placements in the library's storage after each slice that
+  changed it; past the cap it deletes the placements of the image with the most (a Kitty `a=d,d=i`
+  command written at ground; off ground the next slice stops at ground first), then the next most, until
+  under it. The library's own work per placement grows with the placements kept, so the cap is what bounds
+  it (about `130 µs` per placement command at the cap). Images transmitted without any placement are
+  invisible to the placement API, so their count is bounded only by the `64 MiB` pixel storage limit,
+  which does not charge an image's own overhead (about 400 bytes: a million 1×1 images hold about
+  400 MB); bounding that needs an image-count limit, or overhead charged to the limit, upstream.
+- **Lazily synced image cache & content-addressed `ImageStore` (`256 MiB` LRU cap):** `GhosttyEngine` syncs
+  decoded Kitty image metadata into its bounded local cache when images, rows or blobs are next read after
+  an image changed (once per frame or `images()` call, not per feed), reading placements through the
+  library without the shared `ImageStore` lock and taking it only to touch stored blobs and insert newly
+  encoded ones. Views (`@apackdev/terminal-view`) key WebGL2 GPU textures
   by content-addressed `BlobHash` string, releasing textures deterministically on `ImageCache.onEvict`, and
   verify SHA-256 over reassembled `GetImageBlob` chunks.
 - **Typestate shell markers (`apack-core/src/marks.rs`):**

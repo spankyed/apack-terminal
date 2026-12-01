@@ -199,13 +199,16 @@ impl GhosttyEngine {
         self.dirty_rows.clear();
         self.scroll_delta = 0;
         self.encoders.reset_cache();
-        self.image_cache.images_gen = 0;
-        self.image_cache.blobs.clear();
-        self.image_cache.virtual_named.clear();
-        self.image_cache.virtual_lowest.clear();
+        let cache = self.image_cache.get_mut();
+        cache.images_gen = 0;
+        cache.blobs.clear();
+        cache.virtual_named.clear();
+        cache.virtual_lowest.clear();
         self.gens.images = self.gens.images.saturating_add(1);
-        self.sync_images_cache();
-        self.raw_images_gen = self.image_cache.images_gen;
+        self.raw_images_gen = super::ffi_queries::query_images_generation(self.handle);
+        // The restored placements are checked against the cap on the next feed.
+        self.placement_cap_gen = 0;
+        self.placement_cap_pending = false;
         self.refresh_render_state(true, 0);
         Ok(())
     }

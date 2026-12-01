@@ -14,8 +14,9 @@ use std::time::Duration;
 /// VT time one session may spend per shard turn before its PTY reads pause until the next turn (`4 ms`).
 pub(crate) const VT_TURN_BUDGET: Duration = Duration::from_millis(4);
 
-/// Largest slice of PTY output fed to a session's VT engine between two clock reads (`4 KiB`).
-pub(crate) const VT_SLICE_MAX_BYTES: usize = 4096;
+/// Largest slice of PTY output fed to a session's VT engine between two clock reads (`4 KiB`, the
+/// engine's own largest slice).
+pub(crate) const VT_SLICE_MAX_BYTES: usize = apack_vt_ghostty::MAX_FEED_SLICE_BYTES;
 
 /// A slice costing more than this shrinks the session's next slices to fit it (`500 µs`).
 pub(crate) const VT_SLICE_TARGET: Duration = Duration::from_micros(500);

@@ -6,6 +6,7 @@ mod render;
 mod snapshot;
 mod vt_impl;
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
@@ -204,7 +205,8 @@ pub struct GhosttyEngine {
     active_top: sys::TrackedGridRef,
     encoders: InputEncoders,
     image_store: Arc<Mutex<ImageStore>>,
-    image_cache: ImageSyncCache,
+    /// Synced from the screen's Kitty storage when read (`ensure_images_synced`), not per feed.
+    image_cache: RefCell<ImageSyncCache>,
     size: GridSize,
     cell_px: CellPx,
     scrollback_lines_limit: usize,
@@ -227,6 +229,13 @@ pub struct GhosttyEngine {
     viewport_hashes: Vec<u64>,
     cursor_defaults: Option<(CursorShape, bool)>,
     sync_output_held: bool,
+    /// Image cache syncs run so far.
+    image_syncs: Cell<u64>,
+    /// Kitty storage generation last checked against [`crate::MAX_IMAGE_PLACEMENTS`].
+    placement_cap_gen: u64,
+    /// Set when the screen holds more placements than the cap and the parser was not at ground to
+    /// delete them: the next write stops at ground so they can be.
+    placement_cap_pending: bool,
     callbacks: CallbackBox,
 }
 
@@ -312,7 +321,7 @@ impl GhosttyEngine {
             active_top,
             encoders,
             image_store,
-            image_cache: ImageSyncCache::default(),
+            image_cache: RefCell::new(ImageSyncCache::default()),
             size: config.size,
             cell_px: config.cell_px,
             scrollback_lines_limit: config.scrollback_lines,
@@ -333,6 +342,9 @@ impl GhosttyEngine {
             viewport_hashes: vec![0u64; usize::from(config.size.rows.get())],
             cursor_defaults: None,
             sync_output_held: false,
+            image_syncs: Cell::new(0),
+            placement_cap_gen: 0,
+            placement_cap_pending: false,
             callbacks,
         };
         engine.configure_handle(engine.handle, false)?;
@@ -425,6 +437,18 @@ impl GhosttyEngine {
             read_u16(self.handle, sys::TerminalData::COLS).unwrap_or(0),
             read_u16(self.handle, sys::TerminalData::ROWS).unwrap_or(0),
         )
+    }
+
+    /// Image cache syncs run so far.
+    #[cfg(test)]
+    pub(crate) fn image_syncs(&self) -> u64 {
+        self.image_syncs.get()
+    }
+
+    /// Kitty placements the active screen holds, per image ID.
+    #[cfg(test)]
+    pub(crate) fn placement_counts(&self) -> HashMap<u32, usize> {
+        ffi_queries::placement_counts(self.handle).unwrap_or_default()
     }
 
     #[cfg(test)]

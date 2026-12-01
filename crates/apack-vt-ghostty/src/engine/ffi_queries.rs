@@ -279,6 +279,34 @@ pub(super) fn read_placement_u32(
     (res == sys::Result::SUCCESS).then_some(val)
 }
 
+/// Counts the active screen's Kitty placements per image ID (`None` if they cannot be read).
+pub(super) fn placement_counts(handle: sys::Terminal) -> Option<std::collections::HashMap<u32, usize>> {
+    let graphics = query_graphics(handle)?;
+    let mut iter: sys::KittyGraphicsPlacementIterator = std::ptr::null_mut();
+    // SAFETY: `iter` is a valid out-pointer; freed below.
+    if unsafe { sys::ghostty_kitty_graphics_placement_iterator_new(std::ptr::null(), &raw mut iter) }
+        != sys::Result::SUCCESS
+    {
+        return None;
+    }
+    // SAFETY: `PLACEMENT_ITERATOR` fills `iter` from `graphics`, which is live for this call.
+    let filled = unsafe {
+        sys::ghostty_kitty_graphics_get(graphics, sys::KittyGraphicsData::PLACEMENT_ITERATOR, (&raw mut iter).cast())
+    };
+    let mut counts = std::collections::HashMap::new();
+    if filled == sys::Result::SUCCESS {
+        // SAFETY: iterating placements while nothing writes to `handle`.
+        while unsafe { sys::ghostty_kitty_graphics_placement_next(iter) } {
+            if let Some(id) = read_placement_u32(iter, sys::KittyGraphicsPlacementData::IMAGE_ID) {
+                *counts.entry(id).or_insert(0usize) += 1;
+            }
+        }
+    }
+    // SAFETY: freeing the iterator once.
+    unsafe { sys::ghostty_kitty_graphics_placement_iterator_free(iter) };
+    (filled == sys::Result::SUCCESS).then_some(counts)
+}
+
 pub(super) fn copy_kitty_pixels(img: sys::KittyGraphicsImage) -> Option<(u32, u32, u8, Vec<u8>)> {
     let mut width = 0u32;
     let mut height = 0u32;

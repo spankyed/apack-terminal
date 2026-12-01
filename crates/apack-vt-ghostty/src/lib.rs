@@ -19,8 +19,14 @@ pub use engine::{GhosttyConfig, GhosttyEngine, NamedImageProbe, VtFeatures, feat
 pub use error::GhosttyError;
 pub use image_store::{BlobChunk, ImageStore, decode_png_rgba, encode_png_rgba};
 
-/// Maximum cached/reported Kitty image placements per session (aligned with `MAX_IMAGES_REPLY`).
+/// Most Kitty image placements a session's screen keeps (aligned with `MAX_IMAGES_REPLY`, the most
+/// one `Images` reply can carry). Past it, the placements of the image with the most are deleted
+/// until the screen is back under it, so the library's own work per placement stays bounded.
 pub const MAX_IMAGE_PLACEMENTS: usize = apack_proto::MAX_IMAGES_REPLY;
+
+/// Largest slice of input the engine writes to `libghostty-vt` at once (`4 KiB`): the Kitty
+/// placement cap is checked between slices, and a paced feed reads its clock between them.
+pub const MAX_FEED_SLICE_BYTES: usize = 4096;
 
 /// Default broker-wide deduplicated image store cap (`256 MiB`).
 pub const GLOBAL_IMAGE_STORE_BYTES: usize = 256 << 20;

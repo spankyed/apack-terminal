@@ -383,7 +383,8 @@ fn scroll_tracking_side_table_hashing_alt_screen_zero_scrollback_and_resize_sema
     let flood: String = (0..2_000).map(|i| format!("flood-line-{i:04} padding-text\r\n")).collect();
     vt0.feed(flood.as_bytes(), &mut ev);
     assert!(ev.contains(&VtEvent::EpochChanged), "evicting active_top in one feed must emit EpochChanged");
-    assert_eq!(vt0.meta().epoch, 2);
+    // One bump per slice of the feed that evicted the tracked top.
+    assert!(vt0.meta().epoch >= 2);
     assert_eq!(vt0.meta().first_active_line, vt0.meta().scrollback_lines);
 
     // Resize: identical (size, cell_px) is a no-op; cell_px-only does NOT bump epoch; grid change bumps epoch
@@ -2091,4 +2092,79 @@ fn audit_b3_feed_paced_slices_as_told_and_stops_where_told() {
     let with_apc = b"ab\x1b_Gi=1;AAAA\x1b\\cd";
     let (consumed, entered) = apc_vt.feed_paced(with_apc, true, &mut Vec::new(), &mut |_| 1);
     assert_eq!((consumed, entered), (4, true), "stops right after the APC introducer");
+}
+
+fn kitty_px(rgba: [u8; 4]) -> String {
+    base64_encode(&rgba)
+}
+
+/// Audit B2 (`b_placements_quadratic`): however a program sends them, the active screen keeps at
+/// most `MAX_IMAGE_PLACEMENTS` Kitty placements, so the library's own per-placement work stays
+/// bounded; the placements cut are the flooding image's, not another image's.
+#[test]
+fn audit_b2_kitty_placements_are_capped_whatever_the_feed() {
+    let cap = crate::MAX_IMAGE_PLACEMENTS;
+    let flood = |vt: &mut GhosttyEngine, from: usize, to: usize, per_feed: usize| {
+        let mut ev = Vec::new();
+        let cmds: Vec<String> = (from..to).map(|k| format!("\x1b_Ga=p,i=1,p={k},q=2,C=1\x1b\\")).collect();
+        for chunk in cmds.chunks(per_feed) {
+            vt.feed(chunk.concat().as_bytes(), &mut ev);
+        }
+    };
+    // Every feed ends inside the ST of a command (off ground): deletion waits for ground, which
+    // the next feed reaches after one byte.
+    let mut split = GhosttyEngine::new(GhosttyConfig::new(grid(80, 24))).unwrap();
+    let mut ev = Vec::new();
+    split.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=1,q=2;{}\x1b", kitty_px([7, 7, 7, 255])).as_bytes(), &mut ev);
+    for k in 1..=(cap + 500) {
+        split.feed(format!("\\\x1b_Ga=p,i=1,p={k},q=2,C=1\x1b").as_bytes(), &mut ev);
+        assert!(split.placement_counts().values().sum::<usize>() <= cap + 1, "deletion waited past ground");
+    }
+    split.feed(b"\\", &mut ev);
+    assert!(split.placement_counts().values().sum::<usize>() <= cap);
+
+    for per_feed in [10_000, 64] {
+        let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(80, 24))).unwrap();
+        let mut ev = Vec::new();
+        let (keep, spam) = (kitty_px([1, 2, 3, 255]), kitty_px([4, 5, 6, 255]));
+        vt.feed(format!("\x1b_Ga=T,f=32,s=1,v=1,i=2,p=1,q=2,C=1;{keep}\x1b\\").as_bytes(), &mut ev);
+        vt.feed(b"\x1b_Ga=p,i=2,p=2,q=2,C=1\x1b\\\x1b_Ga=p,i=2,p=3,q=2,C=1\x1b\\", &mut ev);
+        vt.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=1,q=2;{spam}\x1b\\").as_bytes(), &mut ev);
+        flood(&mut vt, 1, 10_001, per_feed);
+        let counts = vt.placement_counts();
+        let total: usize = counts.values().sum();
+        assert!(total <= cap, "{total} placements kept after a flood fed {per_feed} at a time (cap {cap})");
+        assert_eq!(counts.get(&2), Some(&3), "another image's placements must be kept");
+        // Still capped as the flood goes on, and placements below the cap still work.
+        flood(&mut vt, 10_001, 12_000, per_feed);
+        assert!(vt.placement_counts().values().sum::<usize>() <= cap);
+        vt.feed(b"\x1b_Ga=p,i=2,p=4,q=2,C=1\x1b\\", &mut ev);
+        assert_eq!(vt.placement_counts().get(&2), Some(&4));
+    }
+}
+
+/// Audit B2: the image cache is synced when it is read (once per frame or `images()` call), not
+/// on every feed that changes an image.
+#[test]
+fn audit_b2_the_image_cache_syncs_when_read_not_per_feed() {
+    let mut cfg = GhosttyConfig::new(grid(80, 24));
+    cfg.cell_px = CellPx { width: 8, height: 16 };
+    let mut vt = GhosttyEngine::new(cfg).unwrap();
+    let mut ev = Vec::new();
+    let px = kitty_px([9, 9, 9, 255]);
+    vt.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=1,q=2;{px}\x1b\\").as_bytes(), &mut ev);
+    let before = vt.image_syncs();
+    let gens = vt.generations().images;
+    for k in 1..=50 {
+        vt.feed(format!("\x1b_Ga=p,i=1,p={k},q=2,C=1\x1b\\").as_bytes(), &mut ev);
+    }
+    assert!(vt.generations().images > gens, "image changes are still announced per feed");
+    assert_eq!(vt.image_syncs(), before, "no feed syncs the image cache");
+    assert_eq!(vt.images().len(), 50);
+    assert_eq!(vt.image_syncs(), before + 1, "reading syncs it once");
+    let _ = vt.images();
+    let _ = vt.active_image_blobs();
+    let mut rows = Vec::new();
+    vt.extract_viewport_rows(&[0, 1], &mut rows);
+    assert_eq!(vt.image_syncs(), before + 1, "and not again until an image changes");
 }
