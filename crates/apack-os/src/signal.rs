@@ -651,6 +651,7 @@ mod selection_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use apack_proto::types::SignalTarget;
 
     #[cfg(unix)]
