@@ -383,7 +383,8 @@ pub fn tree_members(leader: u32, reach: Reach) -> Vec<Member> {
     {
         use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
-        if leader < 2 {
+        // The same validation a signal to the leader's group gets: no tree for PID 0 or 1.
+        if kill_target(leader, SignalScope::Group).is_err() {
             return Vec::new();
         }
         let Ok(mut system) = System::new() else {
@@ -444,7 +445,8 @@ fn is_same_running(member: &Member, proc: &sysinfo::Process) -> bool {
     proc.status() != sysinfo::ProcessStatus::Zombie && proc.start_time() == member.started
 }
 
-/// Sends `kind` to `member` if it is still the same process, returning whether it was sent.
+/// Sends `kind` to `member` if it is still the same process, returning whether it was sent
+/// (`Ok(false)`: the PID is gone or is another process now).
 ///
 /// The PID is validated by [`KillTarget`] (never `0`, `-1` or `1`), and the process is checked to
 /// be the one that was found (same start time) before the signal goes; on Linux the check
@@ -486,14 +488,11 @@ pub fn signal_member(member: &Member, kind: SignalKind) -> Result<bool, OsError>
         }
         // SAFETY: `target.0` was validated by `KillTarget::at` (never `0`, `-1`, or `i32::MIN`),
         // and we read `target.0` directly rather than via an accessor.
+        // (A process that exits between the check and the signal makes this `ESRCH`, an error.)
         if unsafe { libc::kill(target.0, sig) } == 0 {
             return Ok(true);
         }
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ESRCH) {
-            return Ok(false);
-        }
-        Err(OsError::io("signaling session process", err))
+        Err(OsError::io("signaling session process", std::io::Error::last_os_error()))
     }
 }
 
@@ -885,6 +884,89 @@ mod tests {
             classify_pidfd_open_error(std::io::Error::from_raw_os_error(libc::EMFILE), 10, 20),
             PidfdOpenFailure::Return(OsError::Io { .. })
         ));
+    }
+
+    /// `tree_members` tells session members from `setsid()` descendants, remembers each by PID and
+    /// start time, and `signal_member` / `retain_running` act only on the process that was found.
+    #[cfg(unix)]
+    #[test]
+    fn members_are_classified_identified_and_signalled_only_while_they_are_the_same_process() {
+        use crate::pty::{NonBlockingRead, PtySpawnConfig, spawn_pty};
+        use apack_proto::types::{CellPx, GridSize};
+        use std::time::Instant;
+
+        assert!(tree_members(0, Reach::Tree).is_empty());
+        assert!(tree_members(1, Reach::Tree).is_empty(), "init is never a session leader to sweep");
+        assert!(tree_members(1, Reach::Session).is_empty());
+
+        let mut spawned = spawn_pty(&PtySpawnConfig {
+            size: GridSize::new(80, 24).unwrap(),
+            cell_px: CellPx::default(),
+            shell: Some(String::from("/bin/sh")),
+            args: vec![
+                String::from("-c"),
+                String::from(
+                    "sleep 30 & echo J:$!:; perl -e 'use POSIX; POSIX::setsid(); $| = 1; print \"S:$$:\\n\"; sleep 30' & wait",
+                ),
+            ],
+            env: vec![],
+            unset: vec![],
+            cwd: None,
+        })
+        .unwrap();
+        let leader = spawned.pid;
+        let mut out = String::new();
+        let mut buf = [0u8; 512];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !(out.contains("J:") && out.contains("S:")) {
+            assert!(Instant::now() < deadline, "timed out waiting for job pids: {out:?}");
+            match spawned.master.read_nonblocking(&mut buf).unwrap() {
+                NonBlockingRead::Bytes(n) => out.push_str(&String::from_utf8_lossy(&buf[..n])),
+                NonBlockingRead::WouldBlock => std::thread::sleep(Duration::from_millis(5)),
+                NonBlockingRead::Eof => panic!("unexpected EOF: {out:?}"),
+            }
+        }
+        let pid_after =
+            |tag: &str| -> u32 { out.split(tag).nth(1).unwrap().split(':').next().unwrap().trim().parse().unwrap() };
+        let (job, setsid_child) = (pid_after("J:"), pid_after("S:"));
+
+        let session = tree_members(leader, Reach::Session);
+        let job_member = *session.iter().find(|m| m.pid() == job).expect("the background job is in the session");
+        assert!(job_member.in_session_of(leader));
+        assert!(session.iter().all(|m| m.pid() != setsid_child), "Reach::Session must not reach the setsid child");
+        let tree = tree_members(leader, Reach::Tree);
+        let child_member =
+            *tree.iter().find(|m| m.pid() == setsid_child).expect("Reach::Tree reaches the setsid child");
+        assert!(!child_member.in_session_of(leader));
+        assert!(tree.iter().any(|m| m.pid() == job));
+
+        // A member whose start time does not match is a different process: never signalled, not running.
+        let impostor = Member { started: job_member.started + 1, ..job_member };
+        assert!(matches!(signal_member(&impostor, SignalKind::Kill), Ok(false)));
+        let mut members = vec![impostor];
+        retain_running(&mut members);
+        assert!(members.is_empty());
+        let mut members = vec![job_member];
+        retain_running(&mut members);
+        assert_eq!(members, vec![job_member], "the job is still the same running process");
+
+        // The real member is signalled, and stops counting as running once it has gone.
+        assert!(matches!(signal_member(&child_member, SignalKind::Kill), Ok(true)));
+        let mut members = vec![child_member];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !members.is_empty() {
+            assert!(Instant::now() < deadline, "a killed member must stop counting as running");
+            std::thread::sleep(Duration::from_millis(10));
+            retain_running(&mut members);
+        }
+
+        for member in tree_members(leader, Reach::Tree) {
+            let _ = signal_member(&member, SignalKind::Kill);
+        }
+        let _ = deliver_signal(leader, SignalKind::Kill, SignalScope::Group);
+        let _ = spawned.killer.kill();
+        drop(spawned.master);
+        let _ = spawned.child.wait();
     }
 
     #[cfg(target_os = "linux")]

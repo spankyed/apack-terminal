@@ -581,7 +581,10 @@ fn outbound_queue_priority_frame_caps_wfq_and_stream_removal() {
     )
     .unwrap();
     q.push_ordered(OutboundPriority::Event, s2, RequestId::PUSH, BrokerMsg::Bell, 10, &mut budget).unwrap();
+    assert_eq!(q.stream_message_count(s1), 4);
     q.remove_stream(s1, &mut budget);
+    assert!(!q.has_stream_messages(s1), "every tier's messages for s1 are gone, and counted gone");
+    assert_eq!(q.stream_message_count(s2), 4);
     assert_eq!(q.pending_frames(), 1);
     assert_eq!(q.frame_bytes(), 20);
     assert_eq!(q.ordered_bytes(), 20);
@@ -2892,11 +2895,31 @@ fn audit_m2_detach_removes_its_control_replies_without_walking_other_streams() {
             &mut actions,
         );
     }
+    // One bulk reply queued on stream 1 too, so each detach of stream 2 below (which also has one)
+    // walks the two-stream bulk round-robin order: the only scan left, and it counts.
+    broker.enqueue_message(
+        conn(1),
+        StreamId::from_raw(1),
+        RequestId::from_raw(7),
+        OutboundPriority::Bulk,
+        BrokerMsg::Ok,
+        ts(2),
+        &mut actions,
+    );
     let before = broker.outbound_scan_steps(conn(1)).unwrap();
     const CYCLES: u32 = 100;
     for cycle in 0..CYCLES {
         attach_events_stream(&mut broker, conn(1), sid(1), 2, 20 + cycle);
         confirm_attach_stream(&mut broker, conn(1), nz_stream(2));
+        broker.enqueue_message(
+            conn(1),
+            StreamId::from_raw(2),
+            RequestId::from_raw(8),
+            OutboundPriority::Bulk,
+            BrokerMsg::Ok,
+            ts(3),
+            &mut actions,
+        );
         // A view-only request on an events stream queues a control-priority error on stream 2.
         broker.feed_bytes(
             conn(1),
@@ -2916,6 +2939,7 @@ fn audit_m2_detach_removes_its_control_replies_without_walking_other_streams() {
         );
     }
     let work = broker.outbound_scan_steps(conn(1)).unwrap() - before;
+    assert_eq!(work, 2 * u64::from(CYCLES), "each detach walks the two-stream bulk order once");
     assert!(
         work <= u64::from(CYCLES) * 4,
         "{CYCLES} detaches examined {work} queue entries with {QUEUED_EVENTS} events queued on another stream"
