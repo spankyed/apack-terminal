@@ -1027,6 +1027,10 @@ pub enum BrokerMsg {
         exit_code: Option<i32>,
         /// Signal name, if terminated by a signal.
         signal: Option<String>,
+        /// Processes of the session still running when a hang-up ended it (`nohup`, `disown`,
+        /// `setsid` jobs and anything else that outlived its terminal), at most
+        /// [`crate::MAX_EXIT_SURVIVORS`]. Empty for a `Kill` and for a shell that exited by itself.
+        survivors: Vec<SignalTarget>,
     },
     /// Coalesced valid UTF-8 raw output chunk (`SUB_RAW_OUTPUT`).
     Output {
@@ -1199,9 +1203,10 @@ impl BrokerMsg {
             Self::ProgramStatusCleared { id } => w.str(id),
             Self::CommandStarted(record) | Self::CommandFinished(record) => record.encode(w),
             Self::CwdChanged { cwd } => w.str(cwd),
-            Self::Exited { exit_code, signal } => {
+            Self::Exited { exit_code, signal, survivors } => {
                 w.opt(exit_code.as_ref(), |w, c| w.i32(*c));
                 w.opt(signal.as_ref(), |w, s| w.str(s));
+                w.slice(survivors, |w, p| p.encode(w));
             }
             Self::Output { text } => w.str(text),
             Self::Throttled { waited_us } => w.var_u64(*waited_us),
@@ -1335,7 +1340,11 @@ impl BrokerMsg {
             msg_type::COMMAND_STARTED => Self::CommandStarted(Box::new(CommandRecord::decode(&mut r)?)),
             msg_type::COMMAND_FINISHED => Self::CommandFinished(Box::new(CommandRecord::decode(&mut r)?)),
             msg_type::CWD_CHANGED => Self::CwdChanged { cwd: r.str()? },
-            msg_type::EXITED => Self::Exited { exit_code: r.opt(Reader::i32)?, signal: r.opt(Reader::str)? },
+            msg_type::EXITED => Self::Exited {
+                exit_code: r.opt(Reader::i32)?,
+                signal: r.opt(Reader::str)?,
+                survivors: r.vec_bounded(crate::MAX_EXIT_SURVIVORS, "exit survivors", SignalTarget::decode)?,
+            },
             msg_type::OUTPUT => Self::Output { text: r.str()? },
             msg_type::THROTTLED => Self::Throttled { waited_us: r.var_u64()? },
             msg_type::OUTPUT_DROPPED => Self::OutputDropped { bytes: r.var_u64()? },

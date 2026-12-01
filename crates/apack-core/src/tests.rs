@@ -1132,14 +1132,17 @@ fn broker_multiplexing_frame_pacing_exit_ordering_and_slow_reader() {
         nz_stream(1).as_stream_id(),
         RequestId::PUSH,
         OutboundPriority::Event,
-        BrokerMsg::Exited { exit_code: Some(0), signal: None },
+        BrokerMsg::Exited { exit_code: Some(0), signal: None, survivors: Vec::new() },
         ts(219),
         &mut actions,
     );
     broker.unregister_session(sid(1), "exited", ts(220), &mut actions);
 
     // Expect: Exited (Event) -> Output("bye!") (RawOutput s1) -> StreamClosed (RawOutput s3) -> StreamClosed (RawOutput s1)
-    assert_eq!(broker.pop_outbound(conn(1)).unwrap().msg, BrokerMsg::Exited { exit_code: Some(0), signal: None });
+    assert_eq!(
+        broker.pop_outbound(conn(1)).unwrap().msg,
+        BrokerMsg::Exited { exit_code: Some(0), signal: None, survivors: Vec::new() }
+    );
     assert_eq!(broker.pop_outbound(conn(1)).unwrap().msg, BrokerMsg::Output { text: "bye!".into() });
     let c_a = broker.pop_outbound(conn(1)).unwrap();
     let c_b = broker.pop_outbound(conn(1)).unwrap();
@@ -1900,7 +1903,7 @@ fn pr4_stream_attachment_phase_decoders_unified_budget_and_exited_suppression() 
         nz_stream(1).as_stream_id(),
         RequestId::PUSH,
         OutboundPriority::Event,
-        BrokerMsg::Exited { exit_code: Some(0), signal: None },
+        BrokerMsg::Exited { exit_code: Some(0), signal: None, survivors: Vec::new() },
         ts(27),
         &mut actions,
     );
@@ -1949,7 +1952,7 @@ fn pr4_stream_attachment_phase_decoders_unified_budget_and_exited_suppression() 
     // Pop Exited (stream 1) -> clears closing_streams immediately EVEN BEFORE unregister_session runs!
     let m1 = broker.pop_outbound(conn(1)).unwrap();
     assert_eq!(m1.stream_id, nz_stream(1).as_stream_id());
-    assert_eq!(m1.msg, BrokerMsg::Exited { exit_code: Some(0), signal: None });
+    assert_eq!(m1.msg, BrokerMsg::Exited { exit_code: Some(0), signal: None, survivors: Vec::new() });
     // Immediate reuse of stream_id 1 for sid(2) BEFORE unregister_session(sid(1)) succeeds cleanly!
     actions.clear();
     broker.feed_bytes(
@@ -2401,7 +2404,7 @@ fn pr3_final_frame_delivery_stalled_budget_pacer_precheck_and_inspect_client() {
         nz_stream(1).as_stream_id(),
         RequestId::PUSH,
         OutboundPriority::Event,
-        BrokerMsg::Exited { exit_code: Some(0), signal: None },
+        BrokerMsg::Exited { exit_code: Some(0), signal: None, survivors: Vec::new() },
         ts(13),
         &mut actions,
     );
@@ -2414,7 +2417,9 @@ fn pr3_final_frame_delivery_stalled_budget_pacer_precheck_and_inspect_client() {
     assert!(
         matches!(&msgs[0], BrokerMsg::Frame(f) if f.seq == 1 && f.full_sync && f.scroll_delta == 0 && f.rows[0].text == "EXIT_SNAPSHOT")
     );
-    assert!(matches!(&msgs[1], BrokerMsg::Exited { exit_code: Some(0), signal: None }));
+    assert!(
+        matches!(&msgs[1], BrokerMsg::Exited { exit_code: Some(0), signal: None, survivors } if survivors.is_empty())
+    );
 
     // Also verify publish_final_frame + Exited + unregister_session on SUB_VIEW | SUB_RAW_OUTPUT:
     let attach2 = encode_client(
@@ -2442,7 +2447,7 @@ fn pr3_final_frame_delivery_stalled_budget_pacer_precheck_and_inspect_client() {
         nz_stream(2).as_stream_id(),
         RequestId::PUSH,
         OutboundPriority::Event,
-        BrokerMsg::Exited { exit_code: Some(7), signal: None },
+        BrokerMsg::Exited { exit_code: Some(7), signal: None, survivors: Vec::new() },
         ts(15),
         &mut actions,
     );
@@ -2453,7 +2458,9 @@ fn pr3_final_frame_delivery_stalled_budget_pacer_precheck_and_inspect_client() {
     }
     assert_eq!(seq_msgs.len(), 3, "stale P1 dropped, ordered final Frame + Exited + StreamClosed preserved");
     assert!(matches!(&seq_msgs[0], BrokerMsg::Frame(f) if f.seq == 2 && f.full_sync));
-    assert!(matches!(&seq_msgs[1], BrokerMsg::Exited { exit_code: Some(7), signal: None }));
+    assert!(
+        matches!(&seq_msgs[1], BrokerMsg::Exited { exit_code: Some(7), signal: None, survivors } if survivors.is_empty())
+    );
     assert!(matches!(&seq_msgs[2], BrokerMsg::StreamClosed { .. }));
 
     // 3. `apack-inspect` client is ready for RPCs but does NOT count as a lifecycle client.

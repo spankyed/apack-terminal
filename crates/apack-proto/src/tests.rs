@@ -337,7 +337,11 @@ fn all_broker_messages() -> Vec<BrokerMsg> {
         BrokerMsg::CommandStarted(Box::new(sample_command(CommandOutcome::Running))),
         BrokerMsg::CommandFinished(Box::new(sample_command(CommandOutcome::Exited(VouchedExitCode::from_vouched(1))))),
         BrokerMsg::CwdChanged { cwd: "/workspace".to_owned() },
-        BrokerMsg::Exited { exit_code: Some(0), signal: Some("SIGTERM".to_owned()) },
+        BrokerMsg::Exited {
+            exit_code: Some(0),
+            signal: Some("SIGTERM".to_owned()),
+            survivors: vec![sample_pid(4321), sample_pid(4322)],
+        },
         BrokerMsg::Output { text: "hello\r\n".to_owned() },
         BrokerMsg::Throttled { waited_us: 4_200 },
         BrokerMsg::OutputDropped { bytes: 8_192 },

@@ -1,9 +1,12 @@
 mod core_e2e;
+#[cfg(unix)]
 mod flood_and_fairness;
 mod interactive_e2e;
 mod lifecycle_e2e;
 mod proxy_and_client;
 mod regressions_and_images;
+#[cfg(unix)]
+mod session_end;
 
 #[cfg(unix)]
 use std::collections::VecDeque;

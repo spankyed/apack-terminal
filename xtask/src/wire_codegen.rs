@@ -144,6 +144,7 @@ fn render_constants_ts() -> String {
     writeln!(out, "export const MAX_PACKED_LINKS = {}", apack_proto::MAX_PACKED_LINKS).unwrap();
     writeln!(out, "export const MAX_PACKED_PIECES = {}", apack_proto::MAX_PACKED_PIECES).unwrap();
     writeln!(out, "export const MAX_WAIT_STATUSES = {}", apack_proto::MAX_WAIT_STATUSES).unwrap();
+    writeln!(out, "export const MAX_EXIT_SURVIVORS = {}", apack_proto::MAX_EXIT_SURVIVORS).unwrap();
     writeln!(out, "export const AUTH_TOKEN_LEN = {}", apack_proto::AUTH_TOKEN_LEN).unwrap();
     writeln!(out, "export const MAX_CLIENT_NAME_BYTES = {}", apack_proto::MAX_CLIENT_NAME_BYTES).unwrap();
     out
@@ -2651,6 +2652,18 @@ fn broker_msg_variants() -> Vec<MsgVariant> {
             fields: vec![
                 f("exitCode", FieldCodec::Opt(Box::new(FieldCodec::I32))),
                 f("signal", FieldCodec::Opt(Box::new(FieldCodec::Str))),
+                f(
+                    "survivors",
+                    FieldCodec::VecBounded {
+                        max_expr: "MAX_EXIT_SURVIVORS",
+                        label: "exit survivors",
+                        item: Box::new(FieldCodec::Custom {
+                            ts_type: "number",
+                            encode_fn: "encodeSignalTarget",
+                            decode_fn: "decodeSignalTarget",
+                        }),
+                    },
+                ),
             ],
         },
         MsgVariant {
@@ -3217,7 +3230,9 @@ fn _assert_exhaustive_apack_proto_coverage(
         BrokerMsg::Progress { state, percent } => ty::<(ProgressState, Option<u8>)>((state, percent)),
         BrokerMsg::ProgramStatus(s) => ty::<Box<StatusRecord>>(s),
         BrokerMsg::CommandStarted(c) | BrokerMsg::CommandFinished(c) => ty::<Box<CommandRecord>>(c),
-        BrokerMsg::Exited { exit_code, signal } => ty::<(Option<i32>, Option<String>)>((exit_code, signal)),
+        BrokerMsg::Exited { exit_code, signal, survivors } => {
+            ty::<(Option<i32>, Option<String>, Vec<SignalTarget>)>((exit_code, signal, survivors))
+        }
         BrokerMsg::Throttled { waited_us } => ty::<u64>(waited_us),
         BrokerMsg::OutputDropped { bytes } => ty::<u64>(bytes),
     }
@@ -3418,7 +3433,7 @@ mod tests {
             BrokerMsg::CommandStarted(Box::new(cmd.clone())),
             BrokerMsg::CommandFinished(Box::new(cmd)),
             BrokerMsg::CwdChanged { cwd: String::new() },
-            BrokerMsg::Exited { exit_code: None, signal: None },
+            BrokerMsg::Exited { exit_code: None, signal: None, survivors: Vec::new() },
             BrokerMsg::Output { text: String::new() },
             BrokerMsg::Throttled { waited_us: 0 },
             BrokerMsg::OutputDropped { bytes: 0 },

@@ -57,13 +57,13 @@ pub(crate) use images::should_forward_probe_reply;
 pub(crate) use lifecycle::shard_session_wait_timeout;
 #[cfg(test)]
 pub(crate) use lifecycle::{maybe_compress_idle, parse_exit_status};
+#[cfg(all(test, unix))]
+pub(crate) use protocol::PTY_INFLIGHT_SESSION_HIGH_WATER;
 #[cfg(test)]
 pub(crate) use protocol::should_notify_pty_drained;
 pub use protocol::{InflightCredit, ReactorEvent, SHARD_JOIN_TIMEOUT, ShardCmd, ShardHandle, ShardShared};
 #[cfg(test)]
-pub(crate) use protocol::{
-    PTY_INFLIGHT_SESSION_HIGH_WATER, PTY_INFLIGHT_SESSION_LOW_WATER, PTY_INFLIGHT_SHARD_LOW_WATER, crossed_low_water,
-};
+pub(crate) use protocol::{PTY_INFLIGHT_SESSION_LOW_WATER, PTY_INFLIGHT_SHARD_LOW_WATER, crossed_low_water};
 pub(crate) use protocol::{ShardCmdPermit, ShardMailboxState, should_pause_pty_inflight};
 #[cfg(all(test, unix))]
 pub(crate) use pty_io::{drain_unix_pty_nonblocking, unix_pty_interest};
@@ -71,6 +71,7 @@ pub(crate) use pty_io::{drain_unix_pty_nonblocking, unix_pty_interest};
 pub(crate) use replay::{build_keyframe_engine, capture_keyframe, hydrate_slice_blobs, restore_machine_from_slice};
 
 use images::PendingImageLoad;
+pub(crate) use lifecycle::{End, Ending};
 use protocol::{ExitedOnDrop, FgVerifyReq, ShardTelemetryAtomics, ShardWake, ThreadExited};
 
 /// Per-session PTY read cap per shard turn (`256 KiB`) preventing one flood from starving siblings.
@@ -255,8 +256,8 @@ pub(crate) struct LiveSession {
     pub(crate) paused_by_raw_flow: bool,
     pub(crate) paused_by_pty_inflight: bool,
     pty_inflight: Arc<AtomicUsize>,
-    terminating_since: Option<Instant>,
-    escalated_sigkill: bool,
+    /// Set once the session is asked to end ([`lifecycle::End`]).
+    pub(crate) ending: Option<Ending>,
     /// View attachments currently ready to accept the next `FrameUpdate` (1-slot lossless handshake).
     view_slot_free: HashSet<StreamAttachmentId>,
     /// Active `SUB_RAW_OUTPUT` subscriber attachments (avoids sending `PublishRawOutput` when empty).
@@ -282,7 +283,7 @@ pub(crate) struct LiveSession {
 impl LiveSession {
     pub(crate) fn is_pty_paused(&self) -> bool {
         self.pending_image.is_some()
-            || (self.terminating_since.is_none()
+            || (self.ending.is_none()
                 && self.exit_drain.is_none()
                 && (self.paused_by_stream || self.paused_by_raw_flow || self.paused_by_pty_inflight))
     }
@@ -440,7 +441,7 @@ impl ShardRunner {
             timeout = timeout.min(shard_session_wait_timeout(
                 sess.machine.next_deadline(),
                 now_ms,
-                sess.terminating_since.is_some()
+                sess.ending.is_some()
                     || sess.exit_drain.is_some()
                     || (sess.machine.vt().at_ground()
                         && sess
@@ -641,15 +642,17 @@ impl ShardRunner {
                     .filter(|(id, s)| !s.kept && !s.rewound && !pinned.contains(id))
                     .map(|(id, _)| *id)
                     .collect();
+                // The lease that held them is gone: their client went away.
                 for id in victims {
-                    self.initiate_session_termination(id);
+                    self.end_session(id, End::HangUp);
                 }
             }
             ShardCmd::TeardownAll => {
+                // The broker is shutting down, which for every session is its terminal closing.
                 self.tearing_down_all = true;
                 let victims: Vec<SessionId> = self.sessions.keys().copied().collect();
                 for id in victims {
-                    self.initiate_session_termination(id);
+                    self.end_session(id, End::HangUp);
                 }
             }
             ShardCmd::SessionUnpinned { session_id, broker_lease_active } => {
@@ -658,11 +661,11 @@ impl ShardRunner {
                     && !sess.rewound
                     && !broker_lease_active
                 {
-                    self.initiate_session_termination(session_id);
+                    self.end_session(session_id, End::HangUp);
                 }
             }
             ShardCmd::TeardownSession { session_id } => {
-                self.initiate_session_termination(session_id);
+                self.end_session(session_id, End::HangUp);
             }
             ShardCmd::ForegroundVerified { session_id, results, from_worker } => {
                 if from_worker {

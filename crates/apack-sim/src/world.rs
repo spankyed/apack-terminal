@@ -363,6 +363,7 @@ impl SimWorld {
             sess.on_process_exit(
                 exit_code,
                 signal,
+                Vec::new(),
                 apack_core::time::WallMs::from_millis(self.now.as_millis()),
                 &mut s_effects,
             );

@@ -116,6 +116,9 @@ pub const MAX_PACKED_PIECES: usize = 1_024;
 /// Maximum status states listed in `WaitCondition::Status`.
 pub const MAX_WAIT_STATUSES: usize = 8;
 
+/// Maximum PIDs reported in `BrokerMsg::Exited::survivors`.
+pub const MAX_EXIT_SURVIVORS: usize = 64;
+
 /// Length in bytes of nonces and mutual-auth HMAC proofs.
 pub const AUTH_TOKEN_LEN: usize = 32;
 

@@ -482,7 +482,7 @@ describe('TerminalClient & BrokerSessionSource', () => {
       onEvent: (ev) => viewEvents.push(ev.kind),
     })
     const pendingView = viewOnly.fetchRows(1, 0, 10)
-    pipe.pushBroker(viewOnly.streamId, PUSH_REQ_ID, { kind: 'exited', exitCode: 0, signal: null })
+    pipe.pushBroker(viewOnly.streamId, PUSH_REQ_ID, { kind: 'exited', exitCode: 0, signal: null, survivors: [] })
     await expect(pendingView).rejects.toBeInstanceOf(DisconnectedError)
     expect(viewEvents).toEqual(['exited'])
     const sentAfterExit = pipe.sentToBroker.length
@@ -506,7 +506,7 @@ describe('TerminalClient & BrokerSessionSource', () => {
       onEvent: (ev) => rawEvents.push(ev.kind),
     })
     const pendingRaw = rawAlso.fetchRows(1, 0, 10)
-    pipe.pushBroker(rawAlso.streamId, PUSH_REQ_ID, { kind: 'exited', exitCode: 0, signal: null })
+    pipe.pushBroker(rawAlso.streamId, PUSH_REQ_ID, { kind: 'exited', exitCode: 0, signal: null, survivors: [] })
     pipe.pushBroker(rawAlso.streamId, PUSH_REQ_ID, { kind: 'streamClosed', reason: 'session ended' })
     await expect(pendingRaw).rejects.toBeInstanceOf(DisconnectedError)
     expect(rawEvents).toEqual(['exited', 'streamClosed'])
@@ -597,7 +597,7 @@ describe('TerminalClient & BrokerSessionSource', () => {
       kind: 'frame',
       frame: { ...sampleFrame(1, 'final output'), fullSync: true },
     })
-    pipe.pushBroker(fastExit.streamId, PUSH_REQ_ID, { kind: 'exited', exitCode: 42, signal: null })
+    pipe.pushBroker(fastExit.streamId, PUSH_REQ_ID, { kind: 'exited', exitCode: 42, signal: null, survivors: [] })
 
     const lateFrames: FrameUpdate[] = []
     const lateEvents: string[] = []
@@ -710,7 +710,7 @@ describe('TerminalClient & BrokerSessionSource', () => {
     const rawLate = await client.attachSession(105, {
       flags: SubFlags.VIEW | SubFlags.EVENTS | SubFlags.RAW_OUTPUT,
     })
-    pipe.pushBroker(rawLate.streamId, PUSH_REQ_ID, { kind: 'exited', exitCode: 0, signal: null })
+    pipe.pushBroker(rawLate.streamId, PUSH_REQ_ID, { kind: 'exited', exitCode: 0, signal: null, survivors: [] })
     const rawLateEvents: string[] = []
     rawLate.subscribe({
       onFrame: () => {},
@@ -1006,7 +1006,7 @@ describe('TerminalClient & BrokerSessionSource', () => {
       onSearchDelta: () => {},
       onEvent: (ev) => { fanEvents.push(`B:${ev.kind}`) },
     })
-    pipe.pushBroker(fanOutClose.streamId, PUSH_REQ_ID, { kind: 'exited', exitCode: 0, signal: null })
+    pipe.pushBroker(fanOutClose.streamId, PUSH_REQ_ID, { kind: 'exited', exitCode: 0, signal: null, survivors: [] })
     expect(fanEvents).toEqual(['A:exited'])
 
     // 9. Re-entrant unsub1() + subscribe(sink2) during multi-frame live replay MUST deliver f2 to sink2 (no drop/credit stall)
@@ -1050,7 +1050,7 @@ describe('TerminalClient & BrokerSessionSource', () => {
     const dispReenter = await client.attachSession(211)
     pipe.pushBroker(dispReenter.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(1, 'dr1') })
     pipe.pushBroker(dispReenter.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(2, 'dr2') })
-    pipe.pushBroker(dispReenter.streamId, PUSH_REQ_ID, { kind: 'exited', exitCode: 5, signal: null })
+    pipe.pushBroker(dispReenter.streamId, PUSH_REQ_ID, { kind: 'exited', exitCode: 5, signal: null, survivors: [] })
     const dr2Trace: string[] = []
     let unsubDr1!: () => void
     dispReenter.subscribe(
@@ -1075,7 +1075,7 @@ describe('TerminalClient & BrokerSessionSource', () => {
     const dispKill = await client.attachSession(212)
     pipe.pushBroker(dispKill.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(1, 'dk1') })
     pipe.pushBroker(dispKill.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(2, 'dk2') })
-    pipe.pushBroker(dispKill.streamId, PUSH_REQ_ID, { kind: 'exited', exitCode: 0, signal: null })
+    pipe.pushBroker(dispKill.streamId, PUSH_REQ_ID, { kind: 'exited', exitCode: 0, signal: null, survivors: [] })
     let unsubDk1!: () => void
     dispKill.subscribe(
       {
@@ -1200,7 +1200,7 @@ describe('TerminalClient & BrokerSessionSource', () => {
     const h3 = await client.attachSession(303, { flags: SubFlags.VIEW | SubFlags.EVENTS | SubFlags.RAW_OUTPUT })
     pipe.pushBroker(h3.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(1, 'r1') })
     pipe.pushBroker(h3.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(2, 'r2') })
-    pipe.pushBroker(h3.streamId, PUSH_REQ_ID, { kind: 'exited', exitCode: 9, signal: null })
+    pipe.pushBroker(h3.streamId, PUSH_REQ_ID, { kind: 'exited', exitCode: 9, signal: null, survivors: [] })
 
     const h3Log: string[] = []
     let u1!: () => void
@@ -1315,7 +1315,7 @@ describe('TerminalClient & BrokerSessionSource', () => {
 
     // Throwing callback on terminal `exited` still tears down streamId & rejects pending stream RPCs!
     const pendingOnS1 = s1.commands()
-    pipe.pushBroker(s1.streamId, PUSH_REQ_ID, { kind: 'exited', exitCode: 0, signal: null })
+    pipe.pushBroker(s1.streamId, PUSH_REQ_ID, { kind: 'exited', exitCode: 0, signal: null, survivors: [] })
     await expect(pendingOnS1).rejects.toThrow(DisconnectedError)
     expect(client.isClosed).toBe(false)
     expect(callbackErrors.map((e) => (e as Error).message)).toEqual([
@@ -1340,7 +1340,7 @@ describe('TerminalClient & BrokerSessionSource', () => {
             loopbackTriggered = true
             pipe.pushBroker(syncSource.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(2, 'sync-2') })
             pipe.pushBroker(syncSource.streamId, PUSH_REQ_ID, { kind: 'title', title: 'mid-title' })
-            pipe.pushBroker(syncSource.streamId, PUSH_REQ_ID, { kind: 'exited', exitCode: 0, signal: null })
+            pipe.pushBroker(syncSource.streamId, PUSH_REQ_ID, { kind: 'exited', exitCode: 0, signal: null, survivors: [] })
           }
         },
         onSearchMatches: () => {},

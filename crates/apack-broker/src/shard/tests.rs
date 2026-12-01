@@ -2,8 +2,6 @@
 
 #[cfg(all(test, windows))]
 mod win_shard_tests {
-    use std::collections::VecDeque;
-
     use apack_core::marks::MarksMode;
     use apack_core::vt::VtEngine;
     use apack_os::pty::{PtySpawnConfig, spawn_pty};
@@ -122,8 +120,7 @@ mod win_shard_tests {
                 paused_by_raw_flow: false,
                 paused_by_pty_inflight: false,
                 pty_inflight: Arc::new(AtomicUsize::new(0)),
-                terminating_since: None,
-                escalated_sigkill: false,
+                ending: None,
                 view_slot_free: HashSet::new(),
                 raw_output_subs: HashSet::new(),
                 image_scanner: None,
@@ -383,8 +380,7 @@ mod image_source_shard_tests {
                 paused_by_raw_flow: false,
                 paused_by_pty_inflight: false,
                 pty_inflight: Arc::new(AtomicUsize::new(0)),
-                terminating_since: None,
-                escalated_sigkill: false,
+                ending: None,
                 view_slot_free: HashSet::new(),
                 raw_output_subs: HashSet::new(),
                 image_scanner,
@@ -559,7 +555,7 @@ mod image_source_shard_tests {
             assert_eq!(runner.sessions[&sid].machine.vt().images().len(), 3);
         }
 
-        // 9. Stale ticket rejection + `None` (timeout/circuit-breaker) refusal + `initiate_session_termination` cancel.
+        // 9. Stale ticket rejection + `None` (timeout/circuit-breaker) refusal + `end_session` cancel.
         {
             let sess = runner.sessions.get_mut(&sid).unwrap();
             sess.image_ticket = 500;
@@ -586,7 +582,7 @@ mod image_source_shard_tests {
         // any open APC in `libghostty-vt` via CAN (0x18) so subsequent teardown text still renders!
         runner.ingest_pty_bytes(sid, b"\x1b_Ga=T,f=32,s=2,v=2,t=f;L2E=");
         assert!(runner.sessions[&sid].image_scanner.as_ref().is_some_and(ImageScanner::reading));
-        runner.initiate_session_termination(sid);
+        runner.end_session(sid, End::Kill);
         {
             let sess = &runner.sessions[&sid];
             assert!(sess.pending_image.is_none());
@@ -613,7 +609,7 @@ mod image_source_shard_tests {
             });
             sess.pending_image_tail = b"DROPPED".to_vec();
         }
-        runner.initiate_session_termination(sid2);
+        runner.end_session(sid2, End::Kill);
         {
             let sess = &runner.sessions[&sid2];
             assert!(sess.pending_image.is_none());
@@ -810,13 +806,13 @@ mod image_source_shard_tests {
         // Dropping each event releases any in-flight credit it carries.
         while rrx.try_recv().is_ok() {}
         // High-water chunk during termination must NOT pause PTY (prevents ttydrain deadlock)!
-        runner.sessions.get_mut(&sid).unwrap().terminating_since = Some(Instant::now());
+        runner.sessions.get_mut(&sid).unwrap().ending = Some(Ending::new(End::HangUp, Instant::now()));
         let big_chunk = vec![b'X'; protocol::PTY_INFLIGHT_SESSION_HIGH_WATER];
         runner.ingest_pty_bytes(sid, &big_chunk);
         assert!(!runner.sessions[&sid].paused_by_pty_inflight, "terminating session must not pause PTY");
         // Dropping each event releases any in-flight credit it carries.
         while rrx.try_recv().is_ok() {}
-        runner.sessions.get_mut(&sid).unwrap().terminating_since = None;
+        runner.sessions.get_mut(&sid).unwrap().ending = None;
 
         // Live session hitting high-water pauses PTY, stays paused under PtyInflightDrained & Tier 2 while still >= high-water,
         // and resumes once counters drop below cap!
@@ -1473,16 +1469,16 @@ mod image_source_shard_tests {
         assert_eq!(super::super::lifecycle::take_ready_exit_drain(&mut drain_eof, true, base), Some((Some(0), None)));
 
         // 5. `is_pty_paused`, `compute_wait_timeout` & `run_tier2` cover `exit_drain.is_some()`
-        //    and `terminating_since.is_some()` when `child` is `None` (post-reap ConPTY drain state).
+        //    and `ending.is_some()` when `child` is `None` (post-reap ConPTY drain state).
         let sid_drain = SessionId::new(44).unwrap();
         insert_image_session(&mut runner, sid_drain, false);
         {
             let sess = runner.sessions.get_mut(&sid_drain).unwrap();
             sess.paused_by_stream = true;
             assert!(sess.is_pty_paused());
-            sess.terminating_since = Some(Instant::now());
-            assert!(!sess.is_pty_paused(), "terminating_since must override flow-control pause");
-            sess.terminating_since = None;
+            sess.ending = Some(Ending::new(End::HangUp, Instant::now()));
+            assert!(!sess.is_pty_paused(), "an ending must override flow-control pause");
+            sess.ending = None;
             assert!(sess.is_pty_paused());
             sess.exit_drain = Some(super::super::ExitDrainState {
                 code: Some(9),

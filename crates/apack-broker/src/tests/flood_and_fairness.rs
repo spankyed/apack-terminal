@@ -3,7 +3,6 @@
 
 use super::*;
 
-#[cfg(unix)]
 fn test_shard_shared() -> ShardShared {
     ShardShared {
         image_store: std::sync::Arc::new(std::sync::Mutex::new(apack_vt_ghostty::ImageStore::default())),
@@ -17,7 +16,6 @@ fn test_shard_shared() -> ShardShared {
 }
 
 /// Bytes a shard -> reactor event holds against the PTY in-flight credit (0 for events that hold none).
-#[cfg(unix)]
 fn credit_bytes(ev: &ReactorEvent) -> usize {
     match ev {
         ReactorEvent::PushEvent { credit, .. } | ReactorEvent::PublishRawOutput { credit, .. } => credit.bytes(),
@@ -32,7 +30,6 @@ fn credit_bytes(ev: &ReactorEvent) -> usize {
 ///
 /// The window is not a synchronisation stand-in: a shard that bounds what is in flight never holds
 /// more than its bound however long it runs, so a longer window cannot make the bound fail.
-#[cfg(unix)]
 fn flood_into_a_reactor_that_never_drains(script: &str, flags: u8, subscribers: u32) -> (usize, usize, bool) {
     use apack_core::lease::ConnId;
     use apack_core::session::StreamAttachmentId;
@@ -89,19 +86,16 @@ fn flood_into_a_reactor_that_never_drains(script: &str, flags: u8, subscribers: 
 }
 
 /// Streams attached to the flooding session: every push event is raised once per subscriber.
-#[cfg(unix)]
 const SUBSCRIBERS: u32 = 64;
 
 /// Most PTY-driven bytes a session may have in flight: its high-water mark plus what one PTY read
 /// (at most `64 KiB`) can raise after crossing it. A feed sends at most one (coalesced) title of at
 /// most `4 KiB` per subscriber, so one read raises at most `SUBSCRIBERS * ~4 KiB`.
-#[cfg(unix)]
 const PTY_INFLIGHT_BOUND: usize =
     crate::shard::PTY_INFLIGHT_SESSION_HIGH_WATER + SUBSCRIBERS as usize * (apack_core::MAX_EVENT_STRING_BYTES + 64);
 
 /// Audit B1 (`audit_pty_event_flood_reactor_queue_growth`): push events a PTY raises are bounded
 /// in flight between the shard and the reactor, like raw output, whatever the reactor's pace.
-#[cfg(unix)]
 #[test]
 fn audit_b1_pty_event_flood_is_bounded_in_flight_to_the_reactor() {
     // Titles are coalesced to one per feed, but a feed still raises one per subscriber: only the
@@ -128,10 +122,8 @@ fn audit_b1_pty_event_flood_is_bounded_in_flight_to_the_reactor() {
 }
 
 /// Lets one shared Unix socket be read by one thread while another writes it.
-#[cfg(unix)]
 struct SharedStream(std::sync::Arc<interprocess::local_socket::Stream>);
 
-#[cfg(unix)]
 impl Read for SharedStream {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
         let mut s: &interprocess::local_socket::Stream = &self.0;
@@ -139,7 +131,6 @@ impl Read for SharedStream {
     }
 }
 
-#[cfg(unix)]
 impl Write for SharedStream {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
         let mut s: &interprocess::local_socket::Stream = &self.0;
@@ -157,7 +148,6 @@ impl Write for SharedStream {
 ///
 /// Timing: the victim's marker is printed 1 s after spawn and its wait allows 3 s, so the bound
 /// holds with 2 s to spare however slow each `SetSearch` is, as long as one runs per turn.
-#[cfg(unix)]
 #[test]
 fn audit_m1_a_client_flooding_expensive_requests_does_not_freeze_its_shard() {
     use std::sync::Arc;

@@ -324,24 +324,171 @@ pub fn probe_child_exit_unreaped(pid: u32) -> ChildExitProbe {
     }
 }
 
-/// Sends `SIGHUP` to every non-leader descendant belonging to any session or reachable process tree led by `leaders`.
-///
-/// Must be called **while the session leaders are still alive or unreaped zombies** so both
-/// background job-control process groups (`sid == leader`) and `setsid()` descendants still
-/// reachable via the live parent chain are discovered before reparenting or PID reuse. (A grandchild
-/// that calls `setsid()` and is reparented to PID 1 after its intermediate parent exits prior to
-/// discovery is outside standard POSIX parent-chain tracking.)
-pub fn hang_up_session_descendants(leaders: &[u32]) {
-    signal_session_descendants(leaders, SignalKind::Hup);
+/// Which of a session's processes a sweep reaches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    /// The processes in the session the leader leads (`sid == leader`): what a terminal's hang-up
+    /// reaches. A process that left the session with `setsid()` is not in it.
+    Session,
+    /// The session's processes plus every descendant still reachable through the parent chain,
+    /// including those that left it with `setsid()`.
+    Tree,
 }
 
-/// Sends `SIGKILL` to every non-leader descendant belonging to any session or reachable process tree led by `leaders`.
+/// A process found in a session's tree, remembered by its PID together with its start time and
+/// session, so it is never mistaken later for an unrelated process that reused the PID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Member {
+    pid: u32,
+    started: u64,
+    sid: Option<u32>,
+    depth: usize,
+}
+
+impl Member {
+    /// The member's PID.
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Whether the member was in the leader's own session (`sid == leader`) when it was found,
+    /// rather than reached only through the parent chain after leaving it with `setsid()`.
+    pub fn in_session_of(&self, leader: u32) -> bool {
+        self.sid == Some(leader)
+    }
+}
+
+/// Lists the processes in the tree `leader` leads, not counting the leader, deepest first.
 ///
-/// Must be called **while the session leaders are still alive or unreaped zombies** so `SIGHUP`-ignoring
-/// background jobs and `setsid()` descendants still reachable via the live parent chain are
-/// terminated before reparenting or PID reuse.
-pub fn kill_session_descendants(leaders: &[u32]) {
-    signal_session_descendants(leaders, SignalKind::Kill);
+/// For [`Reach::Tree`] this must run while the leader is alive: a `setsid()` descendant is found
+/// through its parent chain, which ends at PID 1 once the process that linked it to the leader has
+/// gone. (A grandchild whose intermediate parent exited before this ran is outside what POSIX
+/// parent-chain tracking can see.) [`Reach::Session`] finds members by session ID, which outlives
+/// the leader.
+pub fn tree_members(leader: u32, reach: Reach) -> Vec<Member> {
+    #[cfg(not(unix))]
+    {
+        let _ = (leader, reach);
+        Vec::new()
+    }
+    #[cfg(unix)]
+    {
+        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+
+        if leader < 2 {
+            return Vec::new();
+        }
+        let Ok(mut system) = System::new() else {
+            return Vec::new();
+        };
+        system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+        let processes = system.processes();
+        let lookup = |p: u32| {
+            processes
+                .get(&Pid::from_u32(p))
+                .map(|proc| (proc.session_id().map(|s| s.as_u32()), proc.parent().map(|par| par.as_u32())))
+        };
+        let mut members: Vec<Member> = processes
+            .iter()
+            .filter(|(_, proc)| proc.status() != sysinfo::ProcessStatus::Zombie)
+            .filter_map(|(pid, proc)| {
+                let (_, depth) = find_descendant_leader(lookup, &[leader], pid.as_u32(), reach)?;
+                Some(Member {
+                    pid: pid.as_u32(),
+                    started: proc.start_time(),
+                    sid: proc.session_id().map(|s| s.as_u32()),
+                    depth,
+                })
+            })
+            .collect();
+        // Deepest first, so signalling an intermediate `setsid()` parent cannot reparent its children
+        // to PID 1 before they are signalled.
+        members.sort_unstable_by_key(|m| std::cmp::Reverse(m.depth));
+        members
+    }
+}
+
+/// Keeps only the members still running as the same process (same PID, start time and session,
+/// and not a zombie).
+pub fn retain_running(members: &mut Vec<Member>) {
+    #[cfg(not(unix))]
+    {
+        members.clear();
+    }
+    #[cfg(unix)]
+    {
+        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+
+        if members.is_empty() {
+            return;
+        }
+        let Ok(mut system) = System::new() else {
+            return;
+        };
+        let pids: Vec<Pid> = members.iter().map(|m| Pid::from_u32(m.pid)).collect();
+        system.refresh_processes_specifics(ProcessesToUpdate::Some(&pids), true, ProcessRefreshKind::nothing());
+        members.retain(|m| system.process(Pid::from_u32(m.pid)).is_some_and(|proc| is_same_running(m, proc)));
+    }
+}
+
+#[cfg(unix)]
+fn is_same_running(member: &Member, proc: &sysinfo::Process) -> bool {
+    proc.status() != sysinfo::ProcessStatus::Zombie
+        && proc.start_time() == member.started
+        && proc.session_id().map(|s| s.as_u32()) == member.sid
+}
+
+/// Sends `kind` to `member` if it is still the same process, returning whether it was sent.
+///
+/// The PID is validated by [`KillTarget`] (never `0`, `-1` or `1`), and the process is checked to
+/// be the one that was found (start time and session) before the signal goes; on Linux the check
+/// and the signal go through one `pidfd`, so the PID cannot be reused between them.
+pub fn signal_member(member: &Member, kind: SignalKind) -> Result<bool, OsError> {
+    #[cfg(not(unix))]
+    {
+        let _ = (member, kind);
+        Err(OsError::Unsupported("this platform has no POSIX signals; terminate the session with kill".to_owned()))
+    }
+    #[cfg(unix)]
+    {
+        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+
+        let target = kill_target(member.pid, SignalScope::Leader)?;
+        let sig = signal_number(kind);
+        #[cfg(target_os = "linux")]
+        let pinned_pidfd = match try_open_pidfd(target.0) {
+            Ok(fd) => Some(fd),
+            Err(err) => match classify_pidfd_open_error(err, member.pid, member.pid) {
+                PidfdOpenFailure::FallbackLegacyKill => None,
+                PidfdOpenFailure::Return(OsError::OutsideSession { .. }) => return Ok(false),
+                PidfdOpenFailure::Return(os_err) => return Err(os_err),
+            },
+        };
+        let Ok(mut system) = System::new() else {
+            return Ok(false);
+        };
+        let pid = Pid::from_u32(member.pid);
+        system.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, ProcessRefreshKind::nothing());
+        if !system.process(pid).is_some_and(|proc| is_same_running(member, proc)) {
+            return Ok(false);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(pidfd) = pinned_pidfd {
+            return pidfd_send_signal_raw(&pidfd, sig)
+                .map(|()| true)
+                .map_err(|err| OsError::io("signaling session process", err));
+        }
+        // SAFETY: `target.0` was validated by `KillTarget::at` (never `0`, `-1`, or `i32::MIN`),
+        // and we read `target.0` directly rather than via an accessor.
+        if unsafe { libc::kill(target.0, sig) } == 0 {
+            return Ok(true);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(false);
+        }
+        Err(OsError::io("signaling session process", err))
+    }
 }
 
 #[cfg(unix)]
@@ -349,6 +496,7 @@ fn find_descendant_leader(
     lookup: impl Fn(u32) -> Option<(Option<u32>, Option<u32>)>,
     leaders: &[u32],
     pid_u32: u32,
+    reach: Reach,
 ) -> Option<(u32, usize)> {
     if leaders.contains(&pid_u32) {
         return None;
@@ -361,6 +509,9 @@ fn find_descendant_leader(
         {
             return Some((sid, depth));
         }
+        if reach == Reach::Session {
+            return None;
+        }
         let parent = parent?;
         if leaders.contains(&parent) {
             return Some((parent, depth + 1));
@@ -371,46 +522,6 @@ fn find_descendant_leader(
         at = parent;
     }
     None
-}
-
-fn signal_session_descendants(leaders: &[u32], kind: SignalKind) {
-    #[cfg(not(unix))]
-    {
-        let _ = (leaders, kind);
-    }
-    #[cfg(unix)]
-    {
-        use apack_proto::types::SignalTarget;
-        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-
-        if leaders.is_empty() {
-            return;
-        }
-        let Ok(mut system) = System::new() else {
-            return;
-        };
-        system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
-        let processes = system.processes();
-        let lookup = |p: u32| {
-            processes
-                .get(&Pid::from_u32(p))
-                .map(|proc| (proc.session_id().map(|s| s.as_u32()), proc.parent().map(|par| par.as_u32())))
-        };
-        let mut others: Vec<(u32, u32, usize)> = processes
-            .keys()
-            .filter_map(|&pid| {
-                find_descendant_leader(lookup, leaders, pid.as_u32()).map(|(l, depth)| (l, pid.as_u32(), depth))
-            })
-            .collect();
-        // Signal deepest descendants first so killing an intermediate `setsid()` parent cannot
-        // reparent its children to PID 1 before they are verified and signaled.
-        others.sort_unstable_by_key(|a| std::cmp::Reverse(a.2));
-        for (leader, pid, _) in others {
-            if let Some(target) = i32::try_from(pid).ok().and_then(SignalTarget::new) {
-                let _ = deliver_signal(leader, kind, SignalScope::Pid(target));
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -528,8 +639,15 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn signal_tree(leader: u32, reach: Reach, kind: SignalKind) {
+        for member in tree_members(leader, reach) {
+            let _ = signal_member(&member, kind);
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
-    fn hang_up_session_descendants_terminates_background_job_in_session() {
+    fn tree_members_and_signal_member_reach_session_jobs_and_setsid_descendants() {
         use crate::pty::{NonBlockingRead, PtySpawnConfig, spawn_pty};
         use apack_proto::types::{CellPx, GridSize};
         use std::time::Instant;
@@ -539,7 +657,7 @@ mod tests {
             fn drop(&mut self) {
                 if let Some(mut s) = self.0.take() {
                     if s.pid >= 2 {
-                        kill_session_descendants(&[s.pid]);
+                        signal_tree(s.pid, Reach::Tree, SignalKind::Kill);
                         let _ = deliver_signal(s.pid, SignalKind::Kill, SignalScope::Group);
                     }
                     let _ = s.killer.kill();
@@ -583,13 +701,13 @@ mod tests {
 
         // Send SIGHUP to non-leader descendants while leader is alive; `sleep 10` dies and `sh`
         // reaps it and prints `EXITED:<non-zero>` then exits cleanly.
-        hang_up_session_descendants(&[spawned.pid]);
+        signal_tree(spawned.pid, Reach::Session, SignalKind::Hup);
 
         let wait_deadline = Instant::now() + Duration::from_secs(5);
         loop {
             assert!(
                 Instant::now() < wait_deadline,
-                "timed out waiting for hang_up_session_descendants to terminate background job: {:?}",
+                "timed out waiting for the hang-up to terminate background job: {:?}",
                 String::from_utf8_lossy(&output)
             );
             match spawned.master.read_nonblocking(&mut buf).expect("read exit") {
@@ -604,7 +722,7 @@ mod tests {
         assert!(text.contains("EXITED:") && !text.contains("EXITED:0"), "expected signal exit: {text:?}");
         drop(guard);
 
-        // Also test kill_session_descendants on a SIGHUP-ignoring background job in its own group!
+        // Also SIGKILL a SIGHUP-ignoring background job in its own group!
         let cfg_k = PtySpawnConfig {
             size: GridSize::new(80, 24).expect("80x24"),
             cell_px: CellPx::default(),
@@ -617,7 +735,7 @@ mod tests {
             unset: vec![],
             cwd: None,
         };
-        let mut guard_k = SpawnedPtyCleanup(Some(spawn_pty(&cfg_k).expect("spawn sh for kill_session_descendants")));
+        let mut guard_k = SpawnedPtyCleanup(Some(spawn_pty(&cfg_k).expect("spawn sh for the SIGKILL sweep")));
         let spawned_k = guard_k.0.as_mut().expect("spawned_k");
         let mut out_k = Vec::new();
         let deadline_k = Instant::now() + Duration::from_secs(5);
@@ -635,10 +753,10 @@ mod tests {
                 NonBlockingRead::Eof => panic!("unexpected EOF before BG"),
             }
         }
-        kill_session_descendants(&[spawned_k.pid]);
+        signal_tree(spawned_k.pid, Reach::Session, SignalKind::Kill);
         let wait_dl_k = Instant::now() + Duration::from_secs(5);
         loop {
-            assert!(Instant::now() < wait_dl_k, "timed out waiting for kill_session_descendants");
+            assert!(Instant::now() < wait_dl_k, "timed out waiting for the SIGKILL sweep");
             match spawned_k.master.read_nonblocking(&mut buf).expect("read exit") {
                 NonBlockingRead::Bytes(n) => out_k.extend_from_slice(&buf[..n]),
                 NonBlockingRead::WouldBlock => std::thread::sleep(Duration::from_millis(5)),
@@ -651,7 +769,7 @@ mod tests {
         drop(guard_k);
 
         // 3. `probe_child_exit_unreaped` (`M6`) keeps exited zombie pinned until `wait()` reaps it,
-        //    and `kill_session_descendants` (`M5`) also kills `setsid()` descendants via parent-chain walk!
+        //    and a `Reach::Tree` sweep also kills `setsid()` descendants via the parent-chain walk!
         assert_eq!(probe_child_exit_unreaped(0), ChildExitProbe::NotChild);
         assert_eq!(probe_child_exit_unreaped(1), ChildExitProbe::NotChild);
         assert_eq!(probe_child_exit_unreaped(std::process::id()), ChildExitProbe::NotChild);
@@ -678,14 +796,11 @@ mod tests {
                 }
             }
         }
-        // Spawn a parent-chain descendant in its OWN `setsid()` session (via python3 `os.setsid()`
-        // or fallback to child sleep verified by `kill_session_descendants`).
+        // Spawn a parent-chain descendant in its OWN `setsid()` session (via perl `POSIX::setsid()`;
+        // the trailing `true` keeps `sh` from exec'ing perl, so perl stays `sh`'s child).
         let mut parent_sh = ReapGuard(
             std::process::Command::new("/bin/sh")
-                .args([
-                    "-c",
-                    "if command -v python3 >/dev/null 2>&1; then python3 -c 'import os, time; os.setsid(); print(\"SID_READY\", flush=True); time.sleep(30)'; else printf 'SID_READY\\n'; sleep 30; fi",
-                ])
+                .args(["-c", "perl -e 'use POSIX; POSIX::setsid(); $| = 1; print \"SID_READY\\n\"; sleep 30'; true"])
                 .stdout(std::process::Stdio::piped())
                 .spawn()
                 .expect("spawn setsid descendant test"),
@@ -695,7 +810,17 @@ mod tests {
         let mut reader = std::io::BufReader::new(parent_sh.0.stdout.take().unwrap());
         let _ = std::io::BufRead::read_line(&mut reader, &mut line);
         assert!(line.contains("SID_READY"), "expected SID_READY, got {line:?}");
-        kill_session_descendants(&[parent_pid]);
+        let session_only = tree_members(parent_pid, Reach::Session);
+        let tree = tree_members(parent_pid, Reach::Tree);
+        assert!(
+            tree.iter().any(|m| !m.in_session_of(parent_pid)),
+            "Reach::Tree must find the setsid() descendant: {tree:?}"
+        );
+        assert!(
+            session_only.iter().all(|m| m.in_session_of(parent_pid)),
+            "Reach::Session must not reach a process that left with setsid(): {session_only:?}"
+        );
+        signal_tree(parent_pid, Reach::Tree, SignalKind::Kill);
         // Wait briefly for the setsid() grandchild to die so `parent_sh` finishes promptly!
         let kill_dl = Instant::now() + Duration::from_secs(3);
         let mut reaped = false;
@@ -706,7 +831,7 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(15));
         }
-        assert!(reaped, "setsid() descendant survived kill_session_descendants");
+        assert!(reaped, "setsid() descendant survived the Reach::Tree SIGKILL sweep");
 
         // Pure unit coverage for `find_descendant_leader`: leader itself excluded, session match,
         // `setsid()` grandchild via parent-chain walk, self-loop protection, and unrelated PID.
@@ -718,13 +843,20 @@ mod tests {
         snap.insert(200, (Some(200), Some(200))); // self-loop outside tree
         snap.insert(201, (Some(201), Some(1))); // unrelated process
         let lookup = |p: u32| snap.get(&p).copied();
-        assert_eq!(find_descendant_leader(lookup, &[100], 100), None);
-        assert_eq!(find_descendant_leader(lookup, &[100], 101), Some((100, 0)));
-        assert_eq!(find_descendant_leader(lookup, &[100], 102), Some((100, 1)));
-        assert_eq!(find_descendant_leader(lookup, &[100], 103), Some((100, 2)));
-        assert_eq!(find_descendant_leader(lookup, &[100], 200), None);
-        assert_eq!(find_descendant_leader(lookup, &[100], 201), None);
-        assert_eq!(find_descendant_leader(lookup, &[100], 999), None);
+        let tree = Reach::Tree;
+        assert_eq!(find_descendant_leader(lookup, &[100], 100, tree), None);
+        assert_eq!(find_descendant_leader(lookup, &[100], 101, tree), Some((100, 0)));
+        assert_eq!(find_descendant_leader(lookup, &[100], 102, tree), Some((100, 1)));
+        assert_eq!(find_descendant_leader(lookup, &[100], 103, tree), Some((100, 2)));
+        assert_eq!(find_descendant_leader(lookup, &[100], 200, tree), None);
+        assert_eq!(find_descendant_leader(lookup, &[100], 201, tree), None);
+        assert_eq!(find_descendant_leader(lookup, &[100], 999, tree), None);
+        // `Reach::Session` stops at the session: a process that called setsid() is not in it.
+        let session = Reach::Session;
+        assert_eq!(find_descendant_leader(lookup, &[100], 100, session), None);
+        assert_eq!(find_descendant_leader(lookup, &[100], 101, session), Some((100, 0)));
+        assert_eq!(find_descendant_leader(lookup, &[100], 102, session), None);
+        assert_eq!(find_descendant_leader(lookup, &[100], 103, session), None);
     }
 
     #[cfg(target_os = "linux")]

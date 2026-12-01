@@ -13,8 +13,8 @@ use core::num::NonZeroU64;
 use apack_proto::messages::{BrokerMsg, ClientMsg, FrameUpdate};
 use apack_proto::types::{
     CellPos, CellPx, CellSpan, CommandRecord, CursorState, ErrorCode, GridSize, MarksKey, NonZeroStreamId, PackedRow,
-    PasteOutcome, ProgressState, RequestId, ResizePolicy, SessionId, StatusRecord, StreamId, SubFlags, ViewModes,
-    ViewportHint, WaitCondition, WaitOutcome,
+    PasteOutcome, ProgressState, RequestId, ResizePolicy, SessionId, SignalTarget, StatusRecord, StreamId, SubFlags,
+    ViewModes, ViewportHint, WaitCondition, WaitOutcome,
 };
 use apack_proto::{BULK_CHUNK_BYTES, MAX_ROWS_PER_FETCH, MAX_SEARCH_MATCHES, MAX_STRING_BYTES};
 
@@ -1120,12 +1120,14 @@ impl<V: VtEngine> SessionMachine<V> {
     }
 
     /// Handles session process termination: releases any sync hold, clears pending stdin bytes,
-    /// finalizes running command, clears active OSC 7501 statuses, notifies `EVENTS` subscribers,
-    /// and resolves every pending waiter.
+    /// finalizes running command, clears active OSC 7501 statuses, notifies `EVENTS` subscribers
+    /// (`Exited`, listing `survivors`: processes of the session still running when a hang-up ended
+    /// it, at most [`apack_proto::MAX_EXIT_SURVIVORS`]), and resolves every pending waiter.
     pub fn on_process_exit(
         &mut self,
         exit_code: Option<i32>,
         signal: Option<String>,
+        survivors: Vec<SignalTarget>,
         wall: WallMs,
         effects: &mut Vec<SessionEffect>,
     ) {
@@ -1148,7 +1150,9 @@ impl<V: VtEngine> SessionMachine<V> {
         self.apply_status_effects(status_effects, None, effects);
 
         self.notify_views_dirty(effects);
-        self.broadcast_event(BrokerMsg::Exited { exit_code, signal }, effects);
+        let mut survivors = survivors;
+        survivors.truncate(apack_proto::MAX_EXIT_SURVIVORS);
+        self.broadcast_event(BrokerMsg::Exited { exit_code, signal, survivors }, effects);
         self.resolve_waiters_on_exit(effects);
     }
 

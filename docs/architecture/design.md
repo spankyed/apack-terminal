@@ -132,15 +132,42 @@ Session lifetimes are explicitly modeled by `SessionLifetime` (`Kept`, `LeaseBou
   `kill_target` (neither implements `Default`): `0` (own process group) and `-1` (every process owned by the
   user) are **unrepresentable**.
 - On POSIX (`crates/apack-os/src/tree.rs`, `signal.rs`), every spawned shell calls `setsid()` in `pre_exec`,
-  making the child the leader of its own session and process group. Teardown probes exit via
-  `waitid(P_PID, pid, ..., WEXITED | WNOHANG | WNOWAIT)` so the zombie pins the PID while signaling both
-  `sid == leader` processes and deepest-first `setsid()` descendants still reachable via the live parent chain,
-  then reaps once. (As with standard POSIX process-tree tracking without OS-specific cgroups or subreapers,
-  a grandchild that calls `setsid()` and whose intermediate parent exits before discovery—reparenting it to
+  making the child the leader of its own session and process group. A session's tree is read with
+  `tree_members(leader, Reach)` while the leader is alive (`Reach::Session`: `sid == leader`;
+  `Reach::Tree`: also `setsid()` descendants still linked through the parent chain) and each member is
+  remembered by PID, start time and session, so `signal_member` signals it later only if it is still that
+  process (through a `pidfd` on Linux). Teardown probes exit via `waitid(P_PID, pid, ..., WEXITED | WNOHANG |
+  WNOWAIT)`, which only pins the exited leader's PID as a zombie until the ending is over; it never triggers a
+  signal. (As with standard POSIX process-tree tracking without OS-specific cgroups or subreapers, a
+  grandchild that calls `setsid()` and whose intermediate parent exits before discovery—reparenting it to
   PID 1 under a new SID—cannot be traced back to the session.)
 - On Windows (`crates/apack-os/src/tree_windows.rs`), every spawned ConPTY process is attached to a dedicated
   Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` via its OS child `HANDLE`. Closing
   the handle terminates the entire process tree in the kernel.
+
+### Ending a Session: Two Verbs
+
+`ShardRunner::end_session(id, End)` is the one path that ends a live session, and every caller names the verb.
+Both send `SIGHUP` first and give the full grace (`kill_escalate_after`, `2 s` by default) before any
+`SIGKILL`; they differ in what the grace running out kills:
+
+- **`End::HangUp`** — the client went away from a session it did not keep (lease released or expired,
+  connection closed, broker shutdown). It is what a terminal closing does: every process in the session
+  (`sid == leader`) gets `SIGHUP`, and the session ends as soon as its leader has exited. If the leader has not
+  exited when the grace runs out, it is killed with its process group, and nothing else is. Jobs that outlive
+  their terminal on purpose — a `nohup` job (it ignores the hang-up) or a `setsid` child (it left the session
+  and is not hung up) — keep running, and `Exited::survivors` lists the PIDs still running when the session
+  ended (at most `MAX_EXIT_SURVIVORS = 64`). A `disown`ed job is hung up like every other member of the
+  session, as in v1: the broker cannot tell it from a job whose shell died before passing the hang-up on, so
+  it survives only if it ignores `SIGHUP`.
+- **`End::Kill`** — the explicit `Kill` command. Everything in the tree, `setsid()` descendants included, gets
+  `SIGHUP` and the same grace so handlers can finish; the session ends once nothing in the tree is left, or
+  when the grace runs out, at which point whatever is left — `nohup` and `setsid` descendants included — is
+  killed. A `Kill` arriving during a hang-up turns it into a kill.
+
+A shell that exits by itself ends its session with nothing signalled: whatever it left running is left
+running. On Windows both verbs close the session's job object, which kills the whole tree at once, so a
+hang-up cannot spare anything there.
 
 ### Windows ConPTY
 

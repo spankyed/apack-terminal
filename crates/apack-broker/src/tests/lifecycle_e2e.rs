@@ -412,7 +412,7 @@ fn e2e_leases_kept_pinning_tier2_compression_foreground_verify_and_kill_escalati
         let hup_exit = loop {
             let frame = c2.recv_frame().unwrap();
             if frame.stream_id == st_hup.as_stream_id()
-                && let BrokerMsg::Exited { exit_code, signal } = frame.msg
+                && let BrokerMsg::Exited { exit_code, signal, .. } = frame.msg
             {
                 break (exit_code, signal);
             }
@@ -650,7 +650,11 @@ fn windows_edge_helpers_and_natural_child_exit() {
     assert!(!*cond.0.lock().unwrap());
 
     // 2. wait_for_win_mailbox returns immediately when `woken == true` and clears `woken`
-    let mb = Mutex::new(crate::shard::ShardMailboxState { queue: std::collections::VecDeque::new(), woken: true });
+    let mb = Mutex::new({
+        let mut state = crate::shard::ShardMailboxState::default();
+        state.woken = true;
+        state
+    });
     let cv = Condvar::new();
     let t1 = std::time::Instant::now();
     crate::shard_windows::wait_for_win_mailbox(&mb, &cv, Duration::from_secs(2));

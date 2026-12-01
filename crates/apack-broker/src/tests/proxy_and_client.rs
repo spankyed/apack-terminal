@@ -231,7 +231,7 @@ fn e2e_posix_signal_terminates_session_group() {
     client.signal(sid, SignalKind::Term, SignalScope::Group).unwrap();
     let exited = loop {
         let frame = client.recv_frame().unwrap();
-        if let BrokerMsg::Exited { exit_code, signal } = frame.msg {
+        if let BrokerMsg::Exited { exit_code, signal, .. } = frame.msg {
             break (exit_code, signal);
         }
     };

@@ -603,7 +603,7 @@ impl ShardMailboxState {
     }
 
     /// Drops every queued command.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn clear(&mut self) {
         self.priority.clear();
         self.clients.clear();

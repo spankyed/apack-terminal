@@ -463,7 +463,7 @@ impl ShardRunner {
         let sess = self.sessions.get_mut(&session_id)?;
         let (credit, over) =
             InflightCredit::charge(bytes, &sess.pty_inflight, &self.pty_inflight, &self.inflight_drained);
-        if over && sess.terminating_since.is_none() && !sess.paused_by_pty_inflight {
+        if over && sess.ending.is_none() && !sess.paused_by_pty_inflight {
             sess.paused_by_pty_inflight = true;
             self.sync_pty_interest(session_id);
         }

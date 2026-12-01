@@ -1123,13 +1123,13 @@ fn session_machine_marks_search_waiters_command_output_and_exit() {
     // sets is_alive = false, and calling on_process_exit a second time is a no-op!
     fx.clear();
     sess.register_wait(conn(1), RequestId::from_raw(14), WaitCondition::Exit, 500, ts(450), &mut fx);
-    sess.on_process_exit(Some(0), None, wall(460), &mut fx);
+    sess.on_process_exit(Some(0), None, Vec::new(), wall(460), &mut fx);
     assert!(!sess.is_alive());
     assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::Waited { outcome: WaitOutcome::Exited }, .. } if *req_id == RequestId::from_raw(11))));
     assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::Waited { outcome: WaitOutcome::Exited }, .. } if *req_id == RequestId::from_raw(12))));
     assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::Waited { outcome: WaitOutcome::Met }, .. } if *req_id == RequestId::from_raw(14))));
     fx.clear();
-    sess.on_process_exit(Some(1), None, wall(465), &mut fx);
+    sess.on_process_exit(Some(1), None, Vec::new(), wall(465), &mut fx);
     assert!(fx.is_empty());
 
     // After exit: WaitCondition::Exit resolves Met immediately; WaitCondition::Idle resolves Exited immediately
@@ -1650,7 +1650,7 @@ fn session_security_hardening_and_audit_fixes() {
 
     // on_process_exit releases sync hold, clears pty_write_queue, and rejects subsequent PTY writes
     fx.clear();
-    s_sync.on_process_exit(Some(0), None, wall(2_200), &mut fx);
+    s_sync.on_process_exit(Some(0), None, Vec::new(), wall(2_200), &mut fx);
     assert!(!s_sync.is_sync_held());
     assert_eq!(s_sync.pty_write_len(), 0);
     assert!(fx.contains(&SessionEffect::ViewsDirty));
@@ -1827,14 +1827,14 @@ fn session_security_hardening_and_audit_fixes() {
     );
     s_dr.on_pty_output(b"NOOP", ts(1), wall(1), &mut fx);
     assert_eq!(s_dr.pty_write_len(), 5); // exact dsr_cap = 10/2 = 5 succeeds!
-    s_dr.on_process_exit(Some(0), None, wall(2), &mut fx);
+    s_dr.on_process_exit(Some(0), None, Vec::new(), wall(2), &mut fx);
     assert_eq!(s_dr.pty_write_len(), 0);
     // Feed DeviceResponse after process exit -> must be ignored!
     let mut vt_dr2 = StubVt::new(40, 4);
     vt_dr2.next_events = vec![VtEvent::DeviceResponse(b"ok".to_vec())];
     let mut s_dr2 =
         SessionMachine::new(sid(29), vt_dr2, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
-    s_dr2.on_process_exit(Some(0), None, wall(1), &mut fx);
+    s_dr2.on_process_exit(Some(0), None, Vec::new(), wall(1), &mut fx);
     s_dr2.on_pty_output(b"NOOP", ts(2), wall(2), &mut fx);
     assert_eq!(s_dr2.pty_write_len(), 0);
 
@@ -3922,6 +3922,6 @@ fn audit_b1_session_coalesces_state_events_per_feed_and_rate_limits_bursty_ones(
 
     // Outside a feed, events are sent as they happen (nothing is held back).
     fx.clear();
-    sess.on_process_exit(Some(0), None, wall(30_000), &mut fx);
+    sess.on_process_exit(Some(0), None, Vec::new(), wall(30_000), &mut fx);
     assert_eq!(sent(&fx, &|m| matches!(m, BrokerMsg::Exited { .. })), 2);
 }
