@@ -417,6 +417,15 @@ pub fn tree_members(leader: u32, reach: Reach) -> Vec<Member> {
     }
 }
 
+/// Adds to `members` each of `found` whose PID is not already there, keeping `members`' order.
+pub fn merge_members(members: &mut Vec<Member>, found: Vec<Member>) {
+    for member in found {
+        if !members.iter().any(|m| m.pid == member.pid) {
+            members.push(member);
+        }
+    }
+}
+
 /// Keeps only the members still running as the same process (same PID and start time, and not a
 /// zombie). A member that has since moved to another session with `setsid()` is still the same process.
 pub fn retain_running(members: &mut Vec<Member>) {
@@ -939,6 +948,11 @@ mod tests {
             *tree.iter().find(|m| m.pid() == setsid_child).expect("Reach::Tree reaches the setsid child");
         assert!(!child_member.in_session_of(leader));
         assert!(tree.iter().any(|m| m.pid() == job));
+
+        // Merging keeps what is there and adds only PIDs not yet listed.
+        let mut merged = vec![job_member];
+        merge_members(&mut merged, vec![job_member, child_member]);
+        assert_eq!(merged, vec![job_member, child_member]);
 
         // A member whose start time does not match is a different process: never signalled, not running.
         let impostor = Member { started: job_member.started + 1, ..job_member };

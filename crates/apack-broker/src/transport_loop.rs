@@ -194,6 +194,11 @@ pub(crate) fn poll_error_backoff<T>(result: &io::Result<T>) -> Option<Duration> 
     }
 }
 
+/// The deadline for joining every shard thread at exit, starting `now`.
+pub(crate) fn shard_join_deadline(now: Instant) -> Instant {
+    now + SHARD_JOIN_TIMEOUT
+}
+
 /// Returns `true` when the start grace should end the broker: no lifecycle client ever completed
 /// its handshake, the grace has passed, and no connection is open or draining. A client that
 /// connected within the grace (still handshaking, or an `inspect` mid-request) keeps the broker
@@ -611,11 +616,7 @@ pub(crate) fn run_control_reactor(
         state.execute_actions(actions, now);
 
         // 4. Check start_grace (exit cleanly if no client ever connected and none is connected now).
-        if start_grace_expired(
-            state.ever_connected,
-            state.started_at.elapsed() >= state.start_grace,
-            state.conns.is_empty() && !state.has_draining_conns(),
-        ) {
+        if state.start_grace_over() {
             state.begin_shutdown();
         }
 
@@ -677,7 +678,7 @@ pub(crate) fn run_control_reactor(
     for shard in &state.shards {
         shard.request_shutdown();
     }
-    let join_deadline = Instant::now() + SHARD_JOIN_TIMEOUT;
+    let join_deadline = shard_join_deadline(Instant::now());
     for mut shard in state.shards.drain(..) {
         shard.join_until(join_deadline);
     }
@@ -762,6 +763,15 @@ impl ReactorState {
             all_sessions_drained(self.session_shard.is_empty(), self.pending_spawns),
             Instant::now(),
             self.shutdown_deadline,
+        )
+    }
+
+    /// [`start_grace_expired`] for this reactor's state.
+    pub(crate) fn start_grace_over(&self) -> bool {
+        start_grace_expired(
+            self.ever_connected,
+            self.started_at.elapsed() >= self.start_grace,
+            self.conns.is_empty() && !self.has_draining_conns(),
         )
     }
 
@@ -3006,6 +3016,7 @@ mod reactor_unit_tests {
         let shard_inflight = Arc::new(AtomicUsize::new(0));
         let on_drained: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
         let (credit, _) = crate::shard::InflightCredit::charge(50, &session_inflight, &shard_inflight, &on_drained);
+        assert_eq!(format!("{credit:?}"), "InflightCredit { bytes: 50 }");
         state.handle_shard_event(ReactorEvent::PublishRawOutput { session: sid_keep, bytes: vec![0xFF; 50], credit });
         assert_eq!(session_inflight.load(Ordering::Acquire), 0, "the reactor releases the credit once enqueued");
         assert!(state.conns.contains_key(&conn_thrash), "3x UTF-8 fan-out across 2 raw streams must not SlowReader");
@@ -3210,6 +3221,34 @@ mod reactor_unit_tests {
             }
         }
         assert_eq!(teardowns, 1, "TeardownAll must be sent once, not on every call");
+    }
+
+    /// Audit LOWs: the start grace is over only with no connection open and none still draining,
+    /// and the shard join at exit waits the full `SHARD_JOIN_TIMEOUT`.
+    #[cfg(unix)]
+    #[test]
+    fn audit_low_start_grace_waits_for_draining_connections() {
+        let (_tmp, sock, mut state, _mailbox) = make_test_reactor(1 << 20);
+        state.start_grace = Duration::ZERO;
+        assert!(state.start_grace_over(), "past the grace with nobody connected");
+        let _peer = connect_local_stream(&sock).unwrap();
+        let server = state.listener.accept().unwrap();
+        let tok = PollToken(77);
+        state.draining_unix.insert(
+            tok,
+            DrainingUnixConn {
+                stream: server,
+                write_queue: VecDeque::new(),
+                deadline: Instant::now() + Duration::from_secs(5),
+            },
+        );
+        assert!(!state.start_grace_over(), "a connection still draining keeps the broker up");
+        state.draining_unix.clear();
+        state.ever_connected = true;
+        assert!(!state.start_grace_over());
+
+        let now = Instant::now();
+        assert_eq!(shard_join_deadline(now), now + crate::shard::SHARD_JOIN_TIMEOUT);
     }
 
     /// Audit LOWs: start grace waits for open connections, the wait never collapses to zero once

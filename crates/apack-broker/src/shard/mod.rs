@@ -102,6 +102,12 @@ pub(crate) const MAX_CLIENT_CMDS_PER_TURN: usize = 64;
 /// Tier 0 takes no further client command once its batch has run this long (`8 ms`).
 const TIER0_CLIENT_BUDGET: Duration = Duration::from_millis(8);
 
+/// Returns `true` when a Tier 0 client batch that has run `ran` commands for `elapsed` must stop:
+/// a priority command is waiting or [`TIER0_CLIENT_BUDGET`] is spent. The first command always runs.
+pub(crate) fn client_batch_done(ran: usize, priority_waiting: usize, elapsed: Duration) -> bool {
+    ran != 0 && (priority_waiting != 0 || elapsed >= TIER0_CLIENT_BUDGET)
+}
+
 /// Bounded queue depth for off-shard OSC 7501 foreground-process verification requests.
 const FG_VERIFY_QUEUE_CAP: usize = 64;
 
@@ -495,7 +501,7 @@ impl ShardRunner {
             }
             let entry = {
                 let mut state = self.mailbox.lock().unwrap_or_else(|e| e.into_inner());
-                if ran != 0 && (state.priority_len() != 0 || started.elapsed() >= TIER0_CLIENT_BUDGET) {
+                if client_batch_done(ran, state.priority_len(), started.elapsed()) {
                     return;
                 }
                 state.pop_client()

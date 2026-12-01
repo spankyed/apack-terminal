@@ -2103,6 +2103,26 @@ mod image_source_shard_tests {
                 .collect()
         };
 
+        {
+            let mut mb = ShardMailboxState::default();
+            assert!(mb.is_empty());
+            mb.push_back(ShardCmd::PtyInflightDrained, None);
+            assert!(!mb.is_empty(), "a priority command is something queued");
+            let _ = mb.pop_front();
+            mb.push_back(owns(a, 1), None);
+            assert!(!mb.is_empty(), "a client command is something queued");
+            let _ = mb.pop_front();
+            assert!(mb.is_empty());
+            // Taking one connection's commands leaves the others' reachable, in order.
+            mb.push_back(owns(a, 2), None);
+            mb.push_back(owns(b, 3), None);
+            mb.push_back(owns(a, 4), None);
+            assert_eq!(mb.take_client_commands(a).len(), 2);
+            assert!(matches!(mb.pop_client(), Some((ShardCmd::Owns { conn, .. }, _)) if conn == b));
+            assert!(mb.pop_client().is_none());
+            assert!(mb.is_empty());
+        }
+
         // One connection's backlog of 1000 commands, then one command from another connection.
         {
             let mut mb = runner.mailbox.lock().unwrap();
@@ -2210,6 +2230,101 @@ mod image_source_shard_tests {
         assert_eq!(sess.machine.attachment_of((conn, stream_id)), None, "the stream must end up detached");
         assert!(!sess.view_slot_free.contains(&attachment_id));
         assert!(runner.detached_before_attach.is_empty());
+    }
+
+    /// Audit M1: a client batch always runs its first command, and stops once a priority command
+    /// is waiting or the turn's time budget is spent.
+    #[test]
+    fn audit_m1_client_batch_stops_for_priority_work_and_the_time_budget() {
+        let budget = Duration::from_millis(8);
+        assert!(!client_batch_done(0, 1, budget * 10), "the first command of a turn always runs");
+        assert!(!client_batch_done(5, 0, Duration::ZERO));
+        assert!(client_batch_done(5, 1, Duration::ZERO), "priority work waiting ends the batch");
+        assert!(client_batch_done(5, 0, budget), "the time budget ends the batch");
+        assert!(!client_batch_done(5, 0, budget - Duration::from_millis(1)));
+    }
+
+    /// Audit M1/M3: a `Detach` for an attachment that is neither attached nor queued leaves no
+    /// tombstone, and a closed connection's tombstones and wait holds go while others' stay.
+    #[test]
+    fn audit_m1_closed_connection_state_is_dropped_for_that_connection_only() {
+        use apack_proto::types::NonZeroStreamId;
+
+        let (mut runner, _rrx) = make_test_runner();
+        let sid = SessionId::new(40).unwrap();
+        insert_image_session(&mut runner, sid, false);
+        let (a, b) = (ConnId::new(1).unwrap(), ConnId::new(2).unwrap());
+        let stream_id = NonZeroStreamId::new(1).unwrap();
+        runner.handle_cmd(
+            ShardCmd::Detach {
+                session_id: sid,
+                conn: a,
+                stream_id,
+                attachment_id: StreamAttachmentId::new(9).unwrap(),
+            },
+            None,
+        );
+        assert!(runner.detached_before_attach.is_empty(), "nothing to overtake: no tombstone");
+
+        let att = |n| StreamAttachmentId::new(n).unwrap();
+        runner.detached_before_attach.insert((a, att(1)));
+        runner.detached_before_attach.insert((b, att(2)));
+        let counter = Arc::new(AtomicUsize::new(0));
+        let hold = || Arc::new(ShardCmdPermit::try_acquire(&counter, 10).unwrap());
+        let sess = runner.sessions.get_mut(&sid).unwrap();
+        sess.wait_holds.insert((a, RequestId::from_raw(1)), hold());
+        sess.wait_holds.insert((b, RequestId::from_raw(2)), hold());
+        runner.handle_cmd(ShardCmd::CancelConnWaiters { conn: a }, None);
+        assert_eq!(runner.detached_before_attach.iter().copied().collect::<Vec<_>>(), vec![(b, att(2))]);
+        let holds: Vec<_> = runner.sessions[&sid].wait_holds.keys().copied().collect();
+        assert_eq!(holds, vec![(b, RequestId::from_raw(2))]);
+        assert_eq!(counter.load(Ordering::SeqCst), 1, "the closed connection's hold is released");
+    }
+
+    /// Audit H4: what each tick of an ending does, by verb, over every combination of its inputs.
+    #[test]
+    fn audit_h4_ending_ticks_decide_waits_sweeps_and_finishes() {
+        use super::super::lifecycle::{
+            HangUpTick, KillTick, hang_up_tick, kill_tick, sweep_kills_leader_group, sweep_reach,
+        };
+        use apack_os::signal::Reach;
+
+        // Hang-up: wait while the leader is there, sweep once at the grace, finish when it has gone.
+        assert_eq!(hang_up_tick(true, false, false), HangUpTick::Wait);
+        assert_eq!(hang_up_tick(true, true, false), HangUpTick::SweepThenWait);
+        assert_eq!(hang_up_tick(true, true, true), HangUpTick::Wait, "the sweep runs once");
+        for (grace_over, swept) in [(false, false), (true, false), (true, true)] {
+            assert_eq!(hang_up_tick(false, grace_over, swept), HangUpTick::Finish);
+        }
+
+        let tick = |rescan, sweep, finish| KillTick { rescan, sweep, finish };
+        // Kill, leader still there: wait, sweeping once at the grace.
+        assert_eq!(kill_tick(true, true, false, false, false), tick(false, false, false));
+        assert_eq!(kill_tick(true, false, false, false, false), tick(false, false, false));
+        assert_eq!(kill_tick(true, true, false, true, false), tick(false, true, false));
+        assert_eq!(kill_tick(true, false, false, true, false), tick(false, true, false));
+        assert_eq!(kill_tick(true, true, false, true, true), tick(false, false, false));
+        // Leader gone, members still running: wait inside the grace, sweep and finish at it.
+        assert_eq!(kill_tick(false, true, false, false, false), tick(false, false, false));
+        assert_eq!(kill_tick(false, true, false, true, false), tick(false, true, true));
+        assert_eq!(kill_tick(false, true, false, true, true), tick(false, false, true));
+        // Leader gone, no member left: rescan; finish if the rescan finds nothing.
+        assert_eq!(kill_tick(false, false, false, false, false), tick(true, false, true));
+        assert_eq!(
+            kill_tick(false, false, true, false, false),
+            tick(true, false, false),
+            "a late member is waited for"
+        );
+        assert_eq!(kill_tick(false, false, true, true, false), tick(true, true, true));
+        // After the sweep there is no rescan, and the session finishes once the leader has gone.
+        assert_eq!(kill_tick(false, false, true, true, true), tick(false, false, true));
+
+        assert_eq!(sweep_reach(true), Reach::Tree);
+        assert_eq!(sweep_reach(false), Reach::Session);
+        assert!(sweep_kills_leader_group(End::Kill, false));
+        assert!(sweep_kills_leader_group(End::Kill, true));
+        assert!(sweep_kills_leader_group(End::HangUp, true));
+        assert!(!sweep_kills_leader_group(End::HangUp, false), "a hang-up never kills a group whose leader left");
     }
 
     /// Audit M1: joining a shard thread is bounded; a thread still running at the deadline is left.

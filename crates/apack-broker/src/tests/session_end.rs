@@ -175,10 +175,11 @@ fn audit_h4_kill_ends_nohup_and_setsid_descendants_within_the_grace() {
     let setsid_file = tmp.path().join("setsid.pid");
     let script = format!(
         "nohup sleep 30 >/dev/null 2>&1 & echo $! > {n}; \
-         perl -e 'use POSIX; POSIX::setsid(); $SIG{{HUP}} = q(IGNORE); open(F, \">\", $ARGV[0]); print F $$; close F; sleep 30' {s} >/dev/null 2>&1 & \
+         perl -e 'use POSIX; POSIX::setsid(); $SIG{{HUP}} = sub {{ open(G, \">\", $ARGV[1]); close G }}; open(F, \">\", $ARGV[0]); print F $$; close F; sleep 1 while 1' {s} {m} >/dev/null 2>&1 & \
          printf 'READY\\r\\n'; sleep 30",
         n = nohup_file.display(),
-        s = setsid_file.display()
+        s = setsid_file.display(),
+        m = tmp.path().join("hup.mark").display()
     );
     let mut c = BrokerClient::connect(handle.socket_path(), &AuthConfig::None, "killer").unwrap();
     let (session, _) = c.spawn(sh_spec(script)).unwrap();
@@ -201,8 +202,9 @@ fn audit_h4_kill_ends_nohup_and_setsid_descendants_within_the_grace() {
     );
     assert!(
         eventually((GRACE + margin).saturating_sub(killed_at.elapsed()), || !running(setsid_pid)),
-        "Kill must end a SIGHUP-ignoring setsid child within the grace"
+        "Kill must end a setsid child that survives its SIGHUP within the grace"
     );
+    assert!(tmp.path().join("hup.mark").exists(), "Kill hangs up the setsid child before killing it");
     drop(watcher);
     drop(c);
     let _ = handle.shutdown();
@@ -335,6 +337,39 @@ fn audit_low_a_panicking_shard_fails_alone_and_keeps_answering() {
         }
     }
     assert!(refused_owns && refused_spawn && listed, "a failed shard must refuse what is routed to it");
+    // And it keeps doing so for commands that arrive after it went quiet.
+    shard.send(ShardCmd::Owns {
+        session_id,
+        conn,
+        req_id: RequestId::from_raw(4),
+        pid: SignalTarget::new(4242).unwrap(),
+    });
+    shard.send(ShardCmd::StreamMsg {
+        session_id,
+        conn,
+        stream_id: NonZeroStreamId::new(1).unwrap(),
+        attachment_id: apack_core::session::StreamAttachmentId::new(1).unwrap(),
+        req_id: RequestId::from_raw(5),
+        msg: ClientMsg::Commands,
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (mut refused_later, mut refused_stream) = (false, false);
+    while !(refused_later && refused_stream) {
+        let Ok(ev) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) else {
+            break;
+        };
+        match ev {
+            ReactorEvent::SendMsg { req_id, msg: BrokerMsg::Error { .. }, .. } if req_id == RequestId::from_raw(4) => {
+                refused_later = true;
+            }
+            ReactorEvent::SendMsg { req_id, msg: BrokerMsg::Error { .. }, .. } if req_id == RequestId::from_raw(5) => {
+                refused_stream = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(refused_later, "a failed shard must keep refusing commands sent later");
+    assert!(refused_stream, "a failed shard must refuse stream requests too");
     let started = Instant::now();
     shard.shutdown();
     assert!(started.elapsed() < crate::shard::SHARD_JOIN_TIMEOUT, "a failed shard still exits on Shutdown");
@@ -367,4 +402,113 @@ fn audit_low_start_grace_is_judged_on_accept() {
         eventually(Duration::from_secs(5), || handle.is_finished()),
         "the broker exits once its last client leaves"
     );
+}
+
+/// A session whose shell ignores `SIGHUP` (so ending it waits for the grace) and that has a
+/// `setsid` child which, on `SIGHUP`, creates `dir/hup.mark` and keeps running; returns the
+/// session and the child's PID.
+fn spawn_stubborn_session(
+    client: &mut BrokerClient<interprocess::local_socket::Stream>,
+    dir: &std::path::Path,
+) -> (SessionId, i32) {
+    let child_file = dir.join("setsid.pid");
+    let mark = dir.join("hup.mark");
+    let script = format!(
+        "trap '' HUP; perl -e 'use POSIX; POSIX::setsid(); $SIG{{HUP}} = sub {{ open(G, \">\", $ARGV[1]); close G }}; open(F, \">\", $ARGV[0]); print F $$; close F; sleep 1 while 1' {c} {m} >/dev/null 2>&1 & \
+         printf 'READY\\r\\n'; while :; do sleep 0.1; done",
+        c = child_file.display(),
+        m = mark.display()
+    );
+    let (session, _) = client.spawn(sh_spec(script)).unwrap();
+    assert_eq!(client.wait(session, WaitCondition::Text(String::from("READY")), 5_000).unwrap(), WaitOutcome::Met);
+    (session, read_pid(&child_file))
+}
+
+/// A `Kill` while a hang-up is still waiting turns it into a kill: the `setsid` child the hang-up
+/// spared is ended at the grace.
+#[test]
+fn audit_h4_a_kill_during_a_hang_up_turns_it_into_a_kill() {
+    let (tmp, mut handle) = start_broker("h4-upgrade");
+    let mut owner = BrokerClient::connect(handle.socket_path(), &AuthConfig::None, "owner").unwrap();
+    let _ = owner.acquire_lease(LeaseKind::BrokerImmediate).unwrap();
+    let (session, child) = spawn_stubborn_session(&mut owner, tmp.path());
+    let _cleanup = KillOnDrop(vec![child]);
+    let mut killer = BrokerClient::connect(handle.socket_path(), &AuthConfig::None, "killer").unwrap();
+    drop(owner);
+    let hung_up_at = Instant::now();
+    killer.kill(session).unwrap();
+    assert!(
+        eventually(Duration::from_secs(2), || tmp.path().join("hup.mark").exists()),
+        "a Kill during a hang-up must hang up the setsid child the hang-up spared"
+    );
+    assert!(
+        eventually((GRACE + Duration::from_secs(2)).saturating_sub(hung_up_at.elapsed()), || !running(child)),
+        "a Kill during a hang-up must end the setsid child at the grace"
+    );
+    drop(killer);
+    let _ = handle.shutdown();
+}
+
+/// A second hang-up of a session already hanging up (its client left, then the broker shuts down)
+/// stays a hang-up: the `setsid` child is spared.
+#[test]
+fn audit_h4_a_second_hang_up_stays_a_hang_up() {
+    let (tmp, mut handle) = start_broker("h4-twice");
+    let mut owner = BrokerClient::connect(handle.socket_path(), &AuthConfig::None, "owner").unwrap();
+    let _ = owner.acquire_lease(LeaseKind::BrokerImmediate).unwrap();
+    let (_session, child) = spawn_stubborn_session(&mut owner, tmp.path());
+    let _cleanup = KillOnDrop(vec![child]);
+    // Keep the broker up past the owner leaving, so the shutdown below is a second hang-up.
+    let _watcher = BrokerClient::connect(handle.socket_path(), &AuthConfig::None, "watcher").unwrap();
+    drop(owner);
+    let _ = handle.shutdown();
+    assert!(running(child), "a hang-up, however often repeated, must spare the setsid child");
+    assert!(!tmp.path().join("hup.mark").exists(), "a hang-up does not reach a process that left the session");
+}
+
+/// At shard exit a session still hanging up (its shell ignores `SIGHUP`, grace far off) has the
+/// sweep run at once: its leader is killed, so the shard exits promptly instead of waiting on it.
+#[test]
+fn audit_h4_shard_exit_sweeps_a_session_still_ending() {
+    use apack_core::lease::ConnId;
+
+    let shared = ShardShared {
+        image_store: std::sync::Arc::new(std::sync::Mutex::new(apack_vt_ghostty::ImageStore::default())),
+        wal_registry: apack_wal::RecordingRegistry::new(),
+        wal_reaper: apack_wal::WalReaper::new(),
+        wal_config: apack_wal::WalConfig::default(),
+        idle_compress_after: Duration::from_secs(60),
+        kill_escalate_after: Duration::from_secs(60),
+        engine_abi_hash: engine_abi_hash(),
+    };
+    let tmp = tempdir().unwrap();
+    let ready = tmp.path().join("ready");
+    let (tx, rx) = std::sync::mpsc::channel::<ReactorEvent>();
+    let mut shard = spawn_shard(0, shared, tx, std::sync::Arc::new(|| {})).unwrap();
+    shard.send(ShardCmd::Spawn {
+        session_id: SessionId::new(1).unwrap(),
+        conn: ConnId::new(1).unwrap(),
+        req_id: RequestId::from_raw(1),
+        spec: Box::new(sh_spec(format!("trap '' HUP; : > {}; while :; do sleep 0.1; done", ready.display()))),
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut leader = None;
+    while leader.is_none() {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(ReactorEvent::SendMsg { msg: BrokerMsg::Spawned { pid, .. }, .. }) => leader = pid,
+            Ok(_) => {}
+            Err(_) => panic!("no Spawned reply"),
+        }
+    }
+    let leader = leader.unwrap().pid();
+    let _cleanup = KillOnDrop(vec![leader]);
+    // Only once the shell ignores SIGHUP (it creates `ready` right after its `trap`).
+    assert!(eventually(Duration::from_secs(5), || ready.exists()));
+    shard.send(ShardCmd::TeardownAll);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(running(leader), "the shell ignores the hang-up and the grace is a minute away");
+    let started = Instant::now();
+    shard.shutdown();
+    assert!(started.elapsed() < crate::shard::SHARD_JOIN_TIMEOUT, "the shard must not wait on the leader");
+    assert!(!running(leader), "the sweep at shard exit kills a leader that would not leave");
 }

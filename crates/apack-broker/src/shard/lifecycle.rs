@@ -6,10 +6,12 @@ use std::time::{Duration, Instant};
 use apack_core::time::TimestampMs;
 use apack_core::vt::VtEngine;
 use apack_os::image_sources::Scanner as ImageScanner;
+#[cfg(any(unix, test))]
+use apack_os::signal::Reach;
 use apack_os::signal::signal_name_from_description;
 #[cfg(unix)]
 use apack_os::signal::{
-    ChildExitProbe, Member, Reach, deliver_signal, probe_child_exit_unreaped, retain_running, signal_member,
+    ChildExitProbe, Member, deliver_signal, merge_members, probe_child_exit_unreaped, retain_running, signal_member,
     tree_members,
 };
 use apack_proto::types::{SessionId, SignalTarget};
@@ -321,9 +323,8 @@ impl ShardRunner {
     /// Drops `session_id` at once (the shard is exiting): a session not yet ending is hung up
     /// first, then the SIGKILL sweep its `End` would run at the end of the grace runs now.
     pub(super) fn force_drop_session(&mut self, session_id: SessionId) {
-        if self.sessions.get(&session_id).is_some_and(|s| s.ending.is_none() && !s.rewound) {
-            self.end_session(session_id, End::HangUp);
-        }
+        // (A no-op for a session already ending; a rewound session ends here and now.)
+        self.end_session(session_id, End::HangUp);
         self.fg_pending.remove(&session_id);
         self.fg_inflight.remove(&session_id);
         if let Some(mut sess) = self.sessions.remove(&session_id) {
@@ -439,6 +440,72 @@ impl ShardRunner {
     }
 }
 
+/// What a hang-up does on one tick ([`End::HangUp`]).
+#[cfg(any(unix, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HangUpTick {
+    /// The leader is still there inside the grace: wait.
+    Wait,
+    /// The leader is still there at the grace: kill it with its group, then wait for it to go.
+    SweepThenWait,
+    /// The leader has gone: list what still runs and finish.
+    Finish,
+}
+
+/// Decides a hang-up's tick from the leader's state, the grace, and whether the sweep already ran.
+#[cfg(any(unix, test))]
+pub(crate) fn hang_up_tick(leader_running: bool, grace_over: bool, swept: bool) -> HangUpTick {
+    match (leader_running, grace_over && !swept) {
+        (false, _) => HangUpTick::Finish,
+        (true, true) => HangUpTick::SweepThenWait,
+        (true, false) => HangUpTick::Wait,
+    }
+}
+
+/// What a kill does on one tick ([`End::Kill`]), after narrowing its members to those running.
+#[cfg(any(unix, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KillTick {
+    /// Look once more for session members started after the hang-up before calling it over.
+    pub(crate) rescan: bool,
+    /// Run the SIGKILL sweep now.
+    pub(crate) sweep: bool,
+    /// The leader may be reaped and the session finished.
+    pub(crate) finish: bool,
+}
+
+/// Decides a kill's tick. `members_left` is read before a rescan; `members_left_after_rescan` is
+/// what a rescan (if `rescan`) found.
+#[cfg(any(unix, test))]
+pub(crate) fn kill_tick(
+    leader_running: bool,
+    members_left: bool,
+    members_left_after_rescan: bool,
+    grace_over: bool,
+    swept: bool,
+) -> KillTick {
+    let rescan = !leader_running && !members_left && !swept;
+    let members_left = if rescan { members_left_after_rescan } else { members_left };
+    let nothing_left = !leader_running && !members_left;
+    let sweep = !nothing_left && grace_over && !swept;
+    let finish = !leader_running && (nothing_left || swept || sweep);
+    KillTick { rescan, sweep, finish }
+}
+
+/// Which of the tree a kill's sweep reads afresh: the whole tree while the leader still links it,
+/// only the session (by session ID) once the leader has gone.
+#[cfg(any(unix, test))]
+pub(crate) fn sweep_reach(leader_running: bool) -> Reach {
+    if leader_running { Reach::Tree } else { Reach::Session }
+}
+
+/// Whether the sweep kills the leader's process group: always for a kill; for a hang-up only while
+/// the leader is still there, since once it has left what remains outlived its terminal.
+#[cfg(any(unix, test))]
+pub(crate) fn sweep_kills_leader_group(end: End, leader_running: bool) -> bool {
+    end == End::Kill || leader_running
+}
+
 /// Advances an ending session ([`End`]) and says whether its leader may now be reaped. A session
 /// that is not ending (its shell exited by itself) is reaped as soon as it exits, and nothing is
 /// signalled: whatever it left running is left running.
@@ -451,49 +518,51 @@ fn progress_ending(sess: &mut super::LiveSession, now: Instant, grace: Duration)
         return EndingStep::Reap;
     };
     // The probe only reads the leader's state; it never reaps (`WNOWAIT`), so an exited leader stays
-    // a zombie pinning its PID until `try_wait` below.
+    // a zombie pinning its PID until `try_wait` reaps it.
     let leader_running = probe_child_exit_unreaped(leader) == ChildExitProbe::StillRunning;
     let grace_over = now.saturating_duration_since(ending.since) >= grace;
     match ending.end {
-        End::HangUp => {
-            if leader_running {
-                if grace_over && !ending.swept {
-                    sweep(ending, leader, true);
-                    if let Some(killer) = sess.killer.as_mut() {
-                        let _ = killer.kill();
-                    }
+        End::HangUp => match hang_up_tick(leader_running, grace_over, ending.swept) {
+            HangUpTick::Wait => EndingStep::Wait,
+            HangUpTick::SweepThenWait => {
+                sweep(ending, leader, true);
+                if let Some(killer) = sess.killer.as_mut() {
+                    let _ = killer.kill();
                 }
-                return EndingStep::Wait;
+                EndingStep::Wait
             }
-            // The leader is gone, so nothing is left to wait for: what still runs outlived its terminal.
-            for member in tree_members(leader, Reach::Session) {
-                if !ending.members.iter().any(|m| m.pid() == member.pid()) {
-                    ending.members.push(member);
-                }
+            HangUpTick::Finish => {
+                // Nothing is left to wait for: what still runs outlived its terminal.
+                merge_members(&mut ending.members, tree_members(leader, Reach::Session));
+                retain_running(&mut ending.members);
+                ending.survivors = ending
+                    .members
+                    .iter()
+                    .filter_map(|m| i32::try_from(m.pid()).ok().and_then(SignalTarget::new))
+                    .take(apack_proto::MAX_EXIT_SURVIVORS)
+                    .collect();
+                EndingStep::Reap
             }
-            retain_running(&mut ending.members);
-            ending.survivors = ending
-                .members
-                .iter()
-                .filter_map(|m| i32::try_from(m.pid()).ok().and_then(SignalTarget::new))
-                .take(apack_proto::MAX_EXIT_SURVIVORS)
-                .collect();
-            EndingStep::Reap
-        }
+        },
         End::Kill => {
             retain_running(&mut ending.members);
-            if !leader_running && ending.members.is_empty() && !ending.swept {
-                // Before calling it over, look once more for members started after the hang-up.
-                ending.members = tree_members(leader, Reach::Session);
+            let members_left = !ending.members.is_empty();
+            let rescanned = if !leader_running && !members_left && !ending.swept {
+                tree_members(leader, Reach::Session)
+            } else {
+                Vec::new()
+            };
+            let tick = kill_tick(leader_running, members_left, !rescanned.is_empty(), grace_over, ending.swept);
+            if tick.rescan {
+                ending.members = rescanned;
             }
-            let nothing_left = !leader_running && ending.members.is_empty();
-            if !nothing_left && grace_over && !ending.swept {
+            if tick.sweep {
                 sweep(ending, leader, leader_running);
                 if let Some(killer) = sess.killer.as_mut() {
                     let _ = killer.kill();
                 }
             }
-            if !leader_running && (nothing_left || ending.swept) { EndingStep::Reap } else { EndingStep::Wait }
+            if tick.finish { EndingStep::Reap } else { EndingStep::Wait }
         }
     }
 }
@@ -506,20 +575,13 @@ fn progress_ending(sess: &mut super::LiveSession, now: Instant, grace: Duration)
 fn sweep(ending: &mut Ending, leader: u32, leader_running: bool) {
     ending.swept = true;
     if ending.end == End::Kill {
-        let reach = if leader_running { Reach::Tree } else { Reach::Session };
-        for member in tree_members(leader, reach) {
-            if !ending.members.iter().any(|m| m.pid() == member.pid()) {
-                ending.members.push(member);
-            }
-        }
+        merge_members(&mut ending.members, tree_members(leader, sweep_reach(leader_running)));
         for member in &ending.members {
             let _ = signal_member(member, SignalKind::Kill);
         }
     }
-    // A hang-up kills only a leader that would not leave (and its group); once it has left, what
-    // remains outlived its terminal. The leader is unreaped here (alive or a zombie), so its PID and
-    // process group ID are still its own.
-    if ending.end == End::Kill || leader_running {
+    // The leader is unreaped here (alive or a zombie), so its PID and process group ID are its own.
+    if sweep_kills_leader_group(ending.end, leader_running) {
         let _ = deliver_signal(leader, SignalKind::Kill, SignalScope::Group);
     }
 }
