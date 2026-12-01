@@ -19,7 +19,7 @@ anything, and the document that owns the area you are changing — [`protocol.md
 | `crates/apack-broker/` | sharded I/O runtime (`runtime.rs`, `transport_loop.rs`, `transport_windows.rs`, `shard/`, `shard_windows.rs`), CLI config (`config.rs`), multiplexed `proxy` (`proxy.rs`), live `inspect` (`inspect.rs`), typed Rust client (`client.rs`), golden vector test (`tests/wire_vectors_v2.rs`) |
 | `node/` | `@apackdev/terminal` npm package: `brokerBinary()` locator (`index.js`, `index.d.ts`), **generated** `node/wire-vectors-v2.json`, and release packing/smoke scripts (`node/release/`) |
 | `view/` | `@apackdev/terminal-view` npm package: v2 binary wire codec (`src/wire/`, where `constants.ts`, `types.ts`, and `messages.ts` are **generated** by `cargo xtask generate`), multiplexed `TerminalClient` & `BrokerSessionSource` (`src/broker/client.ts`), `RowStore`, `Viewport`, `Input`, `Selection`, `links.ts`, `CanvasPainter`, `WebGL2AtlasPainter`, `ShelfPacker`, `createPainter` |
-| `xtask/` | workspace tasks (`pre-push`, `generate`, `check-generated`, `check-safety`, `check-cfg-hygiene`, `check-versions`, `check-windows`, `notices`, `check-notices`, `check-exclusions`, `clear-mutants`, `fuzz-smoke`, `bench`, `vt-prebuilt`) |
+| `xtask/` | workspace tasks (`pre-push`, `generate`, `check-generated`, `check-safety`, `check-cfg-hygiene`, `check-versions`, `check-windows`, `notices`, `check-notices`, `check-exclusions`, `mutants-selection`, `clear-mutants`, `fuzz-smoke`, `bench`, `vt-prebuilt`) |
 | `fuzz/` | standalone libFuzzer workspace (`v2_wire`, `v2_wal`, `v2_vt`, `v2_kitty_apc`) run on PRs/pushes via `fuzz-smoke` in `.github/workflows/ci.yml` and nightly by `.github/workflows/fuzz.yml` |
 | `windows/conpty/`, `crates/apack-os/build.rs` | bundled Microsoft ConPTY (`conpty.dll`, `OpenConsole.exe`) copied beside Windows binaries & test executables by `crates/apack-os/build.rs` |
 | `about.toml`, `about.hbs`, `licenses/` | third-party license config and verbatim non-crate notices used by `cargo xtask notices` |
@@ -32,15 +32,20 @@ anything, and the document that owns the area you are changing — [`protocol.md
 killed by a test or excluded in `.cargo/mutants.toml` with a concrete reason verified by `cargo xtask check-exclusions`.
 
 **Process-control mutation safety.** Because the test suite executes real process signals, mutating a signal
-target could broadcast `kill(0)` or `kill(-1)` to the host workstation. Three invariants prevent this and
+target could broadcast `kill(0)` or `kill(-1)` to the host workstation. These invariants prevent this and
 must be preserved across any change to `crates/apack-os`:
 
 - **`SignalTarget` and `KillTarget` make `0` and `-1` unrepresentable.** `apack_proto::types::SignalTarget`
   wraps a strictly positive `NonZeroI32` (`SignalTarget::new`), and `apack_os::signal::KillTarget` wraps a
   private `i32` constructed only through `KillTarget::at` / `kill_target` (neither implements `Default`) — so
   mutants returning `Ok(Default::default())` fail to compile.
-- **The OS kill guard (`KillTarget::at` in `crates/apack-os/src/signal.rs`) is excluded in `.cargo/mutants.toml`** with an explicit
-  comment so a mutant cannot strip the guard.
+- **What chooses a signal's target never meets the tests that send signals under a mutant.** The mutants of
+  `KillTarget::at` and `kill_target` (the guard against `0`, `1` and `-1`), `find_descendant_leader` (which
+  processes are a session's) and `still_running` (that a PID was not reused) are excluded from the suite's
+  run and run by `cargo xtask mutants-selection` against `signal::selection_tests` alone, which send no
+  signal; pre-push and `mutants.yml` run it. A mutant there that answers yes for any process made every
+  process the user owned a session member, and the teardown tests SIGKILLed them. A new function that
+  decides which processes are signalled joins that set, with pure tests in that module.
 - **Integration brokers run in isolated sessions (`setsid`)**, so no group signal can escape to the test runner.
 
 ```sh
@@ -57,6 +62,7 @@ cargo xtask check-windows                                # cross-check Windows t
 cargo xtask notices                                      # regenerate THIRD-PARTY-NOTICES & stdlib HTML
 cargo xtask check-notices                                # fail if notices drifted
 cargo xtask check-exclusions                             # fail if any mutants exclusion matches nothing
+cargo xtask mutants-selection DIFF                       # signal-target mutants, against tests that send no signal
 cargo xtask clear-mutants                                # clean temp dirs from aborted mutant runs
 cargo xtask fuzz-smoke                                   # run short ASan libFuzzer smoke across all 4 fuzz targets
 npm --prefix view test                                   # view unit & golden wire vector suite

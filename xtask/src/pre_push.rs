@@ -122,6 +122,9 @@ fn mutants_of_the_change(root: &Path, base: &str) -> Result<(), String> {
         return Ok(());
     }
     std::fs::write(&diff, &output.stdout).map_err(|e| format!("{CHANGE_DIFF}: {e}"))?;
+    // Before the whole suite's pass, which excludes them: what chooses the processes a teardown signals,
+    // against the tests that send no signal
+    crate::mutants::selection(root, CHANGE_DIFF)?;
 
     // **A timeout is a kill, so this fails on a survivor and not on one.** cargo-mutants exits 2 for a
     // mutant the suite passed and 3 for one that made it stop ending — and the second is nextest's deadline

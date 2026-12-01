@@ -38,6 +38,10 @@ fn main() -> ExitCode {
         Some("notices") => notices::write(&root),
         Some("check-notices") => notices::check(&root),
         Some("check-exclusions") => mutants::check_exclusions(&root),
+        Some("mutants-selection") => match std::env::args().nth(2) {
+            Some(diff) => mutants::selection(&root, &diff),
+            None => Err("usage: cargo xtask mutants-selection DIFF".to_owned()),
+        },
         Some("check-cfg-hygiene") => cfg_hygiene::check(&root),
         Some("check-windows") => windows_check::run(&root, &std::env::args().skip(2).collect::<Vec<_>>()),
         Some("check-safety") => safety::check(&root),
@@ -57,7 +61,7 @@ fn main() -> ExitCode {
             ],
         ),
         _ => {
-            Err("usage: cargo xtask <bench | fuzz-smoke | generate | check-generated | notices | check-notices | check-exclusions | check-cfg-hygiene | check-windows | check-safety | check-versions | clear-mutants | vt-prebuilt | pre-push>"
+            Err("usage: cargo xtask <bench | fuzz-smoke | generate | check-generated | notices | check-notices | check-exclusions | mutants-selection | check-cfg-hygiene | check-windows | check-safety | check-versions | clear-mutants | vt-prebuilt | pre-push>"
                 .to_owned())
         }
     };

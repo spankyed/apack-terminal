@@ -14,6 +14,95 @@
 use std::path::Path;
 use std::process::Command;
 
+/// The mutants of what chooses the processes a teardown signals (`crates/apack-os/src/signal.rs`).
+///
+/// **They never run with the whole suite.** A mutant that answers yes for any process makes processes
+/// outside the session members, and the suite's teardown tests then SIGKILL them: it did, on a developer's
+/// machine, before this pass existed. `.cargo/mutants.toml` excludes exactly this pattern (held by
+/// [`check_exclusions`]) and [`selection`] runs these mutants against [`SELECTION_TESTS`] alone.
+pub const SELECTION_RE: &str = r"^crates/apack-os/src/signal\.rs:[0-9]+:[0-9]+: replace (find_descendant_leader|still_running|kill_target|KillTarget::at) .*|^crates/apack-os/src/signal\.rs:.* in (find_descendant_leader|still_running|kill_target|KillTarget::at)$";
+
+/// The only tests [`SELECTION_RE`]'s mutants run against: `signal::selection_tests`, which send no signal.
+/// A filter that matches no test makes nextest refuse the run, so a renamed module fails this pass rather
+/// than widening it to the suite.
+pub const SELECTION_TESTS: &str = "package(apack-os) & test(/^signal::selection_tests::/)";
+
+/// Where [`selection`]'s run writes, apart from the whole suite's run
+const SELECTION_OUTPUT: &str = "target/mutants-selection";
+
+/// `cargo xtask mutants-selection DIFF`: the change's process-selection mutants ([`SELECTION_RE`]), each
+/// against [`SELECTION_TESTS`] alone. Fails on a survivor. They are Unix code, so Windows has none to run.
+pub fn selection(root: &Path, diff: &str) -> Result<(), String> {
+    if std::env::consts::OS == "windows" {
+        println!("mutants of process selection: Unix code, none on Windows");
+        return Ok(());
+    }
+    let scope = ["mutants", "--workspace", "--no-config", "--in-diff", diff, "--re", SELECTION_RE];
+    let listed = Command::new("cargo")
+        .args(scope)
+        .arg("--list")
+        .current_dir(root)
+        .output()
+        .map_err(|e| format!("listing the process-selection mutants didn't start: {e}"))?;
+    if !listed.status.success() {
+        return Err(format!(
+            "listing the process-selection mutants failed ({}): {}",
+            listed.status,
+            String::from_utf8_lossy(&listed.stderr).trim()
+        ));
+    }
+    let count = crate::pre_push::survivors(&String::from_utf8_lossy(&listed.stdout)).len();
+    if count == 0 {
+        println!("mutants of process selection: the change has none");
+        return Ok(());
+    }
+    println!("mutants of process selection: {count}, against signal::selection_tests alone");
+    let status = Command::new("cargo")
+        .args(scope)
+        .args([
+            "--test-tool",
+            "nextest",
+            "--profile",
+            "mutants",
+            "--output",
+            SELECTION_OUTPUT,
+            "--",
+            "-E",
+            SELECTION_TESTS,
+        ])
+        .current_dir(root)
+        .status()
+        .map_err(|e| format!("mutants of process selection didn't start: {e}"))?;
+    if !matches!(status.code(), Some(0 | 3)) {
+        return Err(format!("mutants of process selection failed ({status})"));
+    }
+    let missed = format!("{SELECTION_OUTPUT}/mutants.out/missed.txt");
+    let listed = std::fs::read_to_string(root.join(&missed)).map_err(|e| format!("{missed}: {e}"))?;
+    let alive = crate::pre_push::survivors(&listed);
+    if !alive.is_empty() {
+        return Err(format!(
+            "{} process-selection mutants survived signal::selection_tests:\n  {}\nKill each with a test there \
+             that sends no signal",
+            alive.len(),
+            alive.join("\n  ")
+        ));
+    }
+    println!("mutants of process selection passed");
+    Ok(())
+}
+
+/// That `.cargo/mutants.toml` keeps [`SELECTION_RE`]'s mutants out of the whole suite's run.
+fn selection_excluded(patterns: &[String]) -> Result<(), String> {
+    if patterns.iter().any(|p| p == SELECTION_RE) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{CONFIG} must exclude the process-selection mutants exactly as `cargo xtask mutants-selection` runs \
+             them, so the whole suite never signals with one: add '{SELECTION_RE}'"
+        ))
+    }
+}
+
 /// Where the exclusions are declared, and the key that holds them.
 const CONFIG: &str = ".cargo/mutants.toml";
 const KEY: &str = "exclude_re = [";
@@ -219,13 +308,23 @@ pub fn scope_for_platform(os: &str, changed_files: &[String], windows_only: &[St
 pub fn check_exclusions(root: &Path) -> Result<(), String> {
     let config = std::fs::read_to_string(root.join(CONFIG)).map_err(|error| format!("{CONFIG}: {error}"))?;
     windows_only_files(root)?;
+    let patterns = exclusions(&config)?;
+    selection_excluded(&patterns)?;
     let unfiltered = listed(root, MATCHES_NOTHING)?;
-    verdict(&exclusions(&config)?, |pattern| Ok(chosen(&listed(root, pattern)?, &unfiltered)))
+    verdict(&patterns, |pattern| Ok(chosen(&listed(root, pattern)?, &unfiltered)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_process_selection_mutants_must_be_excluded_exactly_as_their_pass_runs_them() {
+        assert!(selection_excluded(&["a".to_owned(), SELECTION_RE.to_owned()]).is_ok());
+        assert!(selection_excluded(&["a".to_owned()]).is_err());
+        let widened = format!("{SELECTION_RE}|x");
+        assert!(selection_excluded(&[widened]).is_err(), "only the pattern the pass runs counts");
+    }
 
     #[test]
     fn scope_for_platform_windows_linux_macos() {

@@ -445,13 +445,28 @@ pub fn retain_running(members: &mut Vec<Member>) {
         };
         let pids: Vec<Pid> = members.iter().map(|m| Pid::from_u32(m.pid)).collect();
         system.refresh_processes_specifics(ProcessesToUpdate::Some(&pids), true, ProcessRefreshKind::nothing());
-        members.retain(|m| system.process(Pid::from_u32(m.pid)).is_some_and(|proc| is_same_running(m, proc)));
+        members.retain(|m| still_running(m, system.process(Pid::from_u32(m.pid)).map(found_as)).is_some());
     }
 }
 
+/// What [`still_running`] is told of the process at a member's PID: whether it is a zombie, and
+/// when it started.
 #[cfg(unix)]
-fn is_same_running(member: &Member, proc: &sysinfo::Process) -> bool {
-    proc.status() != sysinfo::ProcessStatus::Zombie && proc.start_time() == member.started
+fn found_as(proc: &sysinfo::Process) -> (bool, u64) {
+    (proc.status() == sysinfo::ProcessStatus::Zombie, proc.start_time())
+}
+
+/// `Some(())` when the process `found` at `member`'s PID (see [`found_as`]) is still `member` and
+/// running: what stands between a reused PID and a signal.
+///
+/// An `Option` rather than a `bool` so a caller refuses with `let ... else`, which leaves no `!` or
+/// guard at the call for a mutant to turn into "signal it anyway". Its own mutants, like
+/// [`find_descendant_leader`]'s, run only against [`selection_tests`]: one that answers `Some` for
+/// any process would have the teardown tests signal whatever took a member's PID.
+#[cfg(unix)]
+fn still_running(member: &Member, found: Option<(bool, u64)>) -> Option<()> {
+    let (zombie, started) = found?;
+    (!zombie && started == member.started).then_some(())
 }
 
 /// Sends `kind` to `member` if it is still the same process, returning whether it was sent
@@ -486,9 +501,9 @@ pub fn signal_member(member: &Member, kind: SignalKind) -> Result<bool, OsError>
         };
         let pid = Pid::from_u32(member.pid);
         system.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, ProcessRefreshKind::nothing());
-        if !system.process(pid).is_some_and(|proc| is_same_running(member, proc)) {
+        let Some(()) = still_running(member, system.process(pid).map(found_as)) else {
             return Ok(false);
-        }
+        };
         #[cfg(target_os = "linux")]
         if let Some(pidfd) = pinned_pidfd {
             return pidfd_send_signal_raw(&pidfd, sig)
@@ -505,6 +520,12 @@ pub fn signal_member(member: &Member, kind: SignalKind) -> Result<bool, OsError>
     }
 }
 
+/// The leader in `leaders` whose session or tree `pid_u32` is in, and how deep, by walking `lookup`
+/// (a process's session and parent) up from it.
+///
+/// Its mutants are run only against [`selection_tests`], which never send a signal: one that
+/// answers `Some` for any process makes every process on the machine a member, and the teardown
+/// tests would then signal them all.
 #[cfg(unix)]
 fn find_descendant_leader(
     lookup: impl Fn(u32) -> Option<(Option<u32>, Option<u32>)>,
@@ -538,8 +559,13 @@ fn find_descendant_leader(
     None
 }
 
+/// What decides which processes a teardown signals, checked without sending any signal.
+///
+/// The mutation gate runs the mutants of [`find_descendant_leader`], [`still_running`],
+/// [`kill_target`] and [`KillTarget::at`] against these tests alone (`cargo xtask mutants-selection`): against the tests that signal real
+/// processes, a mutant that widens the selection would signal processes outside the session.
 #[cfg(test)]
-mod tests {
+mod selection_tests {
     use super::*;
     use apack_proto::types::SignalTarget;
 
@@ -579,6 +605,53 @@ mod tests {
         assert_eq!(kill_target(500, SignalScope::Group).expect("group").number(), -500);
         assert_eq!(kill_target(500, SignalScope::Pid(p42)).expect("pid").number(), 42);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_descendant_leader_reaches_the_session_and_its_setsid_descendants_and_nothing_else() {
+        // Pure unit coverage for `find_descendant_leader`: leader itself excluded, session match,
+        // `setsid()` grandchild via parent-chain walk, self-loop protection, and unrelated PID.
+        let mut snap: std::collections::HashMap<u32, (Option<u32>, Option<u32>)> = std::collections::HashMap::new();
+        snap.insert(100, (Some(100), Some(1))); // leader
+        snap.insert(101, (Some(100), Some(1))); // reparented to init, same session 100
+        snap.insert(102, (Some(102), Some(100))); // direct child that called setsid()
+        snap.insert(103, (Some(103), Some(102))); // grandchild that called setsid()
+        snap.insert(200, (Some(200), Some(200))); // self-loop outside tree
+        snap.insert(201, (Some(201), Some(1))); // unrelated process
+        let lookup = |p: u32| snap.get(&p).copied();
+        let tree = Reach::Tree;
+        assert_eq!(find_descendant_leader(lookup, &[100], 100, tree), None);
+        assert_eq!(find_descendant_leader(lookup, &[100], 101, tree), Some((100, 0)));
+        assert_eq!(find_descendant_leader(lookup, &[100], 102, tree), Some((100, 1)));
+        assert_eq!(find_descendant_leader(lookup, &[100], 103, tree), Some((100, 2)));
+        assert_eq!(find_descendant_leader(lookup, &[100], 200, tree), None);
+        assert_eq!(find_descendant_leader(lookup, &[100], 201, tree), None);
+        assert_eq!(find_descendant_leader(lookup, &[100], 999, tree), None);
+        // `Reach::Session` stops at the session: a process that called setsid() is not in it.
+        let session = Reach::Session;
+        assert_eq!(find_descendant_leader(lookup, &[100], 100, session), None);
+        assert_eq!(find_descendant_leader(lookup, &[100], 101, session), Some((100, 0)));
+        assert_eq!(find_descendant_leader(lookup, &[100], 102, session), None);
+        assert_eq!(find_descendant_leader(lookup, &[100], 103, session), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn still_running_is_the_member_alive_and_not_a_process_that_took_its_pid() {
+        let member = Member { pid: 4242, started: 1_000, sid: Some(4242), depth: 0 };
+        assert_eq!(still_running(&member, Some((false, 1_000))), Some(()));
+        assert_eq!(still_running(&member, None), None, "nothing at the PID");
+        assert_eq!(still_running(&member, Some((true, 1_000))), None, "a zombie is not signalled");
+        assert_eq!(still_running(&member, Some((false, 1_001))), None, "a process that took the PID later");
+        assert_eq!(still_running(&member, Some((false, 999))), None);
+        assert_eq!(still_running(&member, Some((true, 1_001))), None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use apack_proto::types::SignalTarget;
 
     #[cfg(unix)]
     #[test]
@@ -846,31 +919,6 @@ mod tests {
             std::thread::sleep(Duration::from_millis(15));
         }
         assert!(reaped, "setsid() descendant survived the Reach::Tree SIGKILL sweep");
-
-        // Pure unit coverage for `find_descendant_leader`: leader itself excluded, session match,
-        // `setsid()` grandchild via parent-chain walk, self-loop protection, and unrelated PID.
-        let mut snap: std::collections::HashMap<u32, (Option<u32>, Option<u32>)> = std::collections::HashMap::new();
-        snap.insert(100, (Some(100), Some(1))); // leader
-        snap.insert(101, (Some(100), Some(1))); // reparented to init, same session 100
-        snap.insert(102, (Some(102), Some(100))); // direct child that called setsid()
-        snap.insert(103, (Some(103), Some(102))); // grandchild that called setsid()
-        snap.insert(200, (Some(200), Some(200))); // self-loop outside tree
-        snap.insert(201, (Some(201), Some(1))); // unrelated process
-        let lookup = |p: u32| snap.get(&p).copied();
-        let tree = Reach::Tree;
-        assert_eq!(find_descendant_leader(lookup, &[100], 100, tree), None);
-        assert_eq!(find_descendant_leader(lookup, &[100], 101, tree), Some((100, 0)));
-        assert_eq!(find_descendant_leader(lookup, &[100], 102, tree), Some((100, 1)));
-        assert_eq!(find_descendant_leader(lookup, &[100], 103, tree), Some((100, 2)));
-        assert_eq!(find_descendant_leader(lookup, &[100], 200, tree), None);
-        assert_eq!(find_descendant_leader(lookup, &[100], 201, tree), None);
-        assert_eq!(find_descendant_leader(lookup, &[100], 999, tree), None);
-        // `Reach::Session` stops at the session: a process that called setsid() is not in it.
-        let session = Reach::Session;
-        assert_eq!(find_descendant_leader(lookup, &[100], 100, session), None);
-        assert_eq!(find_descendant_leader(lookup, &[100], 101, session), Some((100, 0)));
-        assert_eq!(find_descendant_leader(lookup, &[100], 102, session), None);
-        assert_eq!(find_descendant_leader(lookup, &[100], 103, session), None);
     }
 
     /// Audit (Linux, run here as a pure function): a sandbox refusing `pidfd_open` with `EPERM` must
