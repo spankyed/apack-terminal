@@ -623,36 +623,29 @@ impl GhosttyEngine {
         self.feed_paced(bytes, stop_on_apc, events, &mut |_| MAX_FEED_SLICE_BYTES)
     }
 
-    /// Notes the stored image bytes per screen and the Kitty storage generation.
-    fn note_kitty_storage(&mut self) {
-        self.kitty.generation = query_images_generation(self.handle);
-        self.kitty.image_bytes = image_bytes_per_screen(self.handle);
-    }
-
     /// Follows the Kitty transfers in flight ([`super::KittyTransfers`]) after a write: a full
-    /// reset ends both screens' transfers, a change in a screen's stored image bytes (an image
-    /// stored or deleted) ends that screen's, and a transfer past [`KITTY_TRANSFER_MAX_BYTES`] is
+    /// reset ends both screens' transfers, a write that changed a screen's stored image bytes (an
+    /// image stored or deleted) ends that screen's, and a transfer past [`KITTY_TRANSFER_MAX_BYTES`] is
     /// ended at ground with an empty final chunk, which makes the library release its buffer.
     fn track_kitty_transfers(&mut self) {
         if self.callbacks.with_mut(|cb| std::mem::take(&mut cb.full_reset)) {
             self.kitty.bytes = [0, 0];
             self.kitty.abort_pending = None;
         }
-        if self.kitty.bytes != [0, 0] {
-            let generation = query_images_generation(self.handle);
-            if generation != self.kitty.generation {
-                self.kitty.generation = generation;
-                let stored = image_bytes_per_screen(self.handle);
-                for (screen, (&now, &before)) in stored.iter().zip(&self.kitty.image_bytes).enumerate() {
-                    if now != before {
-                        self.kitty.bytes[screen] = 0;
-                        if self.kitty.abort_pending == Some(screen) {
-                            self.kitty.abort_pending = None;
-                        }
+        // The stored bytes are read only when the storage changed (the generation moved).
+        let generation = query_images_generation(self.handle);
+        if generation != self.kitty.generation {
+            self.kitty.generation = generation;
+            let stored = image_bytes_per_screen(self.handle);
+            for (screen, (&now, &before)) in stored.iter().zip(&self.kitty.image_bytes).enumerate() {
+                if now != before {
+                    self.kitty.bytes[screen] = 0;
+                    if self.kitty.abort_pending == Some(screen) {
+                        self.kitty.abort_pending = None;
                     }
                 }
-                self.kitty.image_bytes = stored;
             }
+            self.kitty.image_bytes = stored;
         }
         let screen = usize::from(self.alt_screen);
         if self.kitty.abort_pending == Some(screen) && handle_at_ground(self.handle) {
@@ -748,10 +741,6 @@ impl GhosttyEngine {
                 self.kitty.apc = if window[0] == b'G' { ApcState::Kitty } else { ApcState::Other };
             }
             let region = self.kitty.apc;
-            if region == ApcState::Kitty && self.kitty.bytes[screen] == 0 {
-                // A transfer may start here: note what is stored now, to see when it ends.
-                self.note_kitty_storage();
-            }
             // Placements over the cap, and a transfer to end, wait for ground: stop there.
             let wait_ground = self.placement_cap_pending || self.kitty.abort_pending == Some(screen);
             let boundaries = if wait_ground && !handle_at_ground(self.handle) {

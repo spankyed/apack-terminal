@@ -21,7 +21,7 @@ use crate::image_store::{ImageStore, install_png_decoder};
 use crate::input::InputEncoders;
 
 #[cfg(test)]
-pub(crate) use alloc::SNAPSHOT_DECODE_MAX_BYTES;
+pub(crate) use alloc::{SNAPSHOT_DECODE_MAX_BYTES, live_allocators};
 #[cfg(test)]
 pub(crate) use callbacks::{escape_osc633_field, ffi_guard, sanitize_osc633_body};
 #[cfg(test)]
@@ -223,13 +223,13 @@ enum ApcState {
 /// payload), which makes the library release the buffer. Only the first byte of each APC is read;
 /// no keys are parsed.
 #[derive(Debug, Default)]
-struct KittyTransfers {
+pub(super) struct KittyTransfers {
     apc: ApcState,
     /// Bytes per screen (`[primary, alternate]`).
     bytes: [u64; 2],
-    /// Stored image bytes per screen when last checked.
+    /// Stored image bytes per screen after the last write that changed the storage.
     image_bytes: [u64; 2],
-    /// Kitty storage generation when last checked.
+    /// Kitty storage generation after the last write.
     generation: u64,
     /// The screen whose transfer is to be ended at the next ground.
     abort_pending: Option<usize>,
@@ -518,6 +518,12 @@ impl GhosttyEngine {
     #[cfg(test)]
     pub(crate) fn image_syncs(&self) -> u64 {
         self.image_syncs.get()
+    }
+
+    /// The hash a viewport refresh gives active row `row`.
+    #[cfg(test)]
+    pub(crate) fn viewport_row_hash(&mut self, row: u32) -> u64 {
+        ffi_queries::hash_viewport_row(self.handle, row, self.size.cols.get(), &mut self.link_reader)
     }
 
     /// Hyperlink URIs read anew (hashed or decoded) by refreshes and extraction so far.

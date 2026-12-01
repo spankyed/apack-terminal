@@ -4022,3 +4022,16 @@ fn audit_m6_search_watches_per_session_are_capped() {
     assert_eq!(set(&mut s, 2, "", &mut fx), Some(Ok(())), "clearing one frees a place");
     assert_eq!(set(&mut s, cap + 1, "x", &mut fx), Some(Ok(())));
 }
+
+/// Audit M6: scanning lines for no text at all (every needle empty) reads no text, and finds nothing.
+#[test]
+fn audit_m6_scanning_for_only_empty_text_reads_nothing() {
+    let mut vt = StubVt::new(40, 4);
+    vt.use_row_text_of = true;
+    let found = crate::session::needles_in_lines(&vt, 0, 4, &["", ""], 128);
+    assert_eq!(found, vec![false, false]);
+    assert!(vt.text_of_spans.borrow().is_empty(), "no text is read for empty needles");
+    let found = crate::session::needles_in_lines(&vt, 0, 4, &["", "x"], 128);
+    assert_eq!(found, vec![false, false]);
+    assert_eq!(*vt.text_of_spans.borrow(), vec![(0, 3)]);
+}

@@ -27,6 +27,16 @@ use ghostty_vt_rs_sys as sys;
 pub(crate) const SNAPSHOT_DECODE_MAX_BYTES: usize =
     crate::SCROLLBACK_MAX_BYTES + 2 * (crate::SESSION_IMAGE_STORAGE_BYTES as usize) + (64 << 20);
 
+/// Allocators not yet freed (their states, which each terminal's library side points to).
+#[cfg(test)]
+static LIVE_ALLOCATORS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Allocators created and not yet dropped, in this process.
+#[cfg(test)]
+pub(crate) fn live_allocators() -> usize {
+    LIVE_ALLOCATORS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 struct CappedState {
     vtable: sys::AllocatorVtable,
     allocator: sys::Allocator,
@@ -60,6 +70,8 @@ impl CappedAllocator {
             cap: Cell::new(cap),
             refused: Cell::new(0),
         })));
+        #[cfg(test)]
+        LIVE_ALLOCATORS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: `state` was just leaked and nothing else refers to it yet.
         unsafe {
             let raw = state.as_ptr();
@@ -96,6 +108,8 @@ impl Drop for CappedAllocator {
         // SAFETY: every terminal and decoder allocating through `self` is freed before `self` is
         // dropped (see `GhosttyEngine::drop` and `restore_snapshot`).
         drop(unsafe { Box::from_raw(self.0.as_ptr()) });
+        #[cfg(test)]
+        LIVE_ALLOCATORS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 

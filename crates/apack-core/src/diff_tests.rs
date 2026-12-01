@@ -5,7 +5,9 @@
 //! clear scrollback) takes random output, and after every flush the matches a client rebuilt from
 //! the deltas must equal a fresh search of the whole terminal. Both match semantics are checked:
 //! overlapping (what `libghostty-vt` reports) and non-overlapping (where evicting the head of a
-//! wrapped line shifts the matches found in its surviving tail).
+//! wrapped line shifts the matches found in its surviving tail). `WrapVt` keeps the default
+//! `VtEngine::search_matches_overlap` (`false`), so the session re-searches the lines whose start a
+//! change moves for both: the non-overlapping run holds only because that default is `false`.
 
 use std::collections::VecDeque;
 
@@ -220,9 +222,6 @@ impl VtEngine for WrapVt {
     }
     fn text_of_rect(&self, _span: CellSpan, _max: usize) -> String {
         String::new()
-    }
-    fn search_matches_overlap(&self) -> bool {
-        self.overlap
     }
     fn search_lines(&self, from: u64, to: u64, needle: &str, _cs: bool, limit: usize, out: &mut Vec<CellSpan>) -> bool {
         if needle.is_empty() || from >= to || limit == 0 {

@@ -2122,6 +2122,7 @@ fn audit_b2_kitty_placements_are_capped_whatever_the_feed() {
     }
     split.feed(b"\\", &mut ev);
     assert!(split.placement_counts().values().sum::<usize>() <= cap);
+    assert!(!screen_text(&split).contains('\\'), "a delete written off ground split a command's ST");
 
     for per_feed in [10_000, 64] {
         let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(80, 24))).unwrap();
@@ -2131,6 +2132,7 @@ fn audit_b2_kitty_placements_are_capped_whatever_the_feed() {
         vt.feed(b"\x1b_Ga=p,i=2,p=2,q=2,C=1\x1b\\\x1b_Ga=p,i=2,p=3,q=2,C=1\x1b\\", &mut ev);
         vt.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=1,q=2;{spam}\x1b\\").as_bytes(), &mut ev);
         flood(&mut vt, 1, 10_001, per_feed);
+        assert!(!screen_text(&vt).contains('\\'), "a delete written off ground split a command's ST");
         let counts = vt.placement_counts();
         let total: usize = counts.values().sum();
         assert!(total <= cap, "{total} placements kept after a flood fed {per_feed} at a time (cap {cap})");
@@ -2337,14 +2339,17 @@ fn audit_h1_an_endless_chunked_transfer_is_ended_at_the_storage_limit() {
     assert_eq!(vt.placement_counts().get(&2), Some(&1));
 }
 
-/// Audit H1: an image just under the storage limit (4000 x 4000 RGBA, 64,000,000 bytes, about
-/// 85 MB of base64) loads, and so do several images whose transfers add up past the limit.
+/// Audit H1: an image the size of the storage limit (4096 x 4096 RGBA, 64 MiB, about 89.7 MB of
+/// base64 in 4 KiB chunks with their keys) loads, and so do several images whose transfers add up
+/// past the limit.
 #[test]
 fn audit_h1_images_under_the_storage_limit_load_however_many() {
     let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(80, 24))).unwrap();
     let mut ev = Vec::new();
-    let big = kitty_chunked("a=T,f=32,s=4000,v=4000,i=9,C=1,q=2", &zeros_base64(4000 * 4000 * 4));
-    assert!(big.len() as u64 > crate::KITTY_TRANSFER_MAX_BYTES * 7 / 8, "the image is near the limit");
+    let limit = crate::SESSION_IMAGE_STORAGE_BYTES as usize;
+    assert_eq!(4096 * 4096 * 4, limit);
+    let big = kitty_chunked("a=T,f=32,s=4096,v=4096,i=9,C=1,q=2", &zeros_base64(limit));
+    assert!(big.len() > limit.div_ceil(3) * 4, "the transfer is more than the limit's base64");
     for piece in big.chunks(1 << 20) {
         vt.feed(piece, &mut ev);
     }
@@ -2423,4 +2428,169 @@ fn audit_h1_rss_of_an_endless_chunked_transfer() {
         }
     }
     assert!(most < 300.0, "an endless transfer grew RSS by {most:.0} MB");
+}
+
+/// Audit B3/B2: a write stops at APC starts and ends and at OSC ends, and nowhere else unless a
+/// deletion waits for ground: an SGR sequence does not cut a slice.
+#[test]
+fn audit_b3_feed_paced_slices_are_not_cut_at_ground_unless_something_waits_for_it() {
+    let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(40, 5))).unwrap();
+    let mut told = Vec::new();
+    let (n, _) = vt.feed_paced(b"ab\x1b[1mcd", false, &mut Vec::new(), &mut |fed| {
+        told.push(fed);
+        4
+    });
+    assert_eq!(n, 8);
+    assert_eq!(told, vec![0, 4, 4]);
+}
+
+/// Audit M7: rows that differ only in which link their cells carry hash differently, for every
+/// last byte of the URI.
+#[test]
+fn audit_m7_rows_differing_only_in_their_link_hash_differently() {
+    let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(10, 3))).unwrap();
+    let mut hashes = std::collections::HashSet::new();
+    for last in b'A'..=b'z' {
+        let uri = format!("http://x/{}", char::from(last));
+        vt.feed(format!("\x1b[H\x1b]8;;{uri}\x07XY\x1b]8;;\x07").as_bytes(), &mut Vec::new());
+        assert!(hashes.insert(vt.viewport_row_hash(0)), "two links hashed the same row alike ({uri})");
+    }
+}
+
+/// libghostty-vt keeps an OSC 8 URI of at most 2,046 bytes (the OSC buffer is 2,048 bytes with
+/// `8;`): a longer one, and an empty one, links nothing. So a linked cell's URI is never empty and
+/// never longer than `ROW_LINK_BYTES` (64 KiB); `LinkReader::read`'s guards for those are
+/// defensive (`.cargo/mutants.toml`), and this pins the library behaviour they rely on.
+#[test]
+fn osc8_uris_the_library_keeps_are_short_and_never_empty() {
+    let links_of = |seq: &[u8]| {
+        let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(20, 3))).unwrap();
+        vt.feed(seq, &mut Vec::new());
+        let mut out = Vec::new();
+        vt.extract_viewport_rows(&[0], &mut out);
+        (out[0].links.iter().map(String::len).collect::<Vec<_>>(), vt.uri_reads())
+    };
+    let uri = |n: usize| {
+        let mut b = b"\x1b]8;;http://".to_vec();
+        b.extend(std::iter::repeat_n(b'A', n - 7));
+        b.extend(b"\x07X\x1b]8;;\x07");
+        b
+    };
+    assert_eq!(links_of(&uri(2046)).0, vec![0, 2046]);
+    assert_eq!(links_of(&uri(2047)), (vec![], 0));
+    assert_eq!(links_of(&uri(crate::rows::ROW_LINK_BYTES + 1)), (vec![], 0));
+    for empty in [&b"\x1b]8;;\x07X"[..], b"\x1b]8;id=1;\x07X", b"\x1b]8;id=1:a=b;\x1b\\X"] {
+        assert_eq!(links_of(empty), (vec![], 0), "an empty URI links nothing");
+    }
+}
+
+/// The snapshot decode cap is what a live session's terminal may hold: scrollback, both screens'
+/// images, and 64 MiB more.
+#[test]
+fn snapshot_decode_cap_is_a_sessions_terminal_and_64_mib() {
+    assert_eq!(crate::engine::SNAPSHOT_DECODE_MAX_BYTES, 448 << 20);
+    assert_eq!(crate::SCROLLBACK_MAX_BYTES + 2 * (SESSION_IMAGE_STORAGE_BYTES as usize) + (64 << 20), 448 << 20);
+}
+
+/// A restored terminal is held to the decode cap only while it is decoded: afterwards it stores
+/// an image larger than the cap was. Every engine frees its allocator when dropped.
+#[test]
+fn a_restored_terminal_allocates_past_the_decode_cap_and_frees_its_allocator() {
+    let mut src = GhosttyEngine::new(GhosttyConfig::new(grid(20, 5))).unwrap();
+    src.feed(b"restored", &mut Vec::new());
+    let snap = src.export_snapshot(1 << 20).unwrap();
+    let mut probe = GhosttyEngine::new(GhosttyConfig::new(grid(20, 5))).unwrap();
+    let (res, (peak, _)) = probe.restore_snapshot_capped(&snap, usize::MAX);
+    assert!(res.is_ok());
+    let cap = peak + (64 << 10);
+
+    let mut dst = GhosttyEngine::new(GhosttyConfig::new(grid(20, 5))).unwrap();
+    let (res, (_, refused)) = dst.restore_snapshot_capped(&snap, cap);
+    assert!(res.is_ok() && refused == 0);
+    // 512 x 512 RGBA: 1 MiB of pixels, far past the cap the decode had.
+    let image = kitty_chunked("a=T,f=32,s=512,v=512,i=3,C=1,q=2", &zeros_base64(512 * 512 * 4));
+    dst.feed(&image, &mut Vec::new());
+    assert_eq!(dst.placement_counts().get(&3), Some(&1), "the restored terminal must store the image");
+
+    let before = crate::engine::live_allocators();
+    drop((src, probe, dst));
+    assert_eq!(crate::engine::live_allocators(), before - 3, "each engine's allocator is freed with it");
+}
+
+/// Audit H1: the count is reset by what the screen stores, against what was stored when the
+/// count started: after a full reset, an image the size of one stored before the reset still
+/// ends the count.
+#[test]
+fn audit_h1_a_stored_image_ends_the_count_after_a_full_reset() {
+    let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(20, 5))).unwrap();
+    let mut ev = Vec::new();
+    let image = |id: u32| kitty_chunked(&format!("a=t,f=32,s=1,v=1,i={id},q=2"), &zeros_base64(4));
+    vt.feed(&image(1), &mut ev);
+    assert_eq!(vt.kitty_transfer_bytes(), 0);
+    // The reset and the next image in one feed: what the reset cleared is not what counts.
+    let mut both = b"\x1bc".to_vec();
+    both.extend(image(2));
+    vt.feed(&both, &mut ev);
+    assert_eq!(vt.kitty_transfer_bytes(), 0, "storing an image after the reset ends the count");
+}
+
+/// Audit H1: a terminal restored from a snapshot has no transfer in flight, whatever the engine
+/// was counting before.
+#[test]
+fn audit_h1_a_restored_terminal_counts_no_transfer() {
+    let src = GhosttyEngine::new(GhosttyConfig::new(grid(20, 5))).unwrap();
+    let snap = src.export_snapshot(1 << 20).unwrap();
+    let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(20, 5))).unwrap();
+    vt.feed(format!("\x1b_Gi=1,f=32,s=1,v=1,m=1;{}\x1b\\", "A".repeat(4096)).as_bytes(), &mut Vec::new());
+    assert!(vt.kitty_transfer_bytes() > 4096);
+    vt.restore_snapshot(&snap).unwrap();
+    assert_eq!(vt.kitty_transfer_bytes(), 0);
+    // And it counts from what the restored terminal stores.
+    vt.feed(&kitty_chunked("a=t,f=32,s=1,v=1,i=5,q=2", &zeros_base64(4)), &mut Vec::new());
+    assert_eq!(vt.kitty_transfer_bytes(), 0);
+}
+
+/// Kitty APC bytes as the count takes them: from `G` through the byte that ends the string.
+fn kitty_query(body_len: usize) -> Vec<u8> {
+    let head = "Ga=q,q=2;";
+    let mut b = format!("\x1b_{head}").into_bytes();
+    b.extend(std::iter::repeat_n(b'A', body_len - head.len()));
+    b.extend_from_slice(b"\x1b\\");
+    b
+}
+
+/// Writes queries until the count is `target` exactly (it counts each APC's body and its end).
+fn kitty_count_to(vt: &mut GhosttyEngine, target: u64) {
+    let mut ev = Vec::new();
+    while vt.kitty_transfer_bytes() + 2 * 4097 < target {
+        vt.feed(&kitty_query(4096), &mut ev);
+    }
+    let left = target - vt.kitty_transfer_bytes();
+    vt.feed(&kitty_query(left as usize - 1), &mut ev);
+    assert_eq!(vt.kitty_transfer_bytes(), target);
+}
+
+/// Audit H1: reaching the limit exactly ends nothing; a byte past it ends the transfer.
+#[test]
+fn audit_h1_the_transfer_is_ended_only_past_the_limit() {
+    let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(20, 5))).unwrap();
+    kitty_count_to(&mut vt, crate::KITTY_TRANSFER_MAX_BYTES);
+    assert_eq!(vt.kitty_transfers_aborted(), 0);
+    vt.feed(&kitty_query(16), &mut Vec::new());
+    assert_eq!(vt.kitty_transfers_aborted(), 1);
+    assert_eq!(vt.kitty_transfer_bytes(), 0);
+}
+
+/// Audit H1: an image whose last command takes the count past the limit, and is stored by it,
+/// has ended its own transfer: nothing is ended for it.
+#[test]
+fn audit_h1_an_image_stored_by_the_command_that_passes_the_limit_is_not_ended() {
+    let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(20, 5))).unwrap();
+    // One command: the whole transfer.
+    let image = kitty_chunked("a=T,f=32,s=1,v=1,i=4,C=1,q=2", &zeros_base64(4));
+    kitty_count_to(&mut vt, crate::KITTY_TRANSFER_MAX_BYTES - 10);
+    assert!(image.len() > 20);
+    vt.feed(&image, &mut Vec::new());
+    assert_eq!(vt.placement_counts().get(&4), Some(&1));
+    assert_eq!(vt.kitty_transfers_aborted(), 0, "a stored image needs no ending");
 }

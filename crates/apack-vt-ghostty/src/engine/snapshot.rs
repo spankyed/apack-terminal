@@ -237,6 +237,13 @@ impl GhosttyEngine {
         cache.virtual_lowest.clear();
         self.gens.images = self.gens.images.saturating_add(1);
         self.raw_images_gen = super::ffi_queries::query_images_generation(self.handle);
+        // A restored terminal has no Kitty transfer in flight: count from what it stores.
+        self.kitty = super::KittyTransfers {
+            generation: self.raw_images_gen,
+            image_bytes: super::ffi_queries::image_bytes_per_screen(self.handle),
+            aborted: self.kitty.aborted,
+            ..super::KittyTransfers::default()
+        };
         // The restored placements are checked against the cap on the next feed.
         self.placement_cap_gen = 0;
         self.placement_cap_pending = false;

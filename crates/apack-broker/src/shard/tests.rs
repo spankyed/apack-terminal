@@ -2454,8 +2454,10 @@ mod image_source_shard_tests {
     #[test]
     fn audit_b3_vt_budget_sizes_slices_and_counts_paused_turns() {
         let target = VT_SLICE_TARGET;
-        // A slice at exactly the target, or between half and the target, keeps its size.
+        // A slice at exactly the target, or between half and the target, keeps its size, however
+        // few bytes it took.
         assert_eq!(next_slice(1024, 1024, target), 1024);
+        assert_eq!(next_slice(4096, 100, target), 4096);
         assert_eq!(next_slice(1024, 1024, target / 2), 1024);
         // Over the target: the bytes that fit the target at this slice's rate.
         assert_eq!(next_slice(4096, 4096, target * 4), 1024);
@@ -2491,6 +2493,12 @@ mod image_source_shard_tests {
         b.charge(Duration::from_nanos(1));
         assert!(b.exhausted(2));
         assert_eq!(b.paused_turns(), 2);
+        // Spending exactly the budget pauses the turn; charging past it does not count it again.
+        b.enter(3);
+        b.charge(VT_TURN_BUDGET);
+        assert_eq!(b.paused_turns(), 3);
+        b.charge(Duration::from_nanos(1));
+        assert_eq!(b.paused_turns(), 3, "a turn is counted paused once");
     }
 
     /// Audit B3: output that costs the VT engine more than a turn's budget pauses that session for
