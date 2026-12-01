@@ -9,7 +9,7 @@
 //!   with a hard `16 MiB` total byte cap per connection across all tiers.
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::num::NonZeroUsize;
@@ -565,33 +565,90 @@ impl WfqQueues {
         None
     }
 
-    fn contains_stream(&self, sid: StreamId) -> bool {
-        self.by_stream.contains_key(&sid)
+    /// Removes every message queued for `sid`, returning `(messages, bytes)` removed. The round-robin
+    /// `order` holds at most one entry per stream with queued messages, so the scan is bounded by the
+    /// number of such streams, never by the number of queued messages.
+    fn remove_stream(&mut self, sid: StreamId, scan_steps: &mut u64) -> (usize, usize) {
+        let Some(q) = self.by_stream.remove(&sid) else {
+            return (0, 0);
+        };
+        let removed = q.len();
+        let freed = q.iter().map(|item| item.encoded_bytes).sum();
+        *scan_steps = scan_steps.saturating_add(self.order.len() as u64);
+        self.order.retain(|s| *s != sid);
+        (removed, freed)
+    }
+}
+
+/// One FIFO tier whose entries can be removed by stream in time proportional to the entries removed.
+///
+/// Entries are keyed by an arrival sequence number, so popping in sequence order is FIFO, and each
+/// stream keeps the set of its own sequence numbers, so dropping a stream never walks other streams'
+/// entries.
+#[derive(Debug, Default)]
+struct IndexedFifo {
+    next_seq: u64,
+    items: BTreeMap<u64, QueuedMessage>,
+    by_stream: BTreeMap<StreamId, BTreeSet<u64>>,
+}
+
+impl IndexedFifo {
+    fn push(&mut self, item: QueuedMessage) {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.by_stream.entry(item.stream_id).or_default().insert(seq);
+        self.items.insert(seq, item);
     }
 
-    fn remove_stream(&mut self, sid: StreamId) -> usize {
+    fn pop(&mut self) -> Option<QueuedMessage> {
+        let (seq, item) = self.items.pop_first()?;
+        if let Some(seqs) = self.by_stream.get_mut(&item.stream_id) {
+            seqs.remove(&seq);
+            if seqs.is_empty() {
+                self.by_stream.remove(&item.stream_id);
+            }
+        }
+        Some(item)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Removes every entry queued for `sid`, returning `(messages, bytes)` removed.
+    fn remove_stream(&mut self, sid: StreamId) -> (usize, usize) {
+        let Some(seqs) = self.by_stream.remove(&sid) else {
+            return (0, 0);
+        };
         let mut freed = 0usize;
-        if let Some(q) = self.by_stream.remove(&sid) {
-            for item in q {
+        for seq in &seqs {
+            if let Some(item) = self.items.remove(seq) {
                 freed += item.encoded_bytes;
             }
         }
-        self.order.retain(|s| *s != sid);
-        freed
+        (seqs.len(), freed)
     }
 }
 
 /// Class C: 5-tier strict-priority + WFQ outbound queue enforcing a shared per-connection [`MemoryBudget`].
+///
+/// Every per-stream question and removal costs time proportional to that stream's own entries (or to
+/// the number of streams), never to the number of messages other streams have queued: each stream's
+/// queued-message count is kept on push, pop and remove, and the ordered tiers are indexed by stream.
 #[derive(Debug, Default)]
 pub struct OutboundQueue {
     ordered_bytes: usize,
     frame_bytes: usize,
-    p0_control: VecDeque<QueuedMessage>,
+    p0_control: IndexedFifo,
     p1_frame_order: VecDeque<StreamId>,
     p1_frames: BTreeMap<StreamId, QueuedMessage>,
-    p2_events: VecDeque<QueuedMessage>,
+    p2_events: IndexedFifo,
     p3_bulk: WfqQueues,
     p4_raw: WfqQueues,
+    /// Messages queued per stream across all tiers (a stream with none has no entry).
+    stream_counts: BTreeMap<StreamId, usize>,
+    /// Entries examined by linear scans (`retain` over per-stream round-robin orders).
+    scan_steps: u64,
 }
 
 impl OutboundQueue {
@@ -625,13 +682,22 @@ impl OutboundQueue {
         self.p1_frames.contains_key(&stream_id)
     }
 
+    /// Returns the number of messages queued for `stream_id` across every tier.
+    pub fn stream_message_count(&self, stream_id: StreamId) -> usize {
+        self.stream_counts.get(&stream_id).copied().unwrap_or(0)
+    }
+
     /// Returns `true` if any tier currently holds a queued message for `stream_id`.
     pub fn has_stream_messages(&self, stream_id: StreamId) -> bool {
-        self.p1_frames.contains_key(&stream_id)
-            || self.p0_control.iter().any(|m| m.stream_id == stream_id)
-            || self.p2_events.iter().any(|m| m.stream_id == stream_id)
-            || self.p3_bulk.contains_stream(stream_id)
-            || self.p4_raw.contains_stream(stream_id)
+        self.stream_message_count(stream_id) != 0
+    }
+
+    /// Returns the total number of queue entries examined by linear scans so far.
+    ///
+    /// The only scans left walk per-stream round-robin orders (at most one entry per stream with
+    /// queued messages), so this grows with the number of streams, never with queued message count.
+    pub fn scan_steps(&self) -> u64 {
+        self.scan_steps
     }
 
     /// Returns `true` when no messages are queued in any tier.
@@ -641,6 +707,22 @@ impl OutboundQueue {
             && self.p2_events.is_empty()
             && self.p3_bulk.by_stream.is_empty()
             && self.p4_raw.by_stream.is_empty()
+    }
+
+    fn count_added(&mut self, stream_id: StreamId) {
+        *self.stream_counts.entry(stream_id).or_insert(0) += 1;
+    }
+
+    fn count_removed(&mut self, stream_id: StreamId, removed: usize) {
+        if removed == 0 {
+            return;
+        }
+        if let Some(count) = self.stream_counts.get_mut(&stream_id) {
+            *count = count.saturating_sub(removed);
+            if *count == 0 {
+                self.stream_counts.remove(&stream_id);
+            }
+        }
     }
 
     /// Returns `true` if inserting/replacing a frame of `encoded_bytes` on `stream_id` fits in `budget`.
@@ -670,6 +752,7 @@ impl OutboundQueue {
         };
         if self.p1_frames.insert(stream_id, item).is_none() {
             self.p1_frame_order.push_back(stream_id);
+            self.count_added(stream_id);
         }
         Ok(())
     }
@@ -688,17 +771,24 @@ impl OutboundQueue {
         self.ordered_bytes += encoded_bytes;
         let item = QueuedMessage { stream_id, attachment_id: None, req_id, msg, encoded_bytes };
         match priority {
-            OutboundPriority::Control => self.p0_control.push_back(item),
-            OutboundPriority::Event => self.p2_events.push_back(item),
+            OutboundPriority::Control => self.p0_control.push(item),
+            OutboundPriority::Event => self.p2_events.push(item),
             OutboundPriority::Bulk => self.p3_bulk.push(item),
             OutboundPriority::RawOutput => self.p4_raw.push(item),
         }
+        self.count_added(stream_id);
         Ok(())
     }
 
     /// Pops the next message in strict priority order: `Control > Frame > Event > Bulk (WFQ) > RawOutput (WFQ)`.
     pub fn pop_next(&mut self, budget: &mut MemoryBudget) -> Option<QueuedMessage> {
-        if let Some(item) = self.p0_control.pop_front() {
+        let item = self.pop_next_inner(budget)?;
+        self.count_removed(item.stream_id, 1);
+        Some(item)
+    }
+
+    fn pop_next_inner(&mut self, budget: &mut MemoryBudget) -> Option<QueuedMessage> {
+        if let Some(item) = self.p0_control.pop() {
             self.ordered_bytes -= item.encoded_bytes;
             budget.release(item.encoded_bytes);
             return Some(item);
@@ -710,7 +800,7 @@ impl OutboundQueue {
                 return Some(item);
             }
         }
-        if let Some(item) = self.p2_events.pop_front() {
+        if let Some(item) = self.p2_events.pop() {
             self.ordered_bytes -= item.encoded_bytes;
             budget.release(item.encoded_bytes);
             return Some(item);
@@ -733,24 +823,29 @@ impl OutboundQueue {
         if let Some(item) = self.p1_frames.remove(&stream_id) {
             self.frame_bytes -= item.encoded_bytes;
             budget.release(item.encoded_bytes);
+            self.scan_steps = self.scan_steps.saturating_add(self.p1_frame_order.len() as u64);
             self.p1_frame_order.retain(|s| *s != stream_id);
+            self.count_removed(stream_id, 1);
         }
     }
 
-    /// Removes all pending frames, events, bulk chunks, and raw output queued for a detached stream.
+    /// Removes everything queued for a detached stream in every tier: frames, control replies and
+    /// errors, events, bulk chunks, and raw output. Nothing addressed to the old attachment can then
+    /// reach a stream later attached under the same id.
     pub fn remove_stream(&mut self, stream_id: StreamId, budget: &mut MemoryBudget) {
         self.remove_stream_frames(stream_id, budget);
+        let mut removed = 0usize;
         let mut freed = 0usize;
-        self.p2_events.retain(|item| {
-            if item.stream_id == stream_id {
-                freed += item.encoded_bytes;
-                false
-            } else {
-                true
-            }
-        });
-        freed += self.p3_bulk.remove_stream(stream_id);
-        freed += self.p4_raw.remove_stream(stream_id);
+        for (n, bytes) in [
+            self.p0_control.remove_stream(stream_id),
+            self.p2_events.remove_stream(stream_id),
+            self.p3_bulk.remove_stream(stream_id, &mut self.scan_steps),
+            self.p4_raw.remove_stream(stream_id, &mut self.scan_steps),
+        ] {
+            removed += n;
+            freed += bytes;
+        }
+        self.count_removed(stream_id, removed);
         self.ordered_bytes -= freed;
         budget.release(freed);
     }

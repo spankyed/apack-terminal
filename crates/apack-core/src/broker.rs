@@ -390,6 +390,19 @@ impl BrokerCore {
         self.conns.get(&conn).map(|c| c.budget.used_bytes())
     }
 
+    /// Returns how many queue entries `conn`'s outbound queue has examined in linear scans
+    /// ([`OutboundQueue::scan_steps`]): a measure of scheduling work that must stay proportional to
+    /// the number of streams, never to the number of queued messages.
+    pub fn outbound_scan_steps(&self, conn: ConnId) -> Option<u64> {
+        self.conns.get(&conn).map(|c| c.outbound.scan_steps())
+    }
+
+    /// Returns how many stream ids `conn` holds: attached streams plus closed streams whose final
+    /// messages are still queued. Both count against [`MAX_STREAMS_PER_CONN`].
+    pub fn held_stream_count(&self, conn: ConnId) -> Option<usize> {
+        self.conns.get(&conn).map(|c| c.streams.len() + c.closing_streams.len())
+    }
+
     /// Returns the hard per-connection [`MemoryBudget`] cap in bytes.
     pub fn max_queue_bytes(&self) -> usize {
         self.max_queue_bytes
@@ -1602,7 +1615,9 @@ impl BrokerCore {
                     );
                     return;
                 }
-                if state.streams.len() >= MAX_STREAMS_PER_CONN {
+                // A closed stream still draining its final messages holds its id (and its queued
+                // bytes) until they are written, so it counts against the cap like an attached one.
+                if state.streams.len() + state.closing_streams.len() >= MAX_STREAMS_PER_CONN {
                     self.send_error(
                         conn,
                         StreamId::CONTROL,
