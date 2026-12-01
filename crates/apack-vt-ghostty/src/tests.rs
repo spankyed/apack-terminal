@@ -1161,7 +1161,9 @@ fn snapshot_export_mid_sequence_at_ground_corrupt_rejection_and_blink_preservati
     assert!(!src.at_ground());
     let snap = src.export_snapshot(1024 * 1024).unwrap();
     assert!(!snap.is_empty());
-    assert_eq!(last_snapshot_record_end(&snap), snap.len());
+    // The library's records, then the engine's trailer.
+    let trailer = crate::engine::KITTY_TRAILER_LEN;
+    assert_eq!(last_snapshot_record_end(&snap[..snap.len() - trailer]), snap.len() - trailer);
 
     let mut synth = vec![0u8; 25];
     synth[12..16].copy_from_slice(&50u32.to_le_bytes());
@@ -1180,7 +1182,7 @@ fn snapshot_export_mid_sequence_at_ground_corrupt_rejection_and_blink_preservati
 
     // Corrupting a trailing record CRC MUST fail `restore_snapshot` AND leave `dst` completely intact!
     let mut corrupt = snap.clone();
-    let last = corrupt.len() - 1;
+    let last = corrupt.len() - 1 - trailer;
     corrupt[last] ^= 0xFF;
     assert!(dst.restore_snapshot(&corrupt).is_err());
     assert_eq!(dst.meta().epoch, 1);
@@ -2656,4 +2658,214 @@ fn audit_h1_an_image_stored_by_the_command_that_passes_the_limit_is_not_ended() 
     vt.feed(&image, &mut Vec::new());
     assert_eq!(vt.placement_counts().get(&4), Some(&1));
     assert_eq!(vt.kitty_transfers_aborted(), 0, "a stored image needs no ending");
+}
+
+/// Output that makes the engine write its own Kitty commands: a placement flood that passes
+/// `MAX_IMAGE_PLACEMENTS` by one placement of image 2, then gives image 1 more (had the cap been
+/// checked a command late, image 1 would tie with image 2 and be deleted instead), then queries
+/// up to just under `KITTY_TRANSFER_MAX_BYTES`, a chunked image (3) that crosses the limit and so is
+/// ended, and an image (4) after it, which loads. Text between each part.
+fn engine_writes_stream() -> Vec<u8> {
+    let cap = crate::MAX_IMAGE_PLACEMENTS;
+    let place = |i: u32, p: usize| format!("\x1b_Ga=p,i={i},p={p},q=2,C=1\x1b\\");
+    let mut s = Vec::new();
+    for i in [1u32, 2] {
+        s.extend(format!("\x1b_Ga=t,f=32,s=1,v=1,i={i},q=2;{}\x1b\\", kitty_px([i as u8, 2, 3, 255])).into_bytes());
+    }
+    s.extend_from_slice(b"PLACING\r\n");
+    for p in 1..=cap / 2 {
+        s.extend(place(1, p).into_bytes());
+        s.extend(place(2, p).into_bytes());
+    }
+    s.extend(place(2, cap / 2 + 1).into_bytes());
+    for p in cap / 2 + 1..cap / 2 + 53 {
+        s.extend(place(1, p).into_bytes());
+    }
+    s.extend_from_slice(b"QUERYING\r\n");
+    let counted = |s: &[u8]| -> u64 {
+        // What the transfer count takes of `s`: each Kitty APC from `G` through its end, all but `ESC _` and `\`.
+        let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(80, 24))).unwrap();
+        vt.feed(s, &mut Vec::new());
+        vt.kitty_transfer_bytes()
+    };
+    let before = counted(&s);
+    let query = |body: usize| {
+        let mut q = b"\x1b_Ga=q,q=2;".to_vec();
+        q.extend(std::iter::repeat_n(b'A', body));
+        q.extend_from_slice(b"\x1b\\");
+        q
+    };
+    let mut left = crate::KITTY_TRANSFER_MAX_BYTES - before - 6000;
+    while left > 4200 {
+        let q = query(4096);
+        left -= q.len() as u64 - 3;
+        s.extend(q);
+    }
+    s.extend(query(left as usize - 10));
+    s.extend_from_slice(b"TRANSFER\r\n");
+    s.extend(kitty_chunked("a=T,f=32,s=40,v=40,i=3,C=1,q=2", &zeros_base64(40 * 40 * 4)));
+    s.extend_from_slice(b"\r\nAFTER\r\n");
+    s.extend(kitty_chunked("a=T,f=32,s=2,v=2,i=4,C=1,q=2", &zeros_base64(16)));
+    s.extend_from_slice(b"\r\nDONE");
+    s
+}
+
+/// What the engine shows and counts, to compare two engines fed the same output.
+fn engine_state(vt: &GhosttyEngine) -> (String, Vec<(u32, usize)>, Vec<apack_proto::types::ImagePlacement>, u64, u64) {
+    let mut counts: Vec<(u32, usize)> = vt.placement_counts().into_iter().collect();
+    counts.sort_unstable();
+    (screen_text(vt), counts, vt.images(), vt.kitty_transfers_aborted(), vt.kitty_transfer_bytes())
+}
+
+/// A small xorshift, so each chunking is the same on every run.
+fn xorshift(seed: &mut u64) -> u64 {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 7;
+    *seed ^= *seed << 17;
+    *seed
+}
+
+/// Audit finding 28: the Kitty commands the engine writes itself (placements over the cap
+/// deleted, a transfer past the limit ended) are written at the same place in the output however
+/// it is cut into feeds and slices, so a recording, which joins and cuts output its own way,
+/// replays to the screen the live session showed.
+#[test]
+fn audit_m28_engine_writes_are_the_same_however_output_is_cut() {
+    let stream = engine_writes_stream();
+    let fresh = || GhosttyEngine::new(GhosttyConfig::new(grid(80, 24))).unwrap();
+
+    let mut whole = fresh();
+    whole.feed(&stream, &mut Vec::new());
+    let expected = engine_state(&whole);
+    let cap = crate::MAX_IMAGE_PLACEMENTS;
+    assert_eq!(expected.1, vec![(1, cap / 2 + 52), (4, 1)], "image 2 is the one deleted at the cap");
+    assert_eq!(expected.3, 1, "the transfer past the limit is ended, once");
+    assert!(expected.2.iter().all(|p| p.source_rect[2] != 40), "the ended transfer stores nothing");
+    assert!(expected.0.contains("DONE"));
+
+    // Feeds of random sizes, small ones where the placement cap is passed.
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut cut = fresh();
+    let mut at = 0;
+    while at < stream.len() {
+        let most = if at < 200_000 { 97 } else { 9_000 };
+        let n = (1 + xorshift(&mut seed) as usize % most).min(stream.len() - at);
+        cut.feed(&stream[at..at + n], &mut Vec::new());
+        at += n;
+    }
+    assert_eq!(engine_state(&cut), expected, "fed in random feeds");
+
+    // One feed, in slices of random sizes (as the shard's VT budget cuts them).
+    let mut paced = fresh();
+    let mut seed = 7u64;
+    let (n, _) = paced.feed_paced(&stream, false, &mut Vec::new(), &mut |_| 1 + xorshift(&mut seed) as usize % 700);
+    assert_eq!(n, stream.len());
+    assert_eq!(engine_state(&paced), expected, "fed in random slices");
+}
+
+/// Audit finding 28: a snapshot (a recording's keyframe) carries what the engine has counted of
+/// the Kitty transfer in flight, so a terminal restored from it and fed the rest of the output
+/// ends that transfer where the terminal it was taken from did, wherever the snapshot was taken:
+/// at ground before the transfer, between two of its chunks, or inside one.
+#[test]
+fn audit_m28_a_restored_terminal_ends_a_transfer_where_the_live_one_did() {
+    let stream = engine_writes_stream();
+    let fresh = || GhosttyEngine::new(GhosttyConfig::new(grid(80, 24))).unwrap();
+    let mut live = fresh();
+    live.feed(&stream, &mut Vec::new());
+    let (text, counts, images, aborted, in_flight) = engine_state(&live);
+    assert_eq!(aborted, 1);
+    let find = |from: usize, what: &[u8]| from + stream[from..].windows(what.len()).position(|w| w == what).unwrap();
+    let at_transfer = find(0, b"TRANSFER\r\n") + 10;
+    let first_chunk_end = find(at_transfer, b"\x1b\\") + 2;
+    // The second chunk takes the count past the limit about 1,880 bytes in.
+    let before_crossing = first_chunk_end + 1_000;
+    let in_second_chunk = first_chunk_end + 2_000;
+    let in_placements = find(0, b"PLACING") + 100_000;
+    let second_opened = first_chunk_end + 2;
+    for split in [in_placements, at_transfer, first_chunk_end, second_opened, before_crossing, in_second_chunk] {
+        let mut src = fresh();
+        src.feed(&stream[..split], &mut Vec::new());
+        let snap = src.export_snapshot(8 << 20).unwrap();
+        let mut restored = fresh();
+        restored.restore_snapshot(&snap).unwrap();
+        assert_eq!(restored.kitty_transfer_bytes(), src.kitty_transfer_bytes(), "restored at {split}");
+        restored.feed(&stream[split..], &mut Vec::new());
+        let state = engine_state(&restored);
+        assert_eq!((state.0, state.1, state.2, state.4), (text.clone(), counts.clone(), images.clone(), in_flight));
+        assert_eq!(state.3, 1, "restored at {split}: the transfer is ended once, after the restore");
+    }
+
+    // The trailer: what is counted, the screen whose transfer is to be ended, and the parser's
+    // place; a snapshot without one (or with a byte out of range) restores with nothing counted.
+    use crate::engine::{ApcState, KITTY_TRAILER_LEN, KittyTrailer};
+    let mut src = fresh();
+    src.feed(&stream[..in_second_chunk], &mut Vec::new());
+    let snap = src.export_snapshot(8 << 20).unwrap();
+    let (library, trailer) = KittyTrailer::split(&snap);
+    assert_eq!(library.len() + KITTY_TRAILER_LEN, snap.len());
+    assert_eq!(trailer.bytes, [src.kitty_transfer_bytes(), 0]);
+    // The second chunk took the count past the limit; the ending waits for ground.
+    assert_eq!((trailer.abort_pending, trailer.apc), (Some(0), ApcState::Kitty));
+    assert_eq!(KITTY_TRAILER_LEN, 26);
+    assert!(src.export_snapshot(snap.len() - 1).is_err(), "the trailer counts against the limit");
+    assert!(src.export_snapshot(snap.len()).is_ok());
+    for (at, byte) in [(16, 3u8), (17, 4), (18, b'X'), (KITTY_TRAILER_LEN - 1, 0xFF)] {
+        let mut bad = snap.clone();
+        bad[library.len() + at] = byte;
+        let (whole, nothing) = KittyTrailer::split(&bad);
+        assert!(whole.len() == bad.len() && nothing == KittyTrailer::default(), "byte {at} = {byte}");
+    }
+    for (at, byte, abort, apc) in [
+        (16, 0u8, None, ApcState::Kitty),
+        (16, 2, Some(1), ApcState::Kitty),
+        (17, 0, Some(0), ApcState::Outside),
+        (17, 1, Some(0), ApcState::Opened),
+        (17, 3, Some(0), ApcState::Other),
+    ] {
+        let mut other = snap.clone();
+        other[library.len() + at] = byte;
+        let (_, t) = KittyTrailer::split(&other);
+        assert_eq!((t.abort_pending, t.apc), (abort, apc), "byte {at} = {byte}");
+    }
+    assert_eq!(KittyTrailer::split(&snap[..KITTY_TRAILER_LEN - 1]).1, KittyTrailer::default());
+    let mut no_trailer = fresh();
+    no_trailer.restore_snapshot(library).unwrap();
+    assert_eq!(no_trailer.kitty_transfer_bytes(), 0);
+    let mut restored = fresh();
+    restored.restore_snapshot(&snap).unwrap();
+    assert_eq!(restored.kitty_transfer_bytes(), src.kitty_transfer_bytes());
+
+    // Restored at ground, text after it is not taken for a Kitty command.
+    let mut src = fresh();
+    src.feed(&stream[..at_transfer], &mut Vec::new());
+    let mut restored = fresh();
+    restored.restore_snapshot(&src.export_snapshot(8 << 20).unwrap()).unwrap();
+    for vt in [&mut src, &mut restored] {
+        vt.feed(b"GHOSTS\r\n", &mut Vec::new());
+    }
+    assert_eq!(restored.kitty_transfer_bytes(), src.kitty_transfer_bytes());
+
+    // A chunk that takes the count past the limit and is cut short by an escape sequence leaves the
+    // parser off ground with the ending pending: a terminal restored there ends the transfer at the
+    // next ground, as the live one does, before the program's last chunk could store the image.
+    let mut cut_short = Vec::new();
+    let mut src = fresh();
+    kitty_count_to(&mut src, crate::KITTY_TRANSFER_MAX_BYTES - 100);
+    let first = format!("\x1b_Ga=T,f=32,s=2,v=2,i=6,C=1,q=2,m=1;{}\x1b", "A".repeat(200));
+    src.feed(first.as_bytes(), &mut Vec::new());
+    assert!(!src.at_ground());
+    let snap = src.export_snapshot(8 << 20).unwrap();
+    assert_eq!(KittyTrailer::split(&snap).1.abort_pending, Some(0));
+    cut_short.extend_from_slice(b"[0mBETWEEN\r\n");
+    cut_short.extend_from_slice(format!("\x1b_Gm=0;{}\x1b\\", "A".repeat(24)).as_bytes());
+    cut_short.extend_from_slice(b"END");
+    let mut restored = fresh();
+    restored.restore_snapshot(&snap).unwrap();
+    src.feed(&cut_short, &mut Vec::new());
+    restored.feed(&cut_short, &mut Vec::new());
+    assert_eq!(src.kitty_transfers_aborted(), 1);
+    let (a, b) = (engine_state(&src), engine_state(&restored));
+    assert_eq!((a.0, a.1, a.2, a.4), (b.0, b.1, b.2, b.4));
+    assert_eq!(restored.kitty_transfers_aborted(), 1, "the pending ending is carried");
 }

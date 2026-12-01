@@ -252,6 +252,16 @@ Everything written into a PTY is treated as **hostile untrusted bytes**:
   allocator backed by Rust's (`engine/alloc.rs`, no `remap`): with the library's default allocator,
   the buffers of ended transfers kept adding to resident memory (+443 MB after 587 MB of transfer),
   where now they are reused (+228 MB, flat).
+- **The engine's own Kitty commands replay as they were written:** a recording holds what the engine was
+  fed, not the deletes and endings it writes itself; replaying recomputes them, and lands them at the same
+  place in the output however it is cut into feeds and slices (a recording joins and cuts output its own
+  way): every Kitty command ends a slice (APC starts and ends are always stops), so each check runs right
+  after the command that can pass a limit, and what waits for ground is written at the first ground after
+  it. What the engine counts of a transfer in flight is engine state the library's snapshot does not
+  hold, so `export_snapshot` appends it as a trailer (each screen's count, the screen whose transfer is
+  to be ended, and where the parser is relative to APC strings), and `restore_snapshot` counts on from it:
+  a terminal restored from a keyframe ends a transfer where the live one did. A snapshot without the
+  trailer restores with nothing counted.
 - **Lazily synced image cache & content-addressed `ImageStore` (`256 MiB` LRU cap):** `GhosttyEngine` syncs
   decoded Kitty image metadata into its bounded local cache when images, rows or blobs are next read after
   an image changed (once per frame or `images()` call, not per feed), reading placements through the
@@ -335,6 +345,15 @@ through `safe_fs` (`O_NOFOLLOW | O_NONBLOCK` + regular-file verification):
   one image larger than the budget used to evict all of it. Budgeting the two apart, rather than refusing
   only a single blob over a fraction, is what bounds several images together. A restore then shows such
   an image only if the engine checkpoint holds it; nothing is recorded as a gap, since no output was lost.
+- **A recording holds what the engine was fed:** every feed of a live session's engine goes through
+  `LiveSession::feed_vt`, which stages exactly the bytes fed for the WAL: PTY reads (however the VT budget
+  cuts them), passthrough through the Kitty APC scanner, a resolved file load's body with the String
+  Terminator that closes it (recorded whole or, past the backlog cap, as a gap), the probes a named load
+  is checked with, and the CAN that closes an APC left open when a session ending cancels its load. Before,
+  the probes and the CAN reached the engine only, so a session killed during a file load left a recording
+  whose last bytes opened an APC: a rewind swallowed what followed, and a session restored from it started
+  inside the APC. A named load's path, which the scanner swallows and the engine is never fed, is never
+  recorded.
 - **Dual-layer `KeyframeV2` & transactional replay:** Record 0 of every segment is a zlib-compressed
   `KeyframeV2` (capped at `32 MiB` uncompressed; multi-keyframe amplification bombs after record 0 are
   rejected before inflation). Live shards persist image blobs (`write_blob`) and vouched marks (`write_marks`)

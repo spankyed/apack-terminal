@@ -31,7 +31,9 @@ pub(crate) use ffi_queries::{
 };
 pub(crate) use ffi_queries::{read_grapheme_codepoints, resolve_reconciled_size, safe_row_col_limit};
 #[cfg(test)]
-pub(crate) use snapshot::{check_decode_loop_outcome, last_snapshot_record_end};
+pub(crate) use snapshot::KittyTrailer;
+#[cfg(test)]
+pub(crate) use snapshot::{KITTY_TRAILER_LEN, check_decode_loop_outcome, last_snapshot_record_end};
 #[cfg(test)]
 pub(crate) use vt_impl::coalesce_feed_events;
 
@@ -201,7 +203,7 @@ struct ImageSyncCache {
 
 /// Where the parser is relative to APC strings, as the write stops at their start and end show.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-enum ApcState {
+pub(crate) enum ApcState {
     #[default]
     Outside,
     /// An APC string has started; its first byte is not yet written.
