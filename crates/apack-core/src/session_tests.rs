@@ -3983,7 +3983,7 @@ fn audit_m6_text_waits_are_checked_over_the_changed_lines_once() {
     assert_eq!(met, vec![RequestId::from_raw(7)], "only the waiter whose text appeared wakes");
 }
 
-/// Audit M6: a session keeps at most `MAX_SEARCH_WATCHES_PER_SESSION` search watches; past it,
+/// Audit M6: a session keeps at most `MAX_SEARCH_WATCHES_PER_SESSION` (4) search watches; past it,
 /// `SetSearch` from another stream is refused, and a stream replacing or clearing its own watch is not.
 #[test]
 fn audit_m6_search_watches_per_session_are_capped() {
@@ -3996,6 +3996,7 @@ fn audit_m6_search_watches_per_session_are_capped() {
     );
     let mut fx = Vec::new();
     let cap = crate::MAX_SEARCH_WATCHES_PER_SESSION as u32;
+    assert_eq!(cap, 4, "one search per view is the normal case; each watch searches the whole terminal");
     let set = |s: &mut SessionMachine<StubVt>, n: u32, query: &str, fx: &mut Vec<SessionEffect>| {
         let k = (conn(1), nz_stream(n));
         s.attach_stream(k, att_for(k), SubFlags::from_bits(SubFlags::VIEW).unwrap(), None, fx);

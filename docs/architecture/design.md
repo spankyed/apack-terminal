@@ -124,7 +124,7 @@ Repeatable throughput, frame-budget, scrollback, WAL, and proxy-RTT benchmarks l
 - **Search and `Wait` cost:** `libghostty-vt` searches the whole terminal whatever rows are asked for, so
   `WaitCondition::Text` waiters are checked after a feed by reading the lines it changed (expanded to whole
   logical lines) once and looking for every waiter's text in them; only an epoch change searches the
-  whole terminal per waiter. A session keeps at most `MAX_SEARCH_WATCHES_PER_SESSION = 16` search
+  whole terminal per waiter. A session keeps at most `MAX_SEARCH_WATCHES_PER_SESSION = 4` search
   watches (one per stream); a `SetSearch` from another stream past that is refused with `ResourceLimit`.
   A watch's counts are kept per line from deltas over the lines output changed. `libghostty-vt` reports
   overlapping matches (`aa` three times in `aaaa`), so a line's matches never depend on where its logical

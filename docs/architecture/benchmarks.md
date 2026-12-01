@@ -89,7 +89,7 @@ and re-measures full-scrollback search on the compressed cold scrollback.
 > offers no way to search fewer rows. A reactive `WaitCondition::Text` is therefore not checked with it after
 > a feed: the lines the feed changed are read once (`needles_in_lines`) and every waiter's text is looked for
 > in them, so the check costs what changed. Search watches still search the whole terminal per flush, at
-> most `MAX_SEARCH_WATCHES_PER_SESSION = 16` per session.
+> most `MAX_SEARCH_WATCHES_PER_SESSION = 4` per session.
 
 ### 4. WAL Streaming Write, Rollover & Seek-to-Timestamp (`wal_stream_rollover_seek`)
 
