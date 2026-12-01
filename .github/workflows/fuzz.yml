@@ -34,7 +34,7 @@ jobs:
     outputs:
       targets: ${{ steps.list.outputs.targets }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - id: list
         run: |
           targets="$(python3 -c 'import json, tomllib; d = tomllib.load(open("fuzz/Cargo.toml", "rb")); print(json.dumps([b["name"] for b in d.get("bin", [])]))')"
@@ -54,7 +54,7 @@ jobs:
       matrix:
         target: ${{ fromJson(needs.discover.outputs.targets) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - uses: ./.github/actions/setup-nightly-fuzz
         with:
@@ -112,7 +112,7 @@ jobs:
       # Skip if the corpus directory is empty (for instance, a build failure before fuzzing began)
       - name: Upload corpus
         if: ${{ !cancelled() && steps.fuzz.outcome != 'skipped' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: fuzz-corpus-${{ matrix.target }}
           path: fuzz/corpus/${{ matrix.target }}
@@ -121,7 +121,7 @@ jobs:
 
       - name: Upload crash
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: fuzz-crash-${{ matrix.target }}
           path: fuzz/artifacts/${{ matrix.target }}

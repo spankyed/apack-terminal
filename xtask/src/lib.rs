@@ -13,3 +13,4 @@ pub mod versions;
 pub mod vt_prebuilt;
 pub mod windows_check;
 pub mod wire_codegen;
+pub mod workflows;

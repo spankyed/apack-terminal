@@ -19,7 +19,7 @@ anything, and the document that owns the area you are changing — [`protocol.md
 | `crates/apack-broker/` | sharded I/O runtime (`runtime.rs`, `transport_loop.rs`, `transport_windows.rs`, `shard/`, `shard_windows.rs`), CLI config (`config.rs`), multiplexed `proxy` (`proxy.rs`), live `inspect` (`inspect.rs`), typed Rust client (`client.rs`), golden vector test (`tests/wire_vectors_v2.rs`) |
 | `node/` | `@apackdev/terminal` npm package: `brokerBinary()` locator (`index.js`, `index.d.ts`), **generated** `node/wire-vectors-v2.json`, and release packing/smoke scripts (`node/release/`) |
 | `view/` | `@apackdev/terminal-view` npm package: v2 binary wire codec (`src/wire/`, where `constants.ts`, `types.ts`, and `messages.ts` are **generated** by `cargo xtask generate`), multiplexed `TerminalClient` & `BrokerSessionSource` (`src/broker/client.ts`), `RowStore`, `Viewport`, `Input`, `Selection`, `links.ts`, `CanvasPainter`, `WebGL2AtlasPainter`, `ShelfPacker`, `createPainter` |
-| `xtask/` | workspace tasks (`pre-push`, `generate`, `check-generated`, `check-safety`, `check-cfg-hygiene`, `check-versions`, `check-windows`, `notices`, `check-notices`, `check-exclusions`, `mutants-selection`, `clear-mutants`, `fuzz-smoke`, `bench`, `vt-prebuilt`) |
+| `xtask/` | workspace tasks (`pre-push`, `generate`, `check-generated`, `check-safety`, `check-cfg-hygiene`, `check-versions`, `check-workflows`, `check-windows`, `notices`, `check-notices`, `check-exclusions`, `mutants-selection`, `clear-mutants`, `fuzz-smoke`, `bench`, `vt-prebuilt`) |
 | `fuzz/` | standalone libFuzzer workspace (`v2_wire`, `v2_wal`, `v2_vt`, `v2_kitty_apc`) run on PRs/pushes via `fuzz-smoke` in `.github/workflows/ci.yml` and nightly by `.github/workflows/fuzz.yml` |
 | `windows/conpty/`, `crates/apack-os/build.rs` | bundled Microsoft ConPTY (`conpty.dll`, `OpenConsole.exe`) copied beside Windows binaries & test executables by `crates/apack-os/build.rs` |
 | `about.toml`, `about.hbs`, `licenses/` | third-party license config and verbatim non-crate notices used by `cargo xtask notices` |
@@ -58,6 +58,7 @@ cargo xtask check-generated                              # fail if generated TS 
 cargo xtask check-safety                                 # fail if any unsafe lacks a SAFETY comment
 cargo xtask check-cfg-hygiene                            # fail if mutable Windows-only code leaks outside .cargo/windows-only
 cargo xtask check-versions                               # fail if crate/npm package versions drift from lockstep
+cargo xtask check-workflows                              # fail if a workflow action or image is not pinned by SHA/digest
 cargo xtask check-windows                                # cross-check Windows target compilation
 cargo xtask notices                                      # regenerate THIRD-PARTY-NOTICES & stdlib HTML
 cargo xtask check-notices                                # fail if notices drifted

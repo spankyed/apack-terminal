@@ -61,7 +61,7 @@ jobs:
         shard: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
       # Deep, because the base a change is measured against is the merge base or a pushed-over commit
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
       - id: scope
@@ -71,7 +71,12 @@ jobs:
           while IFS= read -r file; do
             [ -n "$file" ] && excludes+=(":!$file")
           done < <(tr -d '\r' < .cargo/windows-only | grep -v -e '^#' -e '^ *$')
-          git diff $(bash .github/base.sh) -- '*.rs' "${excludes[@]}" > change.diff
+          # On a line of its own: a failing substitution inside `git diff`'s arguments would not stop the
+          # step, and `git diff` with no base is the working tree's empty diff, a pass that mutated nothing
+          base="$(bash .github/base.sh)"
+          # `base` is git arguments (`--merge-base HEAD^1` on a pull request)
+          read -r -a base_args <<< "$base"
+          git diff "${base_args[@]}" -- '*.rs' "${excludes[@]}" > change.diff
           if [ -s change.diff ]; then
             echo "code=true" >> "$GITHUB_OUTPUT"
           else
@@ -82,11 +87,11 @@ jobs:
       # Saved from `master` only: a pull request's cache is readable by that pull request alone, and saving one
       # evicts `master`'s from the repository's ten gigabytes (`ci.yml`, `checks`, says the same)
       - if: steps.scope.outputs.code == 'true'
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - if: steps.scope.outputs.code == 'true'
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-mutants@27.1.0,cargo-nextest@0.9.148
       # Exit 3 is a timeout, which is the suite's deadline catching a mutant rather than a survivor — codec
@@ -106,7 +111,7 @@ jobs:
       # per shard
       - if: steps.scope.outputs.code == 'true' && matrix.shard == 0
         run: cargo xtask mutants-selection change.diff
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always() && steps.scope.outputs.code == 'true'
         with:
           name: mutants-in-diff-linux-${{ matrix.shard }}
@@ -138,7 +143,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
       # A dispatch names its files; a push or a pull request contributes only the files whose mutants this
@@ -164,6 +169,7 @@ jobs:
             exit 0
           fi
           base="$(bash .github/base.sh)"
+          read -r -a base_args <<< "$base"
           # **The files whose mutants only Windows can answer**, which is what this job is for. A mixed file
           # holds Windows arms and POSIX code together, and `#[cfg(unix)]` code is not compiled here — so a
           # mutation of it changes nothing, the suite passes, and the mutant is reported missed. A job scoped
@@ -180,14 +186,17 @@ jobs:
           done < <(tr -d '\r' < .cargo/windows-only | grep -v -e '^#' -e '^ *$')
           names=""
           if [ "${#win_only[@]}" -gt 0 ]; then
-            names="$(git diff --name-only --diff-filter=d $base -- "${win_only[@]}")"
+            names="$(git diff --name-only --diff-filter=d "${base_args[@]}" -- "${win_only[@]}")"
           fi
           files=()
           while IFS= read -r name; do
             [ -n "$name" ] && files+=("$name")
           done <<< "$names"
           if [ ${#files[@]} -gt 0 ]; then
-            args=""
+            # Those files' changed lines, as the Linux job and `cargo xtask pre-push` mutate a change: a
+            # dispatch, above, is what mutates a whole file
+            git diff "${base_args[@]}" -- "${files[@]}" > change.diff
+            args="--in-diff change.diff"
             for file in "${files[@]}"; do args="$args --file $file"; done
             printf 'Mutating %s\n' "${files[*]}" >> "$GITHUB_STEP_SUMMARY"
             echo "args=$args" >> "$GITHUB_OUTPUT"
@@ -199,16 +208,16 @@ jobs:
         run: rustup show active-toolchain
       # The terminal core is built here, there being none published for Windows (`ci.yml`)
       - if: steps.scope.outputs.code == 'true'
-        uses: mlugg/setup-zig@v2
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: 0.17.0
       # Saved from `master` only, as in the Linux job
       - if: steps.scope.outputs.code == 'true'
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - if: steps.scope.outputs.code == 'true'
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-mutants@27.1.0,cargo-nextest@0.9.148
       - if: steps.scope.outputs.code == 'true'
@@ -221,7 +230,7 @@ jobs:
           cargo mutants --workspace "${args[@]}" || status=$?
           if [ -s target/mutants.out/missed.txt ]; then cat target/mutants.out/missed.txt; fi
           if { [ "$status" != 0 ] && [ "$status" != 3 ]; } || [ -s target/mutants.out/missed.txt ]; then exit 1; fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always() && steps.scope.outputs.code == 'true'
         with:
           name: mutants-in-diff-windows
