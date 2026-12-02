@@ -56,6 +56,11 @@ exclude_re = [
     # 4. macOS half-closed socket fallback (`Shutdown::Both || Shutdown::Write`) is unobservable on Linux
     #    where `Shutdown::Both` always succeeds.
     "crates/apack-os/src/transport.rs:.*replace \\|\\| with && in hang_up",
+    #    Likewise `signal_member`'s legacy `kill` result check: on Linux the signal goes through the
+    #    `pidfd` and returns before it, so it runs only where `pidfd_open` is unavailable, as on macOS,
+    #    whose CI holds it (`Ok(true)` for a live child in
+    #    `members_are_classified_identified_and_signalled_only_while_they_are_the_same_process`).
+    "crates/apack-os/src/signal.rs:.*replace == with != in signal_member",
     # 5. Closing an exclusively-owned Win32 token handle, freeing `LocalFree` memory, or unmapping
     #    `MappedGuard` in `Drop` leaks a kernel resource not observable by functional assertions.
     "crates/apack-os/src/security_windows.rs:.*<impl Drop for (TokenHandle|LocalMem)>::drop",
