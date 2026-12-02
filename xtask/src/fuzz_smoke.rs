@@ -158,7 +158,14 @@ fn run_libfuzzer(
     cmd.current_dir(fuzz_dir).args(["+nightly", "fuzz", "run"]);
     // Keep ASan quarantine small and release freed pages promptly so stateless per-input
     // `GhosttyEngine` fuzzing does not accumulate multi-GiB dirty allocator slabs in 10s runs.
-    let base_asan = "quarantine_size_mb=16:max_redzone=64:allocator_release_to_os_interval_ms=50";
+    // `fast_unwind_on_malloc=0`: ASan records each allocation's stack in a depot it keeps for the whole
+    // run, and its frame-pointer unwinder walks libghostty-vt's frames, which carry no frame pointers in
+    // the Linux prebuilt, reading whatever their registers hold: nearly every stack is new. `v2_snapshot`
+    // grew resident memory about 37 KB an input on Linux (not on macOS, whose ABI keeps frame pointers),
+    // with 24 MB of heap live, until libFuzzer's limit. The unwinder that reads unwind tables records the
+    // same stack for the same call.
+    let base_asan =
+        "quarantine_size_mb=16:max_redzone=64:allocator_release_to_os_interval_ms=50:fast_unwind_on_malloc=0";
     let asan_opts = match std::env::var("ASAN_OPTIONS") {
         Ok(existing) if !existing.trim().is_empty() => format!("{base_asan}:{existing}"),
         _ => base_asan.to_owned(),
