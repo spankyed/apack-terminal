@@ -2301,6 +2301,25 @@ mod image_source_shard_tests {
         assert_eq!(counter.load(Ordering::SeqCst), 1, "the closed connection's hold is released");
     }
 
+    /// Audit H4: only a `Kill` turns a hang-up into a kill. A second hang-up leaves it a hang-up (which
+    /// spares the session's `setsid` jobs), and a hang-up after a kill leaves it a kill. The session
+    /// has no process, so nothing is signalled.
+    #[test]
+    fn audit_h4_only_a_kill_turns_a_hang_up_into_a_kill() {
+        let (mut runner, _rx) = make_test_runner();
+        let sid = SessionId::new(1).unwrap();
+        insert_image_session(&mut runner, sid, false);
+        let end_of = |runner: &ShardRunner| runner.sessions[&sid].ending.as_ref().map(|e| e.end);
+        runner.end_session(sid, End::HangUp);
+        assert_eq!(end_of(&runner), Some(End::HangUp));
+        runner.end_session(sid, End::HangUp);
+        assert_eq!(end_of(&runner), Some(End::HangUp), "a second hang-up is still a hang-up");
+        runner.end_session(sid, End::Kill);
+        assert_eq!(end_of(&runner), Some(End::Kill));
+        runner.end_session(sid, End::HangUp);
+        assert_eq!(end_of(&runner), Some(End::Kill), "a hang-up after a kill leaves it a kill");
+    }
+
     /// Audit H4: what each tick of an ending does, by verb, over every combination of its inputs.
     #[test]
     fn audit_h4_ending_ticks_decide_waits_sweeps_and_finishes() {
