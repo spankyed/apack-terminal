@@ -1509,6 +1509,16 @@ mod image_source_shard_tests {
             assert!(!sess.is_pty_paused(), "exit_drain must override flow-control pause");
             sess.paused_by_stream = false;
         }
+        // What earlier parts fed and a slow machine left in a VT backlog asks for the next turn at once
+        // (wait 0); it is fed first, so the clamp is what the wait is measured against.
+        for _ in 0..10_000 {
+            if runner.sessions.values().all(|s| s.vt_backlog.is_empty()) {
+                break;
+            }
+            runner.turn += 1;
+            runner.feed_vt_backlogs();
+        }
+        assert!(runner.sessions.values().all(|s| s.vt_backlog.is_empty()), "the backlogs are fed out");
         let wait_t = runner.compute_wait_timeout(TimestampMs::from_millis(2_000));
         assert_eq!(
             wait_t, TERMINATE_POLL_INTERVAL,

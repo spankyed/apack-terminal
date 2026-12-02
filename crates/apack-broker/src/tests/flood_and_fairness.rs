@@ -266,15 +266,24 @@ fn audit_b3_a_session_with_costly_output_does_not_stop_its_siblings_reads() {
     ];
     let (victim, _) = client.spawn(victim_spec).unwrap();
 
+    // The storm starts once the test has seen the scrollback filled: in one read with `FILLED_OK`
+    // (a slow machine), its first `DECCOLM` would clear that line before the wait could see it.
+    let go = tmp.path().join("storm.go");
     let mut hostile_spec = echo_command_spec("x", None, None);
     hostile_spec.argv = vec![
         String::from("/bin/sh"),
         String::from("-c"),
-        format!("seq 1 10000; printf 'FILLED_OK\\r\\n'; {}", deccolm_storm(4096, 100_000)),
+        format!(
+            "seq 1 10000; printf 'FILLED_OK\\r\\n'; perl -e 'for (1..600) {{ last if -e q({go}) || !kill 0, {pid}; select undef, undef, undef, 0.05 }}'; {storm}",
+            go = go.display(),
+            pid = std::process::id(),
+            storm = deccolm_storm(4096, 100_000)
+        ),
     ];
     hostile_spec.scrollback_limit = 10_000;
     let (hostile, _) = client.spawn(hostile_spec).unwrap();
     assert_eq!(client.wait(hostile, WaitCondition::Text(String::from("FILLED_OK")), 15_000).unwrap(), WaitOutcome::Met);
+    std::fs::write(&go, b"").unwrap();
 
     let outcome = client.wait(victim, WaitCondition::Text(String::from("MARKER_LATE")), 4_000).unwrap();
     let _ = handle.shutdown();
