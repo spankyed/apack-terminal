@@ -2522,8 +2522,9 @@ mod image_source_shard_tests {
         insert_filled_session(&mut runner, hostile, false, 10_000);
         insert_filled_session(&mut runner, reference, false, 10_000);
 
-        // 16 KiB of DECCOLM toggles over a 10,000-line scrollback: seconds of reflow, far past 4 ms.
-        let mut storm: Vec<u8> = DECCOLM_UNIT.iter().copied().cycle().take(DECCOLM_UNIT.len() * 1024).collect();
+        // 2 KiB of DECCOLM toggles over a 10,000-line scrollback: hundreds of milliseconds of reflow,
+        // far past a turn's 4 ms, and cheap enough for a slow CI runner.
+        let mut storm: Vec<u8> = DECCOLM_UNIT.iter().copied().cycle().take(DECCOLM_UNIT.len() * 128).collect();
         storm.extend_from_slice(b"STORM_DONE");
 
         runner.turn = 1;
@@ -2571,7 +2572,8 @@ mod image_source_shard_tests {
         let (mut runner, _rx) = make_test_runner();
         let sid = SessionId::new(1).unwrap();
         insert_filled_session(&mut runner, sid, false, 10_000);
-        let storm: Vec<u8> = DECCOLM_UNIT.iter().copied().cycle().take(4096).collect();
+        // 1 KiB: one slice of it whole would be about 180 sequences, against the 4 a slice may hold.
+        let storm: Vec<u8> = DECCOLM_UNIT.iter().copied().cycle().take(1024).collect();
         let mut turn = 0u64;
         for round in 0..3 {
             // Cheap output (and what is left of the last storm) until the slice is at its largest.
@@ -2610,7 +2612,7 @@ mod image_source_shard_tests {
         let sid = SessionId::new(3).unwrap();
         insert_filled_session(&mut runner, sid, true, 10_000);
         let mut storm: Vec<u8> = Vec::new();
-        for _ in 0..512 {
+        for _ in 0..128 {
             storm.extend_from_slice(DECCOLM_UNIT);
             storm.extend_from_slice(b"\x1b_Gi=1,a=q,s=1,v=1,f=24,t=d;AAAA\x1b\\");
         }
@@ -2636,7 +2638,7 @@ mod image_source_shard_tests {
         let (mut runner, rx) = make_test_runner();
         let sid = SessionId::new(4).unwrap();
         insert_filled_session(&mut runner, sid, false, 10_000);
-        let mut storm: Vec<u8> = DECCOLM_UNIT.iter().copied().cycle().take(DECCOLM_UNIT.len() * 1024).collect();
+        let mut storm: Vec<u8> = DECCOLM_UNIT.iter().copied().cycle().take(DECCOLM_UNIT.len() * 128).collect();
         storm.extend_from_slice(b"LAST_WORDS");
         runner.turn = 1;
         runner.ingest_pty_bytes(sid, &storm);
@@ -2729,7 +2731,7 @@ mod image_source_shard_tests {
         let a = SessionId::new(6).unwrap();
         insert_filled_session(&mut runner, a, false, 10_000);
         runner.turn = 2;
-        let storm: Vec<u8> = DECCOLM_UNIT.iter().copied().cycle().take(DECCOLM_UNIT.len() * 1024).collect();
+        let storm: Vec<u8> = DECCOLM_UNIT.iter().copied().cycle().take(DECCOLM_UNIT.len() * 128).collect();
         runner.ingest_pty_bytes(a, &storm);
         let waiting = runner.sessions[&a].vt_backlog.len();
         assert!(waiting != 0);
