@@ -27,6 +27,9 @@ pub const SELECTION_RE: &str = r"^crates/apack-os/src/signal\.rs:[0-9]+:[0-9]+: 
 /// than widening it to the suite.
 pub const SELECTION_TESTS: &str = "package(apack-os) & test(/^signal::selection_tests::/)";
 
+/// The file [`SELECTION_RE`]'s mutants are in
+const SELECTION_FILE: &str = "crates/apack-os/src/signal.rs";
+
 /// Where [`selection`]'s run writes, apart from the whole suite's run
 const SELECTION_OUTPUT: &str = "target/mutants-selection";
 
@@ -37,21 +40,31 @@ pub fn selection(root: &Path, diff: &str) -> Result<(), String> {
         println!("mutants of process selection: Unix code, none on Windows");
         return Ok(());
     }
-    let scope = ["mutants", "--workspace", "--no-config", "--in-diff", diff, "--re", SELECTION_RE];
-    let listed = Command::new("cargo")
-        .args(scope)
-        .arg("--list")
-        .current_dir(root)
-        .output()
-        .map_err(|e| format!("listing the process-selection mutants didn't start: {e}"))?;
-    if !listed.status.success() {
-        return Err(format!(
-            "listing the process-selection mutants failed ({}): {}",
-            listed.status,
-            String::from_utf8_lossy(&listed.stderr).trim()
-        ));
-    }
-    let count = crate::pre_push::survivors(&String::from_utf8_lossy(&listed.stdout)).len();
+    // Scoped to the one file as well as by the pattern: cargo-mutants 27.1 lets its `delete field … from
+    // struct` mutants through `--re` ([`chosen`]), and those of other crates would otherwise join this run,
+    // where no test of theirs is selected and the unmutated baseline fails.
+    let scope =
+        ["mutants", "--workspace", "--no-config", "--in-diff", diff, "--file", SELECTION_FILE, "--re", SELECTION_RE];
+    let list = |pattern: &str| -> Result<Vec<String>, String> {
+        let listed = Command::new("cargo")
+            .args(&scope[..scope.len() - 1])
+            .args([pattern, "--list"])
+            .current_dir(root)
+            .output()
+            .map_err(|e| format!("listing the process-selection mutants didn't start: {e}"))?;
+        if !listed.status.success() {
+            return Err(format!(
+                "listing the process-selection mutants failed ({}): {}",
+                listed.status,
+                String::from_utf8_lossy(&listed.stderr).trim()
+            ));
+        }
+        Ok(crate::pre_push::survivors(&String::from_utf8_lossy(&listed.stdout))
+            .into_iter()
+            .map(str::to_owned)
+            .collect())
+    };
+    let count = chosen(&list(SELECTION_RE)?, &list(MATCHES_NOTHING)?);
     if count == 0 {
         println!("mutants of process selection: the change has none");
         return Ok(());
