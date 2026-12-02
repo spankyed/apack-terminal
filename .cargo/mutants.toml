@@ -84,4 +84,9 @@ exclude_re = [
     #    refusing breakaway fails again the same way (the program, its directory and its arguments are
     #    unchanged), so whether the retry is limited to `ERROR_ACCESS_DENIED` cannot be observed.
     "crates/apack-os/src/transport_windows.rs:.*replace match guard err.raw_os_error\\(\\) == Some\\(ERROR_ACCESS_DENIED as i32\\) with true in spawn_detached",
+    # 8. `load_conpty_from` loads `conpty.dll` by full path; its search flags only say where that DLL's
+    #    own imports are looked for. Those are system DLLs, which resolve from System32 (or as known
+    #    DLLs or API sets) under any flags, so `0` loads exactly what the two flags load. Telling them
+    #    apart needs a planted copy of an import the bundled DLL does not have.
+    "crates/apack-os/src/conpty_windows.rs:.*replace \\| with & in load_conpty_from",
 ]

@@ -603,7 +603,8 @@ fn append_quoted(arg: &OsStr, line: &mut Vec<u16>) {
     line.push(quote);
     let units: Vec<u16> = arg.encode_wide().collect();
     let mut i = 0;
-    while i < units.len() {
+    // Each pass ends at the end of `arg` or consumes one unit, so it terminates.
+    loop {
         let mut backslashes = 0;
         while i < units.len() && units[i] == backslash {
             i += 1;
@@ -918,6 +919,65 @@ mod tests {
         assert!(created.is_err(), "CreateProcessW must refuse a job list holding a handle that is not a job");
     }
 
+    /// A pseudoconsole resizes and refuses a negative size, and closing it ends the client attached to
+    /// it (<https://learn.microsoft.com/en-us/windows/console/closepseudoconsole>) while both of its
+    /// pipes are still open: nothing else here ends `cmd /K`, which waits for input.
+    #[test]
+    fn a_pseudoconsole_resizes_and_closing_it_ends_its_client() {
+        let api = conpty().expect("bundled conpty");
+        let (input_read, _input_write) = pipe().expect("pipe");
+        let (output_read, output_write) = pipe().expect("pipe");
+        let console = PseudoConsole::new(api, COORD { X: 80, Y: 24 }, &input_read, &output_write).expect("console");
+        // Its `KILL_ON_JOB_CLOSE` ends the child with the test, whatever happens below.
+        let job = JobGuard::create().expect("job");
+        let mut launch = Launch::from_command(&command_for(&config(&["/K"]))).expect("launch");
+        let (process, _) = create_in_job(&mut launch, &console, job.raw()).expect("child");
+        drop(input_read);
+        drop(output_write);
+        let mut output = std::fs::File::from(output_read);
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while matches!(output.read(&mut buf), Ok(n) if n > 0) {}
+        });
+
+        console.resize(COORD { X: 100, Y: 30 }).expect("resize");
+        assert!(console.resize(COORD { X: -1, Y: -1 }).is_err(), "a negative size is refused");
+        assert!(!has_exited(&process, 500).expect("wait"), "`cmd /K` waits for input while its console is open");
+        drop(console);
+        assert!(has_exited(&process, 10_000).expect("wait"), "closing the pseudoconsole must end its client");
+        drop(job);
+    }
+
+    /// The pseudoconsole is opened with `PSEUDOCONSOLE_FLAGS`: on start it asks for the cursor position
+    /// (`PSEUDOCONSOLE_INHERIT_CURSOR`) and turns win32-input-mode on (`PSEUDOCONSOLE_WIN32_INPUT_MODE`).
+    #[test]
+    fn a_session_starts_with_the_flags_portable_pty_used() {
+        let has = |seen: &[u8], seq: &[u8]| seen.windows(seq.len()).any(|w| w == seq);
+        let mut spawned = spawn(&config(&["/C", "ping -n 5 127.0.0.1 >nul"])).expect("spawn");
+        let mut reader = spawned.master.master.try_clone_reader().expect("reader");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            // Read on after the test stops listening, so ConPTY never blocks writing.
+            while let Ok(n @ 1..) = reader.read(&mut buf) {
+                let _ = tx.send(buf[..n].to_vec());
+            }
+        });
+        let mut seen = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !(has(&seen, b"\x1b[6n") && has(&seen, b"\x1b[?9001h")) {
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(chunk) => seen.extend(chunk),
+                Err(_) => break,
+            }
+        }
+        let _ = spawned.killer.kill();
+        let _ = spawned.child.wait();
+        let text = String::from_utf8_lossy(&seen);
+        assert!(has(&seen, b"\x1b[6n"), "PSEUDOCONSOLE_INHERIT_CURSOR asks where the cursor is: {text:?}");
+        assert!(has(&seen, b"\x1b[?9001h"), "PSEUDOCONSOLE_WIN32_INPUT_MODE turns it on: {text:?}");
+    }
+
     #[test]
     fn master_resizes_reports_size_and_hands_out_one_writer() {
         let mut spawned = spawn(&config(&["/C", "exit 0"])).expect("spawn");
@@ -933,7 +993,9 @@ mod tests {
         let writer = master.take_writer().expect("the writer");
         assert!(master.take_writer().is_err(), "the writer is handed out once");
         assert_eq!(spawned.child.process_id(), Some(spawned.pid));
-        assert!(spawned.child.as_raw_handle().is_some());
+        let handle = spawned.child.as_raw_handle().expect("the child's process handle");
+        // SAFETY: `handle` is the child's process handle, open while `spawned.child` lives; only read.
+        assert_eq!(unsafe { GetProcessId(handle as HANDLE) }, spawned.pid, "the handle is the child's own");
         let status = spawned.child.wait().expect("wait");
         assert!(status.success(), "{status:?}");
         drop(writer);
