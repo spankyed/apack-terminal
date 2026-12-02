@@ -28,6 +28,14 @@ fn perl_wait_for_test() -> String {
     format!("for (1..{HELPER_LIFE_SECS}) {{ last unless kill 0, {}; sleep 1 }}", std::process::id())
 }
 
+/// A Perl program that writes its own PID to the file named by its first argument, then waits as
+/// [`perl_wait_for_test`] does. Run under `nohup`, the PID is there only once `nohup` has made the
+/// job ignore `SIGHUP`: a PID the shell wrote (`$!`) is there at once, and a session that ends
+/// before `nohup` has run would hang its job up, which is the race these tests must not depend on.
+fn perl_write_pid_then_wait() -> String {
+    format!("open(F, q(>), $ARGV[0]); print F $$; close F; {}", perl_wait_for_test())
+}
+
 fn start_broker(label: &str) -> (tempfile::TempDir, crate::runtime::BrokerHandle) {
     let tmp = tempdir().unwrap();
     let sock = unique_endpoint(tmp.path(), label);
@@ -162,12 +170,13 @@ fn audit_h4_hang_up_spares_nohup_and_setsid_jobs_and_lists_them() {
     let nohup_file = tmp.path().join("nohup.pid");
     let setsid_file = tmp.path().join("setsid.pid");
     let script = format!(
-        "nohup perl -e '{w}' >/dev/null 2>&1 & echo $! > {n}; \
+        "nohup perl -e '{p}' {n} >/dev/null 2>&1 & \
          perl -e 'use POSIX; POSIX::setsid(); open(F, \">\", $ARGV[0]); print F $$; close F; {w}' {s} >/dev/null 2>&1 & \
          printf 'READY\\r\\n'; sleep 30",
         n = nohup_file.display(),
         s = setsid_file.display(),
-        w = perl_wait_for_test()
+        w = perl_wait_for_test(),
+        p = perl_write_pid_then_wait()
     );
     let mut owner = BrokerClient::connect(handle.socket_path(), &AuthConfig::None, "owner").unwrap();
     let _ = owner.acquire_lease(LeaseKind::BrokerImmediate).unwrap();
@@ -200,13 +209,14 @@ fn audit_h4_kill_ends_nohup_and_setsid_descendants_within_the_grace() {
     let nohup_file = tmp.path().join("nohup.pid");
     let setsid_file = tmp.path().join("setsid.pid");
     let script = format!(
-        "nohup perl -e '{w}' >/dev/null 2>&1 & echo $! > {n}; \
+        "nohup perl -e '{p}' {n} >/dev/null 2>&1 & \
          perl -e 'use POSIX; POSIX::setsid(); $SIG{{HUP}} = sub {{ open(G, \">\", $ARGV[1]); close G }}; open(F, \">\", $ARGV[0]); print F $$; close F; {w}' {s} {m} >/dev/null 2>&1 & \
          printf 'READY\\r\\n'; sleep 30",
         n = nohup_file.display(),
         s = setsid_file.display(),
         m = tmp.path().join("hup.mark").display(),
-        w = perl_wait_for_test()
+        w = perl_wait_for_test(),
+        p = perl_write_pid_then_wait()
     );
     let mut c = BrokerClient::connect(handle.socket_path(), &AuthConfig::None, "killer").unwrap();
     let (session, _) = c.spawn(sh_spec(script)).unwrap();
@@ -245,11 +255,11 @@ fn audit_h4_a_shell_exiting_by_itself_takes_nothing_with_it() {
     let nohup_file = tmp.path().join("nohup.pid");
     let go_file = tmp.path().join("go");
     let script = format!(
-        "nohup perl -e '{w}' >/dev/null 2>&1 & echo $! > {n}; while [ ! -e {g} ] && {t}; do sleep 0.05; done; exit 0",
+        "nohup perl -e '{p}' {n} >/dev/null 2>&1 & while [ ! -e {g} ] && {t}; do sleep 0.05; done; exit 0",
         n = nohup_file.display(),
         g = go_file.display(),
         t = test_alive(),
-        w = perl_wait_for_test()
+        p = perl_write_pid_then_wait()
     );
     let mut c = BrokerClient::connect(handle.socket_path(), &AuthConfig::None, "natural").unwrap();
     let (session, _) = c.spawn(sh_spec(script)).unwrap();
