@@ -948,10 +948,11 @@ mod tests {
         drop(job);
     }
 
-    /// The pseudoconsole is opened with `PSEUDOCONSOLE_FLAGS`: on start it asks for the cursor position
-    /// (`PSEUDOCONSOLE_INHERIT_CURSOR`) and turns win32-input-mode on (`PSEUDOCONSOLE_WIN32_INPUT_MODE`).
+    /// The pseudoconsole is opened with `PSEUDOCONSOLE_INHERIT_CURSOR`: on start it asks where the
+    /// cursor is. (The bundled ConPTY turns win32-input-mode on with or without
+    /// `PSEUDOCONSOLE_WIN32_INPUT_MODE`, so the session's output cannot show that flag.)
     #[test]
-    fn a_session_starts_with_the_flags_portable_pty_used() {
+    fn a_session_starts_by_asking_where_the_cursor_is() {
         let has = |seen: &[u8], seq: &[u8]| seen.windows(seq.len()).any(|w| w == seq);
         let mut spawned = spawn(&config(&["/C", "ping -n 5 127.0.0.1 >nul"])).expect("spawn");
         let mut reader = spawned.master.master.try_clone_reader().expect("reader");
@@ -965,7 +966,7 @@ mod tests {
         });
         let mut seen = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(15);
-        while !(has(&seen, b"\x1b[6n") && has(&seen, b"\x1b[?9001h")) {
+        while !has(&seen, b"\x1b[6n") {
             match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(chunk) => seen.extend(chunk),
                 Err(_) => break,
@@ -975,7 +976,6 @@ mod tests {
         let _ = spawned.child.wait();
         let text = String::from_utf8_lossy(&seen);
         assert!(has(&seen, b"\x1b[6n"), "PSEUDOCONSOLE_INHERIT_CURSOR asks where the cursor is: {text:?}");
-        assert!(has(&seen, b"\x1b[?9001h"), "PSEUDOCONSOLE_WIN32_INPUT_MODE turns it on: {text:?}");
     }
 
     #[test]
