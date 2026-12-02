@@ -2305,9 +2305,18 @@ mod image_source_shard_tests {
     #[test]
     fn audit_h4_ending_ticks_decide_waits_sweeps_and_finishes() {
         use super::super::lifecycle::{
-            HangUpTick, KillTick, hang_up_tick, kill_tick, sweep_kills_leader_group, sweep_reach,
+            HangUpTick, KillTick, hang_up_tick, kill_tick, sweep_due, sweep_kills_leader_group, sweep_reach,
         };
         use apack_os::signal::Reach;
+
+        // Windows: the leader still there is killed once, from the moment the grace is over.
+        let (begun, grace) = (Instant::now(), Duration::from_secs(2));
+        assert!(!sweep_due(begun, begun, grace, false));
+        assert!(!sweep_due(begun, begun + grace - Duration::from_nanos(1), grace, false));
+        assert!(sweep_due(begun, begun + grace, grace, false), "at the grace, not after it");
+        assert!(sweep_due(begun, begun + grace * 3, grace, false));
+        assert!(!sweep_due(begun, begun + grace, grace, true), "the sweep runs once");
+        assert!(!sweep_due(begun + grace, begun, grace, false), "a clock read before the start is no time at all");
 
         // Hang-up: wait while the leader is there, sweep once at the grace, finish when it has gone.
         assert_eq!(hang_up_tick(true, false, false), HangUpTick::Wait);

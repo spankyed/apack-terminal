@@ -452,6 +452,13 @@ pub(crate) enum HangUpTick {
     Finish,
 }
 
+/// Whether an ending begun at `since` has had its `grace` by `now` and not yet been swept: when the
+/// Windows ending step kills a leader still there. Pure, so it is held on every platform.
+#[cfg(any(windows, test))]
+pub(crate) fn sweep_due(since: Instant, now: Instant, grace: Duration, swept: bool) -> bool {
+    !swept && now.saturating_duration_since(since) >= grace
+}
+
 /// Decides a hang-up's tick from the leader's state, the grace, and whether the sweep already ran.
 #[cfg(any(unix, test))]
 pub(crate) fn hang_up_tick(leader_running: bool, grace_over: bool, swept: bool) -> HangUpTick {

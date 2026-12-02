@@ -184,8 +184,7 @@ impl ShardRunner {
 /// session was asked to end; a leader still there at the grace is killed through its handle.
 pub(crate) fn progress_ending(sess: &mut LiveSession, now: Instant, grace: Duration) -> EndingStep {
     if let Some(ending) = sess.ending.as_mut()
-        && !ending.swept
-        && now.saturating_duration_since(ending.since) >= grace
+        && crate::shard::sweep_due(ending.since, now, grace, ending.swept)
     {
         ending.swept = true;
         if let Some(killer) = sess.killer.as_mut() {

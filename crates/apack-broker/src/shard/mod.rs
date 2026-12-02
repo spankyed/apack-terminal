@@ -14,6 +14,8 @@
 mod commands;
 mod images;
 mod lifecycle;
+#[cfg(windows)]
+pub(crate) use lifecycle::sweep_due;
 mod protocol;
 mod pty_io;
 mod replay;
