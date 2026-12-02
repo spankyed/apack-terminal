@@ -175,8 +175,6 @@ impl ShardRunner {
             }
             if let Some(sess) = self.sessions.get_mut(&session_id) {
                 drain_windows_pty_writes(sess);
-                // Output waiting for VT budget is fed next turn, which must come without waiting.
-                any_exhausted |= !sess.vt_backlog.is_empty() && !sess.is_pty_paused();
             }
         }
         any_exhausted
