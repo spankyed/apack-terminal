@@ -4,6 +4,7 @@
 //! `node/wire-vectors-v2.json`; normal test runs verify that the committed vectors match
 //! `apack-proto` and `apack-core::auth` byte-for-byte.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
@@ -53,14 +54,14 @@ fn json_str(s: &str) -> String {
 }
 
 struct ClientVector {
-    name: &'static str,
+    name: Cow<'static, str>,
     stream_id: StreamId,
     req_id: RequestId,
     msg: ClientMsg,
 }
 
 struct BrokerVector {
-    name: &'static str,
+    name: Cow<'static, str>,
     stream_id: StreamId,
     req_id: RequestId,
     msg: BrokerMsg,
@@ -157,7 +158,7 @@ fn build_base_client_vectors() -> Vec<ClientVector> {
 
     vec![
         ClientVector {
-            name: "hello",
+            name: Cow::Borrowed("hello"),
             stream_id: ctl,
             req_id: r(1),
             msg: ClientMsg::Hello {
@@ -167,19 +168,19 @@ fn build_base_client_vectors() -> Vec<ClientVector> {
             },
         },
         ClientVector {
-            name: "auth_proof",
+            name: Cow::Borrowed("auth_proof"),
             stream_id: ctl,
             req_id: r(2),
             msg: ClientMsg::AuthProof { hmac: [0x22; 32] },
         },
         ClientVector {
-            name: "acquire_lease_immediate",
+            name: Cow::Borrowed("acquire_lease_immediate"),
             stream_id: ctl,
             req_id: r(3),
             msg: ClientMsg::AcquireLease { kind: LeaseKind::BrokerImmediate },
         },
         ClientVector {
-            name: "acquire_lease_grace",
+            name: Cow::Borrowed("acquire_lease_grace"),
             stream_id: ctl,
             req_id: r(4),
             msg: ClientMsg::AcquireLease {
@@ -190,19 +191,19 @@ fn build_base_client_vectors() -> Vec<ClientVector> {
             },
         },
         ClientVector {
-            name: "acquire_lease_session",
+            name: Cow::Borrowed("acquire_lease_session"),
             stream_id: ctl,
             req_id: r(5),
             msg: ClientMsg::AcquireLease { kind: LeaseKind::Session(sid) },
         },
         ClientVector {
-            name: "release_lease",
+            name: Cow::Borrowed("release_lease"),
             stream_id: ctl,
             req_id: r(6),
             msg: ClientMsg::ReleaseLease { lease_id: 99 },
         },
         ClientVector {
-            name: "spawn",
+            name: Cow::Borrowed("spawn"),
             stream_id: ctl,
             req_id: r(7),
             msg: ClientMsg::Spawn(Box::new(SpawnSpec {
@@ -220,9 +221,14 @@ fn build_base_client_vectors() -> Vec<ClientVector> {
                 kept: true,
             })),
         },
-        ClientVector { name: "kill", stream_id: ctl, req_id: r(8), msg: ClientMsg::Kill { session: sid } },
         ClientVector {
-            name: "signal_pid",
+            name: Cow::Borrowed("kill"),
+            stream_id: ctl,
+            req_id: r(8),
+            msg: ClientMsg::Kill { session: sid },
+        },
+        ClientVector {
+            name: Cow::Borrowed("signal_pid"),
             stream_id: ctl,
             req_id: r(9),
             msg: ClientMsg::Signal {
@@ -232,27 +238,32 @@ fn build_base_client_vectors() -> Vec<ClientVector> {
             },
         },
         ClientVector {
-            name: "owns",
+            name: Cow::Borrowed("owns"),
             stream_id: ctl,
             req_id: r(10),
             msg: ClientMsg::Owns { session: sid, pid: SignalTarget::new(4242).unwrap() },
         },
-        ClientVector { name: "list_sessions", stream_id: ctl, req_id: r(11), msg: ClientMsg::ListSessions },
         ClientVector {
-            name: "rewind",
+            name: Cow::Borrowed("list_sessions"),
+            stream_id: ctl,
+            req_id: r(11),
+            msg: ClientMsg::ListSessions,
+        },
+        ClientVector {
+            name: Cow::Borrowed("rewind"),
             stream_id: ctl,
             req_id: r(12),
             msg: ClientMsg::Rewind { record_dir: String::from("/tmp/rec"), at_ms: Some(1234) },
         },
         ClientVector {
-            name: "seek",
+            name: Cow::Borrowed("seek"),
             stream_id: ctl,
             req_id: r(13),
             msg: ClientMsg::Seek { session: sid, at_ms: 5678 },
         },
-        ClientVector { name: "metrics", stream_id: ctl, req_id: r(14), msg: ClientMsg::Metrics },
+        ClientVector { name: Cow::Borrowed("metrics"), stream_id: ctl, req_id: r(14), msg: ClientMsg::Metrics },
         ClientVector {
-            name: "attach",
+            name: Cow::Borrowed("attach"),
             stream_id: ctl,
             req_id: r(15),
             msg: ClientMsg::Attach {
@@ -269,10 +280,20 @@ fn build_base_client_vectors() -> Vec<ClientVector> {
                 initial_frame_credit: FrameCredit { max_frames: 4, max_bytes: 262_144 },
             },
         },
-        ClientVector { name: "detach", stream_id: ctl, req_id: r(16), msg: ClientMsg::Detach { stream_id: stream } },
-        ClientVector { name: "keep", stream_id: ctl, req_id: r(17), msg: ClientMsg::Keep { session: sid, kept: true } },
         ClientVector {
-            name: "wait_status",
+            name: Cow::Borrowed("detach"),
+            stream_id: ctl,
+            req_id: r(16),
+            msg: ClientMsg::Detach { stream_id: stream },
+        },
+        ClientVector {
+            name: Cow::Borrowed("keep"),
+            stream_id: ctl,
+            req_id: r(17),
+            msg: ClientMsg::Keep { session: sid, kept: true },
+        },
+        ClientVector {
+            name: Cow::Borrowed("wait_status"),
             stream_id: ctl,
             req_id: r(18),
             msg: ClientMsg::Wait {
@@ -282,13 +303,13 @@ fn build_base_client_vectors() -> Vec<ClientVector> {
             },
         },
         ClientVector {
-            name: "frame_ack",
+            name: Cow::Borrowed("frame_ack"),
             stream_id: s3,
             req_id: push,
             msg: ClientMsg::FrameAck { seq: 15, credit: FrameCredit { max_frames: 2, max_bytes: 131_072 } },
         },
         ClientVector {
-            name: "viewport_hint",
+            name: Cow::Borrowed("viewport_hint"),
             stream_id: s3,
             req_id: push,
             msg: ClientMsg::ViewportHint(ViewportHint {
@@ -299,7 +320,7 @@ fn build_base_client_vectors() -> Vec<ClientVector> {
             }),
         },
         ClientVector {
-            name: "explicit_resize",
+            name: Cow::Borrowed("explicit_resize"),
             stream_id: s3,
             req_id: r(19),
             msg: ClientMsg::ExplicitResize {
@@ -308,13 +329,13 @@ fn build_base_client_vectors() -> Vec<ClientVector> {
             },
         },
         ClientVector {
-            name: "set_cursor_defaults",
+            name: Cow::Borrowed("set_cursor_defaults"),
             stream_id: s3,
             req_id: push,
             msg: ClientMsg::SetCursorDefaults { shape: CursorShape::Bar, blinking: true },
         },
         ClientVector {
-            name: "key",
+            name: Cow::Borrowed("key"),
             stream_id: s3,
             req_id: push,
             msg: ClientMsg::Key(KeyInput {
@@ -327,13 +348,13 @@ fn build_base_client_vectors() -> Vec<ClientVector> {
             }),
         },
         ClientVector {
-            name: "text",
+            name: Cow::Borrowed("text"),
             stream_id: s3,
             req_id: push,
             msg: ClientMsg::Text { text: String::from("こんにちは") },
         },
         ClientVector {
-            name: "pointer",
+            name: Cow::Borrowed("pointer"),
             stream_id: s3,
             req_id: push,
             msg: ClientMsg::Pointer(PointerInput {
@@ -345,37 +366,52 @@ fn build_base_client_vectors() -> Vec<ClientVector> {
                 cell_px: CellPx { width: 8, height: 16 },
             }),
         },
-        ClientVector { name: "focus", stream_id: s3, req_id: push, msg: ClientMsg::Focus { focused: true } },
         ClientVector {
-            name: "paste",
+            name: Cow::Borrowed("focus"),
+            stream_id: s3,
+            req_id: push,
+            msg: ClientMsg::Focus { focused: true },
+        },
+        ClientVector {
+            name: Cow::Borrowed("paste"),
             stream_id: s3,
             req_id: r(20),
             msg: ClientMsg::Paste { text: String::from("echo hi\n"), allow_unsafe: false },
         },
-        ClientVector { name: "write", stream_id: s3, req_id: push, msg: ClientMsg::Write { data: b"ls\r\n".to_vec() } },
-        ClientVector { name: "pause", stream_id: s3, req_id: push, msg: ClientMsg::Pause },
-        ClientVector { name: "resume", stream_id: s3, req_id: push, msg: ClientMsg::Resume },
         ClientVector {
-            name: "output_credit",
+            name: Cow::Borrowed("write"),
+            stream_id: s3,
+            req_id: push,
+            msg: ClientMsg::Write { data: b"ls\r\n".to_vec() },
+        },
+        ClientVector { name: Cow::Borrowed("pause"), stream_id: s3, req_id: push, msg: ClientMsg::Pause },
+        ClientVector { name: Cow::Borrowed("resume"), stream_id: s3, req_id: push, msg: ClientMsg::Resume },
+        ClientVector {
+            name: Cow::Borrowed("output_credit"),
             stream_id: s3,
             req_id: push,
             msg: ClientMsg::OutputCredit { bytes: 32_768 },
         },
         ClientVector {
-            name: "fetch_rows",
+            name: Cow::Borrowed("fetch_rows"),
             stream_id: s3,
             req_id: r(21),
             msg: ClientMsg::FetchRows { epoch: 4, from_line: 100, count: 64 },
         },
         ClientVector {
-            name: "word_at",
+            name: Cow::Borrowed("word_at"),
             stream_id: s3,
             req_id: r(22),
             msg: ClientMsg::WordAt { epoch: 4, pos: CellPos { line: 42, col: 5 } },
         },
-        ClientVector { name: "line_at", stream_id: s3, req_id: r(23), msg: ClientMsg::LineAt { epoch: 4, line: 42 } },
         ClientVector {
-            name: "text_of",
+            name: Cow::Borrowed("line_at"),
+            stream_id: s3,
+            req_id: r(23),
+            msg: ClientMsg::LineAt { epoch: 4, line: 42 },
+        },
+        ClientVector {
+            name: Cow::Borrowed("text_of"),
             stream_id: s3,
             req_id: r(24),
             msg: ClientMsg::TextOf {
@@ -384,7 +420,7 @@ fn build_base_client_vectors() -> Vec<ClientVector> {
             },
         },
         ClientVector {
-            name: "text_of_rect",
+            name: Cow::Borrowed("text_of_rect"),
             stream_id: s3,
             req_id: r(25),
             msg: ClientMsg::TextOfRect {
@@ -393,21 +429,21 @@ fn build_base_client_vectors() -> Vec<ClientVector> {
             },
         },
         ClientVector {
-            name: "set_search",
+            name: Cow::Borrowed("set_search"),
             stream_id: s3,
             req_id: r(26),
             msg: ClientMsg::SetSearch { query: String::from("error"), case_sensitive: false },
         },
-        ClientVector { name: "commands", stream_id: s3, req_id: r(27), msg: ClientMsg::Commands },
+        ClientVector { name: Cow::Borrowed("commands"), stream_id: s3, req_id: r(27), msg: ClientMsg::Commands },
         ClientVector {
-            name: "command_output",
+            name: Cow::Borrowed("command_output"),
             stream_id: s3,
             req_id: r(28),
             msg: ClientMsg::CommandOutput { command_id: 12 },
         },
-        ClientVector { name: "images", stream_id: s3, req_id: r(29), msg: ClientMsg::Images },
+        ClientVector { name: Cow::Borrowed("images"), stream_id: s3, req_id: r(29), msg: ClientMsg::Images },
         ClientVector {
-            name: "get_image_blob",
+            name: Cow::Borrowed("get_image_blob"),
             stream_id: s3,
             req_id: r(30),
             msg: ClientMsg::GetImageBlob { blob: BlobHash([0xAB; 32]), offset: 0, max_bytes: 65_536 },
@@ -437,7 +473,7 @@ fn build_base_broker_vectors() -> Vec<BrokerVector> {
 
     vec![
         BrokerVector {
-            name: "hello_ok",
+            name: Cow::Borrowed("hello_ok"),
             stream_id: ctl,
             req_id: r(1),
             msg: BrokerMsg::HelloOk {
@@ -449,33 +485,38 @@ fn build_base_broker_vectors() -> Vec<BrokerVector> {
             },
         },
         BrokerVector {
-            name: "auth_ok",
+            name: Cow::Borrowed("auth_ok"),
             stream_id: ctl,
             req_id: r(2),
             msg: BrokerMsg::AuthOk { server_hmac: [0x55; 32] },
         },
         BrokerVector {
-            name: "error",
+            name: Cow::Borrowed("error"),
             stream_id: ctl,
             req_id: r(3),
             msg: BrokerMsg::Error { code: ErrorCode::StaleEpoch, message: String::from("epoch changed") },
         },
-        BrokerVector { name: "ok", stream_id: ctl, req_id: r(4), msg: BrokerMsg::Ok },
+        BrokerVector { name: Cow::Borrowed("ok"), stream_id: ctl, req_id: r(4), msg: BrokerMsg::Ok },
         BrokerVector {
-            name: "lease_ack",
+            name: Cow::Borrowed("lease_ack"),
             stream_id: ctl,
             req_id: r(5),
             msg: BrokerMsg::LeaseAck { lease_id: 99, resumed: true },
         },
         BrokerVector {
-            name: "spawned",
+            name: Cow::Borrowed("spawned"),
             stream_id: ctl,
             req_id: r(6),
             msg: BrokerMsg::Spawned { session: sid, pid: Some(SignalTarget::new(4242).unwrap()) },
         },
-        BrokerVector { name: "owns_reply", stream_id: ctl, req_id: r(7), msg: BrokerMsg::OwnsReply { owned: true } },
         BrokerVector {
-            name: "sessions_list",
+            name: Cow::Borrowed("owns_reply"),
+            stream_id: ctl,
+            req_id: r(7),
+            msg: BrokerMsg::OwnsReply { owned: true },
+        },
+        BrokerVector {
+            name: Cow::Borrowed("sessions_list"),
             stream_id: ctl,
             req_id: r(8),
             msg: BrokerMsg::SessionsList {
@@ -498,14 +539,19 @@ fn build_base_broker_vectors() -> Vec<BrokerVector> {
             },
         },
         BrokerVector {
-            name: "rewound",
+            name: Cow::Borrowed("rewound"),
             stream_id: ctl,
             req_id: r(9),
             msg: BrokerMsg::Rewound { session: sid, duration_ms: 12_000, at_ms: 1_500 },
         },
-        BrokerVector { name: "sought", stream_id: ctl, req_id: r(10), msg: BrokerMsg::Sought { at_ms: 5_000 } },
         BrokerVector {
-            name: "metrics_reply",
+            name: Cow::Borrowed("sought"),
+            stream_id: ctl,
+            req_id: r(10),
+            msg: BrokerMsg::Sought { at_ms: 5_000 },
+        },
+        BrokerVector {
+            name: Cow::Borrowed("metrics_reply"),
             stream_id: ctl,
             req_id: r(11),
             msg: BrokerMsg::MetricsReply(MetricsSnapshot {
@@ -520,7 +566,7 @@ fn build_base_broker_vectors() -> Vec<BrokerVector> {
             }),
         },
         BrokerVector {
-            name: "attached",
+            name: Cow::Borrowed("attached"),
             stream_id: ctl,
             req_id: r(12),
             msg: BrokerMsg::Attached {
@@ -549,13 +595,13 @@ fn build_base_broker_vectors() -> Vec<BrokerVector> {
             },
         },
         BrokerVector {
-            name: "waited",
+            name: Cow::Borrowed("waited"),
             stream_id: ctl,
             req_id: r(13),
             msg: BrokerMsg::Waited { outcome: WaitOutcome::Met },
         },
         BrokerVector {
-            name: "frame",
+            name: Cow::Borrowed("frame"),
             stream_id: s3,
             req_id: push,
             msg: BrokerMsg::Frame(Box::new(FrameUpdate {
@@ -579,19 +625,19 @@ fn build_base_broker_vectors() -> Vec<BrokerVector> {
             })),
         },
         BrokerVector {
-            name: "rows",
+            name: Cow::Borrowed("rows"),
             stream_id: s3,
             req_id: r(21),
             msg: BrokerMsg::Rows { epoch: 4, rows: vec![sample_packed_row()], truncated: true },
         },
         BrokerVector {
-            name: "pasted",
+            name: Cow::Borrowed("pasted"),
             stream_id: s3,
             req_id: r(20),
             msg: BrokerMsg::Pasted { outcome: PasteOutcome::Unsafe },
         },
         BrokerVector {
-            name: "span_reply",
+            name: Cow::Borrowed("span_reply"),
             stream_id: s3,
             req_id: r(22),
             msg: BrokerMsg::SpanReply {
@@ -599,13 +645,13 @@ fn build_base_broker_vectors() -> Vec<BrokerVector> {
             },
         },
         BrokerVector {
-            name: "text_reply",
+            name: Cow::Borrowed("text_reply"),
             stream_id: s3,
             req_id: r(24),
             msg: BrokerMsg::TextReply { text: String::from("Hi 世界🚀") },
         },
         BrokerVector {
-            name: "search_matches",
+            name: Cow::Borrowed("search_matches"),
             stream_id: s3,
             req_id: r(26),
             msg: BrokerMsg::SearchMatches {
@@ -615,7 +661,7 @@ fn build_base_broker_vectors() -> Vec<BrokerVector> {
             },
         },
         BrokerVector {
-            name: "search_delta",
+            name: Cow::Borrowed("search_delta"),
             stream_id: s3,
             req_id: push,
             msg: BrokerMsg::SearchDelta {
@@ -627,7 +673,7 @@ fn build_base_broker_vectors() -> Vec<BrokerVector> {
             },
         },
         BrokerVector {
-            name: "commands_reply",
+            name: Cow::Borrowed("commands_reply"),
             stream_id: s3,
             req_id: r(27),
             msg: BrokerMsg::CommandsReply {
@@ -659,13 +705,13 @@ fn build_base_broker_vectors() -> Vec<BrokerVector> {
             },
         },
         BrokerVector {
-            name: "command_output_reply",
+            name: Cow::Borrowed("command_output_reply"),
             stream_id: s3,
             req_id: r(28),
             msg: BrokerMsg::CommandOutputReply { text: Some(String::from("ok\n")) },
         },
         BrokerVector {
-            name: "images_reply",
+            name: Cow::Borrowed("images_reply"),
             stream_id: s3,
             req_id: r(29),
             msg: BrokerMsg::ImagesReply {
@@ -683,7 +729,7 @@ fn build_base_broker_vectors() -> Vec<BrokerVector> {
             },
         },
         BrokerVector {
-            name: "image_blob_chunk",
+            name: Cow::Borrowed("image_blob_chunk"),
             stream_id: s3,
             req_id: r(30),
             msg: BrokerMsg::ImageBlobChunk {
@@ -695,32 +741,32 @@ fn build_base_broker_vectors() -> Vec<BrokerVector> {
             },
         },
         BrokerVector {
-            name: "title",
+            name: Cow::Borrowed("title"),
             stream_id: s3,
             req_id: push,
             msg: BrokerMsg::Title { title: String::from("vim") },
         },
-        BrokerVector { name: "bell", stream_id: s3, req_id: push, msg: BrokerMsg::Bell },
+        BrokerVector { name: Cow::Borrowed("bell"), stream_id: s3, req_id: push, msg: BrokerMsg::Bell },
         BrokerVector {
-            name: "clipboard",
+            name: Cow::Borrowed("clipboard"),
             stream_id: s3,
             req_id: push,
             msg: BrokerMsg::Clipboard { selection: String::from("c"), data: String::from("copied") },
         },
         BrokerVector {
-            name: "notification",
+            name: Cow::Borrowed("notification"),
             stream_id: s3,
             req_id: push,
             msg: BrokerMsg::Notification { title: String::from("Build"), body: String::from("Done") },
         },
         BrokerVector {
-            name: "progress",
+            name: Cow::Borrowed("progress"),
             stream_id: s3,
             req_id: push,
             msg: BrokerMsg::Progress { state: ProgressState::Running, percent: Some(67) },
         },
         BrokerVector {
-            name: "program_status",
+            name: Cow::Borrowed("program_status"),
             stream_id: s3,
             req_id: push,
             msg: BrokerMsg::ProgramStatus(Box::new(StatusRecord {
@@ -737,37 +783,37 @@ fn build_base_broker_vectors() -> Vec<BrokerVector> {
             })),
         },
         BrokerVector {
-            name: "program_status_cleared",
+            name: Cow::Borrowed("program_status_cleared"),
             stream_id: s3,
             req_id: push,
             msg: BrokerMsg::ProgramStatusCleared { id: String::from("agent-1") },
         },
         BrokerVector {
-            name: "command_started",
+            name: Cow::Borrowed("command_started"),
             stream_id: s3,
             req_id: push,
             msg: BrokerMsg::CommandStarted(Box::new(cmd.clone())),
         },
         BrokerVector {
-            name: "command_finished",
+            name: Cow::Borrowed("command_finished"),
             stream_id: s3,
             req_id: push,
             msg: BrokerMsg::CommandFinished(Box::new(cmd)),
         },
         BrokerVector {
-            name: "cwd_changed",
+            name: Cow::Borrowed("cwd_changed"),
             stream_id: s3,
             req_id: push,
             msg: BrokerMsg::CwdChanged { cwd: String::from("/repo/src") },
         },
         BrokerVector {
-            name: "exited",
+            name: Cow::Borrowed("exited"),
             stream_id: s3,
             req_id: push,
             msg: BrokerMsg::Exited { exit_code: Some(0), signal: None, survivors: Vec::new() },
         },
         BrokerVector {
-            name: "exited_with_survivors",
+            name: Cow::Borrowed("exited_with_survivors"),
             stream_id: s3,
             req_id: push,
             msg: BrokerMsg::Exited {
@@ -777,29 +823,30 @@ fn build_base_broker_vectors() -> Vec<BrokerVector> {
             },
         },
         BrokerVector {
-            name: "output",
+            name: Cow::Borrowed("output"),
             stream_id: s3,
             req_id: push,
             msg: BrokerMsg::Output { text: String::from("hello\r\n") },
         },
-        BrokerVector { name: "throttled", stream_id: s3, req_id: push, msg: BrokerMsg::Throttled { waited_us: 4_200 } },
         BrokerVector {
-            name: "output_dropped",
+            name: Cow::Borrowed("throttled"),
+            stream_id: s3,
+            req_id: push,
+            msg: BrokerMsg::Throttled { waited_us: 4_200 },
+        },
+        BrokerVector {
+            name: Cow::Borrowed("output_dropped"),
             stream_id: s3,
             req_id: push,
             msg: BrokerMsg::OutputDropped { bytes: 1_024 },
         },
         BrokerVector {
-            name: "stream_closed",
+            name: Cow::Borrowed("stream_closed"),
             stream_id: s3,
             req_id: push,
             msg: BrokerMsg::StreamClosed { reason: String::from("session exited") },
         },
     ]
-}
-
-fn leak(name: String) -> &'static str {
-    Box::leak(name.into_boxed_str())
 }
 
 /// Every golden client vector: the hand-picked ones, then those that give every enum variant and every
@@ -813,7 +860,7 @@ fn build_client_vectors() -> Vec<ClientVector> {
     let mut add = |out: &mut Vec<ClientVector>, name: String, stream_id: StreamId, msg: ClientMsg| {
         req += 1;
         let req_id = if stream_id == ctl { RequestId::from_raw(req) } else { RequestId::PUSH };
-        out.push(ClientVector { name: leak(name), stream_id, req_id, msg });
+        out.push(ClientVector { name: Cow::Owned(name), stream_id, req_id, msg });
     };
 
     let scopes = [SignalScope::Leader, SignalScope::Group, SignalScope::Pid(SignalTarget::new(4321).unwrap())];
@@ -928,7 +975,7 @@ fn build_broker_vectors() -> Vec<BrokerVector> {
     let mut add = |out: &mut Vec<BrokerVector>, name: String, stream_id: StreamId, msg: BrokerMsg| {
         req += 1;
         let req_id = if stream_id == ctl { RequestId::from_raw(req) } else { RequestId::PUSH };
-        out.push(BrokerVector { name: leak(name), stream_id, req_id, msg });
+        out.push(BrokerVector { name: Cow::Owned(name), stream_id, req_id, msg });
     };
 
     for code in [
@@ -1407,7 +1454,7 @@ fn generate_vectors_json() -> (String, value::Coverage) {
         let _ = writeln!(
             json,
             "    {{ \"name\": {}, \"streamId\": {}, \"msgType\": {}, \"reqId\": {}, \"hex\": {}, \"value\": {decoded} }}{comma}",
-            json_str(v.name),
+            json_str(&v.name),
             v.stream_id.raw(),
             v.msg.msg_type(),
             v.req_id.raw(),
@@ -1426,7 +1473,7 @@ fn generate_vectors_json() -> (String, value::Coverage) {
         let _ = writeln!(
             json,
             "    {{ \"name\": {}, \"streamId\": {}, \"msgType\": {}, \"reqId\": {}, \"hex\": {}, \"value\": {decoded} }}{comma}",
-            json_str(v.name),
+            json_str(&v.name),
             v.stream_id.raw(),
             v.msg.msg_type(),
             v.req_id.raw(),
