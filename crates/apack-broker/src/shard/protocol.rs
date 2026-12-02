@@ -501,6 +501,18 @@ pub(crate) enum Lane {
 }
 
 impl ShardCmd {
+    /// The session whose screen this command reads or moves, if it does: what it must not be run
+    /// against while that session is replaying a recording part way ([`ShardMailboxState::push_front_client`]).
+    pub(crate) fn reads_session(&self) -> Option<SessionId> {
+        match self {
+            Self::Seek { session_id, .. }
+            | Self::Attach { session_id, .. }
+            | Self::Wait { session_id, .. }
+            | Self::StreamMsg { session_id, .. } => Some(*session_id),
+            _ => None,
+        }
+    }
+
     /// The mailbox lane this command waits in.
     ///
     /// A client's requests wait in its own lane, in the order it sent them: round-robin across
@@ -603,6 +615,42 @@ impl ShardMailboxState {
             }
         }
         None
+    }
+
+    /// Takes the next client command, round-robin across connections, from a connection not in
+    /// `held` (one whose next command waits for its session's replay this turn).
+    pub(crate) fn pop_client_except(&mut self, held: &HashSet<ConnId>) -> Option<QueuedCmd> {
+        for _ in 0..self.client_order.len() {
+            let conn = self.client_order.pop_front()?;
+            if held.contains(&conn) {
+                self.client_order.push_back(conn);
+                continue;
+            }
+            let Some(queue) = self.clients.get_mut(&conn) else {
+                continue;
+            };
+            let entry = queue.pop_front();
+            if queue.is_empty() {
+                self.clients.remove(&conn);
+            } else {
+                self.client_order.push_back(conn);
+            }
+            if entry.is_some() {
+                return entry;
+            }
+        }
+        None
+    }
+
+    /// Puts a client command back at the head of its connection's lane, ahead of what that
+    /// connection sent after it: a command that reads a session still replaying waits there, and
+    /// the connection's later commands wait behind it, so its requests keep their order.
+    pub(crate) fn push_front_client(&mut self, conn: ConnId, entry: QueuedCmd) {
+        let queue = self.clients.entry(conn).or_default();
+        if queue.is_empty() {
+            self.client_order.push_back(conn);
+        }
+        queue.push_front(entry);
     }
 
     /// Takes the next command in the order a turn runs them: priority lane first, then clients.

@@ -3147,6 +3147,95 @@ mod image_source_shard_tests {
         assert!(cursor_text(&runner, restored).contains("SHELL_SAYS_BYE"), "{:?}", cursor_text(&runner, restored));
     }
 
+    /// Audit B3 (replay): a request that reads a session still replaying its recording waits at the
+    /// head of its connection's lane until the replay is over, so it never sees the screen part way;
+    /// what that connection sent after it waits behind it, and other connections carry on.
+    #[test]
+    fn audit_b3_a_request_on_a_replaying_session_waits_for_the_replay() {
+        use apack_proto::types::{WaitCondition, WaitOutcome};
+        let tmp = tempfile::tempdir().unwrap();
+        let rec = tmp.path().join("rec");
+        let (mut runner, rx) = make_test_runner();
+        let source = SessionId::new(80).unwrap();
+        insert_image_session(&mut runner, source, false);
+        let kf =
+            super::super::replay::capture_keyframe(&runner.sessions[&source].machine, &runner.shared.engine_abi_hash);
+        let mut writer = apack_wal::WalWriter::open_or_create(
+            &rec,
+            [8; 16],
+            1_000,
+            WalConfig::default(),
+            runner.shared.wal_registry.clone(),
+        )
+        .unwrap();
+        writer.start_segment_with_keyframe(1_000, &kf).unwrap();
+        let fill: Vec<u8> = (0..3_000).flat_map(|i| format!("{i}\r\n").into_bytes()).collect();
+        writer.record_output(1_001, &fill, true).unwrap();
+        let storm: Vec<u8> = DECCOLM_UNIT.iter().copied().cycle().take(DECCOLM_UNIT.len() * 256).collect();
+        writer.record_output(1_002, &storm, true).unwrap();
+        writer.record_output(1_003, b"\r\nREPLAYED_END", true).unwrap();
+        writer.seal_active().unwrap();
+        drop(writer);
+
+        let (a, b) = (ConnId::new(1).unwrap(), ConnId::new(2).unwrap());
+        let rewound = SessionId::new(81).unwrap();
+        runner.handle_rewind(rewound, a, RequestId::from_raw(1), rec.to_str().unwrap(), None, None);
+        assert!(runner.sessions[&rewound].replay.is_some());
+        let missing = SessionId::new(99).unwrap();
+        let owns = |conn, n| ShardCmd::Owns {
+            session_id: missing,
+            conn,
+            req_id: RequestId::from_raw(n),
+            pid: SignalTarget::new(1234).unwrap(),
+        };
+        {
+            let mut mb = runner.mailbox.lock().unwrap();
+            mb.push_back(
+                ShardCmd::Wait {
+                    session_id: rewound,
+                    conn: a,
+                    req_id: RequestId::from_raw(2),
+                    condition: WaitCondition::Text(String::from("REPLAYED_END")),
+                    timeout_ms: 0,
+                    hold: None,
+                },
+                None,
+            );
+            mb.push_back(owns(a, 3), None);
+            mb.push_back(owns(b, 4), None);
+        }
+        // Each turn: commands, then the replay's share of the VT budget.
+        let mut answered: Vec<(RequestId, bool, BrokerMsg)> = Vec::new();
+        for turn in 0..100_000u64 {
+            runner.turn += 1;
+            runner.drain_mailbox();
+            let replaying = runner.sessions[&rewound].replay.is_some();
+            while let Ok(ev) = rx.try_recv() {
+                if let ReactorEvent::SendMsg { req_id, msg, .. } = ev
+                    && req_id != RequestId::from_raw(1)
+                {
+                    answered.push((req_id, replaying, msg));
+                }
+            }
+            if !replaying && runner.mailbox.lock().unwrap().is_empty() {
+                break;
+            }
+            runner.feed_replays();
+            assert!(turn < 99_999, "the replay must end");
+        }
+        let order: Vec<u32> = answered.iter().map(|(r, _, _)| r.raw()).collect();
+        assert_eq!(order.len(), 3, "{order:?}");
+        assert!(
+            answered.iter().find(|(r, _, _)| r.raw() == 4).is_some_and(|(_, replaying, _)| *replaying),
+            "another connection is answered while the replay runs"
+        );
+        let pos = |n: u32| order.iter().position(|&r| r == n).unwrap();
+        assert!(pos(2) < pos(3), "the connection's later request waits behind the held one: {order:?}");
+        let (_, replaying, waited) = answered.iter().find(|(r, _, _)| r.raw() == 2).unwrap();
+        assert!(!replaying, "the wait is answered once the replay is over");
+        assert!(matches!(waited, BrokerMsg::Waited { outcome: WaitOutcome::Met }), "{waited:?}");
+    }
+
     /// Stream 2's finding on replay: a recording whose records cost the VT engine far more than a
     /// turn's budget (a `DECCOLM` storm over a full scrollback, then a run of resizes, each a
     /// reflow) is replayed a slice at a time within the session's VT budget, by a `Rewind`, a
