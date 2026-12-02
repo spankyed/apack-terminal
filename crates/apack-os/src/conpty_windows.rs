@@ -743,7 +743,8 @@ mod tests {
         cmd.env("PATH", &system);
         cmd.env("PATHEXT", ".COM;.EXE");
         let found = search_path(&cmd, OsStr::new("cmd"));
-        assert_eq!(PathBuf::from(&found), system.join("cmd.exe"), "`cmd` must resolve through PATHEXT");
+        // The extension is appended as `PATHEXT` spells it (the file system ignores its case).
+        assert_eq!(PathBuf::from(&found), system.join("cmd.EXE"), "`cmd` must resolve through PATHEXT");
         assert_eq!(search_path(&cmd, OsStr::new("apack-no-such-program")), OsStr::new("apack-no-such-program"));
         let mut no_path = CommandBuilder::new("cmd");
         no_path.env_clear();
@@ -927,11 +928,15 @@ mod tests {
         let size = master.get_size().expect("size");
         assert_eq!((size.cols, size.rows), (100, 30));
         assert!(master.resize(PtySize { rows: 30, cols: u16::MAX, pixel_width: 0, pixel_height: 0 }).is_err());
-        assert!(master.take_writer().is_ok());
+        // Held until the child has exited: closing the console's input while `cmd` still runs ends it
+        // with a close event rather than its own exit code.
+        let writer = master.take_writer().expect("the writer");
         assert!(master.take_writer().is_err(), "the writer is handed out once");
         assert_eq!(spawned.child.process_id(), Some(spawned.pid));
         assert!(spawned.child.as_raw_handle().is_some());
-        assert!(spawned.child.wait().expect("wait").success());
+        let status = spawned.child.wait().expect("wait");
+        assert!(status.success(), "{status:?}");
+        drop(writer);
         assert!(spawned.child.try_wait().expect("try_wait").is_some());
         assert!(ConPtyKiller { process: None }.kill().is_err());
     }

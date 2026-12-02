@@ -713,13 +713,11 @@ mod tests {
     }
 
     /// LOW (was H5): the client end is opened at identification level, so a server can learn who
-    /// connected but cannot act as them. Also probes the assumption the audit's downgrade rested on:
-    /// Windows refuses `ImpersonateNamedPipeClient` until the server has read from the pipe
-    /// (`ERROR_CANNOT_IMPERSONATE`, "Unable to impersonate using a named pipe until data has been
-    /// read from that pipe").
+    /// connected but cannot act as them, from the moment it connects. The audit's downgrade rested
+    /// on Windows refusing `ImpersonateNamedPipeClient` until the server has read from the pipe;
+    /// Windows CI granted it before any read, so this level is the protection, not that.
     #[test]
-    fn client_end_admits_identification_only_and_impersonation_waits_for_a_read() {
-        use windows_sys::Win32::Foundation::ERROR_CANNOT_IMPERSONATE;
+    fn client_end_admits_identification_only_before_and_after_a_read() {
         use windows_sys::Win32::Security::SecurityIdentification;
 
         let name = format!(r"\\.\pipe\apack-v2-os-sqos-{}", std::process::id());
@@ -732,8 +730,8 @@ mod tests {
 
         assert_eq!(
             client_impersonation_level(server_pipe),
-            Err(ERROR_CANNOT_IMPERSONATE),
-            "assumption: a server cannot impersonate a client it has read nothing from"
+            Ok(SecurityIdentification),
+            "before any read, a server learns who connected and no more"
         );
 
         (&client).write_all(b"x").expect("client writes");
