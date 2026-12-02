@@ -671,6 +671,55 @@ mod tests {
         drop(server);
     }
 
+    /// Medium 19: a client that finds every instance busy waits (`WaitNamedPipeW`) and connects to the
+    /// instance that comes free, within its timeout.
+    #[test]
+    fn busy_pipe_connect_takes_the_instance_that_comes_free() {
+        use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+        use windows_sys::Win32::System::Pipes::{CreateNamedPipeW, PIPE_TYPE_BYTE};
+
+        let name = format!(r"\\.\pipe\apack-v2-os-busy-free-{}", std::process::id());
+        let wide = widestring::U16CString::from_str(&name).expect("name");
+        let instance = || {
+            // SAFETY: `wide` is NUL-terminated and outlives the call; two instances at most, default
+            // security; the handle is checked and owned immediately.
+            unsafe {
+                let raw = CreateNamedPipeW(
+                    wide.as_ptr(),
+                    PIPE_ACCESS_DUPLEX,
+                    PIPE_TYPE_BYTE,
+                    2,
+                    4096,
+                    4096,
+                    0,
+                    std::ptr::null(),
+                );
+                assert_ne!(raw, INVALID_HANDLE_VALUE, "create pipe instance: {}", io::Error::last_os_error());
+                OwnedHandle::from_raw_handle(raw as RawHandle)
+            }
+        };
+        // Both instances taken; the first keeps the name alive throughout.
+        let first = instance();
+        let _first_client = connect_pipe(&name, PIPE_CONNECT_TIMEOUT).expect("the first instance");
+        let second = instance();
+        let second_client = connect_pipe(&name, PIPE_CONNECT_TIMEOUT).expect("the second instance");
+
+        let (tx, rx) = channel();
+        let connect_name = name.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(connect_pipe(&connect_name, Duration::from_secs(30)).map(|_| ()));
+        });
+        // Time for the client to find both instances busy and wait for one.
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(rx.try_recv().is_err(), "the client waits while every instance is busy");
+        drop(second_client);
+        drop(second);
+        let _third = instance();
+        let outcome = rx.recv_timeout(Duration::from_secs(30)).expect("connect returns once an instance is free");
+        outcome.expect("the client connects to the instance that came free");
+        drop(first);
+    }
+
     /// Impersonates the client of `pipe` on this thread just long enough to read the impersonation
     /// level its token carries, and reverts. `Err` holds the Win32 error of the step that failed.
     fn client_impersonation_level(pipe: &impl AsHandle) -> Result<i32, u32> {
