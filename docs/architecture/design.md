@@ -76,12 +76,13 @@ Repeatable throughput, frame-budget, scrollback, WAL, and proxy-RTT benchmarks l
     draining at most `PTY_READ_QUANTUM_BYTES` (`256 KiB`) per session per tick so one flooding session cannot
     starve peer sessions on the same shard.
   - **Tier 0 mailbox lanes:** a shard's mailbox has a priority lane (`Shutdown`, `TeardownAll`, lease
-    teardowns, `Kill`, `SetKept`, `Detach`, `CancelConnWaiters`, and the shard's own feedback) and one FIFO
-    per client connection. Each turn runs the priority lane in full, then at most
+    teardowns, `SetKept`, `Detach`, `CancelConnWaiters`, and the shard's own feedback) and one FIFO
+    per client connection, which holds that client's requests (`Kill` among them) in the order it sent
+    them, so its pipelined requests are answered in order. Each turn runs the priority lane in full, then at most
     `MAX_CLIENT_CMDS_PER_TURN = 64` client commands round-robin across connections, stopping early after
     `8 ms` or when priority work arrives (but always running at least one). PTY reads and timers run between
     every two batches, so one client pipelining expensive requests delays its own replies, not other
-    sessions. When a connection closes, its queued commands are dropped (a queued `Spawn` or `Rewind` still
+    sessions. When a connection closes, its queued commands are dropped (a queued `Spawn`, `Rewind` or `Kill` still
     runs). The reactor waits at most `SHARD_JOIN_TIMEOUT = 5 s` for shard threads at exit.
   - **A panicking shard fails alone:** the shard thread catches a panic, tears down its sessions and reports
     them ended, marks itself so new sessions go to other shards, and refuses every command still routed to

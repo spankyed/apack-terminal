@@ -503,7 +503,11 @@ pub(crate) enum Lane {
 impl ShardCmd {
     /// The mailbox lane this command waits in.
     ///
-    /// `SetKept` rides the priority lane so a client's "keep this" can never be overtaken by the
+    /// A client's requests wait in its own lane, in the order it sent them: round-robin across
+    /// connections already serves another client's `Kill` in the first round of a turn, so a request
+    /// gains nothing from overtaking its own client's earlier ones and the client would see its
+    /// pipelined requests answered out of order (a `Kill` before the `ListSessions` sent ahead of it).
+    /// Two of a client's requests are exceptions. `SetKept` rides the priority lane so a client's "keep this" can never be overtaken by the
     /// teardown its own disconnect triggers; `Detach` does so that a client leaving a stream stops
     /// its queued work at once (`ShardRunner::detach` handles a `Detach` that overtakes its `Attach`).
     pub(crate) fn lane(&self) -> Lane {
@@ -517,9 +521,9 @@ impl ShardCmd {
             | Self::Attach { conn, .. }
             | Self::StreamMsg { conn, .. }
             | Self::ViewSlotFree { conn, .. }
-            | Self::ListSessions { conn, .. } => Lane::Client(*conn),
-            Self::Kill { .. }
-            | Self::SetKept { .. }
+            | Self::ListSessions { conn, .. }
+            | Self::Kill { conn, .. } => Lane::Client(*conn),
+            Self::SetKept { .. }
             | Self::Detach { .. }
             | Self::CancelConnWaiters { .. }
             | Self::PtyInflightDrained
@@ -614,15 +618,16 @@ impl ShardMailboxState {
         self.client_order.clear();
     }
 
-    /// Removes and returns every queued client command of `conn` except `Spawn` and `Rewind`, which
-    /// stay queued: what they start outlives the request (a kept session) and the reactor counts
-    /// them until they report back.
+    /// Removes and returns every queued client command of `conn` except `Spawn`, `Rewind` and `Kill`,
+    /// which stay queued: what they do outlives the request (a kept session started, or ended), and
+    /// the reactor counts spawns and rewinds until they report back.
     pub(crate) fn take_client_commands(&mut self, conn: ConnId) -> Vec<QueuedCmd> {
         let Some(queue) = self.clients.remove(&conn) else {
             return Vec::new();
         };
-        let (kept, taken): (VecDeque<QueuedCmd>, VecDeque<QueuedCmd>) =
-            queue.into_iter().partition(|(cmd, _)| matches!(cmd, ShardCmd::Spawn { .. } | ShardCmd::Rewind { .. }));
+        let (kept, taken): (VecDeque<QueuedCmd>, VecDeque<QueuedCmd>) = queue.into_iter().partition(|(cmd, _)| {
+            matches!(cmd, ShardCmd::Spawn { .. } | ShardCmd::Rewind { .. } | ShardCmd::Kill { .. })
+        });
         if kept.is_empty() {
             self.client_order.retain(|c| *c != conn);
         } else {

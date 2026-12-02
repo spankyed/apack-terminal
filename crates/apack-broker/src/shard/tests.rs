@@ -2121,6 +2121,26 @@ mod image_source_shard_tests {
             assert!(matches!(mb.pop_client(), Some((ShardCmd::Owns { conn, .. }, _)) if conn == b));
             assert!(mb.pop_client().is_none());
             assert!(mb.is_empty());
+
+            // A client's `Kill` waits behind what it sent before, overtaking no request of its own,
+            // and still runs once the client is gone.
+            let kill = |conn, n| ShardCmd::Kill { session_id: missing, conn, req_id: RequestId::from_raw(n) };
+            mb.push_back(owns(a, 5), None);
+            mb.push_back(kill(a, 6), None);
+            assert_eq!(mb.priority_len(), 0, "a client's Kill is in its own lane");
+            assert!(
+                matches!(mb.pop_front(), Some((ShardCmd::Owns { req_id, .. }, _)) if req_id == RequestId::from_raw(5))
+            );
+            assert!(
+                matches!(mb.pop_front(), Some((ShardCmd::Kill { req_id, .. }, _)) if req_id == RequestId::from_raw(6))
+            );
+            mb.push_back(owns(a, 7), None);
+            mb.push_back(kill(a, 8), None);
+            assert_eq!(mb.take_client_commands(a).len(), 1, "what the client asked of a session outlives it");
+            assert!(
+                matches!(mb.pop_front(), Some((ShardCmd::Kill { req_id, .. }, _)) if req_id == RequestId::from_raw(8))
+            );
+            assert!(mb.is_empty());
         }
 
         // One connection's backlog of 1000 commands, then one command from another connection.
