@@ -10,6 +10,7 @@
 //! visible: every pair of sibling fields differs in some vector, every `Option` is seen both empty and
 //! full, and every variant of every enum is seen.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
@@ -93,11 +94,14 @@ fn hex(bytes: &[u8]) -> J {
     J::Str(super::to_hex(bytes))
 }
 
+/// One occurrence of an object: its fields, by name.
+type Fields = Vec<(&'static str, J)>;
+
 /// What the vectors exercised.
 #[derive(Default)]
 pub struct Coverage {
     /// Each occurrence of each object type, by field.
-    objects: BTreeMap<&'static str, Vec<Vec<(&'static str, J)>>>,
+    objects: BTreeMap<Cow<'static, str>, Vec<Fields>>,
     /// Each `Option` field: (seen empty, seen full).
     options: BTreeMap<&'static str, (bool, bool)>,
     /// Each enum: its variants, and those seen.
@@ -105,16 +109,16 @@ pub struct Coverage {
 }
 
 impl Coverage {
-    fn obj(&mut self, ty: &'static str, fields: Vec<(&'static str, J)>) -> J {
-        self.objects.entry(ty).or_default().push(fields.clone());
+    fn obj(&mut self, ty: impl Into<Cow<'static, str>>, fields: Vec<(&'static str, J)>) -> J {
+        self.objects.entry(ty.into()).or_default().push(fields.clone());
         J::Obj(fields)
     }
 
     /// A fixed-size tuple, kept as an array, whose elements are checked like sibling fields.
-    fn tuple(&mut self, ty: &'static str, items: Vec<J>) -> J {
+    fn tuple(&mut self, ty: impl Into<Cow<'static, str>>, items: Vec<J>) -> J {
         const NAMES: [&str; 4] = ["0", "1", "2", "3"];
         let fields = items.iter().cloned().enumerate().map(|(i, v)| (NAMES[i], v)).collect();
-        self.objects.entry(ty).or_default().push(fields);
+        self.objects.entry(ty.into()).or_default().push(fields);
         J::Arr(items)
     }
 
@@ -874,7 +878,7 @@ fn message(
 ) -> J {
     let kind = c.variant(side, all, kind);
     fields.insert(0, ("kind", s(kind)));
-    let ty: &'static str = Box::leak(format!("{side}.{kind}").into_boxed_str());
+    let ty = format!("{side}.{kind}");
     c.obj(ty, fields)
 }
 
