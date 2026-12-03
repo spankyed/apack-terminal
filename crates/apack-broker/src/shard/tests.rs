@@ -3513,7 +3513,24 @@ mod image_source_shard_tests {
         while rrx.try_recv().is_ok() {}
         assert_eq!(counter.load(Ordering::SeqCst), 1, "BrokerMsg::Ok on CONTROL must not pop Wait hold");
 
-        // 2. (#12a) `force_drop_session` resolves the remaining pending Wait and releases its hold.
+        // 2. (#12a) `force_drop_session` seals the WAL strictly before resolving pending `Wait`s
+        //    and releases their holds.
+        let tmp_drop = tempfile::tempdir().unwrap();
+        let drop_rec_dir = tmp_drop.path().join("force_drop_wal");
+        let drop_writer = apack_wal::WalWriter::open_or_create(
+            &drop_rec_dir,
+            [7; 16],
+            1,
+            WalConfig::default(),
+            runner.shared.wal_registry.clone(),
+        )
+        .unwrap();
+        let drop_kf =
+            super::super::replay::capture_keyframe(&runner.sessions[&sid].machine, &runner.shared.engine_abi_hash);
+        let drop_wal = apack_wal::WalWorker::spawn(drop_writer);
+        assert!(drop_wal.start_segment(1_000, drop_kf));
+        runner.sessions.get_mut(&sid).unwrap().wal = Some(drop_wal);
+        runner.sessions.get_mut(&sid).unwrap().wal_has_segment = true;
         runner.force_drop_session(sid);
         let mut saw_waited = false;
         while let Ok(ev) = rrx.try_recv() {
@@ -3523,6 +3540,9 @@ mod image_source_shard_tests {
         }
         assert!(saw_waited, "force_drop_session must resolve pending Waiters");
         assert_eq!(counter.load(Ordering::SeqCst), 0, "force_drop_session must release remaining wait hold");
+        assert!(!runner.sessions.contains_key(&sid), "force_drop_session must remove session");
+        let drop_reader = apack_wal::WalReader::open(&drop_rec_dir, &runner.shared.wal_registry).unwrap();
+        assert!(drop_reader.segments()[0].sealed, "force_drop_session must seal WAL before resolving Wait");
 
         // 3. (#3) Split named-image ST (`\x1b\\` in second chunk -> `consumed == 0`) must flush
         //    staged probe bytes so `begin_whole_wal_batch()` never hits `debug_assert!`.
@@ -3548,15 +3568,34 @@ mod image_source_shard_tests {
         );
         runner.sessions.get_mut(&sid_img).unwrap().begin_whole_wal_batch();
 
-        // 4. (#7) Upgrading `HangUp -> Kill` after `swept == true` resets `swept = false`.
+        // 4. (#7) Upgrading `HangUp -> Kill` after `swept == true` clears `swept` AND restarts
+        //    the grace window; mid-grace (`swept == false`) keeps the original `since` timestamp.
         let sid_end = SessionId::new(79).unwrap();
         insert_image_session(&mut runner, sid_end, false);
         runner.end_session(sid_end, End::HangUp);
-        runner.sessions.get_mut(&sid_end).unwrap().ending.as_mut().unwrap().swept = true;
+        {
+            let ending = runner.sessions.get_mut(&sid_end).unwrap().ending.as_mut().unwrap();
+            ending.swept = true;
+            ending.since = Instant::now().checked_sub(Duration::from_secs(10)).unwrap();
+        }
         runner.end_session(sid_end, End::Kill);
         let ending = runner.sessions[&sid_end].ending.as_ref().unwrap();
         assert_eq!(ending.end, End::Kill);
         assert!(!ending.swept, "upgrading HangUp to Kill must clear swept so End::Kill sweeps members");
+        assert!(
+            ending.since.elapsed() < Duration::from_secs(2),
+            "post-sweep HangUp -> Kill upgrade must restart grace clock (elapsed {:?})",
+            ending.since.elapsed()
+        );
+        let sid_mid = SessionId::new(81).unwrap();
+        insert_image_session(&mut runner, sid_mid, false);
+        runner.end_session(sid_mid, End::HangUp);
+        let earlier = Instant::now().checked_sub(Duration::from_secs(2)).unwrap();
+        runner.sessions.get_mut(&sid_mid).unwrap().ending.as_mut().unwrap().since = earlier;
+        runner.end_session(sid_mid, End::Kill);
+        let mid_ending = runner.sessions[&sid_mid].ending.as_ref().unwrap();
+        assert_eq!(mid_ending.end, End::Kill);
+        assert_eq!(mid_ending.since, earlier, "mid-grace HangUp -> Kill upgrade must preserve original grace start");
 
         // 5. (#13) `ViewSlotFree` during active replay must not publish a half-replayed frame.
         let sid_rep = SessionId::new(80).unwrap();

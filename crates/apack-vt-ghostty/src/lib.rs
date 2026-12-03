@@ -28,10 +28,6 @@ pub const MAX_IMAGE_PLACEMENTS: usize = apack_proto::MAX_IMAGES_REPLY;
 /// placement cap is checked between slices, and a paced feed reads its clock between them.
 pub const MAX_FEED_SLICE_BYTES: usize = 4096;
 
-/// Most `ESC` bytes one slice holds (`4`): a slice ends before the next one.
-///
-/// What a sequence costs can be far more than its bytes (`DECCOLM` reflows the whole scrollback
-/// from 5 bytes, about a millisecond over 10,000 lines), so a slice's bytes alone do not bound what
 /// Most `ESC` (`0x1b`) bytes one VT feed slice may contain.
 ///
 /// Sizing a slice by its byte length alone cannot bound a single slice's work once cheap output grows

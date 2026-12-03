@@ -216,23 +216,120 @@ pub(crate) enum ApcState {
     Other,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KittyKey {
+    A,
+    M,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum KittyHdr {
+    #[default]
+    Key,
+    Eq(KittyKey),
+    Val(KittyKey),
+    Payload,
+}
+
+/// Zero-allocation streaming parser for the current Kitty APC's `a=` (action) and `m=` (more)
+/// control keys, stopping at `;` or any non-graphic byte (`ESC`, `0x9c`, `CAN`, etc.).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KittyCmd {
+    hdr: KittyHdr,
+    transmit: bool,
+    more: bool,
+}
+
+impl Default for KittyCmd {
+    fn default() -> Self {
+        Self { hdr: KittyHdr::Key, transmit: true, more: false }
+    }
+}
+
+impl KittyCmd {
+    pub(crate) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(crate) fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if self.hdr == KittyHdr::Payload {
+                break;
+            }
+            if b == b';' || !b.is_ascii_graphic() {
+                self.hdr = KittyHdr::Payload;
+                break;
+            }
+            match self.hdr {
+                KittyHdr::Key => {
+                    let key = match b {
+                        b'a' => KittyKey::A,
+                        b'm' => KittyKey::M,
+                        _ => KittyKey::Other,
+                    };
+                    self.hdr = KittyHdr::Eq(key);
+                }
+                KittyHdr::Eq(k) => self.hdr = if b == b'=' { KittyHdr::Val(k) } else { KittyHdr::Payload },
+                KittyHdr::Val(_) if b == b',' => self.hdr = KittyHdr::Key,
+                KittyHdr::Val(KittyKey::A) => self.transmit = matches!(b, b't' | b'T'),
+                KittyHdr::Val(KittyKey::M) => self.more = b != b'0',
+                KittyHdr::Val(KittyKey::Other) | KittyHdr::Payload => {}
+            }
+        }
+    }
+
+    pub(crate) fn is_final_transmit(self) -> bool {
+        self.transmit && !self.more
+    }
+
+    pub(crate) fn encode(self) -> u8 {
+        let hdr: u8 = match self.hdr {
+            KittyHdr::Key => 0,
+            KittyHdr::Eq(KittyKey::A) => 1,
+            KittyHdr::Eq(KittyKey::M) => 2,
+            KittyHdr::Eq(KittyKey::Other) => 3,
+            KittyHdr::Val(KittyKey::A) => 4,
+            KittyHdr::Val(KittyKey::M) => 5,
+            KittyHdr::Val(KittyKey::Other) => 6,
+            KittyHdr::Payload => 7,
+        };
+        hdr + u8::from(self.transmit) * 8 + u8::from(self.more) * 16
+    }
+
+    pub(crate) fn decode(raw: u8) -> Option<Self> {
+        if raw > 31 {
+            return None;
+        }
+        let hdr = match raw & 7 {
+            0 => KittyHdr::Key,
+            1 => KittyHdr::Eq(KittyKey::A),
+            2 => KittyHdr::Eq(KittyKey::M),
+            3 => KittyHdr::Eq(KittyKey::Other),
+            4 => KittyHdr::Val(KittyKey::A),
+            5 => KittyHdr::Val(KittyKey::M),
+            6 => KittyHdr::Val(KittyKey::Other),
+            _ => KittyHdr::Payload,
+        };
+        Some(Self { hdr, transmit: (raw & 8) != 0, more: (raw & 16) != 0 })
+    }
+}
+
 /// Bytes of Kitty graphics APCs written to each screen since that screen's transfer was last known
-/// to have ended: its stored image bytes changed (an image was stored or deleted, which ends an
-/// in-flight load), the terminal was fully reset, or the engine ended the transfer itself.
+/// to have ended: a final transmit (`a=t`/`a=T`, `m=0`) committed to storage (advancing the Kitty
+/// storage generation), the terminal was fully reset, or the engine ended the transfer itself.
 ///
 /// `libghostty-vt` buffers a chunked transfer (`m=1`) without counting it against the Kitty storage
 /// limit and exposes neither its size nor a limit for it (about 400 MB per screen). A transfer
 /// that cannot fit the storage limit once decoded can never be stored, so past
 /// [`crate::KITTY_TRANSFER_MAX_BYTES`] the engine ends it with an empty final chunk (`m=0`, no
-/// payload), which makes the library release the buffer. Only the first byte of each APC is read;
-/// no keys are parsed.
+/// payload), which makes the library release the buffer.
 #[derive(Debug, Default)]
 pub(super) struct KittyTransfers {
     apc: ApcState,
+    cmd: KittyCmd,
     /// Bytes per screen (`[primary, alternate]`).
     bytes: [u64; 2],
-    /// Stored image bytes per screen after the last write that changed the storage.
-    image_bytes: [u64; 2],
     /// Kitty storage generation after the last write.
     generation: u64,
     /// Per-screen flag (`[primary, alternate]`) indicating a transfer must be ended at the next

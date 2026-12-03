@@ -2835,8 +2835,8 @@ fn audit_m28_a_restored_terminal_ends_a_transfer_where_the_live_one_did() {
     assert_eq!(trailer.bytes, [counted, 0]);
     // The second chunk took the count past the limit; the ending waits for ground.
     assert_eq!((trailer.abort_pending, trailer.apc), ([true, false], ApcState::Kitty));
-    assert_eq!(KITTY_TRAILER_LEN, 26);
-    for (at, byte) in [(16, 4u8), (17, 4), (18, b'X'), (KITTY_TRAILER_LEN - 1, 0xFF)] {
+    assert_eq!(KITTY_TRAILER_LEN, 27);
+    for (at, byte) in [(16, 4u8), (17, 4), (18, 32), (19, b'X'), (KITTY_TRAILER_LEN - 1, 0xFF)] {
         let mut bad = snap.clone();
         bad[library.len() + at] = byte;
         let (whole, nothing) = KittyTrailer::split(&bad);
@@ -3006,19 +3006,69 @@ fn audit7_kitty_offground_chains_alt_toggle_bitmask_delete_and_deccolm_disarm() 
     let both_snap = vt_both.export_snapshot(8 << 20).unwrap();
     assert_eq!(crate::engine::KittyTrailer::split(&both_snap).1.abort_pending, [true, true]);
 
-    // 4. `a=d` deleting an unrelated image must not reset an in-flight transfer byte counter.
+    // 4. Final transmits (including smaller/same-size overwrites and `a=T`) reset the transfer
+    //    counter, whereas `a=d` deletes and `a=p` placements during an in-flight `m=1` must not.
     let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(40, 5))).unwrap();
+    let px4x4 = zeros_base64(4 * 4 * 4);
+    vt.feed(format!("\x1b_Ga=t,f=32,s=4,v=4,i=2,q=2;{px4x4}\x1b\\").as_bytes(), &mut Vec::new());
+    assert_eq!(vt.kitty_transfer_bytes(), 0);
+    // Smaller overwrite (4x4 -> 1x1) on the same image ID resets the transfer counter.
     vt.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=2,q=2;{px}\x1b\\").as_bytes(), &mut Vec::new());
+    assert_eq!(vt.kitty_transfer_bytes(), 0, "smaller overwrite must reset transfer counter");
+    // Same-size overwrite with `a=T`, fed 1 byte per slice, also resets the transfer counter.
+    let overwrite_display = format!("\x1b_Ga=T,f=32,s=1,v=1,i=2,q=2,C=1;{px}\x1b\\");
+    vt.feed_paced(overwrite_display.as_bytes(), false, &mut Vec::new(), &mut |_| 1);
+    assert_eq!(vt.kitty_transfer_bytes(), 0, "same-size a=T overwrite must reset transfer counter");
+    // Keep image i=4 alive so we can place it (`a=p`) during an in-flight `m=1` transfer.
+    vt.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=4,q=2;{px}\x1b\\").as_bytes(), &mut Vec::new());
     assert_eq!(vt.kitty_transfer_bytes(), 0);
     vt.feed(b"\x1b_Ga=T,f=32,s=2,v=2,i=3,q=2,m=1;AAAAAAAA\x1b\\", &mut Vec::new());
     let mid = vt.kitty_transfer_bytes();
     assert!(mid > 0);
+    vt.feed(b"\x1b_Ga=p,i=4,q=2,C=1\x1b\\", &mut Vec::new());
+    assert!(
+        vt.kitty_transfer_bytes() >= mid,
+        "placing image i=4 (a=p) must not reset in-flight transfer counter (was {mid}, now {})",
+        vt.kitty_transfer_bytes()
+    );
     vt.feed(b"\x1b_Ga=d,d=I,i=2,q=2\x1b\\", &mut Vec::new());
     assert!(
         vt.kitty_transfer_bytes() >= mid,
         "deleting unrelated image i=2 must not reset in-flight transfer counter (was {mid}, now {})",
         vt.kitty_transfer_bytes()
     );
+
+    // 4b. Direct coverage of `KittyCmd` streaming parser states (header terminators, split slices).
+    let mut cmd = crate::engine::KittyCmd::default();
+    assert!(cmd.is_final_transmit());
+    cmd.feed(b"a=t\x1b\\");
+    assert!(cmd.is_final_transmit(), "non-graphic ESC terminator must not overwrite action");
+    cmd.reset();
+    cmd.feed(b"i=1;,m=1");
+    assert!(cmd.is_final_transmit(), "semicolon must stop header parsing before payload");
+    cmd.reset();
+    cmd.feed(b"i=1;");
+    cmd.feed(b"a=d,m=1");
+    assert!(cmd.is_final_transmit(), "Payload state must persist across split slices");
+    cmd.reset();
+    cmd.feed(b"z=-1,a=T,m=1,m=0;AAAA");
+    assert!(cmd.is_final_transmit(), "negative z-index and m=1,m=0 with a=T must parse as final transmit");
+    cmd.reset();
+    cmd.feed(b"xx,a=d");
+    assert!(cmd.is_final_transmit(), "malformed key without '=' must stop header parsing");
+    cmd.reset();
+    cmd.feed(b"m=1");
+    assert!(!cmd.is_final_transmit(), "m=1 continuation must not be classified as final transmit");
+    cmd.reset();
+    cmd.feed(b"a=d,m=1");
+    assert!(!cmd.is_final_transmit());
+    cmd.reset();
+    assert!(cmd.is_final_transmit(), "reset must restore default final-transmit state");
+    for raw in 0u8..=31 {
+        let decoded = crate::engine::KittyCmd::decode(raw).expect("0..=31 must decode");
+        assert_eq!(decoded.encode(), raw, "KittyCmd bit packing round-trip failed for {raw}");
+    }
+    assert!(crate::engine::KittyCmd::decode(32).is_none(), "out-of-range KittyCmd byte must be rejected");
 
     // 5. `0x18` (CAN) under `wait_ground` returns `APC_END | GROUND` and must clear `ApcState::Kitty`,
     //    and `OSC_END` followed immediately by `G` must not enter `ApcState::Kitty`.

@@ -127,7 +127,7 @@ export class TerminalView {
     this.commandFolds = new CommandFoldController(this.viewport, this.gutter, options.onCommands)
     this.search = new SearchController({
       source,
-      isDisposed: () => this.disposed,
+      isDisposed: () => this.disposed || this.disposing,
       epoch: () => this.store.epoch,
       columns: () => this.columns,
       onFound: (found) => this.options.onFound?.(found),
@@ -475,8 +475,8 @@ export class TerminalView {
     const unsub = this.source.subscribe(
       {
         onFrame: (frame) => this.take(frame),
-        onSearchMatches: (snapshot) => this.search.applySnapshot(snapshot),
-        onSearchDelta: (patch) => this.search.applyDelta(patch),
+        onSearchMatches: (snapshot) => { if (!this.disposed && !this.disposing && this.listening) this.search.applySnapshot(snapshot) },
+        onSearchDelta: (patch) => { if (!this.disposed && !this.disposing && this.listening) this.search.applyDelta(patch) },
         onEvent: (event) => this.handleEvent(event),
       },
       {

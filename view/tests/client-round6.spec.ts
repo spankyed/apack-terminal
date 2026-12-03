@@ -145,28 +145,26 @@ describe('audit-7 client follow-ups', () => {
   it('commits stream deletion and rejects stream RPCs before invoking streamClosed callback (M26)', async () => {
     const { pipe, client } = await connected()
     const s = await client.attachSession(1)
-    let rpcSettledDuringCallback = false
     const pending = s.commands()
-    void pending.catch(() => {
-      rpcSettledDuringCallback = true
-    })
-    let sawCallback = false
+    const cmdReqId = pipe.lastReqId('commands')
+    const events: string[] = []
     s.subscribe(
       sink([], {
         onEvent: (ev) => {
+          events.push(ev.kind)
           if (ev.kind === 'streamClosed') {
-            sawCallback = true
-            // Stream routing entry must already be removed before user callbacks run.
-            const rawStreams = (client as unknown as { streams: Map<number, unknown> }).streams
-            expect(rawStreams.has(s.streamId)).toBe(false)
+            // If stream routing or RPC rejection had not already committed before this callback,
+            // pushing a bell or a valid commands reply for `s.streamId` synchronously here would
+            // either route the bell to this subscriber or resolve `pending` instead of rejecting it.
+            pipe.push(s.streamId, PUSH_REQ_ID, { kind: 'bell' })
+            pipe.push(s.streamId, cmdReqId, { kind: 'commandsReply', commands: [] })
           }
         },
       }),
     )
     pipe.push(s.streamId, PUSH_REQ_ID, { kind: 'streamClosed', reason: 'ended' })
-    expect(sawCallback).toBe(true)
+    expect(events).toEqual(['streamClosed'])
     await expect(pending).rejects.toThrow(DisconnectedError)
-    expect(rpcSettledDuringCallback).toBe(true)
     client.close()
   })
 })

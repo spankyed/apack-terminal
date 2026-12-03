@@ -25,8 +25,9 @@ const KITTY_TRAILER_MAGIC: [u8; 8] = *b"APKKTX1\0";
 /// Bytes of the engine's trailer: each screen's transfer count (`u64` LE), a 2-bit mask of screens
 /// whose transfer is to be ended (`bit 0` primary, `bit 1` alternate, valid values `0..=3`), where
 /// the parser is relative to APC strings (`0` outside, `1` just opened, `2` in a Kitty command, `3`
-/// in another), then [`KITTY_TRAILER_MAGIC`].
-pub(crate) const KITTY_TRAILER_LEN: usize = 8 + 8 + 1 + 1 + KITTY_TRAILER_MAGIC.len();
+/// in another), one byte for the in-flight Kitty control-header parser ([`super::KittyCmd`]), then
+/// [`KITTY_TRAILER_MAGIC`].
+pub(crate) const KITTY_TRAILER_LEN: usize = 8 + 8 + 1 + 1 + 1 + KITTY_TRAILER_MAGIC.len();
 
 /// What the engine counts of the Kitty transfers in flight ([`super::KittyTransfers`]), appended to
 /// the library's snapshot so a terminal restored from it ends a transfer where the one it was
@@ -37,6 +38,7 @@ pub(crate) struct KittyTrailer {
     pub(crate) bytes: [u64; 2],
     pub(crate) abort_pending: [bool; 2],
     pub(crate) apc: ApcState,
+    pub(crate) cmd: super::KittyCmd,
 }
 
 impl KittyTrailer {
@@ -56,18 +58,20 @@ impl KittyTrailer {
             ApcState::Kitty => 2,
             ApcState::Other => 3,
         };
-        out[18..].copy_from_slice(&KITTY_TRAILER_MAGIC);
+        out[18] = self.cmd.encode();
+        out[19..].copy_from_slice(&KITTY_TRAILER_MAGIC);
         out
     }
 
     /// Splits `snapshot` into the library's snapshot and the engine's trailer; one without a
-    /// trailer (or with a screen or APC byte out of range) is all the library's, with nothing counted.
+    /// trailer (or with a screen, APC, or cmd byte out of range) is all the library's, with nothing
+    /// counted.
     pub(crate) fn split(snapshot: &[u8]) -> (&[u8], Self) {
         let Some(at) = snapshot.len().checked_sub(KITTY_TRAILER_LEN) else {
             return (snapshot, Self::default());
         };
         let (library, trailer) = snapshot.split_at(at);
-        if trailer[18..] != KITTY_TRAILER_MAGIC {
+        if trailer[19..] != KITTY_TRAILER_MAGIC {
             return (snapshot, Self::default());
         }
         if trailer[16] > 3 {
@@ -81,8 +85,11 @@ impl KittyTrailer {
             3 => ApcState::Other,
             _ => return (snapshot, Self::default()),
         };
+        let Some(cmd) = super::KittyCmd::decode(trailer[18]) else {
+            return (snapshot, Self::default());
+        };
         let count = |b: &[u8]| u64::from_le_bytes(b.try_into().expect("8 bytes"));
-        (library, Self { bytes: [count(&trailer[0..8]), count(&trailer[8..16])], abort_pending, apc })
+        (library, Self { bytes: [count(&trailer[0..8]), count(&trailer[8..16])], abort_pending, apc, cmd })
     }
 }
 
@@ -125,8 +132,12 @@ impl GhosttyEngine {
             return Err(GhosttyError { call: "export_snapshot", code: sys::Result::OUT_OF_SPACE });
         }
         GhosttyError::check("ghostty_snapshot_encode", res)?;
-        let trailer =
-            KittyTrailer { bytes: self.kitty.bytes, abort_pending: self.kitty.abort_pending, apc: self.kitty.apc };
+        let trailer = KittyTrailer {
+            bytes: self.kitty.bytes,
+            abort_pending: self.kitty.abort_pending,
+            apc: self.kitty.apc,
+            cmd: self.kitty.cmd,
+        };
         cap.out.extend_from_slice(&trailer.encode());
         Ok(cap.out)
     }
@@ -203,9 +214,9 @@ impl GhosttyEngine {
                 self.raw_images_gen = super::ffi_queries::query_images_generation(self.handle);
                 self.kitty = super::KittyTransfers {
                     apc: trailer.apc,
+                    cmd: trailer.cmd,
                     bytes: trailer.bytes,
-                    image_bytes: super::ffi_queries::image_bytes_per_screen(self.handle),
-                    generation: 0,
+                    generation: self.raw_images_gen,
                     abort_pending: trailer.abort_pending,
                     aborted: 0,
                 };

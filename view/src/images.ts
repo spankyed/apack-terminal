@@ -133,7 +133,7 @@ export class ImageCache {
   private async runBoundedDecode(
     data: ImageBlobData,
   ): Promise<{ readonly source: CanvasImageSource; readonly width: number; readonly height: number } | null> {
-    if (this.activeDecodes >= MAX_CONCURRENT_DECODES) {
+    while (!this.disposed && this.activeDecodes >= MAX_CONCURRENT_DECODES) {
       await new Promise<void>((resolve) => {
         this.decodeWaiters.push(resolve)
       })
