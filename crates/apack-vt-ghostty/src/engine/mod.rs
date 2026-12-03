@@ -1,11 +1,13 @@
 //! [`GhosttyEngine`] implementing [`apack_core::vt::VtEngine`] on unmodified `ghostty-vt-rs-sys`.
 
+mod alloc;
 mod callbacks;
 mod ffi_queries;
 mod render;
 mod snapshot;
 mod vt_impl;
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
@@ -18,6 +20,8 @@ use crate::error::GhosttyError;
 use crate::image_store::{ImageStore, install_png_decoder};
 use crate::input::InputEncoders;
 
+#[cfg(test)]
+pub(crate) use alloc::{SNAPSHOT_DECODE_MAX_BYTES, live_allocators};
 #[cfg(test)]
 pub(crate) use callbacks::{escape_osc633_field, ffi_guard, sanitize_osc633_body};
 #[cfg(test)]
@@ -117,6 +121,8 @@ impl GhosttyConfig {
 /// `noalias`) so C FFI `USERDATA` pointers remain valid under Stacked/Tree Borrows across `&mut self`.
 struct CallbackState {
     events: Vec<VtEvent>,
+    /// Set by a full reset (RIS); taken after each write.
+    full_reset: bool,
     cols: u16,
     rows: u16,
     cell_px: CellPx,
@@ -193,10 +199,48 @@ struct ImageSyncCache {
     virtual_lowest: HashMap<u32, (u32, (u32, u32))>,
 }
 
+/// Where the parser is relative to APC strings, as the write stops at their start and end show.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum ApcState {
+    #[default]
+    Outside,
+    /// An APC string has started; its first byte is not yet written.
+    Opened,
+    /// Inside an APC whose first byte is `G` (a Kitty graphics command).
+    Kitty,
+    /// Inside another APC (or SOS/PM) string.
+    Other,
+}
+
+/// Bytes of Kitty graphics APCs written to each screen since that screen's transfer was last known
+/// to have ended: its stored image bytes changed (an image was stored or deleted, which ends an
+/// in-flight load), the terminal was fully reset, or the engine ended the transfer itself.
+///
+/// `libghostty-vt` buffers a chunked transfer (`m=1`) without counting it against the Kitty storage
+/// limit and exposes neither its size nor a limit for it (about 400 MB per screen). A transfer
+/// that cannot fit the storage limit once decoded can never be stored, so past
+/// [`crate::KITTY_TRANSFER_MAX_BYTES`] the engine ends it with an empty final chunk (`m=0`, no
+/// payload), which makes the library release the buffer. Only the first byte of each APC is read;
+/// no keys are parsed.
+#[derive(Debug, Default)]
+pub(super) struct KittyTransfers {
+    apc: ApcState,
+    /// Bytes per screen (`[primary, alternate]`).
+    bytes: [u64; 2],
+    /// Stored image bytes per screen after the last write that changed the storage.
+    image_bytes: [u64; 2],
+    /// Kitty storage generation after the last write.
+    generation: u64,
+    /// The screen whose transfer is to be ended at the next ground.
+    abort_pending: Option<usize>,
+    /// Transfers ended for going past the limit, since the engine was created or last restored.
+    aborted: u64,
+}
+
 /// `libghostty-vt` terminal emulator implementing [`VtEngine`].
 ///
 /// Field safety: `Drop` explicitly frees `active_top`, `render_rows`, `render_state`, and
-/// `handle` strictly BEFORE Rust drops the `callbacks` [`CallbackBox`] field.
+/// `handle` strictly BEFORE Rust drops the `callbacks` [`CallbackBox`] and `alloc` fields.
 pub struct GhosttyEngine {
     handle: sys::Terminal,
     render_state: sys::RenderState,
@@ -204,7 +248,8 @@ pub struct GhosttyEngine {
     active_top: sys::TrackedGridRef,
     encoders: InputEncoders,
     image_store: Arc<Mutex<ImageStore>>,
-    image_cache: ImageSyncCache,
+    /// Synced from the screen's Kitty storage when read (`ensure_images_synced`), not per feed.
+    image_cache: RefCell<ImageSyncCache>,
     size: GridSize,
     cell_px: CellPx,
     scrollback_lines_limit: usize,
@@ -227,6 +272,21 @@ pub struct GhosttyEngine {
     viewport_hashes: Vec<u64>,
     cursor_defaults: Option<(CursorShape, bool)>,
     sync_output_held: bool,
+    /// The allocator `handle` allocates through (freed after `handle`).
+    alloc: alloc::CappedAllocator,
+    /// Image cache syncs run so far.
+    image_syncs: Cell<u64>,
+    /// Reads viewport rows' hyperlink URIs when their hashes are refreshed.
+    link_reader: crate::rows::LinkReader,
+    /// URIs read anew while extracting rows ([`crate::rows::LinkReader::new_reads`]).
+    extract_uri_reads: Cell<u64>,
+    /// Kitty storage generation last checked against [`crate::MAX_IMAGE_PLACEMENTS`].
+    placement_cap_gen: u64,
+    /// Set when the screen holds more placements than the cap and the parser was not at ground to
+    /// delete them: the next write stops at ground so they can be.
+    placement_cap_pending: bool,
+    /// Kitty transfers in flight, per screen ([`KittyTransfers`]).
+    kitty: KittyTransfers,
     callbacks: CallbackBox,
 }
 
@@ -240,9 +300,16 @@ impl GhosttyEngine {
         install_png_decoder();
 
         let mut handle: sys::Terminal = std::ptr::null_mut();
-        // SAFETY: `handle` is a valid out-pointer; null allocator uses the library default.
+        let terminal_alloc = alloc::CappedAllocator::new(usize::MAX);
+        // SAFETY: `handle` is a valid out-pointer; `terminal_alloc` outlives `handle` (kept in
+        // `Self::alloc`, freed after `handle`, or dropped below only after `handle` is freed).
         let res = unsafe {
-            sys::ghostty_terminal_new(std::ptr::null(), &raw mut handle, config.size.cols.get(), config.size.rows.get())
+            sys::ghostty_terminal_new(
+                terminal_alloc.as_ptr(),
+                &raw mut handle,
+                config.size.cols.get(),
+                config.size.rows.get(),
+            )
         };
         GhosttyError::check("ghostty_terminal_new", res)?;
         if handle.is_null() {
@@ -298,6 +365,7 @@ impl GhosttyEngine {
 
         let callbacks = CallbackBox::new(CallbackState {
             events: Vec::new(),
+            full_reset: false,
             cols: config.size.cols.get(),
             rows: config.size.rows.get(),
             cell_px: config.cell_px,
@@ -312,7 +380,7 @@ impl GhosttyEngine {
             active_top,
             encoders,
             image_store,
-            image_cache: ImageSyncCache::default(),
+            image_cache: RefCell::new(ImageSyncCache::default()),
             size: config.size,
             cell_px: config.cell_px,
             scrollback_lines_limit: config.scrollback_lines,
@@ -333,6 +401,13 @@ impl GhosttyEngine {
             viewport_hashes: vec![0u64; usize::from(config.size.rows.get())],
             cursor_defaults: None,
             sync_output_held: false,
+            alloc: terminal_alloc,
+            image_syncs: Cell::new(0),
+            link_reader: crate::rows::LinkReader::default(),
+            extract_uri_reads: Cell::new(0),
+            placement_cap_gen: 0,
+            placement_cap_pending: false,
+            kitty: KittyTransfers::default(),
             callbacks,
         };
         engine.configure_handle(engine.handle, false)?;
@@ -425,6 +500,42 @@ impl GhosttyEngine {
             read_u16(self.handle, sys::TerminalData::COLS).unwrap_or(0),
             read_u16(self.handle, sys::TerminalData::ROWS).unwrap_or(0),
         )
+    }
+
+    /// Bytes of Kitty APCs written to the active screen during its in-flight transfer.
+    #[cfg(test)]
+    pub(crate) fn kitty_transfer_bytes(&self) -> u64 {
+        self.kitty.bytes[usize::from(self.alt_screen)]
+    }
+
+    /// Kitty transfers ended for going past [`crate::KITTY_TRANSFER_MAX_BYTES`].
+    #[cfg(test)]
+    pub(crate) fn kitty_transfers_aborted(&self) -> u64 {
+        self.kitty.aborted
+    }
+
+    /// Image cache syncs run so far.
+    #[cfg(test)]
+    pub(crate) fn image_syncs(&self) -> u64 {
+        self.image_syncs.get()
+    }
+
+    /// The hash a viewport refresh gives active row `row`.
+    #[cfg(test)]
+    pub(crate) fn viewport_row_hash(&mut self, row: u32) -> u64 {
+        ffi_queries::hash_viewport_row(self.handle, row, self.size.cols.get(), &mut self.link_reader)
+    }
+
+    /// Hyperlink URIs read anew (hashed or decoded) by refreshes and extraction so far.
+    #[cfg(test)]
+    pub(crate) fn uri_reads(&self) -> u64 {
+        self.link_reader.new_reads + self.extract_uri_reads.get()
+    }
+
+    /// Kitty placements the active screen holds, per image ID.
+    #[cfg(test)]
+    pub(crate) fn placement_counts(&self) -> HashMap<u32, usize> {
+        ffi_queries::placement_counts(self.handle).unwrap_or_default()
     }
 
     #[cfg(test)]

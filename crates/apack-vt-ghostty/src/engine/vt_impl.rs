@@ -10,7 +10,7 @@ use ghostty_vt_rs_sys as sys;
 use crate::MAX_IMAGE_PLACEMENTS;
 use crate::input::{encode_focus, encode_paste};
 use crate::placeholders::PLACEHOLDER;
-use crate::rows::extract_row;
+use crate::rows::{LinkReader, extract_row};
 
 use super::GhosttyEngine;
 use super::ffi_queries::{
@@ -134,37 +134,57 @@ impl VtEngine for GhosttyEngine {
     }
 
     fn extract_viewport_rows(&self, rows: &[u16], out: &mut Vec<PackedRow>) {
+        self.ensure_images_synced();
         let cols = self.size.cols.get();
         let mut resolver = |img_id, pid| self.resolve_virtual(img_id, pid);
+        let mut links = LinkReader::default();
         for &r in rows {
             if r >= self.size.rows.get() {
                 continue;
             }
             let abs = self.first_active_line.saturating_add(u64::from(r));
-            if let Some(packed) =
-                extract_row(self.handle, sys::PointTag::ACTIVE, u32::from(r), cols, abs, self.cell_px, &mut resolver)
-            {
+            if let Some(packed) = extract_row(
+                self.handle,
+                sys::PointTag::ACTIVE,
+                u32::from(r),
+                cols,
+                abs,
+                self.cell_px,
+                &mut resolver,
+                &mut links,
+            ) {
                 out.push(packed);
             }
         }
+        self.extract_uri_reads.set(self.extract_uri_reads.get().saturating_add(links.new_reads));
     }
 
     fn extract_history_rows(&self, from_line: u64, count: u32, max_bytes: usize, out: &mut Vec<PackedRow>) {
+        self.ensure_images_synced();
         let cols = self.size.cols.get();
         let mut resolver = |img_id, pid| self.resolve_virtual(img_id, pid);
+        let mut links = LinkReader::default();
         let (mut scratch, mut used_bytes, initial_len) = (apack_proto::codec::Writer::new(), 32usize, out.len());
         for offset in 0..u64::from(count) {
             let abs = from_line.saturating_add(offset);
             let Some(screen_y) = self.epoch_to_screen_row(abs) else {
                 break;
             };
-            if let Some(packed) =
-                extract_row(self.handle, sys::PointTag::SCREEN, screen_y, cols, abs, self.cell_px, &mut resolver)
-                && !push_row_within_budget(packed, initial_len, &mut used_bytes, max_bytes, &mut scratch, out)
+            if let Some(packed) = extract_row(
+                self.handle,
+                sys::PointTag::SCREEN,
+                screen_y,
+                cols,
+                abs,
+                self.cell_px,
+                &mut resolver,
+                &mut links,
+            ) && !push_row_within_budget(packed, initial_len, &mut used_bytes, max_bytes, &mut scratch, out)
             {
                 break;
             }
         }
+        self.extract_uri_reads.set(self.extract_uri_reads.get().saturating_add(links.new_reads));
     }
 
     fn word_at(&self, pos: CellPos, delimiters: &str) -> Option<CellSpan> {
@@ -283,6 +303,11 @@ impl VtEngine for GhosttyEngine {
         out
     }
 
+    /// `libghostty-vt` reports every occurrence, overlapping ones included.
+    fn search_matches_overlap(&self) -> bool {
+        true
+    }
+
     fn search_lines(
         &self,
         from_line: u64,
@@ -397,9 +422,11 @@ pub(crate) fn coalesce_feed_events(raw: Vec<VtEvent>, out: &mut Vec<VtEvent>) {
 
 impl GhosttyEngine {
     pub(crate) fn images_capped(&self, max_placements: usize) -> Vec<ImagePlacement> {
+        self.ensure_images_synced();
         let Some(graphics) = query_graphics(self.handle) else {
             return Vec::new();
         };
+        let cache = self.image_cache.borrow();
         let mut iter: sys::KittyGraphicsPlacementIterator = std::ptr::null_mut();
         // SAFETY: `iter` is a valid out-pointer; freed below.
         if unsafe { sys::ghostty_kitty_graphics_placement_iterator_new(std::ptr::null(), &raw mut iter) }
@@ -431,7 +458,7 @@ impl GhosttyEngine {
                     continue;
                 }
                 let img_gen = query_image_generation(img);
-                let Some(&(blob, _img_w, _img_h)) = self.image_cache.blobs.get(&(id, img_gen)) else {
+                let Some(&(blob, _img_w, _img_h)) = cache.blobs.get(&(id, img_gen)) else {
                     continue;
                 };
                 let mut rect = sys::Selection::default();
@@ -520,8 +547,10 @@ impl GhosttyEngine {
     /// Returns all content hashes currently cached for live Kitty images (both direct placements
     /// and virtual `U=1` Unicode placeholder placements).
     pub fn active_image_blobs(&self) -> Vec<apack_proto::types::BlobHash> {
-        let mut out = Vec::with_capacity(self.image_cache.blobs.len());
-        for &(blob, _, _) in self.image_cache.blobs.values() {
+        self.ensure_images_synced();
+        let cache = self.image_cache.borrow();
+        let mut out = Vec::with_capacity(cache.blobs.len());
+        for &(blob, _, _) in cache.blobs.values() {
             if !out.contains(&blob) {
                 out.push(blob);
             }

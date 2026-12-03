@@ -143,16 +143,17 @@ pub(crate) fn drain_windows_pty_writes(sess: &mut LiveSession) {
 }
 
 impl ShardRunner {
-    /// Drains ready Windows ConPTY output (respecting `is_pty_paused`) and pending input writes.
+    /// Drains ready Windows ConPTY output (respecting `may_read_pty`) and pending input writes.
     /// Returns `true` when at least one unpaused session exhausted its per-turn read quantum,
     /// signalling the shard loop to immediately spin another turn without sleeping.
     pub(crate) fn drain_windows_ptys(&mut self, budget: usize) -> bool {
         let ids: Vec<SessionId> = self.sessions.keys().copied().collect();
+        let turn = self.turn;
         let mut any_exhausted = false;
         for session_id in ids {
             let mut chunks = Vec::new();
             let (hit_eof, exhausted) = match self.sessions.get(&session_id) {
-                Some(sess) if !sess.is_pty_paused() => match sess.pty.as_ref() {
+                Some(sess) if sess.may_read_pty(turn) => match sess.pty.as_ref() {
                     Some(LivePty::Windows { bridge, eof: false, .. }) => {
                         drain_conpty_quantum(bridge, budget, |bytes| chunks.push(bytes.to_vec()))
                     }

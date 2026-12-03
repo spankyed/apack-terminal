@@ -8,9 +8,10 @@ use crate::error::GhosttyError;
 use crate::input::query_mode;
 use crate::{SESSION_IMAGE_STORAGE_BYTES, UNKNOWN_OSC_MAX_BYTES};
 
+use super::alloc::CappedAllocator;
 use super::callbacks::{
     cb_bell, cb_clipboard_write, cb_notification, cb_program_status, cb_progress, cb_pwd_changed, cb_render_hold,
-    cb_semantic_prompt, cb_size, cb_title_changed, cb_unknown_sequence, cb_write_pty, ffi_guard,
+    cb_reset, cb_semantic_prompt, cb_size, cb_title_changed, cb_unknown_sequence, cb_write_pty, ffi_guard,
 };
 use super::ffi_queries::{handle_at_ground, query_alt_screen, query_scrollback_rows, read_u16, track_active_top};
 use super::vt_impl::apply_cursor_defaults;
@@ -64,11 +65,41 @@ impl GhosttyEngine {
     /// All-or-nothing: validates geometry, decodes all records, re-applies hardened broker settings
     /// (preserving restored DEC mode 12 cursor blink state), and swaps handles only after every step
     /// succeeds, leaving `self` completely intact on any error.
+    ///
+    /// Whatever sizes the snapshot declares, decoding it holds at most
+    /// [`SNAPSHOT_DECODE_MAX_BYTES`](super::alloc::SNAPSHOT_DECODE_MAX_BYTES) (a decode that would
+    /// hold more fails with `OUT_OF_MEMORY`).
     pub fn restore_snapshot(&mut self, snapshot: &[u8]) -> Result<(), GhosttyError> {
+        self.restore_snapshot_capped(snapshot, super::alloc::SNAPSHOT_DECODE_MAX_BYTES).0
+    }
+
+    /// [`Self::restore_snapshot`] decoding within `max_bytes`; also returns the most bytes the
+    /// decode held at once and the allocations it was refused.
+    pub(crate) fn restore_snapshot_capped(
+        &mut self,
+        snapshot: &[u8],
+        max_bytes: usize,
+    ) -> (Result<(), GhosttyError>, (usize, u64)) {
+        // Declared first so it is dropped last: after the decoder and any terminal using it are freed.
+        let alloc = CappedAllocator::new(max_bytes);
+        let res = self.restore_snapshot_with(snapshot, &alloc);
+        let usage = alloc.usage();
+        if res.is_ok() {
+            // The decode is over: the terminal is held to the engine's own limits from here. The old
+            // handle's allocator, if it had one, goes now: the old handle is already freed.
+            alloc.uncap();
+            self.alloc = alloc;
+        }
+        (res, usage)
+    }
+
+    fn restore_snapshot_with(&mut self, snapshot: &[u8], alloc: &CappedAllocator) -> Result<(), GhosttyError> {
         let mut decoder: sys::SnapshotDecoder = std::ptr::null_mut();
-        // SAFETY: `decoder` is a valid out-pointer; `snapshot` outlives the decoder below.
+        // SAFETY: `decoder` is a valid out-pointer; `snapshot` outlives the decoder below, and `alloc`
+        // outlives the decoder and the terminal it returns (kept in `self.alloc` on success,
+        // dropped by the caller only after both are freed on failure).
         GhosttyError::check("ghostty_snapshot_decoder_new_buf", unsafe {
-            sys::ghostty_snapshot_decoder_new_buf(std::ptr::null(), &raw mut decoder, snapshot.as_ptr(), snapshot.len())
+            sys::ghostty_snapshot_decoder_new_buf(alloc.as_ptr(), &raw mut decoder, snapshot.as_ptr(), snapshot.len())
         })?;
         let image_limit: u64 = if self.allow_images { SESSION_IMAGE_STORAGE_BYTES } else { 0 };
         let continuation_cap: usize = CONTINUATION_MAX_BYTES;
@@ -199,13 +230,21 @@ impl GhosttyEngine {
         self.dirty_rows.clear();
         self.scroll_delta = 0;
         self.encoders.reset_cache();
-        self.image_cache.images_gen = 0;
-        self.image_cache.blobs.clear();
-        self.image_cache.virtual_named.clear();
-        self.image_cache.virtual_lowest.clear();
+        let cache = self.image_cache.get_mut();
+        cache.images_gen = 0;
+        cache.blobs.clear();
+        cache.virtual_named.clear();
+        cache.virtual_lowest.clear();
         self.gens.images = self.gens.images.saturating_add(1);
-        self.sync_images_cache();
-        self.raw_images_gen = self.image_cache.images_gen;
+        self.raw_images_gen = super::ffi_queries::query_images_generation(self.handle);
+        // A restored terminal has no Kitty transfer in flight, and ended transfers count anew. What it
+        // stores needs no noting here: the write after a restore is never inside a counted APC (one is
+        // counted only from the write after the one that opens it), and that write reads the stored
+        // bytes, since a terminal holding images has a storage generation other than 0.
+        self.kitty = super::KittyTransfers::default();
+        // The restored placements are checked against the cap on the next feed.
+        self.placement_cap_gen = 0;
+        self.placement_cap_pending = false;
         self.refresh_render_state(true, 0);
         Ok(())
     }
@@ -235,6 +274,7 @@ impl GhosttyEngine {
             (sys::TerminalOption::PROGRESS_REPORT, cb_progress as *const std::ffi::c_void, "PROGRESS_REPORT"),
             (sys::TerminalOption::PROGRAM_STATUS, cb_program_status as *const std::ffi::c_void, "PROGRAM_STATUS"),
             (sys::TerminalOption::UNKNOWN_SEQUENCE, cb_unknown_sequence as *const std::ffi::c_void, "UNKNOWN_SEQUENCE"),
+            (sys::TerminalOption::RESET, cb_reset as *const std::ffi::c_void, "RESET"),
         ] {
             // SAFETY: each callback matches the exact `extern "C"` signature for its `TerminalOption`.
             GhosttyError::check(name, unsafe { sys::ghostty_terminal_set(handle, opt, func) })?;

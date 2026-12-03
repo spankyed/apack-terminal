@@ -39,7 +39,7 @@ exclude_re = [
     #    `check-exclusions` holds this pattern to the one that pass runs.
     '^crates/apack-os/src/signal\.rs:[0-9]+:[0-9]+: replace (find_descendant_leader|still_running|kill_target|KillTarget::at) .*|^crates/apack-os/src/signal\.rs:.* in (find_descendant_leader|still_running|kill_target|KillTarget::at)$',
     # 2. Disjoint single-bit POSIX/Win32/Ghostty flags produce identical bitmasks under `|` and `^`.
-    "crates/apack-vt-ghostty/src/engine/render.rs:.*replace \\| with \\^ in GhosttyEngine::feed_inner",
+    "crates/apack-vt-ghostty/src/engine/render.rs:.*replace \\| with \\^ in GhosttyEngine::feed_paced",
     "crates/apack-os/src/signal.rs:.*replace \\| with \\^ in probe_child_exit_unreaped",
     "crates/apack-os/src/transport.rs:.*replace \\| with \\^ in acquire_socket_hold",
     "crates/apack-os/src/image_sources/posix.rs:.*replace \\| with \\^$",
@@ -65,4 +65,11 @@ exclude_re = [
     #    `MappedGuard` in `Drop` leaks a kernel resource not observable by functional assertions.
     "crates/apack-os/src/security_windows.rs:.*<impl Drop for (TokenHandle|LocalMem)>::drop",
     "crates/apack-os/src/image_sources/posix.rs:.*<impl Drop for MappedGuard>::drop",
+    # 6. `LinkReader::read`'s guards are defensive. libghostty-vt keeps an OSC 8 URI of at most 2,046
+    #    bytes (its OSC buffer is 2,048 bytes with `8;`) and never an empty one: a longer or empty URI
+    #    links nothing (bisected and pinned by `osc8_uris_the_library_keeps_are_short_and_never_empty`).
+    #    So a linked cell's URI is never longer than `ROW_LINK_BYTES` (64 KiB) or empty, and the
+    #    second read, sized to the length the library reported, succeeds: no input reaches them.
+    "crates/apack-vt-ghostty/src/rows.rs:.*replace > with (==|>=) in LinkReader::read",
+    "crates/apack-vt-ghostty/src/rows.rs:.*replace \\|\\| with && in LinkReader::read",
 ]

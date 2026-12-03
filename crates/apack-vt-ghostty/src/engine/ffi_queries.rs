@@ -6,7 +6,7 @@ use apack_proto::types::{BlobHash, ImagePlacement, PaletteOverrides, Rgb};
 use ghostty_vt_rs_sys as sys;
 
 use crate::error::GhosttyError;
-use crate::rows::{ROW_LINK_BYTES, pack_color, pack_style_flags};
+use crate::rows::{LinkRead, LinkReader, pack_color, pack_style_flags};
 
 use super::callbacks::percent_decode;
 
@@ -16,7 +16,9 @@ const CLUSTER_CODEPOINTS: usize = 16;
 
 /// Hashes all visually observable state of viewport row `row` (wrap/prompt flags, cells, AND
 /// side-table styles, grapheme continuations, and hyperlink URIs guarded by fast row-level flags).
-pub(super) fn hash_viewport_row(handle: sys::Terminal, row: u32, cols: u16) -> u64 {
+///
+/// A run of cells under one hyperlink hashes its URI once ([`LinkReader`]).
+pub(super) fn hash_viewport_row(handle: sys::Terminal, row: u32, cols: u16, links: &mut LinkReader) -> u64 {
     const PRIME: u64 = 0x0000_0100_0000_01b3;
     let point = sys::Point {
         tag: sys::PointTag::ACTIVE,
@@ -46,7 +48,8 @@ pub(super) fn hash_viewport_row(handle: sys::Terminal, row: u32, cols: u16) -> u
     let mut h: u64 =
         0xcbf2_9ce4_8422_2325u64.wrapping_add(u64::from(wrapped)).wrapping_mul(PRIME).wrapping_add(u64::from(prompt));
     let safe_cols = safe_row_col_limit(handle, sys::PointTag::ACTIVE, row, cols);
-    let mut link_scratch: Vec<u8> = Vec::new();
+    links.forget();
+    let mut link_digest = 0u64;
     for col in 0..safe_cols {
         grid_ref.x = col;
         let mut cell: sys::Cell = 0;
@@ -93,36 +96,14 @@ pub(super) fn hash_viewport_row(handle: sys::Terminal, row: u32, cols: u16) -> u
             // SAFETY: `HAS_HYPERLINK` writes a `bool`.
             let _ = unsafe { sys::ghostty_cell_get(cell, sys::CellData::HAS_HYPERLINK, (&raw mut linked).cast()) };
             if linked {
-                let mut short = [0u8; 256];
-                let mut written = 0usize;
-                // SAFETY: `short` is valid for `short.len()` bytes.
-                let res = unsafe {
-                    sys::ghostty_grid_ref_hyperlink_uri(
-                        &raw const grid_ref,
-                        short.as_mut_ptr(),
-                        short.len(),
-                        &raw mut written,
-                    )
-                };
-                let slice: &[u8] = match res {
-                    sys::Result::SUCCESS => &short[..written.min(short.len())],
-                    sys::Result::OUT_OF_SPACE => {
-                        link_scratch.resize(written.min(ROW_LINK_BYTES), 0);
-                        // SAFETY: `link_scratch` has `link_scratch.len()` bytes.
-                        let r2 = unsafe {
-                            sys::ghostty_grid_ref_hyperlink_uri(
-                                &raw const grid_ref,
-                                link_scratch.as_mut_ptr(),
-                                link_scratch.len(),
-                                &raw mut written,
-                            )
-                        };
-                        if r2 == sys::Result::SUCCESS { &link_scratch[..written.min(link_scratch.len())] } else { &[] }
+                match links.read(&grid_ref) {
+                    LinkRead::None => {}
+                    LinkRead::Same => h = h.wrapping_mul(PRIME).wrapping_add(link_digest),
+                    LinkRead::New(uri) => {
+                        link_digest =
+                            uri.iter().fold(0xcbf2_9ce4_8422_2325u64, |d, &b| (d ^ u64::from(b)).wrapping_mul(PRIME));
+                        h = h.wrapping_mul(PRIME).wrapping_add(link_digest);
                     }
-                    _ => &[],
-                };
-                for &b in slice {
-                    h = h.wrapping_mul(PRIME).wrapping_add(u64::from(b));
                 }
             }
         }
@@ -277,6 +258,61 @@ pub(super) fn read_placement_u32(
     // SAFETY: caller passes only `uint32_t`-typed placement keys.
     let res = unsafe { sys::ghostty_kitty_graphics_placement_get(iter, key, (&raw mut val).cast()) };
     (res == sys::Result::SUCCESS).then_some(val)
+}
+
+/// Kitty image bytes each screen stores (`[primary, alternate]`; zero if they cannot be read).
+pub(super) fn image_bytes_per_screen(handle: sys::Terminal) -> [u64; 2] {
+    let mut usage =
+        sys::TerminalMemoryUsage { size: std::mem::size_of::<sys::TerminalMemoryUsage>(), ..Default::default() };
+    // SAFETY: `MEMORY_USAGE` writes a sized `GhosttyTerminalMemoryUsage`.
+    let res = unsafe { sys::ghostty_terminal_get(handle, sys::TerminalData::MEMORY_USAGE, (&raw mut usage).cast()) };
+    if res == sys::Result::SUCCESS { [usage.primary_image_bytes, usage.alternate_image_bytes] } else { [0, 0] }
+}
+
+/// Counts the active screen's Kitty placements per image ID (`None` if they cannot be read).
+pub(super) fn placement_counts(handle: sys::Terminal) -> Option<std::collections::HashMap<u32, usize>> {
+    let mut counts = std::collections::HashMap::new();
+    for_each_placement(handle, |iter| {
+        if let Some(id) = read_placement_u32(iter, sys::KittyGraphicsPlacementData::IMAGE_ID) {
+            *counts.entry(id).or_insert(0usize) += 1;
+        }
+    })
+    .then_some(counts)
+}
+
+/// How many Kitty placements the active screen holds, or `None` if the library could not say.
+/// Cheaper than [`placement_counts`]: nothing is read of each placement.
+pub(super) fn placement_total(handle: sys::Terminal) -> Option<usize> {
+    let mut total = 0usize;
+    for_each_placement(handle, |_| total += 1).then_some(total)
+}
+
+/// Calls `each` with the iterator positioned on each of the active screen's Kitty placements, and
+/// returns whether the library gave the placements to iterate.
+fn for_each_placement(handle: sys::Terminal, mut each: impl FnMut(sys::KittyGraphicsPlacementIterator)) -> bool {
+    let Some(graphics) = query_graphics(handle) else {
+        return false;
+    };
+    let mut iter: sys::KittyGraphicsPlacementIterator = std::ptr::null_mut();
+    // SAFETY: `iter` is a valid out-pointer; freed below.
+    if unsafe { sys::ghostty_kitty_graphics_placement_iterator_new(std::ptr::null(), &raw mut iter) }
+        != sys::Result::SUCCESS
+    {
+        return false;
+    }
+    // SAFETY: `PLACEMENT_ITERATOR` fills `iter` from `graphics`, which is live for this call.
+    let filled = unsafe {
+        sys::ghostty_kitty_graphics_get(graphics, sys::KittyGraphicsData::PLACEMENT_ITERATOR, (&raw mut iter).cast())
+    };
+    if filled == sys::Result::SUCCESS {
+        // SAFETY: iterating placements while nothing writes to `handle`.
+        while unsafe { sys::ghostty_kitty_graphics_placement_next(iter) } {
+            each(iter);
+        }
+    }
+    // SAFETY: freeing the iterator once.
+    unsafe { sys::ghostty_kitty_graphics_placement_iterator_free(iter) };
+    filled == sys::Result::SUCCESS
 }
 
 pub(super) fn copy_kitty_pixels(img: sys::KittyGraphicsImage) -> Option<(u32, u32, u8, Vec<u8>)> {

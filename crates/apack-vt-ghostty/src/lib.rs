@@ -19,14 +19,59 @@ pub use engine::{GhosttyConfig, GhosttyEngine, NamedImageProbe, VtFeatures, feat
 pub use error::GhosttyError;
 pub use image_store::{BlobChunk, ImageStore, decode_png_rgba, encode_png_rgba};
 
-/// Maximum cached/reported Kitty image placements per session (aligned with `MAX_IMAGES_REPLY`).
+/// Most Kitty image placements a session's screen keeps (aligned with `MAX_IMAGES_REPLY`, the most
+/// one `Images` reply can carry). Past it, the placements of the image with the most are deleted
+/// until the screen is back under it, so the library's own work per placement stays bounded.
 pub const MAX_IMAGE_PLACEMENTS: usize = apack_proto::MAX_IMAGES_REPLY;
+
+/// Largest slice of input the engine writes to `libghostty-vt` at once (`4 KiB`): the Kitty
+/// placement cap is checked between slices, and a paced feed reads its clock between them.
+pub const MAX_FEED_SLICE_BYTES: usize = 4096;
+
+/// Most `ESC` bytes one slice holds (`4`): a slice ends before the next one.
+///
+/// What a sequence costs can be far more than its bytes (`DECCOLM` reflows the whole scrollback
+/// from 5 bytes, about a millisecond over 10,000 lines), so a slice's bytes alone do not bound what
+/// it costs: 4 KiB of cheap output followed by 4 KiB of `DECCOLM` is hundreds of reflows in one
+/// slice. Every sequence leaves ground with an `ESC` (an 8-bit introducer at ground is UTF-8 text),
+/// so a slice of at most this many `ESC`s runs at most this many sequences, each bounded by its own
+/// cap. Where a slice is cut never changes the terminal: `libghostty-vt` parses it all the same.
+pub const MAX_FEED_SLICE_ESCAPES: usize = 4;
+
+/// Length of the slice `window` begins with that holds at most [`MAX_FEED_SLICE_ESCAPES`] `ESC`
+/// bytes: up to the next one past that, or all of it (never `0` for a window that is not empty).
+#[must_use]
+pub(crate) fn escape_capped_len(window: &[u8]) -> usize {
+    // Most windows (text, an image's payload) hold no `ESC`: `contains` finds that with libcore's
+    // memchr, and the loop is plain so it stays cheap in an unoptimized build too.
+    if !window.contains(&0x1b) {
+        return window.len();
+    }
+    let mut seen = 0;
+    for (at, &byte) in window.iter().enumerate() {
+        if byte == 0x1b {
+            if seen == MAX_FEED_SLICE_ESCAPES {
+                return at;
+            }
+            seen += 1;
+        }
+    }
+    window.len()
+}
 
 /// Default broker-wide deduplicated image store cap (`256 MiB`).
 pub const GLOBAL_IMAGE_STORE_BYTES: usize = 256 << 20;
 
 /// Per-session `libghostty-vt` Kitty graphics storage limit (`64 MiB`).
 pub const SESSION_IMAGE_STORAGE_BYTES: u64 = 64 << 20;
+
+/// Most bytes of Kitty graphics APCs a screen may write during one transfer (about `90.7 MiB`):
+/// the base64 size of [`SESSION_IMAGE_STORAGE_BYTES`] plus a sixteenth for the chunks' own keys and
+/// terminators. A transfer past it could never be stored once decoded, so it is ended there.
+pub const KITTY_TRANSFER_MAX_BYTES: u64 = {
+    let base64 = SESSION_IMAGE_STORAGE_BYTES.div_ceil(3) * 4;
+    base64 + base64 / 16
+};
 
 /// Per-session `libghostty-vt` scrollback memory cap (`256 MiB`, matching v1 `HISTORY_BYTES`).
 pub const SCROLLBACK_MAX_BYTES: usize = 256 << 20;

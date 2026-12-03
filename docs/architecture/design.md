@@ -75,6 +75,22 @@ Repeatable throughput, frame-budget, scrollback, WAL, and proxy-RTT benchmarks l
     `apack_os::pty_poller::PtyPoller` (`epoll` on Linux via `pty_poller_epoll.rs`, `poll(2)` on macOS/BSD),
     draining at most `PTY_READ_QUANTUM_BYTES` (`256 KiB`) per session per tick so one flooding session cannot
     starve peer sessions on the same shard.
+  - **Per-session VT time budget:** what a PTY emits can cost the VT engine far more than its bytes
+    (`DECCOLM` reflows the whole scrollback from 16 bytes), and the broker does not parse VT bytes
+    ahead of `libghostty-vt` to recognise such sequences. Instead each read is fed in slices
+    (`GhosttyEngine::feed_paced`, at most `4 KiB`) with the clock read between them: once a session
+    has spent `4 ms` of VT time in a turn, what it read and has not fed waits in its backlog, its PTY
+    is not read again that turn, and the backlog is fed first next turn. A slice costing more than
+    `500 µs` shrinks the session's next slices to fit that at the rate it showed (down to one byte),
+    and cheap slices double them back, so a turn overruns the budget by at most one slice. A slice
+    also ends before its fifth `ESC` (`MAX_FEED_SLICE_ESCAPES`): every sequence leaves ground with
+    an `ESC`, so a slice runs at most four sequences, each bounded by its own cap, however cheap the
+    output before it was (sizing alone let 64 bytes of text grow the slice back for 4 KiB of
+    `DECCOLM`, hundreds of reflows in one slice). Where a slice is cut never changes the terminal:
+    `libghostty-vt` parses every byte as it would in one write. A session
+    that exits ends once its backlog is fed, and its PTY's tail is read only behind it. No option in
+    the shipped `libghostty-vt` headers pins mode 40 off (`MODE_DEFAULT` sets a reset default the
+    program can still change); pinning it would need an upstream option.
   - **Tier 0 mailbox lanes:** a shard's mailbox has a priority lane (`Shutdown`, `TeardownAll`, lease
     teardowns, `SetKept`, `Detach`, `CancelConnWaiters`, and the shard's own feedback) and one FIFO
     per client connection, which holds that client's requests (`Kill` among them) in the order it sent
@@ -109,6 +125,17 @@ Repeatable throughput, frame-budget, scrollback, WAL, and proxy-RTT benchmarks l
   - Broker and per-session lease reconnect grace timers
   - Idle session scrollback compression (`DEFAULT_IDLE_COMPRESS = 2 s`), graceful kill escalation
     (`DEFAULT_KILL_ESCALATE = 2 s`), and caller `Wait` deadlines
+
+- **Search and `Wait` cost:** `libghostty-vt` searches the whole terminal whatever rows are asked for, so
+  `WaitCondition::Text` waiters are checked after a feed by reading the lines it changed (expanded to whole
+  logical lines) once and looking for every waiter's text in them; only an epoch change searches the
+  whole terminal per waiter. A session keeps at most `MAX_SEARCH_WATCHES_PER_SESSION = 4` search
+  watches (one per stream); a `SetSearch` from another stream past that is refused with `ResourceLimit`.
+  A watch's counts are kept per line from deltas over the lines output changed. `libghostty-vt` reports
+  overlapping matches (`aa` three times in `aaaa`), so a line's matches never depend on where its logical
+  line starts; for an engine whose matches do not overlap (`VtEngine::search_matches_overlap` is `false`,
+  the default) the session also searches again the first logical line left after scrollback eviction and
+  the logical line after a changed range, whose starts those changes can move.
 
 ## Process-Tree & Lifetime Model (`apack-os`, `apack-core/src/lease.rs`)
 
@@ -194,9 +221,42 @@ Everything written into a PTY is treated as **hostile untrusted bytes**:
   safe symlinks (e.g., macOS `/var -> /private/var`) while refusing `/proc`/`/sys`/`/dev` (except `/dev/shm`),
   symlink loops, special filesystems, and non-regular files. Otherwise only inline payloads (`t=d`) are
   accepted.
-- **Push-synced image cache & content-addressed `ImageStore` (`256 MiB` LRU cap):** `GhosttyEngine` pushes
-  decoded Kitty image metadata into its bounded local cache on `&mut self` mutations (`feed` / `restore_snapshot`)
-  so viewport/history/placement reads are lock-free. Views (`@apackdev/terminal-view`) key WebGL2 GPU textures
+- **Kitty placement cap:** a screen keeps at most `MAX_IMAGE_PLACEMENTS = 4096` placements (the most one
+  `Images` reply carries), whatever the session's settings. The engine writes its input to `libghostty-vt`
+  in slices of at most `4 KiB` and counts the placements in the library's storage after each slice that
+  changed it; past the cap it deletes the placements of the image with the most (a Kitty `a=d,d=i`
+  command written at ground; off ground the next slice stops at ground first), then the next most, until
+  under it. The library's own work per placement grows with the placements kept, so the cap is what bounds
+  it (about `130 µs` per placement command at the cap).
+- **Unplaced Kitty images (needs upstream):** images transmitted without any placement (`a=t`) are
+  bounded only by the `64 MiB` pixel storage limit, which does not charge an image's own overhead
+  (about 400 bytes of resident memory each: a million 1×1 images hold about 400 MB). Nothing the
+  library exposes counts or evicts them without reading the commands' keys: the placement and
+  render-state image iterators list placements only, the storage generation comes from one counter
+  shared by every terminal in the process (so its steps do not count one terminal's images), the
+  memory figures count pixels only, and the only deletion that reaches them without an id is an id
+  range (`a=d,d=R`) that deletes every image. Bounding them needs an image-count limit, or overhead
+  charged to the storage limit, in `libghostty-vt`.
+- **Chunked Kitty transfers:** `libghostty-vt` buffers a chunked transfer (`m=1`) without charging it
+  to the storage limit and exposes neither its size nor a limit for it (it keeps about 400 MB per
+  screen). The engine always stops its writes at APC starts and ends, reads each APC's first byte
+  (`G` for a Kitty command; no keys are read), and counts the Kitty APC bytes each screen is written
+  until its stored image bytes change (an image stored or deleted ends a load), a full reset (RIS),
+  or the engine ends the transfer. Past `KITTY_TRANSFER_MAX_BYTES` (about `90.7 MiB`: the base64
+  size of the `64 MiB` storage limit plus a sixteenth for the chunks' keys), which no image that fits
+  the storage limit can reach, it writes an empty final chunk (`m=0`) at ground, which makes the
+  library release the buffer. A screen switch does not end the other screen's load in the library,
+  so each screen keeps its own count. The count can only overstate a transfer (a same-size image
+  replaced keeps it), so a program sending that much Kitty data with no change in what is stored
+  could lose one transfer each time it passes the limit. Each terminal allocates through its own
+  allocator backed by Rust's (`engine/alloc.rs`, no `remap`): with the library's default allocator,
+  the buffers of ended transfers kept adding to resident memory (+443 MB after 587 MB of transfer),
+  where now they are reused (+228 MB, flat).
+- **Lazily synced image cache & content-addressed `ImageStore` (`256 MiB` LRU cap):** `GhosttyEngine` syncs
+  decoded Kitty image metadata into its bounded local cache when images, rows or blobs are next read after
+  an image changed (once per frame or `images()` call, not per feed), reading placements through the
+  library without the shared `ImageStore` lock and taking it only to touch stored blobs and insert newly
+  encoded ones. Views (`@apackdev/terminal-view`) key WebGL2 GPU textures
   by content-addressed `BlobHash` string, releasing textures deterministically on `ImageCache.onEvict`, and
   verify SHA-256 over reassembled `GetImageBlob` chunks.
 - **Typestate shell markers (`apack-core/src/marks.rs`):**
@@ -246,6 +306,10 @@ through `safe_fs` (`O_NOFOLLOW | O_NONBLOCK` + regular-file verification):
      cursor, modes, palette, image placements, `MarksKey` state, and command history (sanitized on fallback).
   2. Optional `EngineCheckpoint` — ABI-hashed `libghostty-vt` binary snapshot (`<= 8 MiB`) enabling lossless
      restore on matching builds with automatic graceful fallback to `VisualKeyframe` across VT upgrades.
+     The decoder and the terminal it builds allocate through the engine's allocator, capped: whatever sizes a
+     snapshot declares, its decode holds at most `448 MiB` (what a live session's terminal may hold:
+     scrollback, both screens' images, and `64 MiB` more), and one that would hold more fails like any
+     other bad checkpoint. The cap is lifted once the snapshot is decoded.
 - **Principled overload accounting:** Continuous non-ground escape runs (`DEFAULT_MAX_NON_GROUND_BYTES = 4 MiB`)
   or slow-disk backlogs (`DEFAULT_MAX_BACKLOG_BYTES = 16 MiB`) emit explicit `WalRecord::Gap` records rather
   than silently dropping bytes or stalling PTY ingestion.

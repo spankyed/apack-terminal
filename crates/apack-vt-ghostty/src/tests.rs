@@ -23,7 +23,8 @@ use crate::input::consumed;
 use crate::placeholders::{PLACEHOLDER, PlaceholderRun, Said, fit};
 use crate::rows::{ROW_LINK_BYTES, fits_row_text, intern_link};
 use crate::{
-    GLOBAL_IMAGE_STORE_BYTES, GLOBAL_SCROLLBACK_PRESSURE_BYTES, SESSION_IMAGE_STORAGE_BYTES, UNKNOWN_OSC_MAX_BYTES,
+    GLOBAL_IMAGE_STORE_BYTES, GLOBAL_SCROLLBACK_PRESSURE_BYTES, MAX_FEED_SLICE_ESCAPES, SESSION_IMAGE_STORAGE_BYTES,
+    UNKNOWN_OSC_MAX_BYTES, escape_capped_len,
 };
 
 fn grid(cols: u16, rows: u16) -> GridSize {
@@ -383,7 +384,8 @@ fn scroll_tracking_side_table_hashing_alt_screen_zero_scrollback_and_resize_sema
     let flood: String = (0..2_000).map(|i| format!("flood-line-{i:04} padding-text\r\n")).collect();
     vt0.feed(flood.as_bytes(), &mut ev);
     assert!(ev.contains(&VtEvent::EpochChanged), "evicting active_top in one feed must emit EpochChanged");
-    assert_eq!(vt0.meta().epoch, 2);
+    // One bump per slice of the feed that evicted the tracked top.
+    assert!(vt0.meta().epoch >= 2);
     assert_eq!(vt0.meta().first_active_line, vt0.meta().scrollback_lines);
 
     // Resize: identical (size, cell_px) is a no-op; cell_px-only does NOT bump epoch; grid change bumps epoch
@@ -2033,4 +2035,625 @@ fn pr114_round3_deccolm_reconcile_row_col_bounds_and_event_coalescing() {
         ),
         "row1"
     );
+}
+
+fn screen_text(vt: &GhosttyEngine) -> String {
+    let meta = vt.meta();
+    let span = CellSpan {
+        start: CellPos { line: meta.first_active_line, col: 0 },
+        end: CellPos {
+            line: meta.first_active_line + u64::from(meta.size.rows.get()) - 1,
+            col: meta.size.cols.get() - 1,
+        },
+    };
+    vt.text_of(span, 1 << 16)
+}
+
+/// Audit B3: `feed_paced` takes each slice's size from `pace`, tells it what the slice before
+/// took, stops where `pace` answers `0`, and leaves the terminal as one whole feed would.
+#[test]
+fn audit_b3_feed_paced_slices_as_told_and_stops_where_told() {
+    let bytes = b"hello \x1b]2;title\x07world\r\nsecond line";
+    let mut whole = GhosttyEngine::new(GhosttyConfig::new(grid(40, 5))).unwrap();
+    let mut evs = Vec::new();
+    whole.feed(bytes, &mut evs);
+
+    // Slices of 4: an OSC end cuts one short.
+    let mut paced = GhosttyEngine::new(GhosttyConfig::new(grid(40, 5))).unwrap();
+    let mut told = Vec::new();
+    let mut evs = Vec::new();
+    let (consumed, apc) = paced.feed_paced(bytes, false, &mut evs, &mut |fed| {
+        told.push(fed);
+        4
+    });
+    assert_eq!((consumed, apc), (bytes.len(), false));
+    assert_eq!(told[0], 0, "the first slice is asked for with nothing fed");
+    assert!(told[1..].iter().all(|&n| (1..=4).contains(&n)), "{told:?}");
+    assert_eq!(told[1..].iter().sum::<usize>(), bytes.len(), "the last call reports the last slice: {told:?}");
+    assert!(told[1..].contains(&2), "the OSC end (`\\x07` at byte 18) cut a slice short: {told:?}");
+    assert!(evs.iter().any(|e| matches!(e, VtEvent::Title(t) if t == "title")));
+    assert_eq!(screen_text(&paced), screen_text(&whole));
+
+    // Answering 0 stops the feed; the rest can be fed later.
+    let mut stopped = GhosttyEngine::new(GhosttyConfig::new(grid(40, 5))).unwrap();
+    let mut calls = 0;
+    let (consumed, _) = stopped.feed_paced(bytes, false, &mut Vec::new(), &mut |_| {
+        calls += 1;
+        if calls <= 2 { 3 } else { 0 }
+    });
+    assert_eq!(consumed, 6, "two slices of 3, then stopped");
+    let (zero, _) = stopped.feed_paced(&bytes[consumed..], false, &mut Vec::new(), &mut |_| 0);
+    assert_eq!(zero, 0);
+    let (rest, _) = stopped.feed_paced(&bytes[consumed..], false, &mut Vec::new(), &mut |_| usize::MAX);
+    assert_eq!(consumed + rest, bytes.len());
+    assert_eq!(screen_text(&stopped), screen_text(&whole));
+
+    // With `stop_on_apc`, the feed ends having entered the APC.
+    let mut apc_vt = GhosttyEngine::new(GhosttyConfig::new(grid(40, 5))).unwrap();
+    let with_apc = b"ab\x1b_Gi=1;AAAA\x1b\\cd";
+    let (consumed, entered) = apc_vt.feed_paced(with_apc, true, &mut Vec::new(), &mut |_| 1);
+    assert_eq!((consumed, entered), (4, true), "stops right after the APC introducer");
+}
+
+/// Audit B3: a slice holds at most four `ESC` bytes however large `pace` lets it be, so cheap
+/// output cannot make room for a slice of hundreds of costly sequences (`DECCOLM`), and where the
+/// slices are cut leaves the terminal as one whole feed would.
+#[test]
+fn audit_b3_a_slice_holds_at_most_four_escapes() {
+    assert_eq!(MAX_FEED_SLICE_ESCAPES, 4);
+    assert_eq!(escape_capped_len(b""), 0);
+    assert_eq!(escape_capped_len(b"plain text"), 10);
+    assert_eq!(escape_capped_len(b"\x1b\x1b\x1b\x1b"), 4, "four is one slice");
+    assert_eq!(escape_capped_len(b"\x1b\x1b\x1b\x1b\x1b"), 4, "the fifth starts the next");
+    assert_eq!(escape_capped_len(b"a\x1b[1mb\x1b[0mc\x1b[2md\x1b[0me\x1b[1mf"), 21);
+    assert_eq!(escape_capped_len(b"\x9b?3h\x9b?3h\x9b?3h\x9b?3h\x9b?3h"), 20, "an 8-bit CSI at ground is text");
+
+    let mut bytes = vec![b'a'; 4000];
+    for _ in 0..50 {
+        bytes.extend_from_slice(b"\x1b[?40h\x1b[?3h\x1b[?3l");
+    }
+    bytes.extend_from_slice(b"\x1b[1mbold\x1b[0m done");
+    let mut whole = GhosttyEngine::new(GhosttyConfig::new(grid(40, 5))).unwrap();
+    whole.feed(&bytes, &mut Vec::new());
+
+    let mut paced = GhosttyEngine::new(GhosttyConfig::new(grid(40, 5))).unwrap();
+    let mut told = Vec::new();
+    let (consumed, _) = paced.feed_paced(&bytes, false, &mut Vec::new(), &mut |fed| {
+        told.push(fed);
+        usize::MAX
+    });
+    assert_eq!(consumed, bytes.len());
+    let mut at = 0;
+    for &n in &told[1..] {
+        let escapes = bytes[at..at + n].iter().filter(|&&b| b == 0x1b).count();
+        assert!(escapes <= MAX_FEED_SLICE_ESCAPES, "a slice of {n} bytes at {at} holds {escapes}");
+        at += n;
+    }
+    assert_eq!(at, bytes.len());
+    assert!(told[1..].len() >= 150 / MAX_FEED_SLICE_ESCAPES, "{} slices", told.len() - 1);
+    assert_eq!(screen_text(&paced), screen_text(&whole));
+}
+
+fn kitty_px(rgba: [u8; 4]) -> String {
+    base64_encode(&rgba)
+}
+
+/// Audit B2 (`b_placements_quadratic`): however a program sends them, the active screen keeps at
+/// most `MAX_IMAGE_PLACEMENTS` Kitty placements, so the library's own per-placement work stays
+/// bounded; the placements cut are the flooding image's, not another image's.
+#[test]
+fn audit_b2_kitty_placements_are_capped_whatever_the_feed() {
+    let cap = crate::MAX_IMAGE_PLACEMENTS;
+    let flood = |vt: &mut GhosttyEngine, from: usize, to: usize, per_feed: usize| {
+        let mut ev = Vec::new();
+        let cmds: Vec<String> = (from..to).map(|k| format!("\x1b_Ga=p,i=1,p={k},q=2,C=1\x1b\\")).collect();
+        for chunk in cmds.chunks(per_feed) {
+            vt.feed(chunk.concat().as_bytes(), &mut ev);
+        }
+    };
+    // Every feed ends inside the ST of a command (off ground): deletion waits for ground, which
+    // the next feed reaches after one byte.
+    let mut split = GhosttyEngine::new(GhosttyConfig::new(grid(80, 24))).unwrap();
+    let mut ev = Vec::new();
+    split.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=1,q=2;{}\x1b", kitty_px([7, 7, 7, 255])).as_bytes(), &mut ev);
+    for k in 1..=(cap + 500) {
+        split.feed(format!("\\\x1b_Ga=p,i=1,p={k},q=2,C=1\x1b").as_bytes(), &mut ev);
+        assert!(split.placement_counts().values().sum::<usize>() <= cap + 1, "deletion waited past ground");
+    }
+    split.feed(b"\\", &mut ev);
+    assert!(split.placement_counts().values().sum::<usize>() <= cap);
+    assert!(!screen_text(&split).contains('\\'), "a delete written off ground split a command's ST");
+
+    for per_feed in [10_000, 64] {
+        let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(80, 24))).unwrap();
+        let mut ev = Vec::new();
+        let (keep, spam) = (kitty_px([1, 2, 3, 255]), kitty_px([4, 5, 6, 255]));
+        vt.feed(format!("\x1b_Ga=T,f=32,s=1,v=1,i=2,p=1,q=2,C=1;{keep}\x1b\\").as_bytes(), &mut ev);
+        vt.feed(b"\x1b_Ga=p,i=2,p=2,q=2,C=1\x1b\\\x1b_Ga=p,i=2,p=3,q=2,C=1\x1b\\", &mut ev);
+        vt.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=1,q=2;{spam}\x1b\\").as_bytes(), &mut ev);
+        flood(&mut vt, 1, 10_001, per_feed);
+        assert!(!screen_text(&vt).contains('\\'), "a delete written off ground split a command's ST");
+        let counts = vt.placement_counts();
+        let total: usize = counts.values().sum();
+        assert!(total <= cap, "{total} placements kept after a flood fed {per_feed} at a time (cap {cap})");
+        assert_eq!(counts.get(&2), Some(&3), "another image's placements must be kept");
+        // Still capped as the flood goes on, and placements below the cap still work.
+        flood(&mut vt, 10_001, 12_000, per_feed);
+        assert!(vt.placement_counts().values().sum::<usize>() <= cap);
+        vt.feed(b"\x1b_Ga=p,i=2,p=4,q=2,C=1\x1b\\", &mut ev);
+        assert_eq!(vt.placement_counts().get(&2), Some(&4));
+    }
+}
+
+/// Audit B2: the image cache is synced when it is read (once per frame or `images()` call), not
+/// on every feed that changes an image.
+#[test]
+fn audit_b2_the_image_cache_syncs_when_read_not_per_feed() {
+    let mut cfg = GhosttyConfig::new(grid(80, 24));
+    cfg.cell_px = CellPx { width: 8, height: 16 };
+    let mut vt = GhosttyEngine::new(cfg).unwrap();
+    let mut ev = Vec::new();
+    let px = kitty_px([9, 9, 9, 255]);
+    vt.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=1,q=2;{px}\x1b\\").as_bytes(), &mut ev);
+    let before = vt.image_syncs();
+    let gens = vt.generations().images;
+    for k in 1..=50 {
+        vt.feed(format!("\x1b_Ga=p,i=1,p={k},q=2,C=1\x1b\\").as_bytes(), &mut ev);
+    }
+    assert!(vt.generations().images > gens, "image changes are still announced per feed");
+    assert_eq!(vt.image_syncs(), before, "no feed syncs the image cache");
+    assert_eq!(vt.images().len(), 50);
+    assert_eq!(vt.image_syncs(), before + 1, "reading syncs it once");
+    let _ = vt.images();
+    let _ = vt.active_image_blobs();
+    let mut rows = Vec::new();
+    vt.extract_viewport_rows(&[0, 1], &mut rows);
+    assert_eq!(vt.image_syncs(), before + 1, "and not again until an image changes");
+}
+
+/// Stream 5's `v2_snapshot` fuzz find: a 1.7 KB snapshot whose header makes the decoder ask for
+/// `malloc(2,942,293,935)`. Whatever a snapshot declares, its decode holds at most
+/// `SNAPSHOT_DECODE_MAX_BYTES` at once, refusing the rest, and the restore fails leaving the
+/// engine as it was; a real snapshot restores within the cap.
+#[test]
+fn snapshot_decode_holds_at_most_its_cap_whatever_the_snapshot_declares() {
+    let hostile = include_bytes!("testdata/snapshot_decode_oom.bin");
+    let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(80, 24))).unwrap();
+    let mut ev = Vec::new();
+    vt.feed(b"still here", &mut ev);
+    let (res, (peak, refused)) = vt.restore_snapshot_capped(hostile, crate::engine::SNAPSHOT_DECODE_MAX_BYTES);
+    assert!(res.is_err(), "a snapshot asking for gigabytes must not restore");
+    assert!(refused >= 1, "the decode must have been refused what it asked for past the cap");
+    assert!(peak <= crate::engine::SNAPSHOT_DECODE_MAX_BYTES, "held {peak} bytes");
+    assert!(vt.restore_snapshot(hostile).is_err());
+    assert!(screen_text(&vt).contains("still here"), "a failed restore leaves the engine as it was");
+
+    // Any cap holds: a small one refuses a real snapshot too, which then fails cleanly.
+    let mut src_cfg = GhosttyConfig::new(grid(80, 24));
+    src_cfg.scrollback_lines = 10_000;
+    let mut src = GhosttyEngine::new(src_cfg.clone()).unwrap();
+    let lines: Vec<u8> = (0..5_000).flat_map(|i| format!("\x1b[3{}mline {i}\x1b[m\r\n", i % 8).into_bytes()).collect();
+    src.feed(&lines, &mut ev);
+    src.feed(format!("\x1b_Ga=T,f=32,s=1,v=1,i=1,q=2;{}\x1b\\", kitty_px([1, 2, 3, 255])).as_bytes(), &mut ev);
+    let snap = src.export_snapshot(8 << 20).unwrap();
+    let mut small = GhosttyEngine::new(src_cfg.clone()).unwrap();
+    let (res, (peak, refused)) = small.restore_snapshot_capped(&snap, 64 * 1024);
+    assert!(res.is_err() && refused >= 1 && peak <= 64 * 1024, "peak {peak}, refused {refused}");
+
+    // Within the real cap it restores, and keeps working past the cap once decoded.
+    let mut dst = GhosttyEngine::new(src_cfg).unwrap();
+    let (res, (peak, refused)) = dst.restore_snapshot_capped(&snap, crate::engine::SNAPSHOT_DECODE_MAX_BYTES);
+    assert!(res.is_ok(), "{res:?}");
+    assert_eq!(refused, 0);
+    assert!(peak > 0, "the decoded terminal allocates through the capped allocator");
+    eprintln!("a {}-byte snapshot of 5,000 lines and an image held {peak} bytes while decoded", snap.len());
+    assert_eq!(screen_text(&dst), screen_text(&src));
+    dst.feed(&lines, &mut ev);
+    assert!(screen_text(&dst).contains("line 4999"));
+}
+
+/// Audit M7 (`hyperlink_scroll_cost`): a viewport refresh hashes each hyperlink URI once per run of
+/// cells under it, not once per cell, and extracting rows decodes it once per run too; a URI that
+/// changes from one cell to the next is still read as a new one.
+#[test]
+fn audit_m7_hyperlink_uris_are_hashed_and_decoded_once_per_run() {
+    let (cols, rows) = (80u16, 24u16);
+    let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(cols, rows))).unwrap();
+    let mut ev = Vec::new();
+    let uri = format!("http://x/{}", "A".repeat(2000));
+    let mut fill = format!("\x1b]8;;{uri}\x07").into_bytes();
+    fill.extend(std::iter::repeat_n(b'L', usize::from(cols) * usize::from(rows)));
+    vt.feed(&fill, &mut ev);
+    let mut line = b"\r\n".to_vec();
+    line.extend(std::iter::repeat_n(b'L', usize::from(cols)));
+    for _ in 0..3 {
+        vt.feed(&line, &mut ev);
+        let _ = vt.take_dirty_viewport();
+    }
+    // One scrolled line refreshes every row; each row is one run under the one link.
+    let before = vt.uri_reads();
+    vt.feed(&line, &mut ev);
+    let d = vt.take_dirty_viewport();
+    assert_eq!(d.scroll_delta, 1);
+    let read = vt.uri_reads() - before;
+    assert!(
+        (1..=u64::from(rows)).contains(&read),
+        "{read} URIs hashed for one refresh of {rows} rows under one link (cells: {})",
+        u32::from(cols) * u32::from(rows)
+    );
+
+    let before = vt.uri_reads();
+    let mut out = Vec::new();
+    vt.extract_viewport_rows(&(0..rows).collect::<Vec<_>>(), &mut out);
+    let read = vt.uri_reads() - before;
+    assert!((1..=u64::from(rows)).contains(&read), "{read} URIs decoded extracting {rows} rows under one link");
+    assert!(out.iter().all(|r| r.links.get(1).is_some_and(|l| *l == uri)), "every row keeps its link");
+
+    // Alternating links: every cell starts a run, and each one is read.
+    let mut alt = GhosttyEngine::new(GhosttyConfig::new(grid(8, 2))).unwrap();
+    let mut bytes = Vec::new();
+    for k in 0..8 {
+        bytes.extend(format!("\x1b]8;;http://{}\x07X", if k % 2 == 0 { "a" } else { "b" }).into_bytes());
+    }
+    alt.feed(&bytes, &mut ev);
+    let before = alt.uri_reads();
+    let mut out = Vec::new();
+    alt.extract_viewport_rows(&[0], &mut out);
+    assert_eq!(alt.uri_reads() - before, 8, "each change of link is read");
+    let idx: Vec<u16> = out[0].runs.iter().map(|r| r.link_idx).collect();
+    assert_eq!(idx, vec![1, 2, 1, 2, 1, 2, 1, 2]);
+}
+
+/// Audit M5: `libghostty-vt` reports overlapping matches (`aa` three times in `aaaa`), which is
+/// what `search_matches_overlap` tells the session: a line's matches do not depend on where its
+/// logical line starts, so evicting the head of a wrapped line leaves the tail's matches as they were.
+#[test]
+fn audit_m5_libghostty_search_reports_overlapping_matches() {
+    let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(20, 5))).unwrap();
+    vt.feed(b"aaaa\r\nxaaax", &mut Vec::new());
+    let m = vt.meta();
+    let mut out = Vec::new();
+    let _ = vt.search_lines(m.oldest_line(), m.total_lines(), "aa", true, 100, &mut out);
+    let at: Vec<(u64, u16)> = out.iter().map(|s| (s.start.line, s.start.col)).collect();
+    assert_eq!(at, vec![(0, 0), (0, 1), (0, 2), (1, 1), (1, 2)]);
+    assert!(vt.search_matches_overlap());
+}
+
+/// One Kitty continuation chunk (`m=1`) of 4,096 base64 bytes.
+fn kitty_continuation() -> String {
+    format!("\x1b_Gm=1;{}\x1b\\", "A".repeat(4096))
+}
+
+/// A Kitty transfer of `base64` sent in 4,096-byte chunks, the first carrying `keys`.
+fn kitty_chunked(keys: &str, base64: &str) -> Vec<u8> {
+    let chunks: Vec<&[u8]> = base64.as_bytes().chunks(4096).collect();
+    let mut out = Vec::with_capacity(base64.len() + chunks.len() * 16);
+    for (n, chunk) in chunks.iter().enumerate() {
+        let more = u8::from(n + 1 < chunks.len());
+        if n == 0 {
+            out.extend(format!("\x1b_G{keys},m={more};").into_bytes());
+        } else {
+            out.extend(format!("\x1b_Gm={more};").into_bytes());
+        }
+        out.extend_from_slice(chunk);
+        out.extend_from_slice(b"\x1b\\");
+    }
+    out
+}
+
+/// Base64 of `len` zero bytes.
+fn zeros_base64(len: usize) -> String {
+    let mut out = "A".repeat(len / 3 * 4);
+    match len % 3 {
+        1 => out.push_str("AA=="),
+        2 => out.push_str("AAA="),
+        _ => {}
+    }
+    out
+}
+
+/// Audit H1 (`a_kitty_incomplete_plateau`): a chunked transfer that never ends is ended once its
+/// screen has been written more Kitty APC bytes than an image that fits the storage limit could
+/// take, so the library's buffer for it stops growing, and a transfer after it still loads.
+#[test]
+fn audit_h1_an_endless_chunked_transfer_is_ended_at_the_storage_limit() {
+    // The base64 size of the 64 MiB storage limit (89,478,488) plus a sixteenth (5,592,405).
+    let cap: u64 = 95_070_893;
+    assert_eq!(crate::KITTY_TRANSFER_MAX_BYTES, cap);
+    let chunk = kitty_continuation();
+    let block = chunk.repeat(256);
+    let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(80, 24))).unwrap();
+    let mut ev = Vec::new();
+    vt.feed(format!("\x1b_Gi=1,f=32,s=1,v=1,m=1;{}\x1b\\", "A".repeat(4096)).as_bytes(), &mut ev);
+    let mut most = 0;
+    for _ in 0..(cap as usize / block.len() + 16) {
+        vt.feed(block.as_bytes(), &mut ev);
+        most = most.max(vt.kitty_transfer_bytes());
+        assert!(vt.kitty_transfer_bytes() <= cap + chunk.len() as u64, "{} bytes in flight", vt.kitty_transfer_bytes());
+    }
+    assert!(most > cap - block.len() as u64, "the transfer must have reached the limit ({most})");
+    assert_eq!(vt.kitty_transfers_aborted(), 1, "ended once, at the limit");
+
+    // Once the program ends its own transfer, another one loads.
+    vt.feed(b"\x1b_Gm=0,q=2;\x1b\\", &mut ev);
+    let image = kitty_chunked("a=T,f=32,s=2,v=2,i=2,C=1,q=2", &zeros_base64(16));
+    vt.feed(&image, &mut ev);
+    assert_eq!(vt.placement_counts().get(&2), Some(&1));
+}
+
+/// Audit H1: an image the size of the storage limit (4096 x 4096 RGBA, 64 MiB, about 89.7 MB of
+/// base64 in 4 KiB chunks with their keys) loads, and so do several images whose transfers add up
+/// past the limit.
+#[test]
+fn audit_h1_images_under_the_storage_limit_load_however_many() {
+    let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(80, 24))).unwrap();
+    let mut ev = Vec::new();
+    let limit = crate::SESSION_IMAGE_STORAGE_BYTES as usize;
+    assert_eq!(4096 * 4096 * 4, limit);
+    let big = kitty_chunked("a=T,f=32,s=4096,v=4096,i=9,C=1,q=2", &zeros_base64(limit));
+    assert!(big.len() > limit.div_ceil(3) * 4, "the transfer is more than the limit's base64");
+    for piece in big.chunks(1 << 20) {
+        vt.feed(piece, &mut ev);
+    }
+    assert_eq!(vt.kitty_transfers_aborted(), 0);
+    assert_eq!(vt.placement_counts().get(&9), Some(&1), "the image must have loaded");
+    assert_eq!(vt.kitty_transfer_bytes(), 0, "a stored image ends its transfer");
+
+    // Five 16 MB images: 107 MB of transfers, each ending when its image is stored.
+    let base64 = zeros_base64(2000 * 2000 * 4);
+    for id in 10..15 {
+        let image = kitty_chunked(&format!("a=T,f=32,s=2000,v=2000,i={id},C=1,q=2"), &base64);
+        for piece in image.chunks(1 << 20) {
+            vt.feed(piece, &mut ev);
+        }
+        assert_eq!(vt.placement_counts().get(&id), Some(&1), "image {id} must have loaded");
+    }
+    assert_eq!(vt.kitty_transfers_aborted(), 0);
+}
+
+/// Audit H1: each screen counts its own transfer (switching screens leaves the other's load in
+/// the library), and a full reset (RIS) ends both.
+#[test]
+fn audit_h1_transfers_are_counted_per_screen_and_ended_by_a_full_reset() {
+    let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(80, 24))).unwrap();
+    let mut ev = Vec::new();
+    let start = format!("\x1b_Gi=1,f=32,s=1,v=1,m=1;{}\x1b\\", "A".repeat(4096));
+    vt.feed(start.as_bytes(), &mut ev);
+    vt.feed(kitty_continuation().repeat(16).as_bytes(), &mut ev);
+    let primary = vt.kitty_transfer_bytes();
+    assert!(primary > 16 * 4096);
+    vt.feed(b"\x1b[?1049h", &mut ev);
+    assert_eq!(vt.kitty_transfer_bytes(), 0, "the alternate screen has no transfer yet");
+    vt.feed(start.as_bytes(), &mut ev);
+    vt.feed(kitty_continuation().repeat(4).as_bytes(), &mut ev);
+    let alternate = vt.kitty_transfer_bytes();
+    assert!(alternate > 4 * 4096);
+    vt.feed(b"\x1b[?1049l", &mut ev);
+    assert_eq!(vt.kitty_transfer_bytes(), primary, "the primary screen's transfer is still counted");
+    vt.feed(b"\x1b[?1049h", &mut ev);
+    assert_eq!(vt.kitty_transfer_bytes(), alternate);
+    vt.feed(b"\x1bc", &mut ev);
+    assert_eq!(vt.kitty_transfer_bytes(), 0, "a full reset ends the transfers");
+    vt.feed(b"\x1b[?1049h", &mut ev);
+    assert_eq!(vt.kitty_transfer_bytes(), 0);
+    assert_eq!(vt.kitty_transfers_aborted(), 0);
+}
+
+/// Audit H1 (`a_kitty_incomplete_plateau`), measured: what an endless chunked transfer adds to the
+/// process's resident memory (about 430 MB before the library's own limit without the cut).
+#[test]
+#[ignore]
+fn audit_h1_rss_of_an_endless_chunked_transfer() {
+    fn rss_mb() -> f64 {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().parse::<f64>().unwrap_or(0.0) / 1024.0
+    }
+    let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(80, 24))).unwrap();
+    let mut ev = Vec::new();
+    let block = kitty_continuation().repeat(2000);
+    let base = rss_mb();
+    vt.feed(format!("\x1b_Gi=1,f=32,s=1,v=1,m=1;{}\x1b\\", "A".repeat(4096)).as_bytes(), &mut ev);
+    let mut most = 0.0f64;
+    for round in 0..75 {
+        vt.feed(block.as_bytes(), &mut ev);
+        let grown = rss_mb() - base;
+        most = most.max(grown);
+        if round % 15 == 14 {
+            println!(
+                "fed {} MB: rss +{grown:.0} MB, ended {}",
+                ((round + 1) * block.len()) >> 20,
+                vt.kitty_transfers_aborted()
+            );
+        }
+    }
+    assert!(most < 300.0, "an endless transfer grew RSS by {most:.0} MB");
+}
+
+/// Audit B3/B2: a write stops at APC starts and ends and at OSC ends, and nowhere else unless a
+/// deletion waits for ground: an SGR sequence does not cut a slice.
+#[test]
+fn audit_b3_feed_paced_slices_are_not_cut_at_ground_unless_something_waits_for_it() {
+    let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(40, 5))).unwrap();
+    let mut told = Vec::new();
+    let (n, _) = vt.feed_paced(b"ab\x1b[1mcd", false, &mut Vec::new(), &mut |fed| {
+        told.push(fed);
+        4
+    });
+    assert_eq!(n, 8);
+    assert_eq!(told, vec![0, 4, 4]);
+}
+
+/// Audit M7: rows that differ only in which link their cells carry hash differently, for every
+/// last byte of the URI.
+#[test]
+fn audit_m7_rows_differing_only_in_their_link_hash_differently() {
+    let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(10, 3))).unwrap();
+    let mut hashes = std::collections::HashSet::new();
+    for last in b'A'..=b'z' {
+        let uri = format!("http://x/{}", char::from(last));
+        vt.feed(format!("\x1b[H\x1b]8;;{uri}\x07XY\x1b]8;;\x07").as_bytes(), &mut Vec::new());
+        assert!(hashes.insert(vt.viewport_row_hash(0)), "two links hashed the same row alike ({uri})");
+    }
+}
+
+/// libghostty-vt keeps an OSC 8 URI of at most 2,046 bytes (the OSC buffer is 2,048 bytes with
+/// `8;`): a longer one, and an empty one, links nothing. So a linked cell's URI is never empty and
+/// never longer than `ROW_LINK_BYTES` (64 KiB); `LinkReader::read`'s guards for those are
+/// defensive (`.cargo/mutants.toml`), and this pins the library behaviour they rely on.
+#[test]
+fn osc8_uris_the_library_keeps_are_short_and_never_empty() {
+    let links_of = |seq: &[u8]| {
+        let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(20, 3))).unwrap();
+        vt.feed(seq, &mut Vec::new());
+        let mut out = Vec::new();
+        vt.extract_viewport_rows(&[0], &mut out);
+        (out[0].links.iter().map(String::len).collect::<Vec<_>>(), vt.uri_reads())
+    };
+    let uri = |n: usize| {
+        let mut b = b"\x1b]8;;http://".to_vec();
+        b.extend(std::iter::repeat_n(b'A', n - 7));
+        b.extend(b"\x07X\x1b]8;;\x07");
+        b
+    };
+    assert_eq!(links_of(&uri(2046)).0, vec![0, 2046]);
+    assert_eq!(links_of(&uri(2047)), (vec![], 0));
+    assert_eq!(links_of(&uri(crate::rows::ROW_LINK_BYTES + 1)), (vec![], 0));
+    for empty in [&b"\x1b]8;;\x07X"[..], b"\x1b]8;id=1;\x07X", b"\x1b]8;id=1:a=b;\x1b\\X"] {
+        assert_eq!(links_of(empty), (vec![], 0), "an empty URI links nothing");
+    }
+}
+
+/// The snapshot decode cap is what a live session's terminal may hold: scrollback, both screens'
+/// images, and 64 MiB more.
+#[test]
+fn snapshot_decode_cap_is_a_sessions_terminal_and_64_mib() {
+    assert_eq!(crate::engine::SNAPSHOT_DECODE_MAX_BYTES, 448 << 20);
+    assert_eq!(crate::SCROLLBACK_MAX_BYTES + 2 * (SESSION_IMAGE_STORAGE_BYTES as usize) + (64 << 20), 448 << 20);
+}
+
+/// A restored terminal is held to the decode cap only while it is decoded: afterwards it stores
+/// an image larger than the cap was. Every engine frees its allocator when dropped.
+#[test]
+fn a_restored_terminal_allocates_past_the_decode_cap_and_frees_its_allocator() {
+    let mut src = GhosttyEngine::new(GhosttyConfig::new(grid(20, 5))).unwrap();
+    src.feed(b"restored", &mut Vec::new());
+    let snap = src.export_snapshot(1 << 20).unwrap();
+    let mut probe = GhosttyEngine::new(GhosttyConfig::new(grid(20, 5))).unwrap();
+    let (res, (peak, _)) = probe.restore_snapshot_capped(&snap, usize::MAX);
+    assert!(res.is_ok());
+    let cap = peak + (64 << 10);
+
+    let mut dst = GhosttyEngine::new(GhosttyConfig::new(grid(20, 5))).unwrap();
+    let (res, (_, refused)) = dst.restore_snapshot_capped(&snap, cap);
+    assert!(res.is_ok() && refused == 0);
+    // 512 x 512 RGBA: 1 MiB of pixels, far past the cap the decode had.
+    let image = kitty_chunked("a=T,f=32,s=512,v=512,i=3,C=1,q=2", &zeros_base64(512 * 512 * 4));
+    dst.feed(&image, &mut Vec::new());
+    assert_eq!(dst.placement_counts().get(&3), Some(&1), "the restored terminal must store the image");
+
+    let before = crate::engine::live_allocators();
+    drop((src, probe, dst));
+    assert_eq!(crate::engine::live_allocators(), before - 3, "each engine's allocator is freed with it");
+}
+
+/// Audit H1: the count is reset by what the screen stores, against what was stored when the
+/// count started: after a full reset, an image the size of one stored before the reset still
+/// ends the count.
+#[test]
+fn audit_h1_a_stored_image_ends_the_count_after_a_full_reset() {
+    let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(20, 5))).unwrap();
+    let mut ev = Vec::new();
+    let image = |id: u32| kitty_chunked(&format!("a=t,f=32,s=1,v=1,i={id},q=2"), &zeros_base64(4));
+    vt.feed(&image(1), &mut ev);
+    assert_eq!(vt.kitty_transfer_bytes(), 0);
+    // The reset and the next image in one feed: what the reset cleared is not what counts.
+    let mut both = b"\x1bc".to_vec();
+    both.extend(image(2));
+    vt.feed(&both, &mut ev);
+    assert_eq!(vt.kitty_transfer_bytes(), 0, "storing an image after the reset ends the count");
+}
+
+/// Audit H1: after restoring a terminal that holds an image, a transfer is counted from its first
+/// byte: the image the snapshot brought is what is stored, not a change to it.
+#[test]
+fn audit_h1_a_transfer_after_restoring_stored_images_is_counted_in_full() {
+    let mut src = GhosttyEngine::new(GhosttyConfig::new(grid(20, 5))).unwrap();
+    src.feed(&kitty_chunked("a=T,f=32,s=1,v=1,i=1,C=1,q=2", &zeros_base64(4)), &mut Vec::new());
+    let snap = src.export_snapshot(1 << 20).unwrap();
+    let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(20, 5))).unwrap();
+    vt.restore_snapshot(&snap).unwrap();
+    assert_eq!(vt.placement_counts().get(&1), Some(&1));
+    // A count takes an APC from `G` through the byte that ends it: all but `ESC _` and `\`.
+    let chunk = format!("\x1b_Gi=2,f=32,s=1,v=1,m=1,q=2;{}\x1b\\", "A".repeat(4096));
+    vt.feed(chunk.as_bytes(), &mut Vec::new());
+    assert_eq!(vt.kitty_transfer_bytes(), chunk.len() as u64 - 3);
+    // A placement moves the storage generation without storing anything.
+    let place = b"\x1b_Ga=p,i=1,p=2,q=2\x1b\\";
+    vt.feed(place, &mut Vec::new());
+    assert_eq!(vt.kitty_transfer_bytes(), (chunk.len() + place.len()) as u64 - 6);
+}
+
+/// Audit H1: a terminal restored from a snapshot has no transfer in flight, whatever the engine
+/// was counting before, and counts ended transfers anew.
+#[test]
+fn audit_h1_a_restored_terminal_counts_no_transfer() {
+    let src = GhosttyEngine::new(GhosttyConfig::new(grid(20, 5))).unwrap();
+    let snap = src.export_snapshot(1 << 20).unwrap();
+    let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(20, 5))).unwrap();
+    vt.feed(format!("\x1b_Gi=1,f=32,s=1,v=1,m=1;{}\x1b\\", "A".repeat(4096)).as_bytes(), &mut Vec::new());
+    assert!(vt.kitty_transfer_bytes() > 4096);
+    vt.restore_snapshot(&snap).unwrap();
+    assert_eq!(vt.kitty_transfer_bytes(), 0);
+    assert_eq!(vt.kitty_transfers_aborted(), 0);
+    // And it counts from what the restored terminal stores.
+    vt.feed(&kitty_chunked("a=t,f=32,s=1,v=1,i=5,q=2", &zeros_base64(4)), &mut Vec::new());
+    assert_eq!(vt.kitty_transfer_bytes(), 0);
+}
+
+/// Kitty APC bytes as the count takes them: from `G` through the byte that ends the string.
+fn kitty_query(body_len: usize) -> Vec<u8> {
+    let head = "Ga=q,q=2;";
+    let mut b = format!("\x1b_{head}").into_bytes();
+    b.extend(std::iter::repeat_n(b'A', body_len - head.len()));
+    b.extend_from_slice(b"\x1b\\");
+    b
+}
+
+/// Writes queries until the count is `target` exactly (it counts each APC's body and its end).
+fn kitty_count_to(vt: &mut GhosttyEngine, target: u64) {
+    let mut ev = Vec::new();
+    while vt.kitty_transfer_bytes() + 2 * 4097 < target {
+        vt.feed(&kitty_query(4096), &mut ev);
+    }
+    let left = target - vt.kitty_transfer_bytes();
+    vt.feed(&kitty_query(left as usize - 1), &mut ev);
+    assert_eq!(vt.kitty_transfer_bytes(), target);
+}
+
+/// Audit H1: reaching the limit exactly ends nothing; a byte past it ends the transfer.
+#[test]
+fn audit_h1_the_transfer_is_ended_only_past_the_limit() {
+    let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(20, 5))).unwrap();
+    kitty_count_to(&mut vt, crate::KITTY_TRANSFER_MAX_BYTES);
+    assert_eq!(vt.kitty_transfers_aborted(), 0);
+    vt.feed(&kitty_query(16), &mut Vec::new());
+    assert_eq!(vt.kitty_transfers_aborted(), 1);
+    assert_eq!(vt.kitty_transfer_bytes(), 0);
+}
+
+/// Audit H1: an image whose last command takes the count past the limit, and is stored by it,
+/// has ended its own transfer: nothing is ended for it.
+#[test]
+fn audit_h1_an_image_stored_by_the_command_that_passes_the_limit_is_not_ended() {
+    let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(20, 5))).unwrap();
+    // One command: the whole transfer.
+    let image = kitty_chunked("a=T,f=32,s=1,v=1,i=4,C=1,q=2", &zeros_base64(4));
+    kitty_count_to(&mut vt, crate::KITTY_TRANSFER_MAX_BYTES - 10);
+    assert!(image.len() > 20);
+    vt.feed(&image, &mut Vec::new());
+    assert_eq!(vt.placement_counts().get(&4), Some(&1));
+    assert_eq!(vt.kitty_transfers_aborted(), 0, "a stored image needs no ending");
 }

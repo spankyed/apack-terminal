@@ -17,6 +17,69 @@ use crate::placeholders::{PLACEHOLDER, PlaceholderRun, Said, fit};
 /// packed with unique OSC 8 hyperlinks stays strictly encodable on the wire.
 pub const ROW_LINK_BYTES: usize = 64 * 1024;
 
+/// What [`LinkReader::read`] found under a cell.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LinkRead<'a> {
+    /// No hyperlink, or one past [`ROW_LINK_BYTES`].
+    None,
+    /// The same URI as the last linked cell read.
+    Same,
+    /// A URI other than the last one read.
+    New(&'a [u8]),
+}
+
+/// Reads cells' hyperlink URIs, remembering the last one, so that a run of cells under one link
+/// is hashed or decoded once rather than once per cell. `libghostty-vt` names no link identity, so
+/// each linked cell's URI is still copied out and compared with the last.
+#[derive(Debug, Default)]
+pub(crate) struct LinkReader {
+    buf: Vec<u8>,
+    last: Vec<u8>,
+    has_last: bool,
+    /// URIs read that differed from the one before ([`LinkRead::New`]).
+    pub(crate) new_reads: u64,
+}
+
+impl LinkReader {
+    /// Forgets the last URI read: the next linked cell is read as [`LinkRead::New`].
+    pub(crate) fn forget(&mut self) {
+        self.has_last = false;
+    }
+
+    /// Reads the URI of the cell at `grid_ref`.
+    pub(crate) fn read(&mut self, grid_ref: &sys::GridRef) -> LinkRead<'_> {
+        let want = self.last.len().clamp(256, ROW_LINK_BYTES);
+        self.buf.resize(want, 0);
+        let mut written = 0usize;
+        // SAFETY: `self.buf` is valid for `self.buf.len()` bytes; `grid_ref` is live.
+        let mut res = unsafe {
+            sys::ghostty_grid_ref_hyperlink_uri(grid_ref, self.buf.as_mut_ptr(), self.buf.len(), &raw mut written)
+        };
+        if res == sys::Result::OUT_OF_SPACE {
+            if written > ROW_LINK_BYTES {
+                return LinkRead::None;
+            }
+            self.buf.resize(written, 0);
+            // SAFETY: as above, with the length the library asked for.
+            res = unsafe {
+                sys::ghostty_grid_ref_hyperlink_uri(grid_ref, self.buf.as_mut_ptr(), self.buf.len(), &raw mut written)
+            };
+        }
+        if res != sys::Result::SUCCESS || written == 0 {
+            return LinkRead::None;
+        }
+        let uri = &self.buf[..written.min(self.buf.len())];
+        if self.has_last && uri == self.last.as_slice() {
+            return LinkRead::Same;
+        }
+        self.last.clear();
+        self.last.extend_from_slice(uri);
+        self.has_last = true;
+        self.new_reads = self.new_reads.saturating_add(1);
+        LinkRead::New(&self.last)
+    }
+}
+
 /// Resolved Kitty virtual placement metadata for converting placeholder runs into [`ImagePiece`]s.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VirtualImageInfo {
@@ -80,6 +143,7 @@ pub(crate) fn pack_style_flags(raw: u16) -> u32 {
 }
 
 /// Extracts one row from `terminal` at `(tag, raw_row)` into a wire-valid [`PackedRow`] labeled `abs_line`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn extract_row(
     terminal: sys::Terminal,
     tag: sys::PointTag::Type,
@@ -88,6 +152,7 @@ pub(crate) fn extract_row(
     abs_line: u64,
     cell_px: CellPx,
     resolve_virtual: &mut impl FnMut(u32, u32) -> Option<VirtualImageInfo>,
+    link_reader: &mut LinkReader,
 ) -> Option<PackedRow> {
     let point = sys::Point { tag, value: sys::PointValue { coordinate: sys::PointCoordinate { x: 0, y: raw_row } } };
     let mut grid_ref = sys::GridRef::default();
@@ -124,7 +189,9 @@ pub(crate) fn extract_row(
     let mut links: Vec<String> = Vec::new();
     let mut link_map: HashMap<String, u16> = HashMap::new();
     let mut link_bytes = 0usize;
-    let mut link_scratch: Vec<u8> = Vec::new();
+    // The link index of the last URI read, reused while cells repeat it (`LinkRead::Same`).
+    let mut last_link_idx = 0u16;
+    link_reader.forget();
     let mut placeholders: Vec<PlaceholderRun> = Vec::new();
 
     let safe_cols = crate::engine::safe_row_col_limit(terminal, tag, raw_row, cols);
@@ -241,7 +308,20 @@ pub(crate) fn extract_row(
         }
 
         let link_idx = if linked {
-            read_link_index(&grid_ref, &mut links, &mut link_map, &mut link_bytes, &mut link_scratch)
+            match link_reader.read(&grid_ref) {
+                LinkRead::None => 0,
+                LinkRead::Same => last_link_idx,
+                LinkRead::New(uri) => {
+                    last_link_idx = intern_link(
+                        &String::from_utf8_lossy(uri),
+                        &mut links,
+                        &mut link_map,
+                        &mut link_bytes,
+                        ROW_LINK_BYTES,
+                    );
+                    last_link_idx
+                }
+            }
         } else {
             0
         };
@@ -350,37 +430,6 @@ fn intern_style(style: PackedStyle, styles: &mut Vec<PackedStyle>, map: &mut Has
     styles.push(style);
     map.insert(key, idx);
     idx
-}
-
-fn read_link_index(
-    grid_ref: &sys::GridRef,
-    links: &mut Vec<String>,
-    map: &mut HashMap<String, u16>,
-    total_bytes: &mut usize,
-    scratch: &mut Vec<u8>,
-) -> u16 {
-    let mut short = [0u8; 256];
-    let mut written = 0usize;
-    // SAFETY: `short` is valid for `short.len()` bytes; `grid_ref` is live.
-    let res =
-        unsafe { sys::ghostty_grid_ref_hyperlink_uri(grid_ref, short.as_mut_ptr(), short.len(), &raw mut written) };
-    let uri_slice: &[u8] = match res {
-        sys::Result::SUCCESS => &short[..written.min(short.len())],
-        sys::Result::OUT_OF_SPACE => {
-            scratch.resize(written.min(ROW_LINK_BYTES), 0);
-            // SAFETY: `scratch` has `scratch.len()` bytes matching the passed length.
-            let res2 = unsafe {
-                sys::ghostty_grid_ref_hyperlink_uri(grid_ref, scratch.as_mut_ptr(), scratch.len(), &raw mut written)
-            };
-            if res2 != sys::Result::SUCCESS {
-                return 0;
-            }
-            &scratch[..written.min(scratch.len())]
-        }
-        _ => return 0,
-    };
-    let uri = String::from_utf8_lossy(uri_slice);
-    intern_link(&uri, links, map, total_bytes, ROW_LINK_BYTES)
 }
 
 pub(crate) fn intern_link(

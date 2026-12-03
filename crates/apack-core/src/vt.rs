@@ -212,6 +212,13 @@ pub trait VtEngine {
     /// Extracts rectangular block UTF-8 text across an inclusive cell span, stopping at `max_bytes`.
     fn text_of_rect(&self, span: CellSpan, max_bytes: usize) -> String;
 
+    /// Whether [`Self::search_lines`] reports overlapping matches (`aa` twice in `aaa`). With
+    /// matches that do not overlap, which ones a line has depends on where the line starts, so the
+    /// `SessionMachine` searches a line again when scrollback eviction removes its head.
+    fn search_matches_overlap(&self) -> bool {
+        false
+    }
+
     /// Searches epoch lines `[from_line, to_line)` for `needle`, appending up to `limit` spans.
     ///
     /// Returns `true` if additional matches existed past `limit`.

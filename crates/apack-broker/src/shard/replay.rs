@@ -626,6 +626,8 @@ mod tests {
             reaped_exit: None,
             exit_drain: None,
             wait_holds: std::collections::HashMap::new(),
+            vt_budget: crate::shard::VtBudget::default(),
+            vt_backlog: Vec::new(),
         };
         let abi_hash = [0u8; 32];
 
@@ -717,6 +719,8 @@ mod tests {
             reaped_exit: None,
             exit_drain: None,
             wait_holds: std::collections::HashMap::new(),
+            vt_budget: crate::shard::VtBudget::default(),
+            vt_backlog: Vec::new(),
         };
         let abi_hash = [0x42u8; 32];
 

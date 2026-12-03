@@ -24,7 +24,7 @@ use super::images::{ImageRefusal, probe_named_image_load};
 use super::protocol::{FgVerifyReq, InflightCredit, ShardCmdPermit};
 use super::{LivePty, ReactorEvent, ShardRunner};
 #[cfg(unix)]
-use super::{LiveSession, PTY_READ_QUANTUM_BYTES, PTY_WRITE_CHUNK_BYTES};
+use super::{PTY_READ_QUANTUM_BYTES, PTY_WRITE_CHUNK_BYTES};
 
 impl ShardRunner {
     pub(super) fn apply_effects(&mut self, session_id: SessionId, effects: Vec<SessionEffect>) {
@@ -308,8 +308,8 @@ impl ShardRunner {
         let mut budget = PTY_READ_QUANTUM_BYTES;
         let mut buf = std::mem::take(&mut self.read_buf);
         while budget != 0 {
-            let is_paused = self.sessions.get(&session_id).is_none_or(LiveSession::is_pty_paused);
-            if is_paused {
+            let turn = self.turn;
+            if !self.sessions.get(&session_id).is_some_and(|s| s.may_read_pty(turn)) {
                 break;
             }
             let read_res = match self.sessions.get(&session_id).and_then(|s| s.pty.as_ref()) {
@@ -343,6 +343,26 @@ impl ShardRunner {
         self.read_buf = buf;
     }
 
+    /// Feeds, at the start of a turn, the output each session read but had no VT budget left for
+    /// (unless the session's reads are paused, which stops what it read being fed too).
+    pub(super) fn feed_vt_backlogs(&mut self) {
+        let ids: Vec<SessionId> = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| !s.vt_backlog.is_empty() && !s.is_pty_paused())
+            .map(|(&id, _)| id)
+            .collect();
+        for id in ids {
+            let Some(backlog) = self.sessions.get_mut(&id).map(|s| std::mem::take(&mut s.vt_backlog)) else {
+                continue;
+            };
+            self.ingest_pty_bytes(id, &backlog);
+        }
+    }
+
+    /// Feeds `bytes` of a session's PTY output to its VT engine, within the session's VT budget
+    /// for this turn ([`super::VtBudget`]): what the budget leaves unfed waits in its backlog, as
+    /// do `bytes` arriving while a backlog waits, so output is always fed in the order it was read.
     pub(crate) fn ingest_pty_bytes(&mut self, session_id: SessionId, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
@@ -350,6 +370,7 @@ impl ShardRunner {
         let now_ms = now_unix_ms();
         let wall = WallMs::from_millis(now_ms);
         let now = now_monotonic_ms();
+        let turn = self.turn;
         let mut effects = Vec::new();
         let mut has_raw_subs = false;
         let mut consumed = bytes.len();
@@ -360,56 +381,83 @@ impl ShardRunner {
                 sess.pending_image_tail.extend_from_slice(bytes);
                 return;
             }
+            if !sess.vt_backlog.is_empty() {
+                sess.vt_backlog.extend_from_slice(bytes);
+                return;
+            }
             sess.last_activity = Instant::now();
             sess.compressed_idle = false;
             has_raw_subs = !sess.raw_output_subs.is_empty();
 
+            sess.vt_budget.enter(turn);
+            let mut last = Instant::now();
             let prev_marks_seq = sess.machine.marks_last_seq();
             let mut wal_scanner_bytes: Option<Vec<u8>> = None;
-            if let Some(mut scanner) = sess.image_scanner.take() {
-                let mut rest = bytes;
-                consumed = 0;
-                let mut fed_bytes = if sess.wal.is_some() { Vec::with_capacity(bytes.len()) } else { Vec::new() };
-                while !rest.is_empty() {
-                    if !scanner.reading() {
-                        let (n, entered_apc) = sess
-                            .machine
-                            .on_vt_feed_with(now, wall, &mut effects, |vt, evs| vt.feed_until_apc(rest, evs));
-                        debug_assert!(n != 0 || entered_apc);
-                        if sess.wal.is_some() {
-                            fed_bytes.extend_from_slice(&rest[..n]);
-                        }
-                        rest = &rest[n..];
-                        consumed = consumed.saturating_add(n);
-                        if entered_apc {
-                            scanner.begin();
-                        }
-                    } else {
-                        let mut passthrough = Vec::new();
-                        let (n, maybe_load) = scanner.read(rest, |b| passthrough.extend_from_slice(b));
-                        debug_assert!(n != 0 || !scanner.reading());
-                        rest = &rest[n..];
-                        consumed = consumed.saturating_add(n);
-                        if !passthrough.is_empty() {
+            {
+                let budget = &mut sess.vt_budget;
+                let mut pace = |fed: usize| {
+                    let at = Instant::now();
+                    if fed != 0 {
+                        budget.charge_slice(fed, at.saturating_duration_since(last));
+                        last = at;
+                    }
+                    budget.allowance(turn)
+                };
+                if let Some(mut scanner) = sess.image_scanner.take() {
+                    let mut rest = bytes;
+                    consumed = 0;
+                    let mut fed_bytes = if sess.wal.is_some() { Vec::with_capacity(bytes.len()) } else { Vec::new() };
+                    while !rest.is_empty() {
+                        if !scanner.reading() {
+                            let (n, entered_apc) = sess.machine.on_vt_feed_with(now, wall, &mut effects, |vt, evs| {
+                                vt.feed_paced(rest, true, evs, &mut pace)
+                            });
                             if sess.wal.is_some() {
-                                fed_bytes.extend_from_slice(&passthrough);
+                                fed_bytes.extend_from_slice(&rest[..n]);
                             }
-                            sess.machine.on_vt_feed_with(now, wall, &mut effects, |vt, evs| vt.feed(&passthrough, evs));
-                        }
-                        if let Some(load) = maybe_load
-                            && let Some(refusal) = probe_named_image_load(&mut sess.machine, &load, &mut effects)
-                        {
-                            dispatch = Some((load, refusal, rest.to_vec()));
-                            break;
+                            rest = &rest[n..];
+                            consumed = consumed.saturating_add(n);
+                            if entered_apc {
+                                scanner.begin();
+                            } else if !rest.is_empty() {
+                                // The VT budget is spent: the rest waits for the next turn.
+                                break;
+                            }
+                        } else {
+                            let mut passthrough = Vec::new();
+                            let (n, maybe_load) = scanner.read(rest, |b| passthrough.extend_from_slice(b));
+                            debug_assert!(n != 0 || !scanner.reading());
+                            rest = &rest[n..];
+                            consumed = consumed.saturating_add(n);
+                            if !passthrough.is_empty() {
+                                if sess.wal.is_some() {
+                                    fed_bytes.extend_from_slice(&passthrough);
+                                }
+                                sess.machine
+                                    .on_vt_feed_with(now, wall, &mut effects, |vt, evs| vt.feed(&passthrough, evs));
+                            }
+                            if let Some(load) = maybe_load
+                                && let Some(refusal) = probe_named_image_load(&mut sess.machine, &load, &mut effects)
+                            {
+                                dispatch = Some((load, refusal, rest.to_vec()));
+                                break;
+                            }
                         }
                     }
+                    sess.image_scanner = Some(scanner);
+                    if sess.wal.is_some() {
+                        wal_scanner_bytes = Some(fed_bytes);
+                    }
+                } else {
+                    consumed = sess.machine.on_vt_feed_with(now, wall, &mut effects, |vt, evs| {
+                        vt.feed_paced(bytes, false, evs, &mut pace).0
+                    });
                 }
-                sess.image_scanner = Some(scanner);
-                if sess.wal.is_some() {
-                    wal_scanner_bytes = Some(fed_bytes);
-                }
-            } else {
-                sess.machine.on_pty_output(bytes, now, wall, &mut effects);
+            }
+            // What the feed did once its slices were fed (render refresh, search and wait checks).
+            sess.vt_budget.charge(last.elapsed());
+            if dispatch.is_none() {
+                sess.vt_backlog.extend_from_slice(&bytes[consumed..]);
             }
 
             let committed = &bytes[..consumed];
