@@ -2399,7 +2399,14 @@ fn compute_dirty_abs_range(
     let oldest = after.oldest_line();
     let total_lines = after.total_lines();
     if dirty.full_dirty {
-        return Some((oldest, total_lines));
+        // Within the same epoch, immutable scrollback lines `< before.first_active_line` cannot be
+        // mutated by scrolling `>= rows` lines or `CSI 2J`: only scan from the earliest active line.
+        let from = if before.epoch == after.epoch {
+            before.first_active_line.min(after.first_active_line).max(oldest)
+        } else {
+            oldest
+        };
+        return Some((from, total_lines));
     }
     let mut range: Option<(u64, u64)> = None;
     if after.first_active_line > before.first_active_line {
@@ -2445,4 +2452,43 @@ fn send_stream_error(
         priority: OutboundPriority::Control,
         msg: BrokerMsg::Error { code, message: String::from(message) },
     });
+}
+
+#[cfg(test)]
+mod dirty_range_tests {
+    use super::*;
+
+    fn meta(epoch: u64, first_active: u64, scrollback: u64) -> VtSnapshotMeta {
+        VtSnapshotMeta {
+            epoch,
+            size: GridSize::new(80, 24).unwrap(),
+            first_active_line: first_active,
+            scrollback_lines: scrollback,
+            cursor: CursorState {
+                col: 0,
+                row: 0,
+                shape: apack_proto::types::CursorShape::Block,
+                blinking: false,
+                hidden: false,
+            },
+            modes: ViewModes::default(),
+            images_gen: 0,
+        }
+    }
+
+    #[test]
+    fn audit_m6_same_epoch_full_dirty_scans_only_active_and_new_lines() {
+        let before = meta(1, 50_000, 50_000);
+        let after = meta(1, 50_030, 50_030);
+        let dirty = DirtyViewport { full_dirty: true, scroll_delta: 0, dirty_rows: Vec::new() };
+        assert_eq!(compute_dirty_abs_range(&before, &after, &dirty), Some((50_000, 50_054)));
+
+        // Cross-epoch full_dirty (resize/alt-screen) still scans the full live range.
+        let after_epoch = meta(2, 50_030, 50_030);
+        assert_eq!(compute_dirty_abs_range(&before, &after_epoch, &dirty), Some((0, 50_054)));
+
+        // Same-epoch scrollback shrink clamps down to `after.first_active_line.max(oldest)`.
+        let after_shrink = meta(1, 40_000, 40_000);
+        assert_eq!(compute_dirty_abs_range(&before, &after_shrink, &dirty), Some((40_000, 40_024)));
+    }
 }

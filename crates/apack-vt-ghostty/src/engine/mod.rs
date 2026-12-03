@@ -41,6 +41,8 @@ use ffi_queries::{handle_at_ground, query_alt_screen, query_scrollback_rows, rea
 
 pub(super) const CURSOR_BLINK_MODE: u16 = 12;
 const SYNC_OUTPUT_MODE: u16 = 2026;
+/// DEC private mode 40 (`DECCOLM` 80/132-column switching enable).
+const ALLOW_80_132_MODE: u16 = 40;
 
 /// Linked `libghostty-vt` compile-time feature flags queried via `ghostty_build_info`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -233,8 +235,9 @@ pub(super) struct KittyTransfers {
     image_bytes: [u64; 2],
     /// Kitty storage generation after the last write.
     generation: u64,
-    /// The screen whose transfer is to be ended at the next ground.
-    abort_pending: Option<usize>,
+    /// Per-screen flag (`[primary, alternate]`) indicating a transfer must be ended at the next
+    /// ground or APC start on that screen.
+    abort_pending: [bool; 2],
     /// Transfers ended for going past the limit, since the engine was created or last restored.
     aborted: u64,
 }
@@ -284,9 +287,10 @@ pub struct GhosttyEngine {
     extract_uri_reads: Cell<u64>,
     /// Kitty storage generation last checked against [`crate::MAX_IMAGE_PLACEMENTS`].
     placement_cap_gen: u64,
-    /// Set when the screen holds more placements than the cap and the parser was not at ground to
-    /// delete them: the next write stops at ground so they can be.
-    placement_cap_pending: bool,
+    /// Per-screen flag (`[primary, alternate]`) set when that screen holds more placements than the
+    /// cap and the parser was not at ground to delete them: the next write stops at ground or APC
+    /// start so they can be deleted.
+    placement_cap_pending: [bool; 2],
     /// Kitty transfers in flight, per screen ([`KittyTransfers`]).
     kitty: KittyTransfers,
     callbacks: CallbackBox,
@@ -408,7 +412,7 @@ impl GhosttyEngine {
             link_reader: crate::rows::LinkReader::default(),
             extract_uri_reads: Cell::new(0),
             placement_cap_gen: 0,
-            placement_cap_pending: false,
+            placement_cap_pending: [false; 2],
             kitty: KittyTransfers::default(),
             callbacks,
         };
@@ -458,6 +462,9 @@ impl GhosttyEngine {
         if lc == self.size.cols.get() && lr == self.size.rows.get() {
             return false;
         }
+        // Disarm DEC mode 40 (`allow 80/132`) so a one-time `\x1b[?40h` does not leave subsequent
+        // `\x1b[?3h`/`\x1b[?3l` sequences resizing the grid repeatedly across slices.
+        crate::input::set_mode(self.handle, ALLOW_80_132_MODE, false);
         // SAFETY: `self.handle` is live for `&mut self`; restore broker-authoritative geometry.
         let res = unsafe {
             sys::ghostty_terminal_resize(

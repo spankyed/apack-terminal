@@ -416,7 +416,12 @@ export class PointerController {
 
   private readonly pointerUp = (event: PointerEvent) => {
     const pressed = this.released(event)
-    if (!pressed || pressed.reporting) return
+    if (!pressed) return
+    if (pressed.reporting) {
+      this.lastClientPos = { clientX: event.clientX, clientY: event.clientY }
+      this.refreshHover(true)
+      return
+    }
     if (pressed.button === 0 && this.host.copyOnSelect() && this.host.selection.span) void this.host.copy()
     this.lastClientPos = { clientX: event.clientX, clientY: event.clientY }
     this.refreshHover(true)
@@ -518,6 +523,15 @@ export class PointerController {
    */
   commitPainted(painted: PaintedView): void {
     this.painted = painted
+    if (this.pressed !== null) {
+      // Even while a button is held, a new link painted under the pointer must dwell so an
+      // immediate follow-up Cmd/Ctrl-click after release cannot open an unreviewed target.
+      const under = this.lastClientPos !== null ? this.paintedHoverAt(this.lastClientPos) : null
+      if (under && under.key !== this.pressed.downKey && under.key !== this.hovered?.key) {
+        this.dwell(under.key)
+      }
+      return
+    }
     const before = this.hovered
     if (!this.refreshHover(false)) return
     const after: Hover | null = this.hovered

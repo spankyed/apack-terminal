@@ -1264,6 +1264,8 @@ export class BrokerSessionSource implements TerminalSource {
       seq: nextSeq,
       credit,
     })
+    // Reconcile any newer frames whose subscriber threw after an earlier unacked frame succeeded.
+    this.reconcileFrameCredit()
   }
 
   sendViewportHint(hint: ViewportHint): void {

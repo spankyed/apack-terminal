@@ -104,6 +104,9 @@ impl ShardRunner {
         if let Some(ending) = sess.ending.as_mut() {
             if end == End::Kill && ending.end == End::HangUp {
                 ending.end = End::Kill;
+                // A `HangUp` sweep skips `ending.members` (`nohup`/`setsid` descendants); clear
+                // `swept` so `End::Kill` runs its own full sweep once the grace elapses.
+                ending.swept = false;
                 // What the hang-up spared (left the session with `setsid`) is now hung up too.
                 #[cfg(unix)]
                 if let Some(leader) = sess.pid.map(|p| p.pid() as u32) {
@@ -348,6 +351,19 @@ impl ShardRunner {
         self.end_session(session_id, End::HangUp);
         self.fg_pending.remove(&session_id);
         self.fg_inflight.remove(&session_id);
+        // Resolve any registered `Wait`s (and release their holds) before dropping the session so
+        // clients waiting on a panicking shard never hang forever.
+        let mut exit_effects = Vec::new();
+        if let Some(sess) = self.sessions.get_mut(&session_id) {
+            if sess.rewound {
+                sess.machine.on_rewound_close(&mut exit_effects);
+            } else if sess.machine.is_alive() {
+                sess.machine.on_process_exit(None, None, Vec::new(), now_wall_ms(), &mut exit_effects);
+            }
+        }
+        if !exit_effects.is_empty() {
+            self.apply_effects(session_id, exit_effects);
+        }
         if let Some(mut sess) = self.sessions.remove(&session_id) {
             #[cfg(unix)]
             {

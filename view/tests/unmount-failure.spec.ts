@@ -72,4 +72,37 @@ describe('unmount, when a call on the way out throws', () => {
     expect(painter.scenes.length).toBe(painted)
     expect(view.element.isConnected).toBe(false)
   })
+
+  it('still unsubscribes and leaves the page when sendFocus(false) throws during unmount', () => {
+    const source = new FakeSource()
+    const { view, host } = mountedView({}, source)
+    view.setFocused(true)
+    source.sendFocus = () => {
+      throw new Error('focus failed')
+    }
+    expect(() => view.unmount()).toThrow('focus failed')
+    expect(source.sink).toBeNull()
+    expect(view.element.isConnected).toBe(false)
+
+    source.sendFocus = (focused) => {
+      source.focus_.push(focused)
+    }
+    const before = source.subscribed
+    view.mount(host)
+    expect(source.subscribed).toBe(before + 1)
+  })
+
+  it('ignores a synchronous frame delivered during dispose() before listening turns false', () => {
+    const source = new FakeSource()
+    let onTitleCalls = 0
+    const { view } = mountedView({ onEvent: () => { onTitleCalls += 1 } }, source)
+    source.send(frame({ seq: 1, size: { cols: 20, rows: 2 }, rows: [row(0, 'hello')] }))
+    // During dispose() -> unmount() -> pause() -> flushAck(), ackFrame synchronously feeds a new frame.
+    source.ackFrame = () => {
+      source.send(frame({ seq: 2, size: { cols: 20, rows: 2 }, rows: [row(0, 'late')] }))
+      source.pushEvent({ kind: 'title', title: 'late' })
+    }
+    view.dispose()
+    expect(onTitleCalls).toBe(0)
+  })
 })

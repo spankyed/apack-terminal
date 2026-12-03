@@ -504,7 +504,7 @@ fn owned_by(pipe: &impl AsHandle, sid: &widestring::U16CStr) -> io::Result<bool>
             return Err(io::Error::other("ConvertSidToStringSidW returned null"));
         };
         let _text_guard = crate::security_windows::LocalMem(text_nn.as_ptr().cast::<core::ffi::c_void>() as HLOCAL);
-        Ok(widestring::U16CStr::from_ptr_str(text_nn.as_ptr()) == sid)
+        Ok(crate::transport::is_same_user(Some(widestring::U16CStr::from_ptr_str(text_nn.as_ptr())), sid))
     }
 }
 

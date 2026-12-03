@@ -115,12 +115,12 @@ pub(crate) fn sync_wal_image_blobs_with(
         return;
     }
     let blobs = sess.machine.vt().active_image_blobs();
-    let all_persisted = persist_wal_blob_set(sess, &blobs, image_store, max_blob_bytes, &mut write_blob);
-    // The writer keeps blobs written since the latest keyframe only while they are on screen: the
-    // next keyframe may never come while output stays off ground.
+    // Notify the writer of the new live set BEFORE writing replacement blobs so departing blobs
+    // are evicted from `pending_blobs` first and do not crowd out incoming blobs near `live_blob_cap`.
     if let Some(wal) = &sess.wal {
         let _ = wal.set_live_blobs(blobs.iter().copied());
     }
+    let all_persisted = persist_wal_blob_set(sess, &blobs, image_store, max_blob_bytes, &mut write_blob);
     let active: HashSet<_> = blobs.into_iter().collect();
     sess.wal_written_blobs.retain(|h| active.contains(h));
     if all_persisted {
@@ -1258,5 +1258,79 @@ mod tests {
         assert_eq!(reader.segments().len(), 1, "the final keyframe was not committed");
         assert!(reader.segments()[0].sealed, "the segment being recorded is sealed");
         assert_eq!(reader.latest_segment_records().unwrap().unwrap().tail_records.len(), 1);
+    }
+
+    /// Audit-7 follow-up (#6): replacing a large live image near `live_blob_cap` (`budget_bytes / 2`)
+    /// must evict the departing image from `pending_blobs` BEFORE writing the replacement so the
+    /// replacement is persisted on disk and present when the next keyframe commits.
+    #[test]
+    fn audit7_replacing_live_blob_near_cap_evicts_old_before_writing_new() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rec_dir = tmp.path().join("rec");
+        let reg = RecordingRegistry::new();
+        let store = Arc::new(Mutex::new(ImageStore::new(16 << 20)));
+        let reaper = WalReaper::new();
+        let mut cfg = GhosttyConfig::new(GridSize::new(20, 4).unwrap());
+        cfg.image_store = Some(store.clone());
+        let machine = SessionMachine::new(
+            SessionId::new(96).unwrap(),
+            GhosttyEngine::new(cfg).unwrap(),
+            ResizePolicy::LatestActive,
+            MarksMode::Claimed,
+            CellPx::default(),
+        );
+        // Two ~6 KiB noisy PNGs: each fits under `live_blob_cap = 10 KiB`, but together > 10 KiB.
+        let make_png = |seed: u8| {
+            let mut rgba = vec![0u8; 48 * 48 * 4];
+            let mut s: u32 = u32::from(seed).wrapping_mul(0x9E37_79B9).wrapping_add(1);
+            for b in &mut rgba {
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *b = (s >> 24) as u8;
+            }
+            encode_png_rgba(48, 48, &rgba).unwrap()
+        };
+        let png_a = make_png(1);
+        let png_b = make_png(2);
+        let max_len = png_a.len().max(png_b.len()) as u64;
+        assert!(png_a.len() + png_b.len() > (max_len + 1024) as usize);
+        let wal_cfg =
+            WalConfig { budget_bytes: (max_len + 1024) * 2, segment_target_bytes: 1 << 20, ..WalConfig::default() };
+        let writer = WalWriter::open_or_create(&rec_dir, [6; 16], 1, wal_cfg, reg.clone()).unwrap();
+        let mut sess = live_session(machine, WalWorker::spawn(writer));
+        maybe_rollover_wal(&mut sess, 10, true, &[0u8; 32], &store, &reaper);
+
+        let b64_a = apack_os::image_sources::encoded(&png_a);
+        let cmd_a = format!("\x1b_Ga=T,f=100,i=1,q=2;{}\x1b\\", std::str::from_utf8(&b64_a).unwrap());
+        let mut fx = Vec::new();
+        sess.machine.on_pty_output(
+            cmd_a.as_bytes(),
+            apack_core::time::TimestampMs::from_millis(20),
+            now_wall_ms(),
+            &mut fx,
+        );
+        sync_wal_image_blobs(&mut sess, &store, &reaper);
+
+        // Delete image 1 and replace with image 2 in the same segment before rollover.
+        let b64_b = apack_os::image_sources::encoded(&png_b);
+        let cmd_b =
+            format!("\x1b_Ga=d,d=A,q=2\x1b\\\x1b_Ga=T,f=100,i=2,q=2;{}\x1b\\", std::str::from_utf8(&b64_b).unwrap());
+        sess.machine.on_pty_output(
+            cmd_b.as_bytes(),
+            apack_core::time::TimestampMs::from_millis(30),
+            now_wall_ms(),
+            &mut fx,
+        );
+        let blobs_after = sess.machine.vt().active_image_blobs();
+        assert_eq!(blobs_after.len(), 1);
+        sync_wal_image_blobs(&mut sess, &store, &reaper);
+
+        // Close & seal final keyframe referencing B: B MUST exist on disk!
+        close_session_wal(&mut sess, &[0u8; 32], &store, &reaper);
+        assert!(reaper.drain_bounded(std::time::Duration::from_secs(5)));
+        let reader = WalReader::open(&rec_dir, &reg).unwrap();
+        let loaded = reader
+            .read_blob(blobs_after[0], apack_proto::types::ImageEncoding::Png)
+            .expect("replacement blob B must be persisted on disk");
+        assert!(!loaded.is_empty(), "replacement blob B must not be dropped by live_blob_cap ordering");
     }
 }

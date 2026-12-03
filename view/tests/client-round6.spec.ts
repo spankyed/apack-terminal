@@ -112,3 +112,61 @@ describe('what arrives while a subscriber is being called', () => {
     ])
   })
 })
+
+describe('audit-7 client follow-ups', () => {
+  it('reconciles credit in ackFrame() when frame 2 threw while frame 1 was still unacked (M13)', async () => {
+    const { pipe, client, errors } = await connected()
+    const s = await client.attachSession(1, { maxInFlightFrames: 2 })
+    let calls = 0
+    s.subscribe(
+      sink([], {
+        onFrame: (f) => {
+          calls += 1
+          if (f.seq === 2) throw new Error('boom on frame 2')
+        },
+      }),
+      { manualAck: true },
+    )
+    pipe.sent.length = 0
+    pipe.push(s.streamId, PUSH_REQ_ID, { kind: 'frame', frame: frame(1) })
+    pipe.push(s.streamId, PUSH_REQ_ID, { kind: 'frame', frame: frame(2) })
+    expect(calls).toBe(2)
+    expect(errors.map((e) => (e as Error).message)).toEqual(['boom on frame 2'])
+    expect(pipe.sent.filter((m) => m.msg.kind === 'frameAck')).toHaveLength(0)
+
+    // Subscriber finishes painting frame 1 and acks seq=1; reconcileFrameCredit must immediately
+    // advance the ack to seq=2 so the broker FramePacer is not permanently stalled.
+    s.ackFrame(1)
+    const acks = pipe.sent.filter((m) => m.msg.kind === 'frameAck').map((m) => (m.msg as { seq: number }).seq)
+    expect(acks).toEqual([1, 2])
+    client.close()
+  })
+
+  it('commits stream deletion and rejects stream RPCs before invoking streamClosed callback (M26)', async () => {
+    const { pipe, client } = await connected()
+    const s = await client.attachSession(1)
+    let rpcSettledDuringCallback = false
+    const pending = s.commands()
+    void pending.catch(() => {
+      rpcSettledDuringCallback = true
+    })
+    let sawCallback = false
+    s.subscribe(
+      sink([], {
+        onEvent: (ev) => {
+          if (ev.kind === 'streamClosed') {
+            sawCallback = true
+            // Stream routing entry must already be removed before user callbacks run.
+            const rawStreams = (client as unknown as { streams: Map<number, unknown> }).streams
+            expect(rawStreams.has(s.streamId)).toBe(false)
+          }
+        },
+      }),
+    )
+    pipe.push(s.streamId, PUSH_REQ_ID, { kind: 'streamClosed', reason: 'ended' })
+    expect(sawCallback).toBe(true)
+    await expect(pending).rejects.toThrow(DisconnectedError)
+    expect(rpcSettledDuringCallback).toBe(true)
+    client.close()
+  })
+})

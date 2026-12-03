@@ -630,7 +630,7 @@ impl GhosttyEngine {
     fn track_kitty_transfers(&mut self) {
         if self.callbacks.with_mut(|cb| std::mem::take(&mut cb.full_reset)) {
             self.kitty.bytes = [0, 0];
-            self.kitty.abort_pending = None;
+            self.kitty.abort_pending = [false; 2];
         }
         // The stored bytes are read only when the storage changed (the generation moved).
         let generation = query_images_generation(self.handle);
@@ -638,17 +638,17 @@ impl GhosttyEngine {
             self.kitty.generation = generation;
             let stored = image_bytes_per_screen(self.handle);
             for (screen, (&now, &before)) in stored.iter().zip(&self.kitty.image_bytes).enumerate() {
-                if now != before {
+                // Only a strict increase means a transfer committed new image data; deleting an
+                // unrelated image (`a=d`, `now < before`) must not reset an in-flight `m=1` count.
+                if now > before {
                     self.kitty.bytes[screen] = 0;
-                    if self.kitty.abort_pending == Some(screen) {
-                        self.kitty.abort_pending = None;
-                    }
+                    self.kitty.abort_pending[screen] = false;
                 }
             }
             self.kitty.image_bytes = stored;
         }
         let screen = usize::from(self.alt_screen);
-        if self.kitty.abort_pending == Some(screen) && handle_at_ground(self.handle) {
+        if self.kitty.abort_pending[screen] && handle_at_ground(self.handle) {
             let end = b"\x1b_Gm=0,q=2;\x1b\\";
             // SAFETY: `self.handle` is live for `&mut self` and the parser is at ground, so this
             // whole command is parsed on its own and cannot split a sequence from the PTY.
@@ -656,7 +656,7 @@ impl GhosttyEngine {
             // Nothing the ending raises is the program's: drop it.
             self.callbacks.with_mut(|cb| cb.events.clear());
             self.kitty.bytes[screen] = 0;
-            self.kitty.abort_pending = None;
+            self.kitty.abort_pending[screen] = false;
             self.kitty.aborted = self.kitty.aborted.saturating_add(1);
         }
     }
@@ -664,13 +664,14 @@ impl GhosttyEngine {
     /// Keeps the active screen's Kitty placements within [`MAX_IMAGE_PLACEMENTS`], read from the
     /// library's own storage after each slice: past it, the placements of the image with the most
     /// are deleted (a Kitty delete command written at ground), then the next most, until under it.
-    /// Off ground the deletion waits for the next slice, which then stops at ground.
+    /// Off ground the deletion waits for the next slice, which stops at ground or the next APC start.
     fn enforce_placement_cap(&mut self) {
         if !self.allow_images {
             return;
         }
+        let screen = usize::from(self.alt_screen);
         let generation = query_images_generation(self.handle);
-        if !self.placement_cap_pending && generation == self.placement_cap_gen {
+        if !self.placement_cap_pending[screen] && generation == self.placement_cap_gen {
             return;
         }
         self.placement_cap_gen = generation;
@@ -679,11 +680,11 @@ impl GhosttyEngine {
             return;
         };
         if total <= MAX_IMAGE_PLACEMENTS {
-            self.placement_cap_pending = false;
+            self.placement_cap_pending[screen] = false;
             return;
         }
         if !handle_at_ground(self.handle) {
-            self.placement_cap_pending = true;
+            self.placement_cap_pending[screen] = true;
             return;
         }
         let Some(counts) = placement_counts(self.handle) else {
@@ -704,8 +705,36 @@ impl GhosttyEngine {
         }
         // Nothing a delete raises is the program's: drop it.
         self.callbacks.with_mut(|cb| cb.events.clear());
-        self.placement_cap_pending = false;
+        self.placement_cap_pending[screen] = false;
         self.placement_cap_gen = query_images_generation(self.handle);
+    }
+
+    /// Runs pending Kitty placement deletions / chunked-transfer aborts when a hostile stream chains
+    /// back-to-back APCs (`\x1b_G...\x1b_G...` without `\`) so the parser transitions
+    /// `apc_string -> escape -> apc_string` without ever reaching ground.
+    ///
+    /// Called immediately after `APC_START`, when the parser has just entered an empty control
+    /// string (zero payload bytes consumed): injecting `CAN (0x18)` returns to ground cleanly,
+    /// runs the pending ground-only cleanup, and re-opens the empty control string for the PTY's
+    /// upcoming payload bytes.
+    fn flush_pending_kitty_at_apc_start(&mut self, introducer_byte: u8) {
+        let reopen: &[u8] = match introducer_byte {
+            b'_' | 0x9f => b"\x1b_",
+            b'X' | 0x98 => b"\x1bX",
+            b'^' | 0x9e => b"\x1b^",
+            _ => return,
+        };
+        let can = [0x18u8];
+        // SAFETY: `self.handle` is live for `&mut self`; `CAN` aborts the empty newly-opened
+        // string and returns the parser to ground.
+        unsafe { sys::ghostty_terminal_vt_write(self.handle, can.as_ptr(), can.len()) };
+        self.callbacks.with_mut(|cb| cb.events.clear());
+        self.enforce_placement_cap();
+        self.track_kitty_transfers();
+        // SAFETY: `self.handle` is live for `&mut self` and at ground; re-open the same empty
+        // control string so subsequent PTY bytes parse identically.
+        unsafe { sys::ghostty_terminal_vt_write(self.handle, reopen.as_ptr(), reopen.len()) };
+        self.callbacks.with_mut(|cb| cb.events.clear());
     }
 
     /// Feeds `bytes` in slices, stopping at the first APC/SOS/PM introducer when `stop_on_apc`
@@ -746,8 +775,9 @@ impl GhosttyEngine {
                 self.kitty.apc = if window[0] == b'G' { ApcState::Kitty } else { ApcState::Other };
             }
             let region = self.kitty.apc;
-            // Placements over the cap, and a transfer to end, wait for ground: stop there.
-            let wait_ground = self.placement_cap_pending || self.kitty.abort_pending == Some(screen);
+            // Placements over the cap, or a transfer to end on either screen, wait for ground.
+            let wait_ground =
+                self.placement_cap_pending.iter().any(|&p| p) || self.kitty.abort_pending.iter().any(|&p| p);
             let boundaries = if wait_ground && !handle_at_ground(self.handle) {
                 base_boundaries | sys::TerminalBoundary::GROUND
             } else {
@@ -781,15 +811,15 @@ impl GhosttyEngine {
                 let bytes = &mut self.kitty.bytes[screen];
                 *bytes = bytes.saturating_add(consumed as u64);
                 if *bytes > KITTY_TRANSFER_MAX_BYTES && self.allow_images {
-                    self.kitty.abort_pending = Some(screen);
+                    self.kitty.abort_pending[screen] = true;
                 }
             }
-            if res == sys::Result::SUCCESS {
-                if stop.reached == sys::TerminalBoundary::APC_START {
-                    self.kitty.apc = ApcState::Opened;
-                } else if stop.reached == sys::TerminalBoundary::APC_END {
-                    self.kitty.apc = ApcState::Outside;
-                }
+            let hit_apc_start = res == sys::Result::SUCCESS && (stop.reached & sys::TerminalBoundary::APC_START) != 0;
+            let hit_apc_end = res == sys::Result::SUCCESS && (stop.reached & sys::TerminalBoundary::APC_END) != 0;
+            if hit_apc_start {
+                self.kitty.apc = ApcState::Opened;
+            } else if hit_apc_end {
+                self.kitty.apc = ApcState::Outside;
             }
 
             // Synchronize scroll / alt-screen epoch BEFORE stamping cursor_line on callbacks from this slice!
@@ -822,12 +852,15 @@ impl GhosttyEngine {
             raw_events.extend(pending);
             raw_events.extend(post_events);
 
-            entered_apc = stop_on_apc
-                && res == sys::Result::SUCCESS
-                && stop.reached == sys::TerminalBoundary::APC_START
-                && matches!(stop.byte, b'_' | 0x9f);
+            entered_apc = stop_on_apc && hit_apc_start && matches!(stop.byte, b'_' | 0x9f);
             self.enforce_placement_cap();
             self.track_kitty_transfers();
+            if hit_apc_start {
+                let cur_screen = usize::from(self.alt_screen);
+                if self.placement_cap_pending[cur_screen] || self.kitty.abort_pending[cur_screen] {
+                    self.flush_pending_kitty_at_apc_start(stop.byte);
+                }
+            }
         }
         coalesce_feed_events(raw_events, events);
         if total_consumed != 0 {

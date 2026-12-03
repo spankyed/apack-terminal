@@ -22,10 +22,10 @@ const CONTINUATION_MAX_BYTES: usize = 4096;
 /// Ends the engine's trailer on a snapshot ([`KittyTrailer`]).
 const KITTY_TRAILER_MAGIC: [u8; 8] = *b"APKKTX1\0";
 
-/// Bytes of the engine's trailer: each screen's transfer count (`u64` LE), the screen whose
-/// transfer is to be ended (`0` none, `1` primary, `2` alternate), where the parser is relative to
-/// APC strings (`0` outside, `1` just opened, `2` in a Kitty command, `3` in another), then
-/// [`KITTY_TRAILER_MAGIC`].
+/// Bytes of the engine's trailer: each screen's transfer count (`u64` LE), a 2-bit mask of screens
+/// whose transfer is to be ended (`bit 0` primary, `bit 1` alternate, valid values `0..=3`), where
+/// the parser is relative to APC strings (`0` outside, `1` just opened, `2` in a Kitty command, `3`
+/// in another), then [`KITTY_TRAILER_MAGIC`].
 pub(crate) const KITTY_TRAILER_LEN: usize = 8 + 8 + 1 + 1 + KITTY_TRAILER_MAGIC.len();
 
 /// What the engine counts of the Kitty transfers in flight ([`super::KittyTransfers`]), appended to
@@ -35,7 +35,7 @@ pub(crate) const KITTY_TRAILER_LEN: usize = 8 + 8 + 1 + 1 + KITTY_TRAILER_MAGIC.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct KittyTrailer {
     pub(crate) bytes: [u64; 2],
-    pub(crate) abort_pending: Option<usize>,
+    pub(crate) abort_pending: [bool; 2],
     pub(crate) apc: ApcState,
 }
 
@@ -45,9 +45,10 @@ impl KittyTrailer {
         out[0..8].copy_from_slice(&self.bytes[0].to_le_bytes());
         out[8..16].copy_from_slice(&self.bytes[1].to_le_bytes());
         out[16] = match self.abort_pending {
-            None => 0,
-            Some(0) => 1,
-            Some(_) => 2,
+            [false, false] => 0,
+            [true, false] => 1,
+            [false, true] => 2,
+            [true, true] => 3,
         };
         out[17] = match self.apc {
             ApcState::Outside => 0,
@@ -69,12 +70,10 @@ impl KittyTrailer {
         if trailer[18..] != KITTY_TRAILER_MAGIC {
             return (snapshot, Self::default());
         }
-        let abort_pending = match trailer[16] {
-            0 => None,
-            1 => Some(0),
-            2 => Some(1),
-            _ => return (snapshot, Self::default()),
-        };
+        if trailer[16] > 3 {
+            return (snapshot, Self::default());
+        }
+        let abort_pending = [(trailer[16] & 1) != 0, (trailer[16] & 2) != 0];
         let apc = match trailer[17] {
             0 => ApcState::Outside,
             1 => ApcState::Opened,
@@ -122,7 +121,7 @@ impl GhosttyEngine {
         let writer = sys::Writer { write: Some(write_cb), userdata: (&raw mut cap).cast() };
         // SAFETY: `handle` is live for `&self` and `cap` outlives the synchronous encode call.
         let res = unsafe { sys::ghostty_snapshot_encode(self.handle, writer) };
-        if cap.cut || cap.out.len() + KITTY_TRAILER_LEN > max_bytes {
+        if cap.cut || cap.out.len().saturating_add(KITTY_TRAILER_LEN) > max_bytes {
             return Err(GhosttyError { call: "export_snapshot", code: sys::Result::OUT_OF_SPACE });
         }
         GhosttyError::check("ghostty_snapshot_encode", res)?;
@@ -152,25 +151,84 @@ impl GhosttyEngine {
         snapshot: &[u8],
         max_bytes: usize,
     ) -> (Result<(), GhosttyError>, (usize, u64)) {
-        // Declared first so it is dropped last: after the decoder and any terminal using it are freed.
         let alloc = CappedAllocator::new(max_bytes);
-        let res = self.restore_snapshot_with(snapshot, &alloc);
-        let usage = alloc.usage();
-        if res.is_ok() {
-            // The decode is over: the terminal is held to the engine's own limits from here. The old
-            // handle's allocator, if it had one, goes now: the old handle is already freed.
-            alloc.uncap();
-            self.alloc = alloc;
-        }
-        (res, usage)
+        self.restore_snapshot_with(snapshot, alloc)
     }
 
-    fn restore_snapshot_with(&mut self, snapshot: &[u8], alloc: &CappedAllocator) -> Result<(), GhosttyError> {
+    fn restore_snapshot_with(
+        &mut self,
+        snapshot: &[u8],
+        alloc: CappedAllocator,
+    ) -> (Result<(), GhosttyError>, (usize, u64)) {
+        let res = self.restore_snapshot_inner(snapshot, &alloc);
+        let usage = alloc.usage();
+        match res {
+            Ok((new_handle, new_mark, new_size, trailer)) => {
+                // Commit swap atomically with allocator ownership: free old mark and old handle
+                // strictly before replacing `self.alloc`, and install `alloc` immediately so no
+                // unwind after installing `new_handle` can drop `alloc` while `self.handle` uses it.
+                let old_mark = std::mem::replace(&mut self.active_top, new_mark);
+                let old_handle = std::mem::replace(&mut self.handle, new_handle);
+                // SAFETY: freeing old mark before its owning terminal handle.
+                unsafe {
+                    sys::ghostty_tracked_grid_ref_free(old_mark);
+                    sys::ghostty_terminal_free(old_handle);
+                }
+                alloc.uncap();
+                self.alloc = alloc;
+
+                self.size = new_size;
+                self.alt_screen = query_alt_screen(self.handle);
+                self.sync_output_held = crate::input::query_mode(self.handle, super::SYNC_OUTPUT_MODE);
+                self.scrollback_lines = query_scrollback_rows(self.handle);
+                self.first_active_line = if self.alt_screen { 0 } else { self.scrollback_lines };
+                let first_active = self.first_active_line;
+                self.callbacks.with_mut(|cb| {
+                    cb.cols = new_size.cols.get();
+                    cb.rows = new_size.rows.get();
+                    cb.first_active_line = first_active;
+                    cb.events.clear();
+                });
+                self.epoch += 1;
+                self.full_dirty = true;
+                self.dirty_rows.clear();
+                self.scroll_delta = 0;
+                self.encoders.reset_cache();
+                let cache = self.image_cache.get_mut();
+                cache.images_gen = 0;
+                cache.blobs.clear();
+                cache.virtual_named.clear();
+                cache.virtual_lowest.clear();
+                self.gens.images = self.gens.images.saturating_add(1);
+                self.raw_images_gen = super::ffi_queries::query_images_generation(self.handle);
+                self.kitty = super::KittyTransfers {
+                    apc: trailer.apc,
+                    bytes: trailer.bytes,
+                    image_bytes: super::ffi_queries::image_bytes_per_screen(self.handle),
+                    generation: 0,
+                    abort_pending: trailer.abort_pending,
+                    aborted: 0,
+                };
+                // The restored placements are checked against the cap on the next feed.
+                self.placement_cap_gen = 0;
+                self.placement_cap_pending = [false; 2];
+                self.refresh_render_state(true, 0);
+                (Ok(()), usage)
+            }
+            Err(err) => (Err(err), usage),
+        }
+    }
+
+    fn restore_snapshot_inner(
+        &self,
+        snapshot: &[u8],
+        alloc: &CappedAllocator,
+    ) -> Result<(sys::Terminal, sys::TrackedGridRef, GridSize, KittyTrailer), GhosttyError> {
         let (snapshot, trailer) = KittyTrailer::split(snapshot);
         let mut decoder: sys::SnapshotDecoder = std::ptr::null_mut();
         // SAFETY: `decoder` is a valid out-pointer; `snapshot` outlives the decoder below, and `alloc`
-        // outlives the decoder and the terminal it returns (kept in `self.alloc` on success,
-        // dropped by the caller only after both are freed on failure).
+        // outlives the decoder and the terminal it returns (moved into `self.alloc` immediately on
+        // commit, or dropped by `restore_snapshot_with` only after both are freed on failure).
         GhosttyError::check("ghostty_snapshot_decoder_new_buf", unsafe {
             sys::ghostty_snapshot_decoder_new_buf(alloc.as_ptr(), &raw mut decoder, snapshot.as_ptr(), snapshot.len())
         })?;
@@ -278,58 +336,7 @@ impl GhosttyEngine {
             )
         };
 
-        // Commit swap: free old active_top strictly BEFORE freeing old terminal handle.
-        let old_mark = std::mem::replace(&mut self.active_top, new_mark);
-        let old_handle = std::mem::replace(&mut self.handle, new_handle);
-        // SAFETY: freeing old mark before its owning terminal handle.
-        unsafe {
-            sys::ghostty_tracked_grid_ref_free(old_mark);
-            sys::ghostty_terminal_free(old_handle);
-        }
-
-        self.size = new_size;
-        self.alt_screen = query_alt_screen(self.handle);
-        self.sync_output_held = crate::input::query_mode(self.handle, super::SYNC_OUTPUT_MODE);
-        self.scrollback_lines = query_scrollback_rows(self.handle);
-        self.first_active_line = if self.alt_screen { 0 } else { self.scrollback_lines };
-        let first_active = self.first_active_line;
-        self.callbacks.with_mut(|cb| {
-            cb.cols = new_size.cols.get();
-            cb.rows = new_size.rows.get();
-            cb.first_active_line = first_active;
-            cb.events.clear();
-        });
-        self.epoch += 1;
-        self.full_dirty = true;
-        self.dirty_rows.clear();
-        self.scroll_delta = 0;
-        self.encoders.reset_cache();
-        let cache = self.image_cache.get_mut();
-        cache.images_gen = 0;
-        cache.blobs.clear();
-        cache.virtual_named.clear();
-        cache.virtual_lowest.clear();
-        self.gens.images = self.gens.images.saturating_add(1);
-        self.raw_images_gen = super::ffi_queries::query_images_generation(self.handle);
-        // The transfers in flight are counted on from where the snapshot's terminal had counted them
-        // (its trailer), against what the restored terminal stores now, so only a later change to
-        // that ends them; the parser's place relative to APC strings is restored with them (the
-        // library keeps an unfinished sequence). Ended transfers count anew.
-        // The storage generation is left at `0`, so the first write reads the stored bytes and
-        // finds them as noted here.
-        self.kitty = super::KittyTransfers {
-            apc: trailer.apc,
-            bytes: trailer.bytes,
-            image_bytes: super::ffi_queries::image_bytes_per_screen(self.handle),
-            generation: 0,
-            abort_pending: trailer.abort_pending,
-            aborted: 0,
-        };
-        // The restored placements are checked against the cap on the next feed.
-        self.placement_cap_gen = 0;
-        self.placement_cap_pending = false;
-        self.refresh_render_state(true, 0);
-        Ok(())
+        Ok((new_handle, new_mark, new_size, trailer))
     }
 
     pub(super) fn configure_handle(&self, handle: sys::Terminal, preserve_blink: bool) -> Result<(), GhosttyError> {

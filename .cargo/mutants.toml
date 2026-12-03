@@ -53,13 +53,11 @@ exclude_re = [
     "crates/apack-os/src/transport_windows.rs:.*replace \\| with \\^$",
     "crates/apack-os/src/conpty_windows.rs:.*replace \\| with \\^",
     "crates/apack-wal/src/safe_fs.rs:.*replace \\| with \\^ in (open_regular|sync_dir)",
-    # 3. The kernel-query wrappers around `is_same_user` (`transport.rs`), whose decision is
-    #    mutation-tested there with other users' ids: a wrapper can only be shown a peer that is
-    #    another OS user with a second local account, which CI does not have.
-    #    `owned_by_this_user`'s entry can go once a Windows test run elevated (with a pipe another
-    #    account holds) kills it.
+    # 3. The Unix kernel-query wrapper around `is_same_user` (`transport.rs`), whose decision is
+    #    mutation-tested there with other users' ids: testing a peer owned by another OS user on
+    #    Unix requires a second local account, which CI does not have. (Windows `owned_by_this_user`
+    #    is killed by the elevated `bind_over_another_owners_pipe_is_held_by_another_user` test.)
     "crates/apack-os/src/transport.rs:.*replace verify_peer_is_current_user -> io::Result<bool> with Ok\\(true\\)",
-    "crates/apack-os/src/transport_windows.rs:.*replace owned_by_this_user -> io::Result<bool> with Ok\\(true\\)",
     # 4. macOS half-closed socket fallback (`Shutdown::Both || Shutdown::Write`) is unobservable on Linux
     #    where `Shutdown::Both` always succeeds.
     "crates/apack-os/src/transport.rs:.*replace \\|\\| with && in hang_up",

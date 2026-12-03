@@ -58,7 +58,23 @@ impl ShardRunner {
                         views_dirty = false;
                         self.try_publish_dirty_views(session_id);
                     }
-                    if req_id == RequestId::PUSH {
+                    // A `Wait`'s answer carries the wait's hold regardless of `req_id` (even
+                    // `RequestId::PUSH == 0`), released once the reactor processes the reply.
+                    let hold = if stream_id == apack_proto::types::StreamId::CONTROL
+                        && matches!(msg, BrokerMsg::Waited { .. } | BrokerMsg::Error { .. })
+                    {
+                        self.sessions.get_mut(&session_id).and_then(|s| {
+                            let queue = s.wait_holds.get_mut(&(conn, req_id))?;
+                            let h = queue.pop_front();
+                            if queue.is_empty() {
+                                s.wait_holds.remove(&(conn, req_id));
+                            }
+                            h
+                        })
+                    } else {
+                        None
+                    };
+                    if req_id == RequestId::PUSH && hold.is_none() {
                         // Unsolicited: charged against the session's in-flight credit like raw output.
                         match self.charge_inflight(session_id, estimate_encoded_bytes(&msg)) {
                             Some(credit) => self.emit(ReactorEvent::PushEvent {
@@ -80,12 +96,6 @@ impl ShardRunner {
                             }),
                         }
                     } else {
-                        // A `Wait`'s answer carries the wait's hold, released once the reactor has it.
-                        let hold = if matches!(msg, BrokerMsg::Waited { .. } | BrokerMsg::Error { .. }) {
-                            self.sessions.get_mut(&session_id).and_then(|s| s.wait_holds.remove(&(conn, req_id)))
-                        } else {
-                            None
-                        };
                         self.emit(ReactorEvent::SendMsg {
                             conn,
                             stream_id,
@@ -242,6 +252,11 @@ impl ShardRunner {
         let (force_final, targets): (bool, Vec<(StreamKey, StreamAttachmentId)>) = match self.sessions.get(&session_id)
         {
             Some(sess) => {
+                // Never publish a half-replayed frame while a `Seek` or restore replay is in
+                // progress; keep `view_slot_free` intact so `finish_replay` publishes when done.
+                if sess.replay.is_some() {
+                    return;
+                }
                 let force_final = !sess.machine.is_alive();
                 let list = sess
                     .machine
@@ -483,7 +498,7 @@ impl ShardRunner {
                 sess.vt_backlog.extend_from_slice(&bytes[consumed..]);
             }
 
-            if consumed != 0 {
+            if consumed != 0 || sess.wal_stage.has_chunks() {
                 super::replay::sync_wal_image_blobs(sess, &self.shared.image_store, &self.shared.wal_reaper);
                 sess.flush_wal_output(now_ms);
                 let marks_seq = sess.machine.marks_last_seq();
