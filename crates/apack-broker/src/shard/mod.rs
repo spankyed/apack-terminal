@@ -348,6 +348,7 @@ impl WalStage {
         std::mem::take(self)
     }
 
+    #[cfg(test)]
     pub(crate) fn has_chunks(&self) -> bool {
         !self.chunks.is_empty()
     }
