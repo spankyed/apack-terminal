@@ -930,21 +930,40 @@ mod tests {
         let console = PseudoConsole::new(api, COORD { X: 80, Y: 24 }, &input_read, &output_write).expect("console");
         // Its `KILL_ON_JOB_CLOSE` ends the child with the test, whatever happens below.
         let job = JobGuard::create().expect("job");
-        let mut launch = Launch::from_command(&command_for(&config(&["/K"]))).expect("launch");
+        let mut launch = Launch::from_command(&command_for(&config(&["/K", "echo CONPTY_READY"]))).expect("launch");
         let (process, _) = create_in_job(&mut launch, &console, job.raw()).expect("child");
         drop(input_read);
         drop(output_write);
         let mut output = std::fs::File::from(output_read);
+        let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
-            while matches!(output.read(&mut buf), Ok(n) if n > 0) {}
+            // Read on after the test stops listening, so ConPTY never blocks writing.
+            while let Ok(n @ 1..) = output.read(&mut buf) {
+                let _ = tx.send(buf[..n].to_vec());
+            }
         });
+        // Wait until `cmd /K` has run and is sitting at its prompt, so `ClosePseudoConsole` never
+        // races with process startup on a loaded runner.
+        let mut seen = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !seen.windows(b"CONPTY_READY".len()).any(|w| w == b"CONPTY_READY") {
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(chunk) => seen.extend(chunk),
+                Err(_) => break,
+            }
+        }
+        assert!(
+            seen.windows(b"CONPTY_READY".len()).any(|w| w == b"CONPTY_READY"),
+            "`cmd /K` must reach its prompt before closing the console: {:?}",
+            String::from_utf8_lossy(&seen)
+        );
 
         console.resize(COORD { X: 100, Y: 30 }).expect("resize");
         assert!(console.resize(COORD { X: -1, Y: -1 }).is_err(), "a negative size is refused");
         assert!(!has_exited(&process, 500).expect("wait"), "`cmd /K` waits for input while its console is open");
         drop(console);
-        assert!(has_exited(&process, 10_000).expect("wait"), "closing the pseudoconsole must end its client");
+        assert!(has_exited(&process, 20_000).expect("wait"), "closing the pseudoconsole must end its client");
         drop(job);
     }
 
