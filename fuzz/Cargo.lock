@@ -41,12 +41,21 @@ name = "apack-proto"
 version = "0.2.0"
 
 [[package]]
+name = "apack-sim"
+version = "0.2.0"
+dependencies = [
+ "apack-core",
+ "apack-proto",
+]
+
+[[package]]
 name = "apack-terminal-fuzz"
 version = "0.0.0"
 dependencies = [
  "apack-core",
  "apack-os",
  "apack-proto",
+ "apack-sim",
  "apack-vt-ghostty",
  "apack-wal",
  "libfuzzer-sys",

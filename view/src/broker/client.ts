@@ -129,10 +129,11 @@ interface AttachedStream {
   onClosed(reason: string): void
 }
 
-/** One decoded broker frame waiting in a client's dispatch queue. */
+/** One broker frame waiting in a client's dispatch queue: decoded, or framed but undecodable. */
 type InboxItem =
   | { readonly kind: 'fin' }
   | { readonly kind: 'msg'; readonly streamId: number; readonly reqId: number; readonly msg: BrokerMsg }
+  | { readonly kind: 'undecodable'; readonly streamId: number; readonly reqId: number; readonly error: Error }
 
 /** Dispatched entries a client's queue may hold before the consumed prefix is dropped. */
 const INBOX_COMPACT_AT = 1024
@@ -463,8 +464,10 @@ export class TerminalClient {
 
   private onBytes(chunk: Uint8Array): void {
     if (this.closed) return
-    // Phase 1: wire framing & decode only (errors here are fatal protocol corruption). A chunk is decoded
-    // whole before any of it is queued, so a corrupt chunk closes the connection without delivering part of it.
+    // Phase 1: wire framing & decode. A framing error is fatal protocol corruption: a chunk is framed whole
+    // before any of it is queued, so a corrupt chunk closes the connection without delivering part of it.
+    // A frame that is framed but whose payload does not decode is queued in its place, and fails only the
+    // stream (or RPC) it belongs to when it is dispatched: the frames around it are still in step.
     const decoded: InboxItem[] = []
     try {
       const frames = this.decoder.push(chunk)
@@ -473,12 +476,15 @@ export class TerminalClient {
           decoded.push({ kind: 'fin' })
           break
         }
-        decoded.push({
-          kind: 'msg',
-          streamId: f.header.streamId,
-          reqId: f.header.reqId,
-          msg: decodeBrokerMsg(f.header.msgType, f.payload),
-        })
+        const { streamId, reqId } = f.header
+        let msg: BrokerMsg
+        try {
+          msg = decodeBrokerMsg(f.header.msgType, f.payload)
+        } catch (err) {
+          decoded.push({ kind: 'undecodable', streamId, reqId, error: err instanceof Error ? err : new Error(String(err)) })
+          continue
+        }
+        decoded.push({ kind: 'msg', streamId, reqId, msg })
       }
     } catch (err) {
       this.handleClosed(err instanceof Error ? err.message : String(err))
@@ -513,7 +519,8 @@ export class TerminalClient {
           break
         }
         try {
-          this.dispatchFrame(item.streamId, item.reqId, item.msg)
+          if (item.kind === 'undecodable') this.dispatchUndecodable(item.streamId, item.reqId, item.error)
+          else this.dispatchFrame(item.streamId, item.reqId, item.msg)
         } catch (err) {
           this.onCallbackError(err)
         }
@@ -570,6 +577,50 @@ export class TerminalClient {
       this.handleClosed(`${msg.code}: ${msg.message}`)
       this.safeCloseStream()
     }
+  }
+
+  /**
+   * A frame whose payload did not decode: the RPC it answers is rejected with the decode error, and
+   * the stream it was on fails as if the broker had closed it. One on a stream already gone is dropped
+   * like any frame for it. One that belongs to no stream (an unsolicited control frame) leaves the
+   * connection in a state the client cannot know, so it ends the connection.
+   */
+  private dispatchUndecodable(streamId: number, reqId: number, error: Error): void {
+    const reason = `undecodable frame: ${error.message}`
+    let answered = false
+    if (reqId !== PUSH_REQ_ID) {
+      const entry = this.pending.get(reqId)
+      if (entry) {
+        if (entry.streamId !== streamId) {
+          this.handleClosed(`protocol error: reply reqId ${reqId} arrived on stream ${streamId}, expected ${entry.streamId}`)
+          this.safeCloseStream()
+          return
+        }
+        this.pending.delete(reqId)
+        entry.reject(error)
+        answered = true
+      }
+    }
+    if (streamId !== CONTROL_STREAM_ID) {
+      this.failStream(streamId, reason)
+      return
+    }
+    if (!answered) {
+      this.handleClosed(reason)
+      this.safeCloseStream()
+    }
+  }
+
+  /** Ends one stream from this side: its RPCs are rejected, the broker is told, and its subscribers get `streamClosed`. */
+  private failStream(streamId: number, reason: string): void {
+    const st = this.streams.get(streamId)
+    if (st === undefined) return
+    this.streams.delete(streamId)
+    this.rejectPendingForStream(streamId, new DisconnectedError(reason))
+    if (!this.closed) {
+      void this.request(CONTROL_STREAM_ID, { kind: 'detach', streamId }).catch(() => {})
+    }
+    st.onMessage({ kind: 'streamClosed', reason })
   }
 
   private rejectPendingForStream(streamId: number, err: Error): void {

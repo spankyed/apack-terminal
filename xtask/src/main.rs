@@ -9,11 +9,14 @@
 //! - `check-cfg-hygiene`: fails when mutable `#[cfg(windows)]` / `#[cfg(not(unix))]` logic appears outside `.cargo/windows-only`.
 //! - `check-windows`: runs a fast local Windows clippy/type cross-check (`x86_64-pc-windows-msvc` by default).
 //! - `check-safety`: fails when any `unsafe` site lacks a `SAFETY:` comment above it.
+//! - `check-workflows`: fails when a workflow's `uses:` is not pinned to a full commit SHA (with its tag in a
+//!   comment) or a container image to a digest.
 //! - `check-versions`: fails when Rust crate versions, `node/package.json` (plus platform `optionalDependencies`),
 //!   or `view/package.json` drift out of lockstep.
 //! - `clear-mutants`: removes working copies left behind by an interrupted mutation pass.
-//! - `pre-push`: every check CI runs on a change, the change's mutants included, cheapest first, stopping at
-//!   the first that fails: what to run before a push.
+//! - `pre-push`: the checks CI runs on a change that this platform can run, the change's mutants included,
+//!   cheapest first, stopping at the first that fails: what to run before a push. Not the libFuzzer smoke,
+//!   the AddressSanitizer suite, the browser end-to-end suite, or another platform's suite and clippy.
 //! - `bench`: builds the release broker binary and runs the reproducible `v2_bench` suite.
 //! - `fuzz-smoke`: replays committed fuzz seed corpora and runs a bounded nightly libFuzzer smoke check.
 //! - `vt-prebuilt`: fetches and verifies the prebuilt `libghostty-vt` archive `ghostty-vt-rs-sys` links, so the
@@ -24,7 +27,7 @@ use std::process::ExitCode;
 
 use xtask::{
     bench, cfg_hygiene, fuzz_smoke, generate, leftovers, mutants, notices, pre_push, safety, versions, vt_prebuilt,
-    windows_check,
+    windows_check, workflows,
 };
 
 fn main() -> ExitCode {
@@ -46,6 +49,7 @@ fn main() -> ExitCode {
         Some("check-windows") => windows_check::run(&root, &std::env::args().skip(2).collect::<Vec<_>>()),
         Some("check-safety") => safety::check(&root),
         Some("check-versions") => versions::check(&root),
+        Some("check-workflows") => workflows::check(&root),
         Some("clear-mutants") => leftovers::clear(&root),
         Some("vt-prebuilt") => vt_prebuilt::fetch(&root),
         Some("pre-push") => pre_push::pre_push(
@@ -58,10 +62,11 @@ fn main() -> ExitCode {
                 ("windows cfg hygiene", &|| cfg_hygiene::check(&root)),
                 ("unsafe justifications", &|| safety::check(&root)),
                 ("third-party notices", &|| notices::check(&root)),
+                ("pinned workflow actions", &|| workflows::check(&root)),
             ],
         ),
         _ => {
-            Err("usage: cargo xtask <bench | fuzz-smoke | generate | check-generated | notices | check-notices | check-exclusions | mutants-selection | check-cfg-hygiene | check-windows | check-safety | check-versions | clear-mutants | vt-prebuilt | pre-push>"
+            Err("usage: cargo xtask <bench | fuzz-smoke | generate | check-generated | notices | check-notices | check-exclusions | mutants-selection | check-cfg-hygiene | check-windows | check-safety | check-versions | check-workflows | clear-mutants | vt-prebuilt | pre-push>"
                 .to_owned())
         }
     };

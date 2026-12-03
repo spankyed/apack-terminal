@@ -412,7 +412,8 @@ through `safe_fs` (`O_NOFOLLOW | O_NONBLOCK` + regular-file verification):
 
 ## How a Consumer Gets the Broker
 
-Every `master` commit triggers `.github/workflows/binaries.yml`, building release binaries for `darwin-arm64`,
+Every `master` commit whose CI passed triggers `.github/workflows/binaries.yml` (on CI's completed run, and its
+`ci-passed` gate also refuses a commit `master` does not hold), building release binaries for `darwin-arm64`,
 `linux-x64` (inside `manylinux_2_28` with glibc ≤ 2.28 enforcement), and `win32-x64` (with bundled ConPTY),
 generating CycloneDX SBOMs (`apack-terminal_bin.cdx.json`), verifying `THIRD-PARTY-NOTICES`, packing
 `@apackdev/terminal`, `@apackdev/terminal-<platform>`, and `@apackdev/terminal-view` (all version-locked by

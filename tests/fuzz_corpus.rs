@@ -20,6 +20,8 @@ type HarnessFn = fn(&[u8]);
 fn harness_table() -> BTreeMap<&'static str, HarnessFn> {
     BTreeMap::from([
         ("v2_kitty_apc", harnesses::fuzz_v2_kitty_apc as HarnessFn),
+        ("v2_marks", harnesses::fuzz_v2_marks as HarnessFn),
+        ("v2_snapshot", harnesses::fuzz_v2_snapshot as HarnessFn),
         ("v2_vt", harnesses::fuzz_v2_vt as HarnessFn),
         ("v2_wal", harnesses::fuzz_v2_wal as HarnessFn),
         ("v2_wire", harnesses::fuzz_v2_wire as HarnessFn),
@@ -193,6 +195,67 @@ fn committed_seeds_exercise_deep_parser_branches() {
         }
     }
     assert!(restored_count >= 5, "expected at least 5 v2_vt seeds to export+restore cleanly, got {restored_count}");
+
+    // 5. The v2_snapshot seeds reach both of its branches: whole snapshots restore, the cut one is refused.
+    let mut vt = snapshot_seed_vt();
+    for name in ["primary_scrollback_history", "sgr_truecolor_attrs", "kitty_inline_direct_and_delete"] {
+        let snap = fs::read(seeds_root.join("v2_snapshot").join(name)).expect("read snapshot seed");
+        vt.restore_snapshot(&snap).unwrap_or_else(|e| panic!("v2_snapshot seed {name} must restore: {e:?}"));
+    }
+    let cut = fs::read(seeds_root.join("v2_snapshot").join("cut_in_half")).expect("read cut seed");
+    assert!(vt.restore_snapshot(&cut).is_err(), "cut_in_half must be refused");
+
+    // 6. The v2_marks seeds reach vouched marks: the keyed ops start a command at the largest wire id, and the
+    //    keyed restore's output finishes commands with vouched exits.
+    use apack_core::marks::{MarkEffect, MarksMode, MarksTracker};
+    use apack_proto::types::{CommandOutcome, MarksKey};
+    let key = MarksKey::parse(harnesses::MARKS_FUZZ_KEY).expect("fuzz key");
+    let mut tracker = MarksTracker::new(MarksMode::Keyed(key));
+    let mut effects = Vec::new();
+    let max = apack_proto::MAX_WIRE_U64;
+    tracker.on_osc633(
+        &format!("V;S;{max};{};max", std::str::from_utf8(harnesses::MARKS_FUZZ_KEY).unwrap()),
+        0,
+        apack_core::time::WallMs::from_millis(1),
+        &mut effects,
+    );
+    assert!(matches!(effects.as_slice(), [MarkEffect::CommandStarted(r)] if r.id == max));
+    let keyed_ops = fs::read(seeds_root.join("v2_marks").join("keyed_ops")).expect("read keyed_ops");
+    let holds = |needle: String| keyed_ops.windows(needle.len()).any(|w| w == needle.as_bytes());
+    assert!(holds(format!("V;S;{max};")), "keyed_ops must start a command at the largest wire id");
+    assert!(holds(format!("V;S;{};", max + 2)), "keyed_ops must offer one past it");
+    let restore = fs::read(seeds_root.join("v2_marks").join("keyed_restore")).expect("read keyed_restore");
+    assert_eq!(restore[0] & 3, 3, "keyed_restore runs keyed and restores");
+    let machine_commands = {
+        use apack_core::session::{ReplayRecord, RestoreKeyframe, SessionMachine};
+        use apack_proto::codec::Reader;
+        use apack_proto::types::{CommandRecord, ResizePolicy, SessionId};
+        let mut r = Reader::new(&restore[1..]);
+        let marks_last_seq = r.var_u64().unwrap();
+        let marks_active_vouched_seq = r.opt(Reader::var_u64).unwrap();
+        let marks_refused = r.var_u64().unwrap();
+        let commands = r.vec_bounded(apack_proto::MAX_COMMANDS, "commands", CommandRecord::decode).unwrap();
+        let output = &restore[restore.len() - r.remaining()..];
+        let keyframe = RestoreKeyframe {
+            cell_px: CellPx { width: 8, height: 16 },
+            marks_mode: MarksMode::Keyed(key),
+            marks_last_seq,
+            marks_active_vouched_seq,
+            marks_refused,
+            commands,
+        };
+        let tail = [ReplayRecord::Output { at_ms: apack_core::time::WallMs::from_millis(2), bytes: output }];
+        SessionMachine::from_replay(SessionId::new(1).unwrap(), make_vt(), ResizePolicy::LatestActive, keyframe, &tail)
+            .commands()
+    };
+    let exits: Vec<i32> = machine_commands
+        .iter()
+        .filter_map(|c| match c.outcome {
+            CommandOutcome::Exited(code) => Some(code.code()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(exits, [0, 2], "keyed_restore must vouch for both commands' exits: {machine_commands:?}");
 }
 
 #[test]
@@ -622,4 +685,126 @@ fn regenerate_fuzz_seeds() {
     apc_overlong.extend_from_slice(&encoded(&vec![b'a'; 4100]));
     apc_overlong.extend_from_slice(b"\x1b\\");
     write_seed("v2_kitty_apc", "scanner_overlong_path", &apc_overlong);
+
+    // --- 5. v2_snapshot seeds: what the engine exports from the v2_vt seeds, whole and cut short ---
+    for name in [
+        "primary_scrollback_history",
+        "sgr_truecolor_attrs",
+        "osc_7501_titles_hyperlinks_palette",
+        "kitty_inline_direct_and_delete",
+        "csi_sync_altscreen_scroll",
+    ] {
+        let bytes = fs::read(seeds_root.join("v2_vt").join(name)).expect("read v2_vt seed");
+        let mut vt = snapshot_seed_vt();
+        let mut events = Vec::new();
+        apack_core::vt::VtEngine::feed(&mut vt, &bytes, &mut events);
+        let snap = vt.export_snapshot(32 * 1024).expect("a v2_vt seed's terminal exports");
+        if name == "primary_scrollback_history" {
+            write_seed("v2_snapshot", "cut_in_half", &snap[..snap.len() / 2]);
+        }
+        write_seed("v2_snapshot", name, &snap);
+    }
+
+    // --- 6. v2_marks seeds: tracker ops (`[op][len][payload]`) and keyframe restores ---
+    let key = std::str::from_utf8(harnesses::MARKS_FUZZ_KEY).expect("ascii key");
+    let ops = |flags: u8, list: &[(u8, String)]| -> Vec<u8> {
+        let mut out = vec![flags];
+        for (op, payload) in list {
+            out.push(*op);
+            out.push(u8::try_from(payload.len()).expect("a short payload"));
+            out.extend_from_slice(payload.as_bytes());
+        }
+        out
+    };
+    let max = apack_proto::MAX_WIRE_U64;
+    write_seed(
+        "v2_marks",
+        "keyed_ops",
+        &ops(
+            1,
+            &[
+                (0, format!("V;A;1;{key}")),
+                (0, format!("V;S;2;{key};ls -la")),
+                (2, String::from("/home/user")),
+                (0, format!("V;F;2;{key};0;/tmp")),
+                (1, String::from("C")),
+                (0, format!("V;S;{max};{key};max")),
+                (0x80, format!("V;S;{};{key};over", max + 2)),
+                (5, String::from("\x01\x02")),
+                (6, String::new()),
+                (3, String::new()),
+                (4, String::new()),
+                (7, String::new()),
+            ],
+        ),
+    );
+    write_seed(
+        "v2_marks",
+        "claimed_ops",
+        &ops(
+            0,
+            &[
+                (0, String::from("A")),
+                (0, String::from("E;make%20test")),
+                (0, String::from("C")),
+                (1, String::from("D;1")),
+                (1, String::from("A")),
+                (0, String::from("B")),
+                (0, String::from("P;Cwd=/srv")),
+                (1, String::from("C")),
+                (6, String::new()),
+                (4, String::new()),
+            ],
+        ),
+    );
+    let keyframe = |flags: u8,
+                    last_seq: u64,
+                    active: Option<u64>,
+                    commands: &[apack_proto::types::CommandRecord],
+                    output: &[u8]| {
+        let mut w = Writer::new();
+        w.var_u64(last_seq);
+        w.opt(active.as_ref(), |w, seq| w.var_u64(*seq));
+        w.var_u64(0);
+        w.slice(commands, |w, c| c.encode(w));
+        let mut out = vec![flags];
+        out.extend_from_slice(w.as_slice());
+        out.extend_from_slice(output);
+        out
+    };
+    let running = |id| apack_proto::types::CommandRecord {
+        id,
+        command: Some(String::from("make")),
+        cwd: Some(String::from("/x")),
+        started_ms: Some(1_700_000_000_000),
+        finished_ms: None,
+        outcome: apack_proto::types::CommandOutcome::Running,
+        prompt_line: Some(0),
+        output_line: Some(1),
+        end_line: None,
+    };
+    let keyed_output = format!(
+        "\x1b]633;V;F;5;{key};0;/x\x07\x1b]633;V;A;6;{key}\x07$ \x1b]633;V;S;7;{key};cargo test\x07ok\r\n\x1b]633;V;F;7;{key};2;/x\x07"
+    );
+    write_seed("v2_marks", "keyed_restore", &keyframe(3, 5, Some(5), &[running(5)], keyed_output.as_bytes()));
+    write_seed(
+        "v2_marks",
+        "claimed_restore_at_max_id",
+        &keyframe(2, max, None, &[running(max)], b"\x1b]133;A\x07$ \x1b]133;C\x07out\r\n\x1b]133;D;0\x07"),
+    );
+}
+
+/// The engine the v2_snapshot seeds are exported from: small enough that each fits a seed
+fn snapshot_seed_vt() -> apack_vt_ghostty::GhosttyEngine {
+    use std::num::NonZeroU16;
+    use std::sync::{Arc, Mutex};
+    apack_vt_ghostty::GhosttyEngine::new(apack_vt_ghostty::GhosttyConfig {
+        size: apack_proto::types::GridSize { cols: NonZeroU16::new(80).unwrap(), rows: NonZeroU16::new(24).unwrap() },
+        cell_px: apack_proto::types::CellPx { width: 8, height: 16 },
+        scrollback_lines: 64,
+        allow_images: true,
+        terminfo_name: String::from("xterm-256color"),
+        image_store: Some(Arc::new(Mutex::new(apack_vt_ghostty::ImageStore::new(1 << 20)))),
+    })
+    .expect("construct GhosttyEngine")
 }

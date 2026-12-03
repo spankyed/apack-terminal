@@ -29,6 +29,10 @@ exclude_re = [
     #    image, so these defense-in-depth guards are always true for accepted inputs.
     "crates/apack-vt-ghostty/src/image_store.rs:.*replace match guard frame.buffer_size\\(\\) == pixels \\* (4|2) with true in decode_png_into",
 
+    # **`apack-core` proven-equivalent exclusion:** `WallMs::from_millis` saturates at `MAX_WIRE_U64`, and at
+    #    `ms == MAX_WIRE_U64` both arms of `>` / `>=` give `MAX_WIRE_U64` (a `const fn` has no `min` to use instead).
+    "crates/apack-core/src/time.rs:.*replace > with >= in WallMs::from_millis",
+
     # **`apack-os` lethal-broadcast safety & proven-equivalent exclusions:**
     # 1. Not run with this suite: what chooses the processes a signal goes to. A mutant of `KillTarget::at`
     #    or `kill_target` can aim a signal at `0` or `-1` (the caller's group, every process), and one of
@@ -48,8 +52,12 @@ exclude_re = [
     "crates/apack-os/src/tree_windows.rs:.*replace \\| with \\^ in JobGuard::attach",
     "crates/apack-os/src/transport_windows.rs:.*replace \\| with \\^$",
     "crates/apack-wal/src/safe_fs.rs:.*replace \\| with \\^ in (open_regular|sync_dir)",
-    # 3. Testing a peer owned by another OS user or pipe access denial to another local account
-    #    requires a second local OS account not present in CI.
+    # 3. The kernel-query wrappers around `is_same_user` (`transport.rs`), whose decision is
+    #    mutation-tested there with other users' ids: a wrapper can only be shown a peer that is
+    #    another OS user with a second local account, which CI does not have.
+    #    (Stream 6, Windows, removes `verify_client_is_current_user`'s entry with that function, and
+    #    `owned_by_this_user`'s once an elevated Windows test kills it; on merge keep this comment and
+    #    whichever of the three entries still name a function.)
     "crates/apack-os/src/transport.rs:.*replace verify_peer_is_current_user -> io::Result<bool> with Ok\\(true\\)",
     "crates/apack-os/src/transport.rs:.*replace verify_client_is_current_user -> io::Result<bool> with Ok\\(true\\)",
     "crates/apack-os/src/transport_windows.rs:.*replace owned_by_this_user -> io::Result<bool> with Ok\\(true\\)",

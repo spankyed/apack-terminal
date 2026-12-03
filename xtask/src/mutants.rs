@@ -280,12 +280,14 @@ pub enum MutantScope {
     Args(Vec<String>),
 }
 
-/// Computes the platform-appropriate `cargo mutants` scoping flags for a diff, mirroring
-/// `.github/workflows/mutants.yml`:
+/// Computes the platform-appropriate `cargo mutants` scoping flags for a diff. The caller pairs them
+/// with `--in-diff` of the change, so only the change's lines are mutated, as the push and pull-request
+/// jobs of `.github/workflows/mutants.yml` do (a dispatch there names whole files instead):
 /// - On Windows, scope strictly to changed `.cargo/windows-only` files via `--file` so
-///   uncompiled `#[cfg(unix)]` code never produces false-positive missed mutants.
-/// - On Linux, exclude `.cargo/windows-only`.
-/// - On other Unix hosts (e.g. macOS), also exclude [`LINUX_ONLY_EPOLL`].
+///   uncompiled `#[cfg(unix)]` code never produces false-positive missed mutants (the Windows job
+///   passes the same `--file`s with its `--in-diff`).
+/// - On Linux, exclude `.cargo/windows-only` (the Linux job leaves them out of its diff instead).
+/// - On other Unix hosts (e.g. macOS), also exclude [`LINUX_ONLY_EPOLL`], which CI never needs to.
 pub fn scope_for_platform(os: &str, changed_files: &[String], windows_only: &[String]) -> MutantScope {
     if os == "windows" {
         let mut matched: Vec<String> = Vec::new();

@@ -78,7 +78,7 @@ npm --prefix node test
 | Transport | Unix domain socket (owner-only `0o700` dir + `0o600` socket + peer UID check) or Windows named pipe (protected SDDL DACL + owner SID check) |
 | Crash model | Sessions end when the broker stops; durable sessions restore from segmented WAL recordings (`KeyframeV2`) |
 
-**Distribution.** Every `master` commit is built for macOS arm64, Linux x64 (manylinux_2_28), and Windows x64
+**Distribution.** Every `master` commit whose CI passed is built for macOS arm64, Linux x64 (manylinux_2_28), and Windows x64
 and published as a GitHub release `bin-<commit>` (`.github/workflows/binaries.yml`) containing raw binaries,
 Windows ConPTY assets, `THIRD-PARTY-NOTICES`, `COPYRIGHT-rust-library.html`, CycloneDX SBOMs, `SHA256SUMS`,
 and pre-packed `.tgz` tarballs for `@apackdev/terminal`, `@apackdev/terminal-<platform>`, and
@@ -98,7 +98,7 @@ See the [docs map](docs/README.md):
 ## Develop
 
 ```sh
-cargo xtask pre-push                         # every CI check + mutation testing on the diff
+cargo xtask pre-push                         # this platform's CI checks + mutation testing on the diff (no fuzz, ASan, e2e)
 cargo nextest run --workspace                # full Rust test suite (each test in its own process)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check

@@ -12,18 +12,21 @@ runs:
   using: composite
   steps:
     - name: Install nightly toolchain
-      uses: dtolnay/rust-toolchain@nightly
+      # Pinned to a commit, the action takes the toolchain from `toolchain` rather than from its ref's name
+      uses: dtolnay/rust-toolchain@6a52aad76a94a5fbc50d567bb5be24419801c1fb # nightly
+      with:
+        toolchain: nightly
     - name: Hash nightly compiler version
       id: nightly-version
       shell: bash
       run: echo "key=$(rustc +nightly -Vv | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
     - name: Restore nightly Rust cache
-      uses: Swatinem/rust-cache@v2
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       with:
         key: nightly-fuzz-${{ steps.nightly-version.outputs.key }}
         workspaces: ${{ inputs.workspaces }}
         save-if: ${{ inputs.save-if }}
     - name: Install cargo-fuzz
-      uses: taiki-e/install-action@v2
+      uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
       with:
-        tool: cargo-fuzz
+        tool: cargo-fuzz@0.13.2

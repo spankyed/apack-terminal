@@ -76,20 +76,27 @@ impl BrokerConfig {
     }
 
     /// Applies optional `start_grace` and `auth_key` string overrides.
-    pub fn apply_env_overrides(mut self, grace: Option<&str>, auth_key: Option<&str>) -> Self {
+    ///
+    /// An `auth_key` that is set but empty is refused rather than read as "no auth": whoever set it
+    /// meant to require a key, and a broker that silently accepted every client would hide the mistake.
+    pub fn apply_env_overrides(mut self, grace: Option<&str>, auth_key: Option<&str>) -> Result<Self, String> {
         if let Some(raw) = grace {
             self.start_grace = start_grace(Some(raw));
         }
-        if let Some(secret) = auth_key
-            && !secret.is_empty()
-        {
-            self.auth = AuthConfig::Required(derive_auth_secret(secret.as_bytes()));
+        match auth_key {
+            None => {}
+            Some("") => {
+                return Err(format!(
+                    "{AUTH_KEY_ENV} is set but empty; give it a key, or unset it to run without authentication"
+                ));
+            }
+            Some(secret) => self.auth = AuthConfig::Required(derive_auth_secret(secret.as_bytes())),
         }
-        self
+        Ok(self)
     }
 
     /// Loads `start_grace` and optional `APACK_TERMINAL_AUTH_KEY` from process environment variables.
-    pub fn with_env_overrides(self) -> Self {
+    pub fn with_env_overrides(self) -> Result<Self, String> {
         let grace_env = std::env::var(START_GRACE_ENV).ok();
         let key_env = std::env::var(AUTH_KEY_ENV).ok();
         self.apply_env_overrides(grace_env.as_deref(), key_env.as_deref())

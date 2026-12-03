@@ -75,6 +75,7 @@ dependencies = [
  "apack-core",
  "apack-os",
  "apack-proto",
+ "apack-sim",
  "apack-vt-ghostty",
  "apack-wal",
  "tempfile",

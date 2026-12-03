@@ -28,6 +28,7 @@ apack-proto = { path = "crates/apack-proto" }
 
 [dev-dependencies]
 apack-core = { path = "crates/apack-core" }
+apack-sim = { path = "crates/apack-sim" }
 apack-vt-ghostty = { path = "crates/apack-vt-ghostty" }
 apack-wal = { path = "crates/apack-wal" }
 tempfile = "3.27.0"
@@ -57,3 +58,8 @@ opt-level = 1
 [profile.mutants]
 inherits = "dev"
 debug = false
+
+# Every `unsafe` block says why it holds in a `// SAFETY:` comment directly above it (`cargo xtask check-safety`
+# holds the same of every `unsafe` site, `unsafe fn` and `unsafe impl` included)
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

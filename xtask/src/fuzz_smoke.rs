@@ -123,19 +123,38 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
         run_libfuzzer(&fuzz_dir, &config, target, &work_dir, &seed_dir, &["-runs=0".to_owned()])?;
 
         if config.seconds > 0 || config.runs.is_some() {
-            let mut flags = vec![format!("-max_len={}", config.max_len)];
-            if config.seconds > 0 {
-                flags.push(format!("-max_total_time={}", config.seconds));
-            }
-            if let Some(runs) = config.runs {
-                flags.push(format!("-runs={runs}"));
-            }
+            let flags = fuzz_flags(target, &config);
             eprintln!("[fuzz-smoke] {target}: fuzzing ({}, rss limit {} MiB)...", flags.join(" "), config.rss_limit_mb);
             run_libfuzzer(&fuzz_dir, &config, target, &work_dir, &seed_dir, &flags)?;
         }
     }
 
     Ok(())
+}
+
+/// Per-process run cap for `v2_snapshot` under AddressSanitizer on Linux.
+///
+/// Standalone Linux runs without ASan stay flat across 200,000 corrupted snapshots (0 bytes held
+/// after free), whereas ASan's shadow memory grows ~19 KiB per input on `v2_snapshot` regardless
+/// of decode cap, hitting libFuzzer's 2 GiB RSS limit in a 10 s run (~60k inputs). Capping each
+/// process at 20,000 runs keeps ASan shadow RSS around ~400 MiB while still fuzzing every PR.
+const SNAPSHOT_MAX_RUNS_PER_PROCESS: u64 = 20_000;
+
+/// Builds the libFuzzer flags for one fuzzing pass of `target`.
+fn fuzz_flags(target: &str, config: &Config) -> Vec<String> {
+    let mut flags = vec![format!("-max_len={}", config.max_len)];
+    if config.seconds > 0 {
+        flags.push(format!("-max_total_time={}", config.seconds));
+    }
+    let runs = if target == "v2_snapshot" {
+        Some(config.runs.map_or(SNAPSHOT_MAX_RUNS_PER_PROCESS, |r| r.min(SNAPSHOT_MAX_RUNS_PER_PROCESS)))
+    } else {
+        config.runs
+    };
+    if let Some(runs) = runs {
+        flags.push(format!("-runs={runs}"));
+    }
+    flags
 }
 
 /// Returns the list of optional `[TARGET]` arguments to pass to `cargo +nightly fuzz build`.
@@ -350,5 +369,16 @@ path = "fuzz_targets/v2_kitty_apc.rs"
         assert!(parse_args(&["--runs".into(), "0".into()]).is_err());
         assert!(parse_args(&["--rss-limit-mb".into(), "0".into()]).is_err());
         assert!(parse_args(&["--bogus".into()]).is_err());
+
+        let default_cfg = Config::default();
+        assert_eq!(fuzz_flags("v2_wire", &default_cfg), vec!["-max_len=65536", "-max_total_time=10"]);
+        assert_eq!(
+            fuzz_flags("v2_snapshot", &default_cfg),
+            vec!["-max_len=65536", "-max_total_time=10", "-runs=20000"]
+        );
+        let small_runs = Config { runs: Some(500), ..Config::default() };
+        assert_eq!(fuzz_flags("v2_snapshot", &small_runs), vec!["-max_len=65536", "-max_total_time=10", "-runs=500"]);
+        let huge_runs = Config { runs: Some(100_000), ..Config::default() };
+        assert_eq!(fuzz_flags("v2_snapshot", &huge_runs), vec!["-max_len=65536", "-max_total_time=10", "-runs=20000"]);
     }
 }

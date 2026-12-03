@@ -37,6 +37,16 @@ Every regular frame on the wire has a 14-byte little-endian header followed by `
 - **Scalar & collection encoding (`crates/apack-proto/src/codec.rs`):**
   - Unsigned integers use **canonical unsigned LEB128** (`var_u32`, `var_u64`); non-canonical overlong
     encodings and trailing bytes in any decoded message payload are rejected.
+  - Every `u64` on the wire is a `var_u64` in `0..=MAX_WIRE_U64` (`2^53 - 1`), the range a TypeScript peer
+    holds in a `number`. Both codecs refuse a larger value on decode; the Rust `Writer::var_u64` saturates to
+    it, so nothing the broker holds reaches the wire out of range. Values taken from outside are bounded
+    where they enter: an `OSC 633;V` sequence number above it is refused as a mark, command ids wrap within
+    `1..=MAX_WIRE_U64`, `WallMs` saturates, and a recording's `var_u64` fields are decoded by the same
+    `Reader`.
+  - A frame that is framed but whose payload does not decode fails only what it belongs to: the RPC it
+    answers is rejected, and the stream it was on is closed by the client (which sends `Detach` and gives
+    its subscribers `streamClosed`). A framing error, or an undecodable unsolicited frame on stream `0`,
+    ends the connection.
   - Strings are UTF-8 length-prefixed with hard per-field decode caps.
   - Vectors use `vec_bounded` with explicit compile-time maximums before allocation (preventing OOM bombs).
   - `FrameDecoder` is strictly streaming and chunk-boundary invariant across every 1-byte and arbitrary split.

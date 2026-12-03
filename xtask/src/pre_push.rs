@@ -1,9 +1,10 @@
-//! `pre-push`: every check CI fails a change on, in one command, cheapest first, stopping at the first that
-//! fails. What a push would have CI find is found here instead, the change's mutants included, which nothing
-//! else runs before a push.
+//! `pre-push`: the checks CI fails a change on that this platform can run, in one command, cheapest first,
+//! stopping at the first that fails, the change's mutants included, which nothing else runs before a push.
 //!
-//! What it cannot run is CI's alone: the Windows and Linux suites, and the stage of this platform's binary
-//! on each of the others. Everything in `crates/apack-os/src/tree_windows.rs` and every
+//! What it does not run is CI's alone: the other platforms' suites and Windows clippy, the libFuzzer
+//! `fuzz-smoke` and the AddressSanitizer suite (nightly), and the Playwright `view-e2e`. They are left out so
+//! a push is not slowed by them; `cargo xtask check-windows` and `cargo xtask fuzz-smoke` run two of them
+//! locally on request. Everything in `crates/apack-os/src/tree_windows.rs` and every
 //! ConPTY claim is Windows-only by construction, so a change there is proven by a Windows run or not at all
 //! (`CLAUDE.md`, "A platform claim is made on that platform").
 

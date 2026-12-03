@@ -33,7 +33,7 @@ jobs:
       code: ${{ steps.diff.outputs.code }}
     steps:
       # A pull request's merge commit and its first parent, the base it merges into
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 2
       - id: diff
@@ -61,14 +61,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # rust-toolchain.toml names the toolchain; rustup installs it on first use
       - run: rustup show active-toolchain
       # **Only `master` saves a build cache; every run restores one.** A pull request's cache is readable by that
       # pull request alone, so saving one spends a gigabyte or more of the repository's ten on something no other
       # run can use, and the cache evicts by least recent use: `master`'s caches were what went. A pull request
       # restores `master`'s, which is the one that matches it best. The same in every workflow that builds
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - run: cargo fetch --locked
@@ -78,8 +78,10 @@ jobs:
       - run: cargo xtask check-safety
       - run: cargo xtask check-cfg-hygiene
       - run: cargo xtask check-versions
+      # Every action pinned to a commit and every image to a digest, so a moved tag cannot change what runs here
+      - run: cargo xtask check-workflows
       # The release's third-party notices, held to the lockfile, libghostty-vt's licenses and the toolchain
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-about@0.9.3
       - run: cargo xtask check-notices
@@ -88,7 +90,7 @@ jobs:
       # gate cannot notice that about itself. It belongs here rather than in `mutants.yml`, whose jobs are
       # scoped to the Rust a change touches: an exclusion is edited in a `.toml`, which that scope skips.
       # The binary is installed for this one step; `install-action` fetches a prebuilt one.
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-mutants@27.1.0
       - run: cargo xtask check-exclusions
@@ -110,7 +112,7 @@ jobs:
           - { name: Windows x64, runner: windows-latest }
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: rustup show active-toolchain
       # **Windows and Linux build the terminal core, as their releases do.** The core's crate links a prebuilt
       # library where one exists for the target, Apple and Linux, and otherwise builds Ghostty at its pinned commit
@@ -118,7 +120,7 @@ jobs:
       # one needs a newer glibc than the release is built for, so `binaries.yml` builds both from source: the suite
       # runs against that same build of the core, and not, on Linux, against a prebuilt one no release ships
       - if: runner.os != 'macOS'
-        uses: mlugg/setup-zig@v2
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: 0.17.0
       # **And built for speed, as the library a Mac links was.** The crate otherwise follows this build's profile,
@@ -128,10 +130,10 @@ jobs:
         shell: bash
         run: echo "GHOSTTY_VT_RS_SYS_OPTIMIZE=fast" >> "$GITHUB_ENV"
       # Saved from `master` only, as in `checks`
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-nextest@0.9.148
       # **Windows is linted where it is built.** `checks` lints Linux, where `cfg(windows)` code and what only a
@@ -156,8 +158,8 @@ jobs:
       run:
         working-directory: view
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
       - run: npm ci --no-audit --no-fund
@@ -174,18 +176,18 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: rustup show active-toolchain
-      - uses: mlugg/setup-zig@v2
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: 0.17.0
       - shell: bash
         run: echo "GHOSTTY_VT_RS_SYS_OPTIMIZE=fast" >> "$GITHUB_ENV"
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - run: cargo build --locked --bin apack-terminal
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
       - name: Install color emoji font for Chromium WebGL2 emoji verification
@@ -213,8 +215,8 @@ jobs:
       run:
         working-directory: node
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
       - run: npm test
@@ -227,7 +229,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: rustup show active-toolchain
       - uses: ./.github/actions/setup-nightly-fuzz
         with:
@@ -238,7 +240,7 @@ jobs:
       - run: cargo xtask fuzz-smoke --target x86_64-unknown-linux-gnu --seconds 10 --rss-limit-mb 2048
       - name: Upload crash artifacts
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: fuzz-smoke-crash
           path: fuzz/artifacts
@@ -254,11 +256,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # Pinned to a commit, the action takes the toolchain from `toolchain` rather than from its ref's name
+      - uses: dtolnay/rust-toolchain@6a52aad76a94a5fbc50d567bb5be24419801c1fb # nightly
+        with:
+          toolchain: nightly
       - id: nightly-version
         run: echo "key=$(rustc +nightly -Vv | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: asan-nightly-${{ steps.nightly-version.outputs.key }}
           save-if: ${{ github.ref == 'refs/heads/master' }}

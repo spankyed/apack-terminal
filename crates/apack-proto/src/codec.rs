@@ -130,8 +130,10 @@ impl Writer {
         }
     }
 
-    /// Writes an unsigned LEB128 `u64`.
-    pub fn var_u64(&mut self, mut value: u64) {
+    /// Writes an unsigned LEB128 `u64`, saturated to [`crate::MAX_WIRE_U64`] so no value can reach
+    /// the wire that a peer would refuse.
+    pub fn var_u64(&mut self, value: u64) {
+        let mut value = value.min(crate::MAX_WIRE_U64);
         loop {
             let byte = (value & 0x7F) as u8;
             value >>= 7;
@@ -274,8 +276,17 @@ impl<'a> Reader<'a> {
         Err(WireError::VarintOverflow)
     }
 
-    /// Reads a canonical unsigned LEB128 `u64`, rejecting overflow past 64 bits and overlong encodings.
+    /// Reads a canonical unsigned LEB128 `u64`, rejecting overflow past 64 bits, overlong encodings,
+    /// and any value above [`crate::MAX_WIRE_U64`].
     pub fn var_u64(&mut self) -> Result<u64, WireError> {
+        let value = self.var_u64_full()?;
+        if value > crate::MAX_WIRE_U64 {
+            return Err(WireError::LimitExceeded("u64 above the wire's 2^53 - 1"));
+        }
+        Ok(value)
+    }
+
+    fn var_u64_full(&mut self) -> Result<u64, WireError> {
         let mut value = 0u64;
         let mut shift = 0u32;
         for _ in 0..10 {

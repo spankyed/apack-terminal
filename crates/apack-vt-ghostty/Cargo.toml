@@ -12,3 +12,8 @@ apack-proto = { path = "../apack-proto" }
 ghostty-vt-rs-sys = "0.3.0"
 png = "0.18.1"
 sha2 = "0.10"
+
+# Every `unsafe` block says why it holds in a `// SAFETY:` comment directly above it (`cargo xtask check-safety`
+# holds the same of every `unsafe` site, `unsafe fn` and `unsafe impl` included)
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

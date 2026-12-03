@@ -1982,14 +1982,20 @@ pub fn estimate_frame_encoded_bytes(frame: &FrameUpdate) -> usize {
 
 /// Fast zero-allocation conservative wire size estimate of `frame` for charging reactor-parked
 /// stalled frames against [`MemoryBudget`] without serializing the full payload while paused.
+///
+/// Each constant is the most its part can encode to whatever the field values: the frame's own
+/// fields at most 72 bytes (five `var_u64` at 10, size 4, scroll delta 4, cursor 6, modes 1, palette
+/// tag 1, row count 5, `full_sync` 1), a row's fixed part 36, a run 19 (two `var_u32` at 5). With
+/// [`apack_proto::MAX_WIRE_U64`] a `var_u64` is at most 8 bytes, so the frame's fields are really at
+/// most 62; 72 does not lean on that bound.
 pub fn estimate_frame_approx_bytes(frame: &FrameUpdate) -> usize {
-    let mut total = FRAME_HEADER_LEN + 64;
+    let mut total = FRAME_HEADER_LEN + 72;
     for row in &frame.rows {
         let links_bytes: usize = row.links.iter().map(|s| s.len().saturating_add(5)).sum();
         total = total
             .saturating_add(36)
             .saturating_add(row.text.len())
-            .saturating_add(row.runs.len().saturating_mul(16))
+            .saturating_add(row.runs.len().saturating_mul(19))
             .saturating_add(row.styles.len().saturating_mul(20))
             .saturating_add(links_bytes)
             .saturating_add(row.pieces.len().saturating_mul(66));

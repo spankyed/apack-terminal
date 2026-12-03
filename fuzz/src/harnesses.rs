@@ -1,15 +1,22 @@
 //! Pure-Rust fuzz harnesses shared between `fuzz/fuzz_targets/*.rs` (libFuzzer) and
 //! `tests/fuzz_corpus.rs` (cross-platform deterministic corpus replay on stable Rust).
 
+use std::cell::RefCell;
 use std::num::NonZeroU16;
 use std::sync::{Arc, Mutex};
 
+use apack_core::marks::{MarkEffect, MarksMode, MarksTracker};
+use apack_core::session::{ReplayRecord, RestoreKeyframe, SessionMachine};
 use apack_core::status::parse_osc7501;
+use apack_core::time::WallMs;
 use apack_core::vt::VtEngine;
 use apack_os::image_sources::{Base64, Decoded, Load, PATH_BYTES, Scanner, Source, encoded, rules, shared_memory_name};
+use apack_proto::codec::{Reader, Writer};
 use apack_proto::frame::{DecodedFrame, FrameDecoder};
 use apack_proto::messages::{BrokerMsg, ClientMsg};
-use apack_proto::types::{CellPos, CellPx, CellSpan, GridSize};
+use apack_proto::types::{
+    CellPos, CellPx, CellSpan, CommandOutcome, CommandRecord, GridSize, MarksKey, ResizePolicy, SessionId,
+};
 use apack_vt_ghostty::{GhosttyConfig, GhosttyEngine, ImageStore};
 use apack_wal::format::{RecordingMeta, SegmentFooter, decode_one_record, encode_framed_record, scan_segment};
 
@@ -176,12 +183,8 @@ pub fn fuzz_v2_vt(data: &[u8]) {
         &mut matches,
     );
     let _ = vt.compress_step(2);
-    // Exercise binary snapshot export without calling `restore_snapshot` inside the hot per-input
-    // libFuzzer loop: `restore_snapshot` intentionally holds both the live and restored `Terminal`
-    // handles (`UntouchedPool([409600]u8)`) concurrently for atomic rollback, which under ASan's
-    // `LargeMmapAllocator` + shadow pages accumulates ~940 KiB/call of RSS on Linux and trips the
-    // 2 GiB libFuzzer RSS cap (zero non-ASan/LSan leak). Full `export_snapshot` + `restore_snapshot`
-    // round-trips over every committed seed run under `tests/fuzz_corpus.rs` + `AddressSanitizer` CI.
+    // Snapshot export only: `restore_snapshot` has a target of its own (`fuzz_v2_snapshot`), which keeps
+    // one engine for the whole run rather than building one per input as this target does.
     if data.len() >= 4 && (data[3] & 1) == 1 {
         let _ = vt.export_snapshot(64 * 1024);
     }
@@ -330,4 +333,186 @@ fn inspect_load_without_io(load: Load) {
         Source::Unreadable => {}
     }
     assert!(load.refuse().body().is_err());
+}
+
+/// The most a fuzzed snapshot export may take
+const SNAPSHOT_CAP: usize = 64 * 1024;
+
+thread_local! {
+    /// The one engine `fuzz_v2_snapshot` restores into, and the snapshot it is reset to between inputs.
+    ///
+    /// **Kept for the whole run, not built per input.** `restore_snapshot` holds the live and the restored
+    /// `Terminal` together until it commits (each with a 400 KiB pool), and under ASan's large-allocation
+    /// path an engine built and dropped per input grew RSS by about 940 KiB a call until libFuzzer's 2 GiB
+    /// cap killed the run. One engine restored into frees the replaced `Terminal` on every success.
+    static SNAPSHOT_VT: RefCell<Option<(GhosttyEngine, Vec<u8>)>> = const { RefCell::new(None) };
+}
+
+/// Fuzzes `GhosttyEngine::restore_snapshot` with arbitrary bytes, as a recording directory can hand it.
+///
+/// Holds it to what it promises: a snapshot it refuses leaves the engine exactly as it was, and one it
+/// takes is a terminal whose own snapshot restores to itself (export, restore, export gives the same
+/// bytes). Every input starts from the same baseline state, so a failure reproduces from its input alone.
+pub fn fuzz_v2_snapshot(data: &[u8]) {
+    SNAPSHOT_VT.with_borrow_mut(|slot| {
+        let (vt, baseline) = slot.get_or_insert_with(|| {
+            let mut vt = new_fuzz_vt(80, 24, 64, 256 * 1024);
+            let mut events = Vec::new();
+            vt.feed(b"\x1b[1;31mbaseline\x1b[0m\r\n\x1b]8;;https://example.test\x07link\x1b]8;;\x07\r\n", &mut events);
+            let baseline = vt.export_snapshot(SNAPSHOT_CAP).expect("the baseline exports");
+            (vt, baseline)
+        });
+        match vt.restore_snapshot(data) {
+            Err(_) => {
+                let after = vt.export_snapshot(SNAPSHOT_CAP).expect("an untouched engine exports");
+                assert!(after == *baseline, "a refused snapshot must leave the engine as it was");
+            }
+            Ok(()) => {
+                let meta = vt.meta();
+                let rows: Vec<u16> = (0..meta.size.rows.get()).collect();
+                let mut extracted = Vec::new();
+                vt.extract_viewport_rows(&rows, &mut extracted);
+                assert!(extracted.len() <= rows.len());
+                let _ = vt.images();
+                let _ = vt.palette_overrides();
+                if let Ok(first) = vt.export_snapshot(SNAPSHOT_CAP) {
+                    vt.restore_snapshot(&first).expect("a snapshot the engine exported restores");
+                    let second = vt.export_snapshot(SNAPSHOT_CAP).expect("a restored snapshot exports again");
+                    assert!(first == second, "export, restore, export must give the same snapshot");
+                }
+                vt.restore_snapshot(baseline).expect("the baseline restores");
+            }
+        }
+    });
+}
+
+/// The marks key `fuzz_v2_marks` runs keyed sessions with; seeds carry it so vouched marks are reached
+pub const MARKS_FUZZ_KEY: &[u8; 32] = b"0123456789abcdef0123456789abcdef";
+
+/// Fuzzes the shell-marks tracker (`OSC 633` and `OSC 133` bodies, cwd reports, epoch changes, exits,
+/// WAL marks checkpoints and keyframe restores) and the restore of a `SessionMachine` from a keyframe and
+/// a tail of PTY output, as a recording directory supplies them.
+///
+/// `data[0]`: bit 0 runs the session keyed, bit 1 picks the keyframe restore over the tracker ops. Every
+/// command either side produces must reach a view intact (encode and decode to itself, which holds its
+/// ids and timestamps to the wire's u64 range), the ring stays bounded, and an unkeyed tracker never
+/// produces a vouched exit.
+pub fn fuzz_v2_marks(data: &[u8]) {
+    let Some((&flags, rest)) = data.split_first() else { return };
+    let key = MarksKey::parse(MARKS_FUZZ_KEY).expect("the fuzz key is a valid marks key");
+    let mode = if flags & 1 == 1 { MarksMode::Keyed(key) } else { MarksMode::Claimed };
+    if flags & 2 == 0 {
+        fuzz_marks_ops(mode, key, rest);
+    } else {
+        fuzz_marks_restore(mode, rest);
+    }
+}
+
+fn check_commands(commands: &[CommandRecord]) {
+    assert!(commands.len() <= apack_proto::MAX_COMMANDS);
+    for record in commands {
+        check_command(record);
+    }
+}
+
+fn check_command(record: &CommandRecord) {
+    let msg = BrokerMsg::CommandStarted(Box::new(record.clone()));
+    let mut w = Writer::new();
+    msg.encode(&mut w);
+    let decoded = BrokerMsg::decode(msg.msg_type(), w.as_slice()).expect("a command the broker holds decodes");
+    assert!(decoded == msg, "a command must reach a view as the broker holds it: {record:?}");
+}
+
+/// `[op][len][payload; len]...` applied to one tracker.
+fn fuzz_marks_ops(mode: MarksMode, key: MarksKey, mut ops: &[u8]) {
+    let mut tracker = MarksTracker::new(mode);
+    let mut effects = Vec::new();
+    let mut now = 1_700_000_000_000u64;
+    while let [op, len, tail @ ..] = ops {
+        let (payload, next) = tail.split_at(usize::from(*len).min(tail.len()));
+        ops = next;
+        let text = String::from_utf8_lossy(payload);
+        let line = u64::from(*op) * 3;
+        // Mostly forward in small steps, and now and then far ahead, as a hostile recording's stamps can be
+        now =
+            if op & 0x80 == 0 { now.saturating_add(u64::from(*len)) } else { now.saturating_mul(u64::from(*len) + 2) };
+        let wall = WallMs::from_millis(now);
+        let as_u64 = || {
+            let mut bytes = [0u8; 8];
+            let n = payload.len().min(8);
+            bytes[..n].copy_from_slice(&payload[..n]);
+            u64::from_le_bytes(bytes)
+        };
+        match op % 8 {
+            0 => tracker.on_osc633(&text, line, wall, &mut effects),
+            1 => tracker.on_osc133(&text, line, wall, &mut effects),
+            2 => {
+                let _ = tracker.on_cwd(&text);
+            }
+            3 => tracker.on_epoch_change(),
+            4 => tracker.on_session_exit(wall, &mut effects),
+            5 => tracker
+                .apply_wal_marks(if payload.first().is_some_and(|b| b & 1 == 1) { Some(key) } else { None }, as_u64()),
+            6 => {
+                let restored_mode = tracker.mode();
+                let (last_seq, active, refused) = (tracker.last_seq(), tracker.active_vouched_seq(), tracker.refused());
+                tracker.restore_from_keyframe(restored_mode, last_seq, active, refused, tracker.commands());
+            }
+            _ => tracker.prepare_for_live_after_restore(mode, wall),
+        }
+        for effect in effects.drain(..) {
+            match effect {
+                MarkEffect::CommandStarted(record) | MarkEffect::CommandFinished(record) => {
+                    check_command(&record);
+                    if !matches!(tracker.mode(), MarksMode::Keyed(_)) {
+                        assert!(
+                            !matches!(record.outcome, CommandOutcome::Exited(_)),
+                            "an unkeyed session never vouches for an exit: {record:?}"
+                        );
+                    }
+                }
+                MarkEffect::PromptArrived | MarkEffect::CwdChanged(_) => {}
+            }
+        }
+        check_commands(&tracker.commands());
+    }
+}
+
+/// A keyframe's marks state and command ring, decoded as a recording holds them, restored into a
+/// `SessionMachine` with the rest of the input replayed after it as PTY output.
+fn fuzz_marks_restore(mode: MarksMode, data: &[u8]) {
+    let mut r = Reader::new(data);
+    let marks_last_seq = r.var_u64().unwrap_or(0);
+    let marks_active_vouched_seq = r.opt(Reader::var_u64).unwrap_or(None);
+    let marks_refused = r.var_u64().unwrap_or(0);
+    let commands = r.vec_bounded(apack_proto::MAX_COMMANDS, "commands", CommandRecord::decode).unwrap_or_default();
+    let output = &data[data.len() - r.remaining()..];
+    let split = output.first().map_or(0, |&b| usize::from(b) % (output.len() + 1));
+    let (first, second) = output.split_at(split);
+    let keyframe = RestoreKeyframe {
+        cell_px: CellPx { width: 8, height: 16 },
+        marks_mode: mode,
+        marks_last_seq,
+        marks_active_vouched_seq,
+        marks_refused,
+        commands,
+    };
+    let tail = [
+        ReplayRecord::Output { at_ms: WallMs::from_millis(1_700_000_000_000), bytes: first },
+        ReplayRecord::Output { at_ms: WallMs::from_millis(u64::MAX), bytes: second },
+    ];
+    // The simulator's VT, which reports OSC 633/133 bodies as the real one does: this target is about the
+    // marks and the restore, and an FFI engine per input only grew ASan's RSS (`fuzz_v2_vt` covers it)
+    let vt = apack_sim::mock_vt::MockVt::new(
+        GridSize { cols: NonZeroU16::new(40).unwrap(), rows: NonZeroU16::new(12).unwrap() },
+        16,
+    );
+    let machine = SessionMachine::from_replay(
+        SessionId::new(1).expect("1 is a session id"),
+        vt,
+        ResizePolicy::LatestActive,
+        keyframe,
+        &tail,
+    );
+    check_commands(&machine.commands());
 }

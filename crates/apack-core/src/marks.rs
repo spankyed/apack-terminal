@@ -9,8 +9,8 @@ use alloc::collections::{BTreeSet, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use apack_proto::MAX_COMMANDS;
 use apack_proto::types::{CommandOutcome, CommandRecord, MarksKey, UnknownReason, VouchedExitCode};
+use apack_proto::{MAX_COMMANDS, MAX_WIRE_U64};
 
 use crate::auth::ct_eq_32;
 use crate::time::WallMs;
@@ -115,7 +115,7 @@ impl MarksTracker {
         self.mode = mode;
         self.last_seq = last_seq;
         self.refused = refused;
-        self.next_id = max_cmd_id.max(last_seq).checked_add(1).unwrap_or(1);
+        self.next_id = next_command_id(max_cmd_id.max(last_seq));
         self.commands = commands.into();
         self.active_index = active_index;
         self.active_vouched_seq = restored_active_seq;
@@ -137,8 +137,8 @@ impl MarksTracker {
             }
         };
         self.last_seq = self.last_seq.max(last_seq);
-        if let Some(next) = self.last_seq.checked_add(1) {
-            self.next_id = self.next_id.max(next);
+        if self.last_seq < MAX_WIRE_U64 {
+            self.next_id = self.next_id.max(self.last_seq + 1);
         }
     }
 
@@ -171,9 +171,9 @@ impl MarksTracker {
     fn alloc_id(&mut self, preferred: Option<u64>) -> u64 {
         let mut candidate = preferred.map_or(self.next_id, |p| self.next_id.max(p));
         while self.commands.iter().any(|c| c.id == candidate) {
-            candidate = candidate.wrapping_add(1).max(1);
+            candidate = next_command_id(candidate);
         }
-        self.next_id = candidate.wrapping_add(1).max(1);
+        self.next_id = next_command_id(candidate);
         candidate
     }
 
@@ -533,7 +533,7 @@ fn unique_command_ids(commands: &mut [CommandRecord]) {
             continue;
         }
         loop {
-            next = next.wrapping_add(1).max(1);
+            next = next_command_id(next);
             if taken.insert(next) {
                 break;
             }
@@ -542,16 +542,23 @@ fn unique_command_ids(commands: &mut [CommandRecord]) {
     }
 }
 
-/// Strictly positive canonical decimal sequence number (`1..u64::MAX`, no leading zero, no sign).
+/// The command id after `id`, within the wire's `1..=MAX_WIRE_U64` (wrapping to 1).
 ///
-/// Rejecting `u64::MAX` guarantees `last_seq + 1` never overflows and a single mark cannot wedge
-/// subsequent vouched marks for the lifetime of the session.
+/// A command id is sent to every view, so it never leaves the range a TypeScript peer decodes.
+fn next_command_id(id: u64) -> u64 {
+    if id >= MAX_WIRE_U64 { 1 } else { id + 1 }
+}
+
+/// Strictly positive canonical decimal sequence number (`1..=MAX_WIRE_U64`, no leading zero, no sign).
+///
+/// A vouched sequence number becomes a command id on the wire, so one above [`MAX_WIRE_U64`] is
+/// refused here rather than sent to a view that cannot decode it.
 fn parse_counted(text: &str) -> Option<u64> {
     let bytes = text.as_bytes();
     if bytes.is_empty() || bytes[0] == b'0' || !bytes.iter().all(u8::is_ascii_digit) {
         return None;
     }
-    text.parse::<u64>().ok().filter(|&n| n < u64::MAX)
+    text.parse::<u64>().ok().filter(|&n| n <= MAX_WIRE_U64)
 }
 
 /// Strict decimal exit status (optional leading `-`, ASCII digits only).
@@ -704,5 +711,102 @@ mod tests {
             vec![record(u64::MAX, unknown), record(1, unknown), record(u64::MAX, unknown), record(u64::MAX, unknown)];
         t.restore_from_keyframe(MarksMode::Claimed, 0, None, 0, top);
         assert_eq!(t.commands().iter().map(|c| c.id).collect::<Vec<_>>(), vec![u64::MAX, 1, 2, 3]);
+    }
+
+    /// `2^53 - 1`, the largest u64 a TypeScript peer decodes. Spelled out so this test does not
+    /// lean on the constant the fix adds.
+    const WIRE_MAX: u64 = (1 << 53) - 1;
+    const KEY: &str = "0123456789abcdef0123456789abcdef";
+
+    fn round_trips(rec: &CommandRecord) -> bool {
+        use apack_proto::codec::Writer;
+        use apack_proto::messages::BrokerMsg;
+        let msg = BrokerMsg::CommandStarted(alloc::boxed::Box::new(rec.clone()));
+        let mut w = Writer::new();
+        msg.encode(&mut w);
+        BrokerMsg::decode(msg.msg_type(), w.as_slice()).as_ref() == Ok(&msg)
+    }
+
+    /// The audit's trace: a process holding the marks key prints a sequence number above 2^53; it
+    /// became a command id the view could not decode, and the view closed the whole connection.
+    #[test]
+    fn audit15_vouched_seq_above_wire_u64_is_refused() {
+        let mut t = MarksTracker::new(MarksMode::Keyed(MarksKey::parse(KEY.as_bytes()).unwrap()));
+        let mut fx = Vec::new();
+        t.on_osc633(&alloc::format!("V;S;9007199254740993;{KEY};ls"), 0, WallMs::from_millis(1), &mut fx);
+        assert!(fx.is_empty(), "a sequence number a peer cannot decode must not start a command: {fx:?}");
+        assert_eq!(t.refused(), 1);
+
+        t.on_osc633(&alloc::format!("V;S;{WIRE_MAX};{KEY};ls"), 0, WallMs::from_millis(2), &mut fx);
+        let [MarkEffect::CommandStarted(rec)] = fx.as_slice() else {
+            panic!("the largest wire u64 is a valid sequence number: {fx:?}")
+        };
+        assert_eq!(rec.id, WIRE_MAX);
+        assert!(round_trips(rec), "{rec:?}");
+    }
+
+    /// Ids allocated after a restore whose history already holds the largest id stay decodable.
+    #[test]
+    fn audit15_command_ids_stay_within_wire_u64_after_restore() {
+        let record = |id| CommandRecord {
+            id,
+            command: None,
+            cwd: None,
+            started_ms: Some(1),
+            finished_ms: Some(2),
+            outcome: CommandOutcome::Claimed(Some(0)),
+            prompt_line: None,
+            output_line: None,
+            end_line: None,
+        };
+        for mode in [MarksMode::Claimed, MarksMode::Keyed(MarksKey::parse(KEY.as_bytes()).unwrap())] {
+            let mut t = MarksTracker::new(mode);
+            t.restore_from_keyframe(mode, WIRE_MAX, None, 0, alloc::vec![record(WIRE_MAX), record(1)]);
+            let mut fx = Vec::new();
+            t.on_osc633("C", 0, WallMs::from_millis(3), &mut fx);
+            t.on_osc633("D;0", 1, WallMs::from_millis(4), &mut fx);
+            t.on_osc633("C", 2, WallMs::from_millis(5), &mut fx);
+            let started: Vec<_> = fx
+                .iter()
+                .filter_map(|e| match e {
+                    MarkEffect::CommandStarted(rec) => Some(rec),
+                    _ => None,
+                })
+                .collect();
+            if mode == MarksMode::Claimed {
+                assert_eq!(started.len(), 2, "{fx:?}");
+            }
+            for rec in started {
+                assert!(rec.id >= 1 && rec.id <= WIRE_MAX, "{mode:?}: {rec:?}");
+                assert!(rec.id != WIRE_MAX && rec.id != 1, "ids stay unique in the ring: {rec:?}");
+                assert!(round_trips(rec), "{rec:?}");
+            }
+        }
+    }
+
+    /// A timestamp from a recording is not trusted to fit either: a record stamped `u64::MAX`
+    /// still yields a command a peer can decode.
+    #[test]
+    fn audit15_timestamps_stay_within_wire_u64() {
+        let mut t = MarksTracker::new(MarksMode::Claimed);
+        let mut fx = Vec::new();
+        t.on_osc633("C", 0, WallMs::from_millis(u64::MAX), &mut fx);
+        let [MarkEffect::CommandStarted(rec)] = fx.as_slice() else { panic!("{fx:?}") };
+        assert_eq!(rec.started_ms, Some(WIRE_MAX));
+        assert!(round_trips(rec), "{rec:?}");
+    }
+
+    /// A WAL marks checkpoint moves command ids past its sequence number, and never past the wire's range.
+    #[test]
+    fn wal_marks_checkpoint_moves_ids_past_its_sequence_within_the_wire() {
+        for (last_seq, expected) in [(10, 11), (WIRE_MAX - 1, WIRE_MAX), (WIRE_MAX, 1)] {
+            let mut t = MarksTracker::new(MarksMode::Claimed);
+            t.apply_wal_marks(None, last_seq);
+            let mut fx = Vec::new();
+            t.on_osc633("C", 0, WallMs::from_millis(1), &mut fx);
+            let [MarkEffect::CommandStarted(rec)] = fx.as_slice() else { panic!("{fx:?}") };
+            assert_eq!(rec.id, expected, "after a checkpoint at {last_seq}");
+            assert!(round_trips(rec), "{rec:?}");
+        }
     }
 }

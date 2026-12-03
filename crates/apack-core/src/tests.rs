@@ -2367,7 +2367,7 @@ fn pr3_final_frame_delivery_stalled_budget_pacer_precheck_and_inspect_client() {
 
     // Reserve/release stalled frame bytes against MemoryBudget while preserving Control/Event headroom.
     let approx = estimate_frame_approx_bytes(&err.0);
-    assert_eq!(approx, apack_proto::FRAME_HEADER_LEN + 64);
+    assert_eq!(approx, apack_proto::FRAME_HEADER_LEN + 72);
     let used_before = broker.connection_budget_used(conn(1)).unwrap();
     let rem_before = broker.connection_budget_remaining(conn(1));
     assert!(broker.reserve_stalled_frame_bytes(conn(1), approx));
@@ -2722,6 +2722,34 @@ fn m6_broker_core_frame_seq_and_session_stream_queries() {
     assert_eq!(broker.conn_session_stream_count(conn(99), sid(1), false), 0);
 }
 
+/// After the wire's u64 bound, a frame's own fields encode to at most 58 bytes with no rows (62 with a
+/// row count at its varint maximum): every `var_u64` is 8 bytes however large the value.
+#[test]
+fn audit_frame_fields_worst_case_is_pinned() {
+    use crate::broker::{estimate_frame_approx_bytes, estimate_frame_encoded_bytes};
+    use apack_proto::messages::FrameUpdate;
+    use apack_proto::types::{CursorShape, CursorState, ViewModes};
+    let frame = FrameUpdate {
+        seq: u64::MAX,
+        epoch: u64::MAX,
+        size: GridSize::new(1_000, 1_000).unwrap(),
+        first_active_line: u64::MAX,
+        scrollback_lines: u64::MAX,
+        scroll_delta: i32::MIN,
+        cursor: CursorState { col: u16::MAX, row: u16::MAX, shape: CursorShape::Hollow, blinking: true, hidden: true },
+        modes: ViewModes::default(),
+        palette: None,
+        rows: vec![],
+        images_gen: u64::MAX,
+        full_sync: true,
+    };
+    assert_eq!(estimate_frame_encoded_bytes(&frame), apack_proto::FRAME_HEADER_LEN + 58);
+    let approx = estimate_frame_approx_bytes(&frame);
+    assert!(approx >= apack_proto::FRAME_HEADER_LEN + 62);
+    // An estimate charges the budget for what a frame costs, not many times it.
+    assert!(approx <= estimate_frame_encoded_bytes(&frame) + 16, "{approx}");
+}
+
 #[test]
 fn pr114_round6_estimate_frame_approx_bytes_dominates_encoded() {
     use crate::broker::{estimate_frame_approx_bytes, estimate_frame_encoded_bytes};
@@ -2731,7 +2759,7 @@ fn pr114_round6_estimate_frame_approx_bytes_dominates_encoded() {
         ViewModes,
     };
 
-    let sample_row = |line: u64, n_pieces: usize, n_runs: usize, n_links: usize| PackedRow {
+    let sample_row = |line: u64, n_pieces: usize, n_runs: usize, n_links: usize, wide: bool| PackedRow {
         line,
         flags: PackedRow::FLAG_WRAPPED | PackedRow::FLAG_PROMPT,
         text: "abcdef0123456789".repeat(n_runs.max(1)),
@@ -2739,8 +2767,9 @@ fn pr114_round6_estimate_frame_approx_bytes_dominates_encoded() {
             .map(|i| PackedRun {
                 col_start: (i as u16) * 2,
                 col_len: 2,
-                byte_offset: (i as u32) * 16,
-                byte_len: 16,
+                // `wide`: offsets as large as the type holds, five bytes each as a varint.
+                byte_offset: if wide { u32::MAX } else { (i as u32) * 16 },
+                byte_len: if wide { u32::MAX } else { 16 },
                 style_idx: 0,
                 link_idx: if n_links > 0 { 1 } else { 0 },
                 flags: 0,
@@ -2759,37 +2788,42 @@ fn pr114_round6_estimate_frame_approx_bytes_dominates_encoded() {
             .collect(),
     };
 
-    for (rows, with_palette) in [
-        (vec![], false),
-        (vec![sample_row(0, 50, 4, 2)], false),
-        (vec![sample_row(100_000, 100, 12, 4), sample_row(100_001, 25, 8, 1)], true),
-    ] {
-        let palette = with_palette.then(|| PaletteOverrides {
-            fg: Some(Rgb([0xff, 0xff, 0xff])),
-            bg: Some(Rgb([0x10, 0x10, 0x10])),
-            cursor: Some(Rgb([0x00, 0xff, 0x00])),
-            palette: (0u8..=255).map(|i| (i, Rgb([i, i, i]))).collect(),
-        });
-        let frame = FrameUpdate {
-            seq: u64::MAX / 2,
-            epoch: 99,
-            size: GridSize::new(120, 40).unwrap(),
-            first_active_line: 100_000,
-            scrollback_lines: 10_000,
-            scroll_delta: -5,
-            cursor: CursorState { col: 10, row: 5, shape: CursorShape::Bar, blinking: true, hidden: false },
-            modes: ViewModes::default(),
-            palette,
-            rows,
-            images_gen: 42,
-            full_sync: true,
-        };
-        let approx = estimate_frame_approx_bytes(&frame);
-        let exact = estimate_frame_encoded_bytes(&frame);
-        assert!(
-            approx >= exact,
-            "estimate_frame_approx_bytes ({approx}) must conservatively bound estimate_frame_encoded_bytes ({exact})"
-        );
+    // `big`: every header u64 at `u64::MAX` (the audit's 4-byte undercount when a varint u64 was 10 bytes)
+    // and every run's offsets at `u32::MAX`.
+    for big in [false, true] {
+        for (rows, with_palette) in [
+            (vec![], false),
+            (vec![sample_row(0, 50, 4, 2, big)], false),
+            (vec![sample_row(100_000, 100, 12, 4, big), sample_row(100_001, 25, 8, 1, big)], true),
+            (vec![sample_row(if big { u64::MAX } else { 7 }, 0, 4_096, 0, big)], false),
+        ] {
+            let palette = with_palette.then(|| PaletteOverrides {
+                fg: Some(Rgb([0xff, 0xff, 0xff])),
+                bg: Some(Rgb([0x10, 0x10, 0x10])),
+                cursor: Some(Rgb([0x00, 0xff, 0x00])),
+                palette: (0u8..=255).map(|i| (i, Rgb([i, i, i]))).collect(),
+            });
+            let frame = FrameUpdate {
+                seq: if big { u64::MAX } else { u64::MAX / 2 },
+                epoch: if big { u64::MAX } else { 99 },
+                size: GridSize::new(120, 40).unwrap(),
+                first_active_line: if big { u64::MAX } else { 100_000 },
+                scrollback_lines: if big { u64::MAX } else { 10_000 },
+                scroll_delta: if big { i32::MIN } else { -5 },
+                cursor: CursorState { col: 10, row: 5, shape: CursorShape::Bar, blinking: true, hidden: false },
+                modes: ViewModes::default(),
+                palette,
+                rows,
+                images_gen: if big { u64::MAX } else { 42 },
+                full_sync: true,
+            };
+            let approx = estimate_frame_approx_bytes(&frame);
+            let exact = estimate_frame_encoded_bytes(&frame);
+            assert!(
+                approx >= exact,
+                "estimate_frame_approx_bytes ({approx}) must conservatively bound estimate_frame_encoded_bytes ({exact})"
+            );
+        }
     }
 }
 

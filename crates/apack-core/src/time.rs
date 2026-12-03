@@ -45,9 +45,12 @@ impl WallMs {
     /// Zero Unix epoch timestamp.
     pub const ZERO: Self = Self(0);
 
-    /// Wraps a raw Unix epoch millisecond timestamp.
+    /// Wraps a raw Unix epoch millisecond timestamp, saturated to [`apack_proto::MAX_WIRE_U64`].
+    ///
+    /// Wall timestamps are sent to views (`started_ms`, `since_ms`) and some are read back from a
+    /// recording directory, which is not trusted to hold one a peer can decode.
     pub const fn from_millis(ms: u64) -> Self {
-        Self(ms)
+        Self(if ms > apack_proto::MAX_WIRE_U64 { apack_proto::MAX_WIRE_U64 } else { ms })
     }
 
     /// Returns the raw Unix epoch millisecond count.
