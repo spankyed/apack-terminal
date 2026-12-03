@@ -21,6 +21,8 @@
 //!   with left-to-right symlink resolution, mount-device refusal, and per-session stuck-I/O circuit
 //!   breaker.
 
+#[cfg(windows)]
+mod conpty_windows;
 pub mod image_sources;
 pub mod pty;
 #[cfg(unix)]
@@ -70,6 +72,10 @@ pub enum OsError {
     UnsafePath(String),
     /// Another broker already holds the socket lock or named-pipe instance.
     AlreadyHeld,
+    /// The socket or pipe name is held by a process this user cannot claim it from: on Windows, a
+    /// pipe of that name owned by another account, or one that refuses this process. Not a running
+    /// broker of this user's, so it must not be reported as one.
+    HeldByAnotherUser,
     /// Underlying OS I/O error with context.
     Io {
         /// Short description of the failed OS action.
@@ -91,7 +97,7 @@ impl OsError {
             Self::Unsupported(_) => ErrorCode::Unsupported,
             Self::OutsideSession { .. } => ErrorCode::OutsideSession,
             Self::InvalidTarget(_) => ErrorCode::Malformed,
-            Self::UnsafePath(_) | Self::AlreadyHeld | Self::Io { .. } => ErrorCode::Pty,
+            Self::UnsafePath(_) | Self::AlreadyHeld | Self::HeldByAnotherUser | Self::Io { .. } => ErrorCode::Pty,
         }
     }
 }
@@ -104,6 +110,9 @@ impl fmt::Display for OsError {
                 write!(f, "pid {pid} is not in the process tree of session leader {leader}")
             }
             Self::AlreadyHeld => f.write_str("another broker already holds this socket"),
+            Self::HeldByAnotherUser => {
+                f.write_str("this socket name is held by another account's process, not by a broker of this user's")
+            }
             Self::Io { context, source } => write!(f, "{context}: {source}"),
         }
     }
@@ -145,6 +154,11 @@ mod tests {
         let held = OsError::AlreadyHeld;
         assert_eq!(held.error_code(), ErrorCode::Pty);
         assert!(held.to_string().contains("already holds"));
+
+        let squatted = OsError::HeldByAnotherUser;
+        assert_eq!(squatted.error_code(), ErrorCode::Pty);
+        assert!(squatted.to_string().contains("another account"));
+        assert!(!squatted.to_string().contains("already holds"));
 
         let io_err = OsError::io("binding", io::Error::new(io::ErrorKind::PermissionDenied, "denied"));
         assert_eq!(io_err.error_code(), ErrorCode::Pty);

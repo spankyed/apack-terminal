@@ -347,7 +347,8 @@ impl Drop for UmaskGuard {
 ///   then tightens the socket permissions to `0o600`, overwriting stale socket files once
 ///   [`acquire_socket_hold`] has established exclusivity.
 /// - On Windows: attaches [`crate::security::owner_only_security_descriptor`] so `Everyone` never
-///   receives pipe access, mapping `AddrInUse` / `PermissionDenied` to [`OsError::AlreadyHeld`].
+///   receives pipe access. A name that is already taken is [`OsError::AlreadyHeld`] only when the
+///   pipe holding it is this user's; one held by another account is [`OsError::HeldByAnotherUser`].
 pub fn bind_local_listener(socket: &str) -> Result<Listener, OsError> {
     #[cfg(unix)]
     {
@@ -393,16 +394,26 @@ pub fn bind_local_listener(socket: &str) -> Result<Listener, OsError> {
             Ok(listener)
         }
         #[cfg(windows)]
-        Err(err) => Err(crate::transport_windows::map_bind_error(err)),
+        Err(err) => Err(crate::transport_windows::map_bind_error(socket, err)),
         #[cfg(not(windows))]
         Err(err) => Err(OsError::io("binding local listener", err)),
     }
 }
 
 /// Connects to an existing local broker socket or named pipe.
+///
+/// On Windows the wait for a busy pipe is bounded by `transport_windows::PIPE_CONNECT_TIMEOUT` (2 s)
+/// rather than forever; a Unix `connect(2)` to a local socket does not wait for the server at all.
 pub fn connect_local_stream(socket: &str) -> io::Result<Stream> {
-    let name = socket.to_fs_name::<GenericFilePath>()?;
-    Stream::connect(name)
+    #[cfg(windows)]
+    {
+        crate::transport_windows::connect_pipe(socket, crate::transport_windows::PIPE_CONNECT_TIMEOUT)
+    }
+    #[cfg(unix)]
+    {
+        let name = socket.to_fs_name::<GenericFilePath>()?;
+        Stream::connect(name)
+    }
 }
 
 /// Whether a peer the kernel reports as `peer` (a uid, or a SID) is the user `own`. An identity the
@@ -431,23 +442,8 @@ pub fn verify_peer_is_current_user(stream: &Stream) -> io::Result<bool> {
     }
 }
 
-/// Verifies (server-side) via kernel credentials (`SO_PEERCRED`/`getpeereid` on Unix,
-/// `GetNamedPipeClientProcessId` + client token user SID on Windows) that an accepted client
-/// belongs to the current user.
-pub fn verify_client_is_current_user(stream: &Stream) -> io::Result<bool> {
-    #[cfg(windows)]
-    {
-        let Stream::NamedPipe(pipe) = stream;
-        crate::transport_windows::client_is_this_user(pipe)
-    }
-    #[cfg(unix)]
-    {
-        verify_peer_is_current_user(stream)
-    }
-}
-
 #[cfg(windows)]
-pub use crate::transport_windows::{ShutdownSignalGuard, install_shutdown_signals};
+pub use crate::transport_windows::{ShutdownSignalGuard, deliver_console_ctrl_event, install_shutdown_signals};
 
 #[cfg(unix)]
 mod unix_signals {
@@ -668,6 +664,21 @@ pub fn configure_detached_command(cmd: &mut std::process::Command) {
     #[cfg(windows)]
     {
         crate::transport_windows::configure_detached_command(cmd);
+    }
+}
+
+/// Spawns a background broker detached as [`configure_detached_command`] does, and on Windows also out
+/// of the caller's job where that job allows breakaway (falling back to staying in it), so the broker
+/// does not die with the terminal or IDE that started the proxy.
+pub fn spawn_detached(cmd: &mut std::process::Command) -> io::Result<std::process::Child> {
+    configure_detached_command(cmd);
+    #[cfg(windows)]
+    {
+        crate::transport_windows::spawn_detached(cmd)
+    }
+    #[cfg(unix)]
+    {
+        cmd.spawn()
     }
 }
 
@@ -1157,7 +1168,6 @@ mod tests {
 
         assert!(verify_peer_is_current_user(&server).expect("peer check server"));
         assert!(verify_peer_is_current_user(&client).expect("peer check client"));
-        assert!(verify_client_is_current_user(&server).expect("client check server"));
         let sfd = stream_fd(&server).as_raw_fd();
         assert!(sfd > 2, "stream fd must be > 2");
         let cfd = stream_fd(&client).as_raw_fd();

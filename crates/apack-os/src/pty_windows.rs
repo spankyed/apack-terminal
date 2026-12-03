@@ -17,6 +17,7 @@ use apack_proto::types::{CellPx, GridSize};
 use portable_pty::MasterPty;
 
 use crate::OsError;
+pub use crate::conpty_windows::prepare_conpty_host;
 use crate::pty::{PtyMaster, to_pty_size};
 
 /// Read chunk size for the ConPTY reader thread (64 KiB, matching Unix shard reads).

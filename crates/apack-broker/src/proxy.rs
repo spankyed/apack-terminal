@@ -16,9 +16,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use apack_os::transport::{
-    HELD_EXIT, configure_detached_command, connect_local_stream, let_go, verify_peer_is_current_user,
-};
+use apack_os::transport::{HELD_EXIT, connect_local_stream, let_go, spawn_detached, verify_peer_is_current_user};
 use apack_proto::FIN_FRAME;
 use interprocess::local_socket::Stream;
 
@@ -273,8 +271,7 @@ fn spawn_detached_broker(socket_path: &str) -> io::Result<Child> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    configure_detached_command(&mut cmd);
-    cmd.spawn()
+    spawn_detached(&mut cmd)
 }
 
 /// Runs the dumb single-channel stdio proxy connected to `socket_path`.

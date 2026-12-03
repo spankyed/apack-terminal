@@ -182,9 +182,11 @@ Session lifetimes are explicitly modeled by `SessionLifetime` (`Kept`, `LeaseBou
   signal. (As with standard POSIX process-tree tracking without OS-specific cgroups or subreapers, a
   grandchild that calls `setsid()` and whose intermediate parent exits before discovery—reparenting it to
   PID 1 under a new SID—cannot be traced back to the session.)
-- On Windows (`crates/apack-os/src/tree_windows.rs`), every spawned ConPTY process is attached to a dedicated
-  Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` via its OS child `HANDLE`. Closing
-  the handle terminates the entire process tree in the kernel.
+- On Windows (`crates/apack-os/src/tree_windows.rs`, `conpty_windows.rs`), every ConPTY session's process is
+  created inside a dedicated Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
+  (`PROC_THREAD_ATTRIBUTE_JOB_LIST` on its own `CreateProcessW`), so no instruction of it, and no process it
+  starts, runs outside the job; a job that cannot be assigned fails the spawn. Closing the handle terminates the
+  entire process tree in the kernel.
 
 ### Ending a Session: Two Verbs
 
@@ -213,7 +215,12 @@ hang-up cannot spare anything there.
 ### Windows ConPTY
 
 Windows sessions run against the bundled Microsoft ConPTY (`windows/conpty/conpty.dll` + `OpenConsole.exe`),
-copied beside built binaries and test executables by `crates/apack-os/build.rs`. `crates/apack-os/src/pty_windows.rs` handles ConPTY-specific quirks
+copied beside built binaries and test executables by `crates/apack-os/build.rs`. `crates/apack-os/src/conpty_windows.rs`
+owns the spawn: it loads that `conpty.dll` by its full path (never by bare name, and never falling back to the
+inbox ConPTY), opens the pseudoconsole and calls `CreateProcessW` itself, keeping `portable-pty`'s command-line
+quoting, program search and environment. Before it binds, the broker restricts every later DLL load to its own
+directory and System32 (`SetDefaultDllDirectories`) and loads the bundled ConPTY, failing at start, by name, if it
+is missing. `crates/apack-os/src/pty_windows.rs` handles ConPTY-specific quirks
 explicitly: `ClosePseudoConsole` teardown sequencing, input `\r\n` normalization, and bounded drain behavior
 without hanging on missing EOF.
 
@@ -389,16 +396,24 @@ through `safe_fs` (`O_NOFOLLOW | O_NONBLOCK` + regular-file verification):
   and mode `0o700` (world/group-writable directories like `/tmp` are refused). Socket permissions are `0o600`,
   and both broker and client verify peer UID via `SO_PEERCRED` / `getpeereid`.
 - **Windows named pipes (`crates/apack-os/src/security.rs`, `security_windows.rs`, `transport_windows.rs`):**
-  Protected SDDL DACL (`O:{sid}D:P(A;;GA;;;{sid})(A;;GA;;;SY)`), server-side client PID SID verification
-  (`verify_client_is_current_user` via `GetNamedPipeClientProcessId` → `OpenProcess` → `GetTokenInformation`),
+  Protected SDDL DACL (`O:{sid}D:P(A;;GA;;;{sid})(A;;GA;;;SY)`), which the kernel checks against each client's
+  own token when it opens the pipe and which alone decides who may connect, a client end opened at
+  `SECURITY_IDENTIFICATION` so no pipe server can act as the client,
   and client-side pipe owner SID verification (`owned_by_this_user`) before sending a byte ([windows-pipe-access.md](windows-pipe-access.md)).
+  A client waits at most 2 s for a busy pipe, and a bind whose name is taken is reported as a running broker
+  (`HELD_EXIT`) only when the pipe holding it is this user's; a name another account holds is
+  `OsError::HeldByAnotherUser`.
 - **Graceful process shutdown (`crates/apack-os/src/transport.rs`, `crates/apack-broker/src/runtime.rs`):**
   `BrokerServer::run` installs async-signal-safe `SIGINT`/`SIGTERM` handlers (self-pipe on Unix) and a
   Windows `SetConsoleCtrlHandler` hook so operator termination triggers graceful `TeardownAll`, seals active
   WAL segments, and removes the broker socket cleanly. The socket is unlinked as shutdown begins, so a client
   connecting while sessions are still ending fails at once. A broker no lifecycle client has reached exits
   once its start grace has passed and no connection is open: a client accepted within the grace keeps it up
-  while it handshakes (judged on accept, as in v1).
+  while it handshakes (judged on accept, as in v1). Windows ends the process as soon as the handler returns
+  from a console close, logoff or shutdown event, so for those three the handler waits (at most 4.5 s, under
+  the system's 5 s time-out) until `BrokerServer::run` drops its guard after the reactor has shut down; the
+  guard completes that wait before it takes any lock, so the handler's hold on the OS handler lock never meets
+  ours.
 - **Optional mutual HMAC-SHA256 authentication (`apack-core/src/auth.rs`, `apack-broker/src/config.rs`):**
   Local transport defaults to `AuthConfig::None` (relying on OS peer UID / pipe owner verification); setting
   `APACK_TERMINAL_AUTH_KEY` derives a 32-byte `AuthSecret` via SHA-256 and enforces the `Hello -> HelloOk -> AuthProof -> AuthOk`
@@ -409,6 +424,9 @@ through `safe_fs` (`O_NOFOLLOW | O_NONBLOCK` + regular-file verification):
   buffer for idle-exit races and universal 4-byte `FIN_FRAME` on stdin EOF), allowing
   `ssh host apack-terminal proxy` to multiplex any number of remote control RPCs, views, raw feeds, and image
   fetches over a single SSH channel.
+  On Windows the autostarted broker is also started out of the proxy's job (`CREATE_BREAKAWAY_FROM_JOB`) when
+  that job allows breakaway, so it does not die with the terminal or IDE that started the proxy; where the job
+  forbids it, the broker is started inside it as before.
 
 ## How a Consumer Gets the Broker
 

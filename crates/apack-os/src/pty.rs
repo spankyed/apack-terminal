@@ -8,7 +8,9 @@
 use std::io;
 
 use apack_proto::types::{CellPx, ForegroundProcess, GridSize};
-use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+#[cfg(unix)]
+use portable_pty::native_pty_system;
+use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize};
 
 use crate::OsError;
 use crate::tree::{TreeGuard, foreground_argv, foreground_process};
@@ -135,13 +137,10 @@ pub struct SpawnedPty {
     pub killer: Box<dyn ChildKiller + Send + Sync>,
 }
 
-/// Spawns a child process inside a fresh PTY with safe environment defaults and immediate
-/// [`TreeGuard`] attachment.
-pub fn spawn_pty(config: &PtySpawnConfig) -> Result<SpawnedPty, OsError> {
-    let pair = native_pty_system()
-        .openpty(to_pty_size(config.size, config.cell_px))
-        .map_err(|err| OsError::io("opening pty", io::Error::other(err.to_string())))?;
-
+/// Builds the command a session runs: `config`'s program (or the platform default shell) and
+/// arguments, `TERM=xterm-256color`, the marks key stripped, then `config`'s environment, unsets and
+/// working directory.
+pub(crate) fn command_for(config: &PtySpawnConfig) -> CommandBuilder {
     let mut cmd = match &config.shell {
         Some(program) => CommandBuilder::new(program),
         None => CommandBuilder::new_default_prog(),
@@ -162,42 +161,56 @@ pub fn spawn_pty(config: &PtySpawnConfig) -> Result<SpawnedPty, OsError> {
     if let Some(dir) = &config.cwd {
         cmd.cwd(dir);
     }
+    cmd
+}
 
-    let child = pair
+/// Spawns a child process inside a fresh PTY with safe environment defaults and its process tree.
+///
+/// - On Unix the tree is the session leader the child becomes (`setsid`), attached at once.
+/// - On Windows the child is created inside its session's `KILL_ON_JOB_CLOSE` Job Object
+///   (`crate::conpty_windows`), so it and every process it starts are in its tree from its first
+///   instruction, and a job that cannot be assigned fails the spawn.
+pub fn spawn_pty(config: &PtySpawnConfig) -> Result<SpawnedPty, OsError> {
+    #[cfg(windows)]
+    {
+        crate::conpty_windows::spawn(config)
+    }
+    #[cfg(unix)]
+    {
+        spawn_unix_pty(config)
+    }
+}
+
+#[cfg(unix)]
+fn spawn_unix_pty(config: &PtySpawnConfig) -> Result<SpawnedPty, OsError> {
+    let pair = native_pty_system()
+        .openpty(to_pty_size(config.size, config.cell_px))
+        .map_err(|err| OsError::io("opening pty", io::Error::other(err.to_string())))?;
+
+    let mut child = pair
         .slave
-        .spawn_command(cmd)
+        .spawn_command(command_for(config))
         .map_err(|err| OsError::io("spawning shell", io::Error::other(err.to_string())))?;
     // Drop the slave handle immediately so the master sees EOF as soon as the child exits.
     drop(pair.slave);
 
     let pid = child.process_id().unwrap_or(0);
-    let tree = TreeGuard::attach_child(child.as_ref(), pid);
+    let tree = TreeGuard::attach(pid);
     let killer = child.clone_killer();
 
-    #[cfg(unix)]
-    let mut child = child;
-    #[cfg(unix)]
-    let master = {
-        let Some(raw_fd) = pair.master.as_raw_fd() else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(OsError::io(
-                "reading pty master fd",
-                io::Error::other("unix master pty did not expose a raw fd"),
-            ));
-        };
-        // SAFETY: `raw_fd` is owned by `pair.master` which stays alive for this call.
-        let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(raw_fd) };
-        if let Err(err) = set_fd_nonblocking(borrowed, true) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(OsError::io("setting pty master O_NONBLOCK", err));
-        }
-        PtyMaster { master: pair.master, raw_fd }
+    let Some(raw_fd) = pair.master.as_raw_fd() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(OsError::io("reading pty master fd", io::Error::other("unix master pty did not expose a raw fd")));
     };
-
-    #[cfg(windows)]
-    let master = PtyMaster { master: pair.master };
+    // SAFETY: `raw_fd` is owned by `pair.master` which stays alive for this call.
+    let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(raw_fd) };
+    if let Err(err) = set_fd_nonblocking(borrowed, true) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(OsError::io("setting pty master O_NONBLOCK", err));
+    }
+    let master = PtyMaster { master: pair.master, raw_fd };
 
     Ok(SpawnedPty { pid, tree, master, child, killer })
 }

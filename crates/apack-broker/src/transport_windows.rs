@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use apack_core::broker::{CloseReason, StreamAttachmentId};
 use apack_core::flow::QueuedMessage;
 use apack_core::lease::ConnId;
-use apack_os::transport::{hang_up, let_go, verify_client_is_current_user};
+use apack_os::transport::{hang_up, let_go};
 use apack_proto::messages::BrokerMsg;
 use apack_proto::types::{NonZeroStreamId, RequestId, StreamId};
 use interprocess::local_socket::traits::Listener as _;
@@ -41,7 +41,7 @@ pub(crate) enum WinWriteMsg {
 
 /// Transport event bridged from Windows named-pipe threads into the single-threaded reactor.
 pub(crate) enum WinTransportEvent {
-    /// Newly accepted and user-verified client connection.
+    /// Newly accepted client connection (admitted by the pipe DACL).
     Accepted(Stream),
     /// Raw bytes read from `ConnId`.
     Bytes(ConnId, Vec<u8>),
@@ -147,12 +147,12 @@ pub(crate) fn spawn_win_accept_thread(
                         let _ = hang_up(&stream);
                         break;
                     }
-                    if matches!(verify_client_is_current_user(&stream), Ok(true)) {
-                        let _ = ev_tx.send(WinTransportEvent::Accepted(stream));
-                        wake();
-                    } else {
-                        let _ = hang_up(&stream);
-                    }
+                    // Who may connect was decided when the client opened the pipe: its protected DACL
+                    // admits this user and SYSTEM alone (`apack_os::security::windows_pipe_sddl`,
+                    // docs/architecture/windows-pipe-access.md), checked by the kernel against the
+                    // client's own token.
+                    let _ = ev_tx.send(WinTransportEvent::Accepted(stream));
+                    wake();
                 }
                 Err(_) => {
                     if shutdown.load(Ordering::Acquire) {
@@ -479,5 +479,47 @@ impl ReactorState {
             self.retry_budget_stalled_frames(conn, skip_att, now_monotonic_ms());
         }
         sent
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use apack_os::transport::{connect_local_stream, deliver_console_ctrl_event};
+
+    use crate::config::BrokerConfig;
+    use crate::runtime::BrokerServer;
+
+    /// `CTRL_CLOSE_EVENT` (`wincon.h`).
+    const CTRL_CLOSE_EVENT: u32 = 2;
+
+    /// Medium 20: Windows ends the process as soon as the console handler returns from a close
+    /// event, so the handler may return only once `BrokerServer::run` has shut the broker down. The
+    /// reactor drops its pipe as the last step of that shutdown (after sealing recordings), so a
+    /// pipe that is gone when the handler returns says the shutdown finished first.
+    #[test]
+    fn console_close_returns_only_after_the_broker_has_shut_down() {
+        let name = format!(r"\\.\pipe\apack-v2-broker-close-{}", std::process::id());
+        let mut cfg = BrokerConfig::for_socket(&name);
+        cfg.shard_count = 1;
+        cfg.start_grace = Duration::from_secs(60);
+        let server = BrokerServer::bind(cfg).expect("bind");
+        let run = std::thread::spawn(move || server.run());
+
+        // Until `run` has installed its handler no handler takes the event, and nothing happens.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !deliver_console_ctrl_event(CTRL_CLOSE_EVENT) {
+            assert!(Instant::now() < deadline, "broker never installed its console handler");
+            assert!(!run.is_finished(), "broker exited before installing its console handler");
+            std::thread::yield_now();
+        }
+
+        let after = connect_local_stream(&name).map(|_| ());
+        assert!(
+            matches!(&after, Err(err) if err.kind() == std::io::ErrorKind::NotFound),
+            "the close handler returned while the broker still served its pipe: {after:?}"
+        );
+        run.join().expect("join run thread").expect("run");
     }
 }

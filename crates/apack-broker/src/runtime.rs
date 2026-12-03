@@ -24,9 +24,14 @@ pub struct BrokerServer {
 
 impl BrokerServer {
     /// Ensures the socket directory is user-private, acquires the exclusive broker hold, and binds
-    /// the local Unix socket or Windows protected named pipe.
+    /// the local Unix socket or Windows protected named pipe. On Windows it first restricts DLL loads
+    /// to the executable's directory and System32 and loads the bundled `conpty.dll`, failing here,
+    /// by name, if it is missing.
     pub fn bind(config: BrokerConfig) -> Result<Self, OsError> {
         init_signal_descriptions();
+        #[cfg(windows)]
+        apack_os::pty_windows::prepare_conpty_host()
+            .map_err(|err| OsError::io("preparing to host ConPTY sessions", err))?;
         ensure_private_directory(&config.socket_path)?;
         let hold = acquire_socket_hold(&config.socket_path)?;
         let listener = bind_local_listener(&config.socket_path)?;
