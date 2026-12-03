@@ -338,17 +338,6 @@ fn inspect_load_without_io(load: Load) {
 /// The most a fuzzed snapshot export may take
 const SNAPSHOT_CAP: usize = 64 * 1024;
 
-/// Most a snapshot's decode may hold here (`32 MiB`), where the broker allows 448 MiB: a few input
-/// bytes can declare sizes the decoder allocates for at once, and under AddressSanitizer each such
-/// block ratchets the process's resident memory past libFuzzer's limit. The same refusal is reached,
-/// only sooner.
-const DECODE_CAP: usize = 32 << 20;
-
-/// Restores `bytes` into `vt` decoding within [`DECODE_CAP`].
-fn restore(vt: &mut GhosttyEngine, bytes: &[u8]) -> Result<(), apack_vt_ghostty::GhosttyError> {
-    vt.restore_snapshot_capped(bytes, DECODE_CAP).0
-}
-
 thread_local! {
     /// The one engine `fuzz_v2_snapshot` restores into, and the snapshot it is reset to between inputs.
     ///
@@ -373,7 +362,7 @@ pub fn fuzz_v2_snapshot(data: &[u8]) {
             let baseline = vt.export_snapshot(SNAPSHOT_CAP).expect("the baseline exports");
             (vt, baseline)
         });
-        match restore(vt, data) {
+        match vt.restore_snapshot(data) {
             Err(_) => {
                 let after = vt.export_snapshot(SNAPSHOT_CAP).expect("an untouched engine exports");
                 assert!(after == *baseline, "a refused snapshot must leave the engine as it was");
@@ -387,11 +376,11 @@ pub fn fuzz_v2_snapshot(data: &[u8]) {
                 let _ = vt.images();
                 let _ = vt.palette_overrides();
                 if let Ok(first) = vt.export_snapshot(SNAPSHOT_CAP) {
-                    restore(vt, &first).expect("a snapshot the engine exported restores");
+                    vt.restore_snapshot(&first).expect("a snapshot the engine exported restores");
                     let second = vt.export_snapshot(SNAPSHOT_CAP).expect("a restored snapshot exports again");
                     assert!(first == second, "export, restore, export must give the same snapshot");
                 }
-                restore(vt, baseline).expect("the baseline restores");
+                vt.restore_snapshot(baseline).expect("the baseline restores");
             }
         }
     });

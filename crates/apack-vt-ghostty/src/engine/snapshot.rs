@@ -146,9 +146,8 @@ impl GhosttyEngine {
     }
 
     /// [`Self::restore_snapshot`] decoding within `max_bytes`; also returns the most bytes the
-    /// decode held at once and the allocations it was refused. A fuzzer decodes under a small cap:
-    /// the same refusal, reached sooner, without holding hundreds of megabytes per input.
-    pub fn restore_snapshot_capped(
+    /// decode held at once and the allocations it was refused.
+    pub(crate) fn restore_snapshot_capped(
         &mut self,
         snapshot: &[u8],
         max_bytes: usize,
