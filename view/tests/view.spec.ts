@@ -540,7 +540,9 @@ describe('TerminalView v2 core lifecycle', () => {
     expect(framesWaiting()).toBe(0)
     // Verify frame 2 was acknowledged during pause() inside onFound (zero FrameAck credit leak!)
     expect(foundDispSrc.acknowledged).toContain(2)
-    // Remounting paints coherent epoch-2 state (not stale epoch-1 frame or epoch-1 search highlights!)
+    // Remounting paints coherent epoch-2 state (not stale epoch-1 frame or epoch-1 search highlights!):
+    // the remount resyncs the watch, and in epoch 2 'needle' matches nothing.
+    foundDispSrc.searchResult = { epoch: 2, matches: [], truncated: false }
     foundDispView.mount(foundDispMount.host)
     const remountedFound = foundDispMount.painted()
     expect(remountedFound.rows[0]?.glyphs.map((g) => g.text).join('')).toBe('reset')

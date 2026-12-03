@@ -2444,6 +2444,7 @@ fn broker_msg_variants() -> Vec<MsgVariant> {
                         }),
                     },
                 ),
+                f("truncated", FieldCodec::Bool),
             ],
         },
         MsgVariant {
@@ -3204,7 +3205,7 @@ fn _assert_exhaustive_apack_proto_coverage(
         ),
         BrokerMsg::Waited { outcome } => ty::<WaitOutcome>(outcome),
         BrokerMsg::Frame(f) => ty::<Box<FrameUpdate>>(f),
-        BrokerMsg::Rows { epoch, rows } => ty::<(u64, Vec<PackedRow>)>((epoch, rows)),
+        BrokerMsg::Rows { epoch, rows, truncated } => ty::<(u64, Vec<PackedRow>, bool)>((epoch, rows, truncated)),
         BrokerMsg::Pasted { outcome } => ty::<PasteOutcome>(outcome),
         BrokerMsg::SpanReply { span } => ty::<Option<CellSpan>>(span),
         BrokerMsg::TextReply { text }
@@ -3413,7 +3414,7 @@ mod tests {
                 images_gen: 0,
                 full_sync: true,
             })),
-            BrokerMsg::Rows { epoch: 0, rows: vec![] },
+            BrokerMsg::Rows { epoch: 0, rows: vec![], truncated: false },
             BrokerMsg::Pasted { outcome: PasteOutcome::Pasted },
             BrokerMsg::SpanReply { span: None },
             BrokerMsg::TextReply { text: String::new() },

@@ -206,7 +206,9 @@ impl VtEngine for WrapVt {
         core::mem::take(&mut self.dirty)
     }
     fn extract_viewport_rows(&self, _rows: &[u16], _out: &mut Vec<PackedRow>) {}
-    fn extract_history_rows(&self, _f: u64, _c: u32, _m: usize, _out: &mut Vec<PackedRow>) {}
+    fn extract_history_rows(&self, _f: u64, _c: u32, _m: usize, _out: &mut Vec<PackedRow>) -> bool {
+        false
+    }
     fn word_at(&self, _pos: CellPos, _d: &str) -> Option<CellSpan> {
         None
     }

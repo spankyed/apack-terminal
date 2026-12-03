@@ -86,13 +86,35 @@ to force Canvas 2D).
 - **`TerminalClient` & `BrokerSessionSource` (`view/src/broker/client.ts`):** Multiplexes control RPCs, views,
   incremental `setSearch` subscriptions, and pipelined `64 KiB` `getImageBlob` downloads (with full SHA-256
   verification of the reassembled bytes via `sha256` + `ctEq32`) over one `ByteStream`.
+- **`ImageCache` (`view/src/images.ts`):** Decoded images under a byte cap (default `64 MiB`), shared by any
+  views a host gives it. Each paint tells it which images are in view and which are prefetched nearby
+  (`retain`); an image in view is never evicted, and one nearby only for an image in view. An image that does
+  not fit is dropped and not fetched again until what views want changes, so images in view that exceed the
+  cap draw what fits instead of refetching forever. An image larger than the cap on its own is refused, and the
+  default PNG decoder reads the declared size from IHDR and refuses one that could not fit before decoding.
 - **`RowStore` & `Viewport` (`view/src/row-store.ts`, `view/src/viewport.ts`):** Bounded line cache with
   demand-paged scrollback (`fetchRows`) and atomic epoch reset.
-- **Incremental Search (`view/src/broker/client.ts`):** Subscribes to broker-side `SearchMatches` /
-  `SearchDelta` updates (coalesced at `150 ms` on the shard) while preserving the active needle across screen
-  epoch changes.
+- **Incremental Search (`view/src/broker/client.ts`, `view/src/view-search.ts`):** Subscribes to broker-side
+  `SearchMatches` / `SearchDelta` updates (coalesced at `150 ms` on the shard) while preserving the active needle
+  across screen epoch changes. The `SetSearch` reply reaches the view through the same ordered path as the
+  pushes, so a view applies exactly the reply of its latest request and the pushes after it; pushes that arrive
+  while a request is unanswered belong to the watch it replaces and are dropped. Whenever pushes may have been
+  missed — an epoch reset (the new epoch's pushes can outrun its frame) or a remount (nothing was subscribed) —
+  the view installs its needle again.
 - **`Input` (`view/src/input.ts`):** Encodes keyboard, IME composition, Option-as-Alt, bracketed paste
   confirmation, and SGR mouse events (ignoring unsupported extra buttons safely).
+- **Links (`view/src/links.ts`, `view/src/view-pointer.ts`):** Hover and Cmd/Ctrl-click resolve against the
+  rows of the last paint, never rows committed but not yet drawn, so a click opens what the person saw. A link
+  that output (or a scroll or fold) puts under a pointer that did not move onto it *dwells*: it cannot be opened
+  for `LINK_DWELL_MS` (400 ms), and no pointer move — a jitter, a move off it and back — shortens that. Moving
+  onto a link that is already drawn stays instant. A click with no earlier pointer position (after a remount,
+  or a pointer that never moved) goes through the same rule. Mouse reporting tells the program where the
+  pointer is, but a swap under it still dwells, so that knowledge does not let it win the race. A detector reads
+  a cell drawn INVISIBLE (SGR 8) as spaces, so hidden text never extends a detected URL, and a detected URL is
+  underlined on every row it spans. A URL with userinfo (`https://github.com@evil.example`), detected or declared
+  with OSC 8, is not a link. Text whose colours make it unreadable (fg equal or close to bg) is left to
+  `Theme.minimumContrast`, which draws it readable: an equality test in the detector would need the resolved
+  palette and still miss a colour one step away.
 - **Accessibility:** Mirrors active viewport text in `[data-terminal-text]`.
 - **Optional `clock`:** Structural `{ after(ms, run): () => void }` injection lets hosts share one timer
   queue across many open views or run deterministic tests with zero runtime dependencies.

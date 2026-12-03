@@ -63,6 +63,8 @@ struct StubVt {
     use_row_text_of: bool,
     text_of_spans: core::cell::RefCell<Vec<(u64, u64)>>,
     fail_next_resize: bool,
+    /// When set, `extract_history_rows` answers with these rows and whether it stopped for the budget.
+    history_reply: Option<(Vec<PackedRow>, bool)>,
 }
 
 impl StubVt {
@@ -84,6 +86,7 @@ impl StubVt {
             use_row_text_of: false,
             text_of_spans: core::cell::RefCell::new(Vec::new()),
             fail_next_resize: false,
+            history_reply: None,
         }
     }
 }
@@ -251,13 +254,18 @@ impl VtEngine for StubVt {
         }
     }
 
-    fn extract_history_rows(&self, from_line: u64, count: u32, _max_bytes: usize, out: &mut Vec<PackedRow>) {
+    fn extract_history_rows(&self, from_line: u64, count: u32, _max_bytes: usize, out: &mut Vec<PackedRow>) -> bool {
+        if let Some((rows, stopped)) = &self.history_reply {
+            out.extend(rows.iter().cloned());
+            return *stopped;
+        }
         for i in 0..u64::from(count) {
             let line = from_line + i;
             if line >= self.first_active_line && (line - self.first_active_line) < self.rows.len() as u64 {
                 self.extract_viewport_rows(&[(line - self.first_active_line) as u16], out);
             }
         }
+        false
     }
 
     fn word_at(&self, pos: CellPos, _delimiters: &str) -> Option<CellSpan> {
@@ -2267,14 +2275,17 @@ fn review_mutants_rows_budget_clamp_rect_and_logical_line_expansion() {
     assert!(sz0 > 10);
     // Keep at least 1 row even when row 0 > budget; keep 2 rows when exact == budget; drop 3rd when +1 > budget
     let mut rows = vec![r0.clone(), r0.clone(), r0.clone()];
-    truncate_rows_to_budget(&mut rows, 1);
+    assert!(truncate_rows_to_budget(&mut rows, 1));
     assert_eq!(rows.len(), 1);
     let mut rows2 = vec![r0.clone(), r0.clone(), r0.clone()];
-    truncate_rows_to_budget(&mut rows2, 32 + sz0 * 2);
+    assert!(truncate_rows_to_budget(&mut rows2, 32 + sz0 * 2));
     assert_eq!(rows2.len(), 2);
     let mut rows3 = vec![r0.clone(), r0.clone(), r0.clone()];
-    truncate_rows_to_budget(&mut rows3, 32 + sz0 * 2 - 1);
+    assert!(truncate_rows_to_budget(&mut rows3, 32 + sz0 * 2 - 1));
     assert_eq!(rows3.len(), 1);
+    let mut all_fit = vec![r0.clone(), r0.clone()];
+    assert!(!truncate_rows_to_budget(&mut all_fit, 32 + sz0 * 2));
+    assert_eq!(all_fit.len(), 2);
 
     // 2. clamp_rect_span boundaries (cols=10 => max_col=9, total_lines=4 => max_line=3)
     let meta = VtSnapshotMeta {
@@ -3299,8 +3310,8 @@ fn text_matches_in_range_chunked_halves_on_max_string_truncation() {
         fn extract_viewport_rows(&self, rows: &[u16], out: &mut Vec<PackedRow>) {
             self.inner.extract_viewport_rows(rows, out);
         }
-        fn extract_history_rows(&self, from_line: u64, count: u32, max_bytes: usize, out: &mut Vec<PackedRow>) {
-            self.inner.extract_history_rows(from_line, count, max_bytes, out);
+        fn extract_history_rows(&self, from_line: u64, count: u32, max_bytes: usize, out: &mut Vec<PackedRow>) -> bool {
+            self.inner.extract_history_rows(from_line, count, max_bytes, out)
         }
         fn word_at(&self, pos: CellPos, delimiters: &str) -> Option<CellSpan> {
             self.inner.word_at(pos, delimiters)
@@ -3684,7 +3695,9 @@ fn pr114_round6_cumulative_search_cap_and_text_of_oob() {
         }
 
         fn extract_viewport_rows(&self, _rows: &[u16], _out: &mut Vec<PackedRow>) {}
-        fn extract_history_rows(&self, _from: u64, _count: u32, _max_bytes: usize, _out: &mut Vec<PackedRow>) {}
+        fn extract_history_rows(&self, _from: u64, _count: u32, _max_bytes: usize, _out: &mut Vec<PackedRow>) -> bool {
+            false
+        }
         fn images(&self) -> Vec<ImagePlacement> {
             Vec::new()
         }
@@ -4098,4 +4111,49 @@ fn audit_b3_a_record_replayed_in_parts_is_the_record_replayed_whole() {
     assert_eq!(parts.commands()[0].started_ms, Some(7), "marks take the record's time");
     assert_eq!((parts.current_size(), parts.current_cell_px()), (resized, CellPx { width: 9, height: 18 }));
     assert!(parts.vt().meta().epoch > before, "the epoch moves past the replaced engine's");
+}
+
+#[test]
+fn rows_reply_says_truncated_exactly_when_the_broker_stopped_short() {
+    let row = |line: u64, text: String| PackedRow {
+        line,
+        flags: 0,
+        text,
+        runs: Vec::new(),
+        styles: Vec::new(),
+        links: Vec::new(),
+        pieces: Vec::new(),
+    };
+    let reply_to = |history: Option<(Vec<PackedRow>, bool)>| -> (usize, bool) {
+        let mut vt = StubVt::new(10, 4);
+        vt.history_reply = history;
+        let mut sess =
+            SessionMachine::new(sid(1), vt, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
+        let k1 = (conn(1), nz_stream(1));
+        let mut fx = Vec::new();
+        sess.attach_stream(k1, att_for(k1), SubFlags::from_bits(SubFlags::VIEW).unwrap(), None, &mut fx);
+        fx.clear();
+        let epoch = sess.vt().meta().epoch;
+        let fetch = ClientMsg::FetchRows { epoch, from_line: 0, count: 8 };
+        sess.handle_stream_msg(k1, att_for(k1), RequestId::from_raw(7), fetch, &mut fx);
+        fx.iter()
+            .find_map(|e| match e {
+                SessionEffect::Send { msg: BrokerMsg::Rows { rows, truncated, .. }, .. } => {
+                    Some((rows.len(), *truncated))
+                }
+                _ => None,
+            })
+            .expect("a Rows reply")
+    };
+    let small: Vec<PackedRow> = (0..3).map(|l| row(l, "x".into())).collect();
+
+    // The engine covered the range, or ran out of lines: not truncated.
+    assert_eq!(reply_to(None), (4, false));
+    assert_eq!(reply_to(Some((small.clone(), false))), (3, false));
+    // The engine stopped for the byte budget with rows left: truncated.
+    assert_eq!(reply_to(Some((small, true))), (3, true));
+    // The session's own frame-budget cut, for an engine that ignored `max_bytes`: truncated.
+    let third = apack_proto::MAX_FRAME_PAYLOAD / 3;
+    let big: Vec<PackedRow> = (0..3).map(|l| row(l, "y".repeat(third))).collect();
+    assert_eq!(reply_to(Some((big, false))), (2, true));
 }

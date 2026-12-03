@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest'
-import { RowFlag, linkAt, linkRuns, packRow, urls, type Detector } from '../src/index.ts'
+import { PackedStyleFlag, RowFlag, drawRow, linkAt, linkRuns, packRow, urls, type Detector } from '../src/index.ts'
 import { sanitizeTitle } from '../src/view-types.ts'
 import { row } from './_support.ts'
+import { theme } from './_view.ts'
 
 describe('links (OSC 8 declared & URL/custom detectors on PackedRow)', () => {
   it('detects URLs and strips trailing sentence punctuation while preserving balanced parens', () => {
@@ -236,5 +237,62 @@ describe('links (OSC 8 declared & URL/custom detectors on PackedRow)', () => {
 
     // sanitizeTitle shares FORBIDDEN_TARGET_CHARS including zero-width & BOM
     expect(sanitizeTitle('a\u0007\u009b\u061c\u200b\u200c\u200d\u200e\u200f\u202e\u2060\u2066\u2069\ufeffb')).toBe('ab')
+  })
+})
+
+describe('links: only what is drawn, and no userinfo (M11)', () => {
+  it('ends a detected URL at cells drawn INVISIBLE (SGR 8)', () => {
+    const visible = 'https://github.com'
+    const hidden = '.evil.example/x'
+    const r = packRow({
+      line: 0,
+      styles: [{}, { flags: PackedStyleFlag.INVISIBLE }],
+      runs: [
+        { colStart: 0, colLen: visible.length, text: visible, styleIdx: 0 },
+        { colStart: visible.length, colLen: hidden.length, text: hidden, styleIdx: 1 },
+      ],
+    })
+    expect(linkAt(r, 3, [urls])).toEqual({ target: 'https://github.com', kind: 'url', from: 0, to: 18 })
+    expect(linkAt(r, 20, [urls])).toBeNull()
+    expect(drawRow(r, theme).glyphs.map((g) => g.text).join('')).toBe(visible)
+  })
+
+  it('ends a detected URL at an INVISIBLE wrapped continuation', () => {
+    const first = packRow({ line: 0, flags: RowFlag.WRAPPED, runs: [{ colStart: 0, colLen: 18, text: 'https://github.com' }] })
+    const second = packRow({
+      line: 1,
+      styles: [{}, { flags: PackedStyleFlag.INVISIBLE }],
+      runs: [{ colStart: 0, colLen: 15, text: '.evil.example/x', styleIdx: 1 }],
+    })
+    const rowAt = (line: number) => (line === 0 ? first : line === 1 ? second : undefined)
+    const link = linkAt(first, 3, [urls], rowAt)!
+    expect(link.target).toBe('https://github.com')
+    expect(linkRuns(link, first, 3, rowAt)).toEqual([{ line: 0, from: 0, to: 18 }])
+  })
+
+  it('highlights every row a detected URL spans, from whichever row it is hovered', () => {
+    const r0 = row(0, 'go https://apack.dev/', { wrapped: true })
+    const r1 = row(1, 'some/long/path', { wrapped: true })
+    const r2 = row(2, 'tail and more')
+    const rows = new Map([[0, r0], [1, r1], [2, r2]])
+    const rowAt = (line: number) => rows.get(line)
+    const expected = [{ line: 0, from: 3, to: 21 }, { line: 1, from: 0, to: 14 }, { line: 2, from: 0, to: 4 }]
+    for (const [r, col] of [[r0, 5], [r1, 2], [r2, 1]] as const) {
+      const link = linkAt(r, col, [urls], rowAt)!
+      expect(link.target).toBe('https://apack.dev/some/long/pathtail')
+      expect(linkRuns(link, r, col, rowAt)).toEqual(expected)
+    }
+  })
+
+  it('rejects a URL with userinfo, whether detected in text or declared with OSC 8', () => {
+    for (const target of ['https://github.com@evil.example/x', 'https://user:pw@evil.example', 'https://@evil.example', 'ftp://a@b.example/']) {
+      expect(linkAt(row(0, `see ${target} now`), 6, [urls])).toBeNull()
+      const declared = packRow({ line: 0, links: ['', target], runs: [{ colStart: 0, colLen: 4, text: 'docs', linkIdx: 1 }] })
+      expect(linkAt(declared, 1, [urls])).toBeNull()
+    }
+    // An `@` past the authority is a path or query, not userinfo.
+    expect(linkAt(row(0, 'https://github.com/@user?x=a@b'), 3, [urls])?.target).toBe('https://github.com/@user?x=a@b')
+    const mail = packRow({ line: 0, links: ['', 'mailto:someone@example.com'], runs: [{ colStart: 0, colLen: 4, text: 'mail', linkIdx: 1 }] })
+    expect(linkAt(mail, 1, [])?.target).toBe('mailto:someone@example.com')
   })
 })

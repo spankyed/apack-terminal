@@ -68,6 +68,8 @@ export class TerminalView {
   private focused = false
   private wasFollowing = true
   private disposed = false
+  /** Set for the whole of `dispose()`, so a callback it fires cannot re-enter it or see an event */
+  private disposing = false
   private wasSelected = false
   private copyOnSelect: boolean
   private cursorInactive: CursorShape
@@ -160,12 +162,12 @@ export class TerminalView {
       gutter: this.gutter,
       mac: this.mac,
       detectors: this.detectors,
+      clock,
       frame: () => this.frame,
       columns: () => this.columns,
       rows: () => this.rows,
       height: () => this.display.height,
       layout: () => this.commandFolds.layout(),
-      isFolded: (line) => this.commandFolds.foldStartingAt(line) !== undefined,
       copyOnSelect: () => this.copyOnSelect,
       linkPreview: () => this.linkPreview,
       onLink: (link, event) => this.options.onLink?.(link, event),
@@ -352,6 +354,7 @@ export class TerminalView {
   }
 
   clear(): void {
+    if (this.disposed) return
     this.source.sendKey({
       action: 'press', code: 'KeyL', modifiers: Modifier.ctrl, text: '', unshiftedCodepoint: 108, composed: false,
     })
@@ -359,7 +362,11 @@ export class TerminalView {
 
   focus(): void { this.input.field.focus({ preventScroll: true }) }
   async copyCommand(command: CommandRecord): Promise<boolean> { return this.selectOutput(command) ? this.copy() : false }
-  typeText(text: string): void { this.source.sendText(text); this.typed() }
+  typeText(text: string): void {
+    if (this.disposed) return
+    this.source.sendText(text)
+    this.typed()
+  }
 
   async paste(text: string): Promise<void> {
     if (this.disposed) return
@@ -385,7 +392,13 @@ export class TerminalView {
     host.appendChild(this.element)
     const sized = this.display.attach(host)
     if (this.disposed || !this.display.mounted) return
-    this.resume()
+    try {
+      this.resume()
+    } catch (err) {
+      // Subscribing threw: leave the view unmounted and not listening, so mounting it again subscribes.
+      this.unmount()
+      throw err
+    }
     if (sized && !this.disposed && this.listening) this.schedule()
   }
 
@@ -450,7 +463,8 @@ export class TerminalView {
   }
 
   dispose(): void {
-    if (this.disposed) return
+    if (this.disposed || this.disposing) return
+    this.disposing = true
     try {
       this.unmount()
     } finally {
@@ -486,7 +500,7 @@ export class TerminalView {
     const unsub = this.source.subscribe(
       {
         onFrame: (frame) => this.take(frame),
-        onSearchMatches: (snapshot) => this.search.applySnapshot(snapshot, false),
+        onSearchMatches: (snapshot) => this.search.applySnapshot(snapshot),
         onSearchDelta: (patch) => this.search.applyDelta(patch),
         onEvent: (event) => this.handleEvent(event),
       },
@@ -510,6 +524,8 @@ export class TerminalView {
       this.fetchCommands()
       if (this.frame) this.renderer.syncFrameImages(this.frame)
       this.renderer.wantPicturesInView()
+      // Search pushes sent while nothing was subscribed were dropped: ask for the watch's state again.
+      this.search.resync()
     }
     if (!this.emitIfCurrent(gen, () => this.followingMayHaveChanged())) return
     this.blink.resetCursor()
@@ -529,6 +545,7 @@ export class TerminalView {
         unsub?.()
       } finally {
         this.renderer.cancelMirrorTimer()
+        this.renderer.releasePictures()
         if (this.scheduled !== null) cancelAnimationFrame(this.scheduled)
         this.scheduled = null
         this.pointer.stopDragScroll()
@@ -539,7 +556,7 @@ export class TerminalView {
   }
 
   private handleEvent(event: SessionEvent): void {
-    if (this.disposed || !this.listening) return
+    if (this.disposed || this.disposing || !this.listening) return
     const gen = this.listenGen
     switch (event.kind) {
       case 'commandStarted':
@@ -625,6 +642,8 @@ export class TerminalView {
       if (!this.emitIfCurrent(gen, () => this.options.onCommands?.(this.commandFolds.commands))) return
       if (searchCleared && !this.emitIfCurrent(gen, () => this.options.onFound?.(this.search.found))) return
       this.fetchCommands()
+      // The broker's pushes for this epoch may have arrived before its frame and been dropped.
+      this.search.resync()
     }
     this.renderer.syncFrameImages(frame)
     if (resized) {

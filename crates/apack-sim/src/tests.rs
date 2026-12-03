@@ -476,3 +476,24 @@ fn pr114_round6_sim_cumulative_search_cap_and_view_only_exit() {
         "VIEW-only stream without EVENTS must still receive final frame on exit"
     );
 }
+
+#[test]
+fn mock_vt_history_rows_say_whether_they_stopped_for_the_budget() {
+    let mut vt = MockVt::new(GridSize::new(20, 4).unwrap(), 64);
+    let mut ev = Vec::new();
+    for i in 0..10 {
+        vt.feed(format!("line-{i}\r\n").as_bytes(), &mut ev);
+    }
+    let meta = vt.meta();
+    let total = meta.first_active_line + u64::from(meta.size.rows.get());
+
+    let mut all = Vec::new();
+    assert!(!vt.extract_history_rows(0, 5, usize::MAX, &mut all));
+    assert_eq!(all.len(), 5);
+    let mut past_end = Vec::new();
+    assert!(!vt.extract_history_rows(total - 2, 5, usize::MAX, &mut past_end));
+    assert_eq!(past_end.len(), 2);
+    let mut one = Vec::new();
+    assert!(vt.extract_history_rows(0, 5, 1, &mut one));
+    assert_eq!(one.len(), 1);
+}

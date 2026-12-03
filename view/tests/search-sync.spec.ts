@@ -1,0 +1,229 @@
+// A view's match list agrees with the broker's SearchWatch: it applies exactly the pushes of the watch it
+// installed, in wire order, and resyncs whenever it may have missed some (an epoch reset, a remount).
+import { beforeEach, describe, expect, it } from 'vitest'
+import {
+  CONTROL_STREAM_ID, FrameDecoder, PROTOCOL_VERSION, PUSH_REQ_ID, SubFlags, TerminalClient, TerminalView,
+  decodeClientMsg, encodeBrokerFrame, packRow, type BrokerMsg, type ByteStream, type CellSpan, type ClientMsg,
+  type FrameUpdate,
+} from '../src/index.ts'
+import { installFrames } from './_frames.ts'
+import { FakeSource } from './_source.ts'
+import { frame, row } from './_support.ts'
+import { RecordingPainter, mountedView, settled, theme } from './_view.ts'
+
+beforeEach(() => installFrames())
+
+const span = (line: number, col: number, len: number): CellSpan => ({ start: { line, col }, end: { line, col: col + len - 1 } })
+
+function brokerFrame(seq: number): FrameUpdate {
+  return {
+    seq, epoch: 1, size: { cols: 20, rows: 4 }, firstActiveLine: 0, scrollbackLines: 0, scrollDelta: 0,
+    cursor: { col: 0, row: 0, shape: 'block', blinking: false, hidden: false },
+    modes: { altScreen: false, mouse: false, reverseVideo: false, bracketedPaste: false },
+    palette: null, imagesGen: 0, fullSync: true,
+    rows: [packRow({ line: 0, runs: [{ colStart: 0, colLen: 13, text: 'needle needle' }] })],
+  }
+}
+
+/**
+ * A real `TerminalClient` + `BrokerSessionSource` + `TerminalView` over a broker that answers `SetSearch`
+ * with what `answer` returns: the frames it writes, each one socket read.
+ */
+async function viewOverBroker(answer: (streamId: number, reqId: number, query: string) => Uint8Array[]) {
+  const decoder = new FrameDecoder()
+  const handlers = new Set<(chunk: Uint8Array) => void>()
+  const push = (bytes: Uint8Array) => { for (const cb of [...handlers]) cb(bytes) }
+  const send = (streamId: number, reqId: number, msg: BrokerMsg) => push(encodeBrokerFrame(streamId, reqId, msg))
+  const onClient = (streamId: number, reqId: number, msg: ClientMsg) => {
+    if (msg.kind === 'hello') {
+      send(streamId, reqId, { kind: 'helloOk', protocolVersion: PROTOCOL_VERSION, authRequired: false, serverNonce: new Uint8Array(32), wordDelimiters: ' ', capabilities: 1 })
+    } else if (msg.kind === 'attach') {
+      send(CONTROL_STREAM_ID, reqId, { kind: 'attached', session: msg.session, streamId: msg.streamId, epoch: 1, size: { cols: 20, rows: 4 }, firstActiveLine: 0, scrollbackLines: 0, foreground: null, statuses: [] })
+    } else if (msg.kind === 'commands') {
+      send(streamId, reqId, { kind: 'commandsReply', commands: [] })
+    } else if (msg.kind === 'images') {
+      send(streamId, reqId, { kind: 'imagesReply', imagesGen: 0, placements: [] })
+    } else if (msg.kind === 'setSearch') {
+      for (const read of answer(streamId, reqId, msg.query)) push(read)
+    }
+  }
+  const stream: ByteStream = {
+    write: (bytes) => {
+      for (const f of decoder.push(bytes)) {
+        if (f.kind !== 'fin') onClient(f.header.streamId, f.header.reqId, decodeClientMsg(f.header.msgType, f.payload))
+      }
+    },
+    onData: (cb) => { handlers.add(cb); return () => handlers.delete(cb) },
+    onClose: () => () => {},
+    close: () => {},
+  }
+  const client = await TerminalClient.connect(stream, {})
+  const source = await client.attachSession(1, { flags: SubFlags.VIEW | SubFlags.EVENTS })
+  const totals: number[] = []
+  const view = new TerminalView(source, {
+    font: { family: 'monospace', size: 14 }, theme, painter: () => new RecordingPainter(), mac: true,
+    onFound: (found) => totals.push(found.total),
+  })
+  const host = document.createElement('div')
+  document.body.appendChild(host)
+  view.mount(host)
+  send(source.streamId, PUSH_REQ_ID, { kind: 'frame', frame: brokerFrame(1) })
+  return { view, totals }
+}
+
+const concat = (...parts: Uint8Array[]) => {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0))
+  let at = 0
+  for (const p of parts) { out.set(p, at); at += p.length }
+  return out
+}
+
+describe('search: the pushes of the installed watch, in wire order', () => {
+  for (const together of [false, true]) {
+    it(`applies a SearchDelta that follows the SetSearch reply${together ? ' in the same socket read' : ''}`, async () => {
+      const { view } = await viewOverBroker((streamId, reqId) => {
+        const reply = encodeBrokerFrame(streamId, reqId, { kind: 'searchMatches', epoch: 1, matches: [], truncated: false })
+        const delta = encodeBrokerFrame(streamId, PUSH_REQ_ID, { kind: 'searchDelta', epoch: 1, fromLine: 0, toLine: 1, added: [span(0, 0, 6)], truncated: false })
+        return together ? [concat(reply, delta)] : [reply, delta]
+      })
+      await view.find('needle')
+      await settled()
+      expect(view.found.total).toBe(1)
+      view.dispose()
+    })
+  }
+
+  it('ignores pushes of the watch being replaced that arrive before the reply', async () => {
+    const { view, totals } = await viewOverBroker((streamId, reqId) => [concat(
+      encodeBrokerFrame(streamId, PUSH_REQ_ID, { kind: 'searchDelta', epoch: 1, fromLine: 0, toLine: 1, added: [span(0, 0, 6), span(0, 7, 6)], truncated: false }),
+      encodeBrokerFrame(streamId, PUSH_REQ_ID, { kind: 'searchMatches', epoch: 1, matches: [span(0, 0, 3), span(1, 0, 3), span(2, 0, 3)], truncated: false }),
+      encodeBrokerFrame(streamId, reqId, { kind: 'searchMatches', epoch: 1, matches: [], truncated: false }),
+      encodeBrokerFrame(streamId, PUSH_REQ_ID, { kind: 'searchDelta', epoch: 1, fromLine: 0, toLine: 1, added: [span(0, 7, 6)], truncated: false }),
+    )])
+    await view.find('needle')
+    await settled()
+    expect(view.found.total).toBe(1)
+    expect(totals).toEqual([1])
+    view.dispose()
+  })
+
+  it('applies only the reply of the latest of two overlapping requests, and the pushes after it', async () => {
+    let first = 0
+    const { view, totals } = await viewOverBroker((streamId, reqId, query) => {
+      if (query === 'nee') {
+        first = reqId
+        return []
+      }
+      return [concat(
+        encodeBrokerFrame(streamId, first, { kind: 'searchMatches', epoch: 1, matches: [span(0, 0, 3), span(0, 7, 3), span(1, 0, 3)], truncated: false }),
+        encodeBrokerFrame(streamId, PUSH_REQ_ID, { kind: 'searchDelta', epoch: 1, fromLine: 2, toLine: 3, added: [span(2, 0, 3)], truncated: false }),
+        encodeBrokerFrame(streamId, reqId, { kind: 'searchMatches', epoch: 1, matches: [span(0, 0, 6)], truncated: false }),
+        encodeBrokerFrame(streamId, PUSH_REQ_ID, { kind: 'searchDelta', epoch: 1, fromLine: 1, toLine: 2, added: [span(1, 0, 6)], truncated: false }),
+      )]
+    })
+    const stale = view.find('nee')
+    await view.find('needle')
+    await stale
+    await settled()
+    expect(view.found.total).toBe(2)
+    // The superseded reply (3 matches) and its push never reached the list.
+    expect(totals.length).toBeGreaterThan(0)
+    expect(totals.every((total) => total <= 2)).toBe(true)
+    view.dispose()
+  })
+})
+
+describe('search: replies the view applies itself', () => {
+  it('applies the reply of a source that does not deliver it to the sink', async () => {
+    const source = new FakeSource()
+    source.setSearch = async (query, caseSensitive) => {
+      source.searches.push({ query, caseSensitive })
+      return { epoch: 1, matches: [span(0, 0, 6)], truncated: false }
+    }
+    const { view } = mountedView({}, source)
+    source.send(frame({ seq: 1, epoch: 1, rows: [row(0, 'needle')] }))
+    expect(await view.find('needle')).toBe(1)
+    expect(view.found).toEqual({ current: 1, total: 1, more: false })
+  })
+
+  it('drops the previous needle\'s matches when the reply is for an epoch the view has not drawn yet', async () => {
+    const source = new FakeSource()
+    const { view } = mountedView({}, source)
+    source.send(frame({ seq: 1, epoch: 1, rows: [row(0, 'needle')] }))
+    source.searchResult = { epoch: 1, matches: [span(0, 0, 1)], truncated: false }
+    await view.find('n')
+    expect(view.found.total).toBe(1)
+
+    source.epoch = 2
+    source.searchResult = { epoch: 2, matches: [span(0, 0, 6), span(1, 0, 6)], truncated: false }
+    expect(await view.find('needle')).toBe(0)
+    expect(view.found.total).toBe(0)
+    source.send(frame({ seq: 2, epoch: 2, fullSync: true, rows: [row(0, 'needle'), row(1, 'needle')] }))
+    await settled()
+    expect(view.found.total).toBe(2)
+  })
+})
+
+describe('search: resync when pushes may have been missed', () => {
+  it('recovers matches for a new epoch whose push arrived before the epoch\'s frame', async () => {
+    const source = new FakeSource()
+    const { view } = mountedView({}, source)
+    source.send(frame({ seq: 1, epoch: 1, rows: [row(0, 'needle')] }))
+    source.searchResult = { epoch: 1, matches: [span(0, 0, 6)], truncated: false }
+    await view.find('needle')
+    expect(view.found.total).toBe(1)
+
+    // The broker's epoch moves; its search flush outruns the frame (frames are held for credit).
+    source.pushSearchMatches({ epoch: 2, matches: [span(0, 0, 6), span(1, 0, 6)], truncated: false })
+    source.searchResult = { epoch: 2, matches: [span(0, 0, 6), span(1, 0, 6)], truncated: false }
+    const asked = source.searches.length
+    source.send(frame({ seq: 2, epoch: 2, fullSync: true, rows: [row(0, 'needle'), row(1, 'needle')] }))
+    await settled()
+
+    expect(source.searches.slice(asked)).toEqual([{ query: 'needle', caseSensitive: false }])
+    expect(view.found.total).toBe(2)
+  })
+
+  it('drops what a remount would keep stale and resyncs the SearchWatch', async () => {
+    const source = new FakeSource()
+    const { view, host } = mountedView({}, source)
+    source.send(frame({ seq: 1, epoch: 1, rows: [row(0, 'needle')] }))
+    source.searchResult = { epoch: 1, matches: [span(0, 0, 6)], truncated: false }
+    await view.find('needle')
+    expect(view.found.total).toBe(1)
+
+    view.unmount()
+    // Line 0 stops matching while no sink is subscribed: the broker's removal reaches nobody.
+    source.pushSearchDelta({ epoch: 1, fromLine: 0, toLine: 1, added: [], truncated: false })
+    source.searchResult = { epoch: 1, matches: [], truncated: false }
+    const asked = source.searches.length
+    view.mount(host)
+    source.send(frame({ seq: 2, epoch: 1, rows: [row(0, 'other!')] }))
+    await settled()
+
+    expect(source.searches.slice(asked)).toEqual([{ query: 'needle', caseSensitive: false }])
+    expect(view.found.total).toBe(0)
+  })
+
+  it('does not resync without an active needle, and does not move the viewport to a match on resync', async () => {
+    const source = new FakeSource()
+    const { view, host } = mountedView({}, source)
+    source.send(frame({ seq: 1, epoch: 1, size: { cols: 20, rows: 2 }, firstActiveLine: 10, scrollbackLines: 10, rows: [row(10, 'x'), row(11, 'y')] }))
+    view.unmount()
+    view.mount(host)
+    source.send(frame({ seq: 2, epoch: 2, size: { cols: 20, rows: 2 }, firstActiveLine: 10, scrollbackLines: 10, fullSync: true, rows: [row(10, 'x'), row(11, 'y')] }))
+    await settled()
+    expect(source.searches).toEqual([])
+
+    source.searchResult = { epoch: 2, matches: [span(10, 0, 1)], truncated: false }
+    await view.find('x')
+    expect(view.viewport.following).toBe(true)
+    view.scrollBy(-5)
+    const top = view.viewport.top
+    source.searchResult = { epoch: 3, matches: [span(0, 0, 1), span(10, 0, 1)], truncated: false }
+    source.send(frame({ seq: 3, epoch: 3, size: { cols: 20, rows: 2 }, firstActiveLine: 10, scrollbackLines: 10, fullSync: true, rows: [row(10, 'x'), row(11, 'y')] }))
+    await settled()
+    expect(view.found.total).toBe(2)
+    expect(view.viewport.top).toBe(top)
+  })
+})

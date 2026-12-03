@@ -1756,13 +1756,22 @@ fn pr114_round2_scrollback_caps_resize_rollback_and_history_budget() {
 
     // 2. Budget-aware `extract_history_rows`: always returns at least 1 row even with `max_bytes = 1`,
     //    stops strictly within `max_bytes`, and returns all requested rows when budget permits.
+    //    It answers `true` exactly when it stopped for the budget with a row left unextracted.
     let mut all_hist = Vec::new();
-    vt.extract_history_rows(0, 10, usize::MAX, &mut all_hist);
+    assert!(!vt.extract_history_rows(0, 10, usize::MAX, &mut all_hist));
     assert_eq!(all_hist.len(), 10);
 
     let mut min_one = Vec::new();
-    vt.extract_history_rows(0, 10, 1, &mut min_one);
+    assert!(vt.extract_history_rows(0, 10, 1, &mut min_one));
     assert_eq!(min_one.len(), 1, "tight budget must still return first row");
+
+    let total = meta.first_active_line + u64::from(meta.size.rows.get());
+    let mut past_end = Vec::new();
+    assert!(
+        !vt.extract_history_rows(total - 2, 10, usize::MAX, &mut past_end),
+        "running out of lines is not truncation"
+    );
+    assert_eq!(past_end.len(), 2);
 
     let mut w0 = apack_proto::codec::Writer::new();
     all_hist[0].encode(&mut w0);
@@ -1771,10 +1780,13 @@ fn pr114_round2_scrollback_caps_resize_rollback_and_history_budget() {
     all_hist[1].encode(&mut w1);
     let r1 = w1.as_slice().len();
     let mut exact_two = Vec::new();
-    vt.extract_history_rows(0, 10, 32 + r0 + r1, &mut exact_two);
+    assert!(vt.extract_history_rows(0, 10, 32 + r0 + r1, &mut exact_two));
     assert_eq!(exact_two.len(), 2, "exact 2-row budget must emit 2 rows");
+    let mut just_two = Vec::new();
+    assert!(!vt.extract_history_rows(0, 2, 32 + r0 + r1, &mut just_two), "a range that fits exactly is not truncated");
+    assert_eq!(just_two.len(), 2);
     let mut under_two = Vec::new();
-    vt.extract_history_rows(0, 10, 32 + r0 + r1 - 1, &mut under_two);
+    assert!(vt.extract_history_rows(0, 10, 32 + r0 + r1 - 1, &mut under_two));
     assert_eq!(under_two.len(), 1, "1 byte under 2-row budget must stop at 1 row");
 
     // 3. M11: `commit_resize_state` commits only on SUCCESS and rolls back on failure.

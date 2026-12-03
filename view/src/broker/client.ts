@@ -104,7 +104,12 @@ export interface AttachOptions {
   readonly initialViewport?: ViewportHint | null
   readonly initialOutputCredit?: number
   readonly initialFrameCredit?: FrameCredit
-  /** Maximum in-flight frames when visible (default `2` local / up to `4` over high-RTT SSH). */
+  /**
+   * Maximum in-flight frames when visible. When set (here or as `initialFrameCredit.maxFrames`), every
+   * `FrameAck` advertises exactly this many, whatever the frame interval. When omitted, the client
+   * advertises `2` and scales up to `4` as the smoothed frame interval grows (`3` from 40 ms, `4` from
+   * 80 ms), as over a high-RTT SSH link.
+   */
   readonly maxInFlightFrames?: number
   /** Maximum in-flight frame payload bytes (default `262_144` = 256 KiB). */
   readonly maxInFlightBytes?: number
@@ -114,6 +119,8 @@ interface PendingRpc {
   readonly streamId: number
   readonly resolve: (msg: BrokerMsg) => void
   readonly reject: (err: Error) => void
+  /** Runs when the reply is dispatched, in wire order with every other frame, before the promise settles. */
+  readonly onReply?: (msg: BrokerMsg) => void
 }
 
 interface AttachedStream {
@@ -122,7 +129,17 @@ interface AttachedStream {
   onClosed(reason: string): void
 }
 
+/** One decoded broker frame waiting in a client's dispatch queue. */
+type InboxItem =
+  | { readonly kind: 'fin' }
+  | { readonly kind: 'msg'; readonly streamId: number; readonly reqId: number; readonly msg: BrokerMsg }
+
+/** Dispatched entries a client's queue may hold before the consumed prefix is dropped. */
+const INBOX_COMPACT_AT = 1024
+
 const DEFAULT_MAX_FRAMES = 2
+/** The most frames the adaptive default (`maxInFlightFrames` omitted) ever advertises. */
+const ADAPTIVE_MAX_FRAMES = 4
 const DEFAULT_MAX_BYTES = 262_144
 const IMAGE_PIPELINE_WINDOW = 8
 const MAX_IMAGE_BLOB_BYTES = 65 * 1024 * 1024
@@ -158,6 +175,14 @@ export class TerminalClient {
   private nextReqId = 1
   private nextStreamId = 1
   private closed = false
+  /**
+   * Decoded frames in wire order, dispatched one at a time. A chunk that arrives while a frame is being
+   * dispatched (a synchronous transport answering a write made from a callback) is appended here and
+   * dispatched after everything before it, never in the middle of it.
+   */
+  private readonly inbox: Array<InboxItem | undefined> = []
+  private inboxHead = 0
+  private dispatching = false
 
   private constructor(
     stream: ByteStream,
@@ -337,20 +362,17 @@ export class TerminalClient {
         unsubClose,
       )
       client.nextReqId = 3
-      instance = client
-      // Deliver any frames/FIN that arrived in the same read chunk right after HelloOk/AuthOk
-      while (handshakeQueue.length > 0 && !client.closed) {
-        const extra = handshakeQueue.shift()!
-        if (extra.kind === 'fin') {
-          client.handleClosed('broker sent FIN')
-          break
-        }
-        try {
-          client.dispatchFrame(extra.header.streamId, extra.header.reqId, extra.msg)
-        } catch (err) {
-          client.onCallbackError(err)
-        }
+      // Frames or a FIN that arrived in the same read chunk right after HelloOk/AuthOk go through the
+      // same queue as every later chunk, ahead of anything that arrives while they are dispatched.
+      for (const extra of handshakeQueue.splice(0)) {
+        client.inbox.push(
+          extra.kind === 'fin'
+            ? extra
+            : { kind: 'msg', streamId: extra.header.streamId, reqId: extra.header.reqId, msg: extra.msg },
+        )
       }
+      instance = client
+      client.pump()
       return client
     } catch (err) {
       unsubData()
@@ -408,6 +430,14 @@ export class TerminalClient {
 
   /** Sends a correlated RPC and resolves with its reply `BrokerMsg` (rejecting on `BrokerError` or close). */
   request(streamId: number, msg: ClientMsg): Promise<BrokerMsg> {
+    return this.requestOrdered(streamId, msg)
+  }
+
+  /**
+   * @internal Like `request`, and calls `onReply` with the reply when it is dispatched: synchronously, in
+   * wire order, before any frame that followed it. The promise settles a microtask later, after such frames.
+   */
+  requestOrdered(streamId: number, msg: ClientMsg, onReply?: (msg: BrokerMsg) => void): Promise<BrokerMsg> {
     if (this.closed) return Promise.reject(new DisconnectedError())
     let reqId: number
     let bytes: Uint8Array
@@ -418,7 +448,7 @@ export class TerminalClient {
       return Promise.reject(err instanceof Error ? err : new Error(String(err)))
     }
     return new Promise<BrokerMsg>((resolve, reject) => {
-      this.pending.set(reqId, { streamId, resolve, reject })
+      this.pending.set(reqId, { streamId, resolve, reject, onReply })
       try {
         this.stream.write(bytes)
       } catch (err) {
@@ -433,11 +463,9 @@ export class TerminalClient {
 
   private onBytes(chunk: Uint8Array): void {
     if (this.closed) return
-    // Phase 1: wire framing & decode only (errors here are fatal protocol corruption).
-    type DecodedItem =
-      | { readonly kind: 'fin' }
-      | { readonly kind: 'msg'; readonly streamId: number; readonly reqId: number; readonly msg: BrokerMsg }
-    const decoded: DecodedItem[] = []
+    // Phase 1: wire framing & decode only (errors here are fatal protocol corruption). A chunk is decoded
+    // whole before any of it is queued, so a corrupt chunk closes the connection without delivering part of it.
+    const decoded: InboxItem[] = []
     try {
       const frames = this.decoder.push(chunk)
       for (const f of frames) {
@@ -457,18 +485,44 @@ export class TerminalClient {
       this.safeCloseStream()
       return
     }
-    // Phase 2: fault-isolated per-frame dispatch so a throwing subscriber on one stream
-    // never tears down the multiplexed connection or drops remaining frames in `chunk`.
-    for (const item of decoded) {
-      if (this.closed) return
-      if (item.kind === 'fin') {
-        this.handleClosed('broker sent FIN')
-        return
+    for (const item of decoded) this.inbox.push(item)
+    this.pump()
+  }
+
+  /**
+   * Phase 2: dispatches queued frames in wire order, one at a time, fault-isolated so a throwing
+   * subscriber on one stream never tears down the connection or drops the frames after it. Re-entered
+   * from a callback (directly, or by a synchronous transport answering a write such as a `FrameAck`),
+   * it returns at once and the outer call dispatches what was queued, so the stack never grows with
+   * the number of frames.
+   */
+  private pump(): void {
+    if (this.dispatching) return
+    this.dispatching = true
+    try {
+      while (!this.closed && this.inboxHead < this.inbox.length) {
+        const item = this.inbox[this.inboxHead]!
+        this.inbox[this.inboxHead] = undefined
+        this.inboxHead += 1
+        if (this.inboxHead >= INBOX_COMPACT_AT) {
+          this.inbox.splice(0, this.inboxHead)
+          this.inboxHead = 0
+        }
+        if (item.kind === 'fin') {
+          this.handleClosed('broker sent FIN')
+          break
+        }
+        try {
+          this.dispatchFrame(item.streamId, item.reqId, item.msg)
+        } catch (err) {
+          this.onCallbackError(err)
+        }
       }
-      try {
-        this.dispatchFrame(item.streamId, item.reqId, item.msg)
-      } catch (err) {
-        this.onCallbackError(err)
+    } finally {
+      this.dispatching = false
+      if (this.closed || this.inboxHead >= this.inbox.length) {
+        this.inbox.length = 0
+        this.inboxHead = 0
       }
     }
   }
@@ -483,10 +537,14 @@ export class TerminalClient {
           return
         }
         this.pending.delete(reqId)
-        if (msg.kind === 'error') {
-          entry.reject(new BrokerError(msg.code, msg.message))
-        } else {
-          entry.resolve(msg)
+        try {
+          entry.onReply?.(msg)
+        } finally {
+          if (msg.kind === 'error') {
+            entry.reject(new BrokerError(msg.code, msg.message))
+          } else {
+            entry.resolve(msg)
+          }
         }
         return
       }
@@ -523,17 +581,28 @@ export class TerminalClient {
     }
   }
 
+  /**
+   * Commits the close before anything that can throw, then always rejects every pending RPC and tells
+   * every stream, whatever the transport's unsubscribe functions or a stream's callbacks do.
+   */
   private handleClosed(reason: string): void {
     if (this.closed) return
     this.closed = true
-    this.unsubData()
-    this.unsubClose()
-    const err = new DisconnectedError(reason)
+    this.inbox.length = 0
+    this.inboxHead = 0
     const pending = [...this.pending.values()]
     this.pending.clear()
-    for (const entry of pending) entry.reject(err)
     const streams = [...this.streams.values()]
     this.streams.clear()
+    for (const unsubscribe of [this.unsubData, this.unsubClose]) {
+      try {
+        unsubscribe()
+      } catch (err) {
+        this.onCallbackError(err)
+      }
+    }
+    const err = new DisconnectedError(reason)
+    for (const entry of pending) entry.reject(err)
     for (const st of streams) {
       try {
         st.onClosed(reason)
@@ -629,7 +698,8 @@ export class TerminalClient {
   async attachSession(session: number, options: AttachOptions = {}): Promise<BrokerSessionSource> {
     const streamId = this.allocStreamId()
     const flags = options.flags ?? (SubFlags.VIEW | SubFlags.EVENTS)
-    const rawMaxFrames = options.maxInFlightFrames ?? options.initialFrameCredit?.maxFrames ?? DEFAULT_MAX_FRAMES
+    const configuredFrames = options.maxInFlightFrames ?? options.initialFrameCredit?.maxFrames
+    const rawMaxFrames = configuredFrames ?? DEFAULT_MAX_FRAMES
     const maxFrames = Number.isFinite(rawMaxFrames)
       ? Math.min(0xffff, Math.max(0, Math.floor(rawMaxFrames)))
       : DEFAULT_MAX_FRAMES
@@ -647,6 +717,7 @@ export class TerminalClient {
       visible,
       this.nowMs,
       this.onCallbackError,
+      configuredFrames === undefined,
     )
     this.streams.set(streamId, source.handler((flags & SubFlags.RAW_OUTPUT) !== 0))
 
@@ -759,6 +830,11 @@ export class BrokerSessionSource implements TerminalSource {
   private visible: boolean
   private everGrantedCredit: boolean
   private disposed = false
+  /**
+   * `SetSearch` requests sent and not yet answered. While any is, search pushes belong to a watch being
+   * replaced and are dropped: subscribers see exactly the reply of the latest request and the pushes after it.
+   */
+  private searchesInFlight = 0
   private endedEvent: SessionEvent | null = null
   private _initialStatuses: readonly StatusRecord[] = []
 
@@ -771,6 +847,8 @@ export class BrokerSessionSource implements TerminalSource {
     visible: boolean,
     private readonly nowMs: () => number,
     private readonly onCallbackError: (error: unknown) => void = defaultOnCallbackError,
+    /** Whether `maxFrames` was left to the default, so the credit may scale with the frame interval. */
+    private readonly adaptiveFrames = false,
   ) {
     this.visible = visible
     this.everGrantedCredit = visible && maxFrames > 0
@@ -798,8 +876,15 @@ export class BrokerSessionSource implements TerminalSource {
   /** Current byte-bounded BDP credit advertised in `FrameAck` (`maxFrames = 0` when hidden). */
   currentCredit(): FrameCredit {
     if (!this.visible) return { maxFrames: 0, maxBytes: this.maxBytes }
-    // Scale frames smoothly between 1 (tight local) and configured maxFrames (high-RTT SSH)
-    const desiredFrames = this.ewmaIntervalMs >= 40 ? Math.min(4, Math.max(2, this.maxFrames)) : this.maxFrames
+    // A configured maximum is advertised exactly; only the default scales, from 2 locally up to 4 when
+    // frames arrive slowly (high-RTT SSH).
+    const desiredFrames = !this.adaptiveFrames
+      ? this.maxFrames
+      : this.ewmaIntervalMs >= 80
+        ? ADAPTIVE_MAX_FRAMES
+        : this.ewmaIntervalMs >= 40
+          ? ADAPTIVE_MAX_FRAMES - 1
+          : DEFAULT_MAX_FRAMES
     const boundedFrames = this.subs.size === 0 ? Math.min(desiredFrames, MAX_BUFFERED_FRAMES) : desiredFrames
     return { maxFrames: boundedFrames, maxBytes: this.maxBytes }
   }
@@ -885,10 +970,7 @@ export class BrokerSessionSource implements TerminalSource {
       while (!this.disposed) {
         if (this.subs.size > 0 && this.bufferedFrames.length > 0) {
           const frame = this.bufferedFrames.shift()!
-          this.forEachActiveSub((sub) => {
-            if (sub.manualAck) sub.owedAckSeq = Math.max(sub.owedAckSeq, frame.seq)
-            sub.sink.onFrame(frame)
-          })
+          this.forEachActiveSub((sub) => this.deliverFrame(sub, frame))
           continue
         }
         if (this.subs.size > 0) {
@@ -912,10 +994,7 @@ export class BrokerSessionSource implements TerminalSource {
         switch (item.kind) {
           case 'frame':
             if (this.subs.size > 0) {
-              this.forEachActiveSub((sub) => {
-                if (sub.manualAck) sub.owedAckSeq = Math.max(sub.owedAckSeq, item.frame.seq)
-                sub.sink.onFrame(item.frame)
-              })
+              this.forEachActiveSub((sub) => this.deliverFrame(sub, item.frame))
             } else {
               this.pushBufferedFrame(item.frame)
             }
@@ -952,6 +1031,16 @@ export class BrokerSessionSource implements TerminalSource {
       this.draining = false
     }
     this.reconcileFrameCredit()
+  }
+
+  /**
+   * Hands `frame` to one subscriber. A `manualAck` subscriber owes an ack for it only once `onFrame`
+   * has returned: one that threw did not take the frame and will not ack it, so recording the debt
+   * first would hold the stream's credit forever.
+   */
+  private deliverFrame(sub: Subscription, frame: FrameUpdate): void {
+    sub.sink.onFrame(frame)
+    if (sub.manualAck) sub.owedAckSeq = Math.max(sub.owedAckSeq, frame.seq)
   }
 
   /**
@@ -995,17 +1084,16 @@ export class BrokerSessionSource implements TerminalSource {
         break
       }
       case 'searchMatches':
-        if (this.subs.size > 0 || this.draining) {
-          this.liveQueue.push({
+        if (this.searchesInFlight === 0) {
+          this.deliverSearch({
             kind: 'searchMatches',
             snapshot: { epoch: msg.epoch, matches: msg.matches, truncated: msg.truncated },
           })
-          if (!this.draining) this.drainBuffered()
         }
         break
       case 'searchDelta':
-        if (this.subs.size > 0 || this.draining) {
-          this.liveQueue.push({
+        if (this.searchesInFlight === 0) {
+          this.deliverSearch({
             kind: 'searchDelta',
             patch: {
               epoch: msg.epoch,
@@ -1015,7 +1103,6 @@ export class BrokerSessionSource implements TerminalSource {
               truncated: msg.truncated,
             },
           })
-          if (!this.draining) this.drainBuffered()
         }
         break
       case 'title':
@@ -1063,6 +1150,13 @@ export class BrokerSessionSource implements TerminalSource {
     }
   }
 
+  /** Queues a search update for subscribers in wire order; with none, there is no one to keep it for. */
+  private deliverSearch(item: Extract<QueuedDelivery, { kind: 'searchMatches' | 'searchDelta' }>): void {
+    if (this.disposed || (this.subs.size === 0 && !this.draining)) return
+    this.liveQueue.push(item)
+    if (!this.draining) this.drainBuffered()
+  }
+
   subscribe(
     sink: SourceSink,
     options?: { readonly manualAck?: boolean; readonly onSubscribed?: (unsubscribe: () => void) => void },
@@ -1095,7 +1189,12 @@ export class BrokerSessionSource implements TerminalSource {
       this.reconcileFrameCredit()
     }
     this.subs.add(sub)
-    options?.onSubscribed?.(unsub)
+    try {
+      options?.onSubscribed?.(unsub)
+    } catch (err) {
+      unsub()
+      throw err
+    }
     this.drainBuffered()
     return unsub
   }
@@ -1172,11 +1271,26 @@ export class BrokerSessionSource implements TerminalSource {
     return reply.outcome
   }
 
+  /**
+   * Fetches the rows of `[fromLine, fromLine + count)` that exist. A reply the broker cut short to fit its
+   * frame budget (`truncated`) is followed by a request for the rest, from after the last row it sent, so
+   * a line missing from the answer does not exist.
+   */
   async fetchRows(epoch: number, fromLine: number, count: number): Promise<readonly PackedRow[]> {
     this.ensureActive()
-    const reply = await this.client.request(this.streamId, { kind: 'fetchRows', epoch, fromLine, count })
-    if (reply.kind !== 'rows') throw new WireError('InvalidTag', `expected rows, got ${reply.kind}`)
-    return reply.rows
+    const end = fromLine + count
+    const rows: PackedRow[] = []
+    let from = fromLine
+    while (from < end) {
+      const reply = await this.client.request(this.streamId, { kind: 'fetchRows', epoch, fromLine: from, count: end - from })
+      if (reply.kind !== 'rows') throw new WireError('InvalidTag', `expected rows, got ${reply.kind}`)
+      rows.push(...reply.rows)
+      if (!reply.truncated) break
+      const next = (reply.rows.at(-1)?.line ?? from - 1) + 1
+      if (next <= from) throw new WireError('InvalidValue', 'truncated rows reply made no progress')
+      from = next
+    }
+    return rows
   }
 
   async wordAt(epoch: number, pos: CellPos): Promise<CellSpan | null> {
@@ -1207,11 +1321,31 @@ export class BrokerSessionSource implements TerminalSource {
     return reply.text
   }
 
-  async setSearch(query: string, caseSensitive: boolean): Promise<{ readonly epoch: number; readonly matches: readonly CellSpan[]; readonly truncated: boolean }> {
+  /**
+   * Installs (or clears, with `''`) the stream's `SearchWatch`. The reply is also delivered to subscribers'
+   * `onSearchMatches`, in wire order, before any push that follows it, and the promise resolves with that
+   * same snapshot object. Pushes that arrive while a request is unanswered belong to the watch it replaces
+   * and are dropped, as is the reply to a request a later one has already superseded.
+   */
+  async setSearch(query: string, caseSensitive: boolean): Promise<SearchSnapshot> {
     this.ensureActive()
-    const reply = await this.client.request(this.streamId, { kind: 'setSearch', query, caseSensitive })
-    if (reply.kind !== 'searchMatches') throw new WireError('InvalidTag', `expected searchMatches, got ${reply.kind}`)
-    return { epoch: reply.epoch, matches: reply.matches, truncated: reply.truncated }
+    let installed: SearchSnapshot | null = null
+    let answered = false
+    this.searchesInFlight += 1
+    try {
+      const reply = await this.client.requestOrdered(this.streamId, { kind: 'setSearch', query, caseSensitive }, (msg) => {
+        answered = true
+        this.searchesInFlight -= 1
+        if (msg.kind !== 'searchMatches') return
+        installed = { epoch: msg.epoch, matches: msg.matches, truncated: msg.truncated }
+        if (this.searchesInFlight === 0) this.deliverSearch({ kind: 'searchMatches', snapshot: installed })
+      })
+      if (reply.kind !== 'searchMatches') throw new WireError('InvalidTag', `expected searchMatches, got ${reply.kind}`)
+      // `onReply` ran before the promise settled, so `installed` is the snapshot subscribers were given.
+      return installed as unknown as SearchSnapshot
+    } finally {
+      if (!answered) this.searchesInFlight -= 1
+    }
   }
 
   async commands(): Promise<readonly CommandRecord[]> {

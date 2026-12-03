@@ -198,7 +198,10 @@ pub trait VtEngine {
     /// Extracts up to `count` packed rows starting at absolute epoch line `from_line`, stopping
     /// early once encoded row bytes would exceed `max_bytes` (always emitting at least one row
     /// when `from_line` exists).
-    fn extract_history_rows(&self, from_line: u64, count: u32, max_bytes: usize, out: &mut Vec<PackedRow>);
+    ///
+    /// Returns `true` exactly when it stopped early for `max_bytes`, leaving a row that exists
+    /// unextracted; `false` when it covered the range or ran out of lines.
+    fn extract_history_rows(&self, from_line: u64, count: u32, max_bytes: usize, out: &mut Vec<PackedRow>) -> bool;
 
     /// Resolves word boundaries at `pos` using `delimiters`.
     fn word_at(&self, pos: CellPos, delimiters: &str) -> Option<CellSpan>;

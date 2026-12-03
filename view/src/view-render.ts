@@ -118,7 +118,13 @@ export class ViewRenderer {
   paint(frame: FrameUpdate): void {
     const { first, lines } = this.host.commands.layout()
     const span = lines.length > 0 ? lines[lines.length - 1]! - first + 1 : 0
-    this.host.pointer.refreshHover(false)
+    // What this paint draws is what hover and Cmd/Ctrl-click resolve against until the next one.
+    const drawn = new Map<number, PackedRow>()
+    for (const line of lines) {
+      const row = this.host.commands.foldStartingAt(line) ? undefined : this.host.store.row(line)
+      if (row) drawn.set(line, row)
+    }
+    this.host.pointer.commitPainted({ lines, offset: this.host.viewport.offset, rows: drawn })
 
     let blinking = false
     for (const line of lines) {
@@ -179,21 +185,35 @@ export class ViewRenderer {
     }
   }
 
+  /**
+   * Asks the cache for the images on `count` lines from `first` and on a screen's worth either side,
+   * after telling it which are in view so that neither set is evicted to make room for the other's.
+   */
   private wantPictures(first: number, count: number): void {
     if (this.host.isEnded() || !this.host.isListening() || count <= 0) return
+    const end = first + count
+    const visible: Uint8Array[] = []
+    const nearby: Uint8Array[] = []
     for (const placement of this.placements) {
       if (!Number.isFinite(placement.line) || !Number.isFinite(placement.cellSpan[1])) continue
       const pRows = Math.max(1, placement.cellSpan[1])
       if (placement.line + pRows <= first - count || placement.line >= first + count * 2) continue
-      void this.host.imageCache.ensure(this.host.source, placement.blob, this.schedulePaint)
+      ;(placement.line + pRows > first && placement.line < end ? visible : nearby).push(placement.blob)
     }
     for (let line = first - count; line < first + count * 2; line += 1) {
       const pieces = this.host.store.row(line)?.pieces
       if (!pieces) continue
-      for (const piece of pieces) {
-        void this.host.imageCache.ensure(this.host.source, piece.blob, this.schedulePaint)
-      }
+      for (const piece of pieces) (line >= first && line < end ? visible : nearby).push(piece.blob)
     }
+    this.host.imageCache.retain(this, visible, nearby)
+    for (const blob of [...visible, ...nearby]) {
+      void this.host.imageCache.ensure(this.host.source, blob, this.schedulePaint)
+    }
+  }
+
+  /** Tells the cache this view keeps no images now (paused or disposed), so it may evict them. */
+  releasePictures(): void {
+    this.host.imageCache.retain(this, [], [])
   }
 
   private imagesIn(first: number, span: number, lines: number[]): NonNullable<Scene['images']> {
