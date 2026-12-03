@@ -345,9 +345,11 @@ where
         Condvar::new(),
     ));
     let saw_broker_byte = Arc::new(AtomicBool::new(false));
+    let sent_client_byte = Arc::new(AtomicBool::new(false));
 
     let writer_link = Arc::clone(&link);
     let writer_saw = Arc::clone(&saw_broker_byte);
+    let writer_sent = Arc::clone(&sent_client_byte);
 
     let to_broker = thread::spawn(move || -> io::Result<()> {
         let mut buf = [0u8; PROXY_BUF_BYTES];
@@ -368,6 +370,7 @@ where
                     return Ok(());
                 }
                 Ok(n) => {
+                    writer_sent.store(true, Ordering::Release);
                     let current = {
                         let (lock, cond) = &*writer_link;
                         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -494,5 +497,14 @@ where
     if link.0.lock().unwrap_or_else(|e| e.into_inner()).stdin_eof {
         let _ = to_broker.join();
     }
+    if broker_never_answered(sent_client_byte.load(Ordering::Acquire), saw_broker_byte.load(Ordering::Acquire)) {
+        return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "the broker closed without answering"));
+    }
     Ok(())
+}
+
+/// Returns `true` when the client sent the broker something and the broker closed without sending a
+/// single byte back: a failure the proxy must report with a non-zero exit, as v1 did.
+pub(crate) fn broker_never_answered(sent_client_byte: bool, saw_broker_byte: bool) -> bool {
+    sent_client_byte && !saw_broker_byte
 }

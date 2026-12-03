@@ -13,7 +13,9 @@ use crate::session::{SessionEffect, SessionMachine, StreamAttachmentId};
 use crate::status::StatusTable;
 use crate::time::{TimestampMs, WallMs};
 use crate::vt::{CompressStep, DirtyViewport, PasteEncode, VtEngine, VtEvent, VtGenerations, VtSnapshotMeta};
-use crate::{MAX_WAITERS_PER_SESSION, SEARCH_COALESCE_MS, SYNC_HOLD_MAX_MS};
+use crate::{
+    BURST_EVENT_WINDOW_MS, MAX_BURST_EVENTS_PER_WINDOW, MAX_WAITERS_PER_SESSION, SEARCH_COALESCE_MS, SYNC_HOLD_MAX_MS,
+};
 
 fn ts(ms: u64) -> TimestampMs {
     TimestampMs::from_millis(ms)
@@ -1121,13 +1123,13 @@ fn session_machine_marks_search_waiters_command_output_and_exit() {
     // sets is_alive = false, and calling on_process_exit a second time is a no-op!
     fx.clear();
     sess.register_wait(conn(1), RequestId::from_raw(14), WaitCondition::Exit, 500, ts(450), &mut fx);
-    sess.on_process_exit(Some(0), None, wall(460), &mut fx);
+    sess.on_process_exit(Some(0), None, Vec::new(), wall(460), &mut fx);
     assert!(!sess.is_alive());
     assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::Waited { outcome: WaitOutcome::Exited }, .. } if *req_id == RequestId::from_raw(11))));
     assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::Waited { outcome: WaitOutcome::Exited }, .. } if *req_id == RequestId::from_raw(12))));
     assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::Waited { outcome: WaitOutcome::Met }, .. } if *req_id == RequestId::from_raw(14))));
     fx.clear();
-    sess.on_process_exit(Some(1), None, wall(465), &mut fx);
+    sess.on_process_exit(Some(1), None, Vec::new(), wall(465), &mut fx);
     assert!(fx.is_empty());
 
     // After exit: WaitCondition::Exit resolves Met immediately; WaitCondition::Idle resolves Exited immediately
@@ -1544,32 +1546,36 @@ fn session_security_hardening_and_audit_fixes() {
     assert!(fx.contains(&SessionEffect::SetPtyPaused(false))); // last pauser detached -> unpaused!
 
     // 4. Progress normalization, VerifyForeground batch coalescing, and EpochChanged in stream order
-    let mut vt_ev = StubVt::new(40, 4);
-    vt_ev.next_events = vec![
-        VtEvent::Progress { state: ProgressState::Indeterminate, percent: Some(80) },
-        VtEvent::Progress { state: ProgressState::None, percent: Some(50) },
-        VtEvent::Progress { state: ProgressState::Running, percent: Some(250) },
+    // (Progress replaces state, so only the last of a feed is sent: one feed per normalization case.)
+    let mut s_ev = SessionMachine::new(
+        sid(21),
+        StubVt::new(40, 4),
+        ResizePolicy::LatestActive,
+        MarksMode::Claimed,
+        CellPx::default(),
+    );
+    s_ev.attach_stream(k1, att_for(k1), SubFlags::from_bits(SubFlags::EVENTS).unwrap(), None, &mut fx);
+    for (state, raw, normalized) in [
+        (ProgressState::Indeterminate, Some(80), None),
+        (ProgressState::None, Some(50), None),
+        (ProgressState::Running, Some(250), Some(100)),
+    ] {
+        s_ev.vt_mut().next_events = vec![VtEvent::Progress { state, percent: raw }];
+        fx.clear();
+        s_ev.on_pty_output(b"NOOP", ts(10), wall(10), &mut fx);
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            SessionEffect::Send { msg: BrokerMsg::Progress { state: s, percent }, .. }
+            if *s == state && *percent == normalized
+        )));
+    }
+    s_ev.vt_mut().next_events = vec![
         VtEvent::ProgramStatus(crate::status::parse_osc7501("id=a;state=working;app=one").unwrap()),
         VtEvent::ProgramStatus(crate::status::parse_osc7501("id=a;state=done;app=two").unwrap()),
         VtEvent::EpochChanged,
     ];
-    let mut s_ev =
-        SessionMachine::new(sid(21), vt_ev, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
-    s_ev.attach_stream(k1, att_for(k1), SubFlags::from_bits(SubFlags::EVENTS).unwrap(), None, &mut fx);
     fx.clear();
     s_ev.on_pty_output(b"NOOP", ts(10), wall(10), &mut fx);
-    assert!(fx.iter().any(|e| matches!(
-        e,
-        SessionEffect::Send { msg: BrokerMsg::Progress { state: ProgressState::Indeterminate, percent: None }, .. }
-    )));
-    assert!(fx.iter().any(|e| matches!(
-        e,
-        SessionEffect::Send { msg: BrokerMsg::Progress { state: ProgressState::None, percent: None }, .. }
-    )));
-    assert!(fx.iter().any(|e| matches!(
-        e,
-        SessionEffect::Send { msg: BrokerMsg::Progress { state: ProgressState::Running, percent: Some(100) }, .. }
-    )));
     let verify_count = fx.iter().filter(|e| matches!(e, SessionEffect::VerifyForeground { .. })).count();
     assert_eq!(verify_count, 1);
     assert!(
@@ -1644,7 +1650,7 @@ fn session_security_hardening_and_audit_fixes() {
 
     // on_process_exit releases sync hold, clears pty_write_queue, and rejects subsequent PTY writes
     fx.clear();
-    s_sync.on_process_exit(Some(0), None, wall(2_200), &mut fx);
+    s_sync.on_process_exit(Some(0), None, Vec::new(), wall(2_200), &mut fx);
     assert!(!s_sync.is_sync_held());
     assert_eq!(s_sync.pty_write_len(), 0);
     assert!(fx.contains(&SessionEffect::ViewsDirty));
@@ -1821,14 +1827,14 @@ fn session_security_hardening_and_audit_fixes() {
     );
     s_dr.on_pty_output(b"NOOP", ts(1), wall(1), &mut fx);
     assert_eq!(s_dr.pty_write_len(), 5); // exact dsr_cap = 10/2 = 5 succeeds!
-    s_dr.on_process_exit(Some(0), None, wall(2), &mut fx);
+    s_dr.on_process_exit(Some(0), None, Vec::new(), wall(2), &mut fx);
     assert_eq!(s_dr.pty_write_len(), 0);
     // Feed DeviceResponse after process exit -> must be ignored!
     let mut vt_dr2 = StubVt::new(40, 4);
     vt_dr2.next_events = vec![VtEvent::DeviceResponse(b"ok".to_vec())];
     let mut s_dr2 =
         SessionMachine::new(sid(29), vt_dr2, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
-    s_dr2.on_process_exit(Some(0), None, wall(1), &mut fx);
+    s_dr2.on_process_exit(Some(0), None, Vec::new(), wall(1), &mut fx);
     s_dr2.on_pty_output(b"NOOP", ts(2), wall(2), &mut fx);
     assert_eq!(s_dr2.pty_write_len(), 0);
 
@@ -3835,4 +3841,87 @@ fn pr114_round6_cumulative_search_cap_and_text_of_oob() {
         e,
         SessionEffect::Send { msg: BrokerMsg::TextReply { text }, .. } if text.is_empty()
     )));
+}
+
+/// Audit B1: one VT feed sends only the latest of each state-replacing event (title, working
+/// directory, progress, program status per id), and bursty events (bell, notification, clipboard)
+/// are rate-limited per window with every dropped one counted.
+#[test]
+fn audit_b1_session_coalesces_state_events_per_feed_and_rate_limits_bursty_ones() {
+    let k1 = (conn(1), nz_stream(1));
+    let k2 = (conn(2), nz_stream(1));
+    let mut sess = SessionMachine::new(
+        sid(1),
+        StubVt::new(40, 4),
+        ResizePolicy::LatestActive,
+        MarksMode::Claimed,
+        CellPx::default(),
+    );
+    let mut fx = Vec::new();
+    sess.attach_stream(k1, att_for(k1), SubFlags::from_bits(SubFlags::EVENTS).unwrap(), None, &mut fx);
+    sess.attach_stream(k2, att_for(k2), SubFlags::from_bits(SubFlags::EVENTS).unwrap(), None, &mut fx);
+
+    const FLOOD: u32 = 1_000;
+    let mut events = Vec::new();
+    for i in 0..FLOOD {
+        events.push(VtEvent::Title(format!("title-{i}")));
+        events.push(VtEvent::Cwd(format!("file://host/dir-{i}")));
+        events.push(VtEvent::Progress { state: ProgressState::Running, percent: Some((i % 100) as u8) });
+        events.push(VtEvent::ProgramStatus(
+            crate::status::parse_osc7501(&format!("id=a;state=working;app=tool;msg=m{i}")).unwrap(),
+        ));
+        events.push(VtEvent::Bell);
+        events.push(VtEvent::Notification { title: format!("n{i}"), body: String::from("b") });
+        events.push(VtEvent::Clipboard { selection: String::from("c"), data: format!("d{i}") });
+    }
+    sess.vt_mut().next_events = events;
+    fx.clear();
+    sess.on_pty_output(b"NOOP", ts(10_000), wall(10_000), &mut fx);
+
+    let sent = |fx: &[SessionEffect], pred: &dyn Fn(&BrokerMsg) -> bool| -> usize {
+        fx.iter().filter(|e| matches!(e, SessionEffect::Send { msg, .. } if pred(msg))).count()
+    };
+    // Two subscribers: every admitted event is sent twice.
+    assert_eq!(sent(&fx, &|m| matches!(m, BrokerMsg::Title { title } if title == "title-999")), 2);
+    assert_eq!(sent(&fx, &|m| matches!(m, BrokerMsg::Title { .. })), 2);
+    assert_eq!(sent(&fx, &|m| matches!(m, BrokerMsg::CwdChanged { .. })), 2);
+    assert_eq!(sent(&fx, &|m| matches!(m, BrokerMsg::Progress { percent: Some(99), .. })), 2);
+    assert_eq!(sent(&fx, &|m| matches!(m, BrokerMsg::Progress { .. })), 2);
+    assert_eq!(sent(&fx, &|m| matches!(m, BrokerMsg::ProgramStatus(_))), 2);
+    let cap = MAX_BURST_EVENTS_PER_WINDOW as usize;
+    assert_eq!(sent(&fx, &|m| matches!(m, BrokerMsg::Bell)), 2 * cap);
+    assert_eq!(sent(&fx, &|m| matches!(m, BrokerMsg::Notification { .. })), 2 * cap);
+    assert_eq!(sent(&fx, &|m| matches!(m, BrokerMsg::Clipboard { .. })), 2 * cap);
+    assert_eq!(sess.title(), "title-999", "the session's own state still follows every event");
+    let dropped_per_kind = u64::from(FLOOD) - u64::from(MAX_BURST_EVENTS_PER_WINDOW);
+    assert_eq!(sess.dropped_events(), 3 * dropped_per_kind);
+
+    // Still inside the window: a further bell is dropped and counted.
+    sess.vt_mut().next_events = vec![VtEvent::Bell];
+    fx.clear();
+    sess.on_pty_output(b"NOOP", ts(10_000 + BURST_EVENT_WINDOW_MS - 1), wall(10_000), &mut fx);
+    assert_eq!(sent(&fx, &|m| matches!(m, BrokerMsg::Bell)), 0);
+    assert_eq!(sess.dropped_events(), 3 * dropped_per_kind + 1);
+
+    // A new window admits bursty events again.
+    sess.vt_mut().next_events = vec![VtEvent::Bell];
+    fx.clear();
+    sess.on_pty_output(b"NOOP", ts(10_000 + BURST_EVENT_WINDOW_MS), wall(10_000), &mut fx);
+    assert_eq!(sent(&fx, &|m| matches!(m, BrokerMsg::Bell)), 2);
+    assert_eq!(sess.dropped_events(), 3 * dropped_per_kind + 1);
+
+    // A status set and cleared in the same feed sends only the clearing.
+    sess.vt_mut().next_events = vec![
+        VtEvent::ProgramStatus(crate::status::parse_osc7501("id=b;state=working;app=tool").unwrap()),
+        VtEvent::ProgramStatus(crate::status::parse_osc7501("id=b;state=clear").unwrap()),
+    ];
+    fx.clear();
+    sess.on_pty_output(b"NOOP", ts(20_000), wall(20_000), &mut fx);
+    assert_eq!(sent(&fx, &|m| matches!(m, BrokerMsg::ProgramStatus(rec) if rec.id == "b")), 0);
+    assert_eq!(sent(&fx, &|m| matches!(m, BrokerMsg::ProgramStatusCleared { id } if id == "b")), 2);
+
+    // Outside a feed, events are sent as they happen (nothing is held back).
+    fx.clear();
+    sess.on_process_exit(Some(0), None, Vec::new(), wall(30_000), &mut fx);
+    assert_eq!(sent(&fx, &|m| matches!(m, BrokerMsg::Exited { .. })), 2);
 }

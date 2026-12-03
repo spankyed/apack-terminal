@@ -41,6 +41,8 @@ pub struct InspectSession {
     pub foreground: Option<String>,
     /// Creation timestamp (ms since Unix epoch).
     pub created_ms: u64,
+    /// Bursty push events dropped by the session's rate limit.
+    pub dropped_events: u64,
 }
 
 /// Serializable broker telemetry snapshot for `inspect --json`.
@@ -77,6 +79,7 @@ pub fn build_report(sessions: &[SessionSummary], metrics: MetricsSnapshot) -> In
                 pid: s.pid.map(|p| p.pid()),
                 foreground: s.foreground.as_ref().and_then(|f| f.name.clone()),
                 created_ms: s.created_ms,
+                dropped_events: s.dropped_events,
             })
             .collect(),
         metrics: InspectMetrics {
@@ -127,13 +130,14 @@ pub fn format_report(report: &InspectReport, json: bool) -> String {
         };
         let fg = s.foreground.as_deref().unwrap_or("-");
         out.push_str(&format!(
-            "  #{:<4} {:>3}x{:<3} {:<7} pid={:<7} fg={:<16} title={:?}\n",
+            "  #{:<4} {:>3}x{:<3} {:<7} pid={:<7} fg={:<16} dropped={:<6} title={:?}\n",
             s.id,
             s.cols,
             s.rows,
             mode,
             s.pid.map_or_else(|| String::from("-"), |p| p.to_string()),
             fg,
+            s.dropped_events,
             s.title,
         ));
     }

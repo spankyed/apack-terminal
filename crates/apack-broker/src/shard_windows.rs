@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use apack_os::pty_windows::{ConPtyBridge, ConPtyOutput};
 use apack_proto::types::SessionId;
 
-use crate::shard::{ExitDrainState, LivePty, LiveSession, ShardMailboxState, ShardRunner};
+use crate::shard::{EndingStep, ExitDrainState, LivePty, LiveSession, ShardMailboxState, ShardRunner};
 
 const WIN_PTY_WRITE_CHUNK_BYTES: usize = 65_536;
 
@@ -28,7 +28,7 @@ pub(crate) fn finish_or_begin_win_exit_drain(
         // EOF promptly instead of stalling behind a paused stream for the full 2s drain window.
         sess.paused_by_stream = false;
         sess.paused_by_raw_flow = false;
-        sess.paused_by_raw_inflight = false;
+        sess.paused_by_pty_inflight = false;
         bridge.close_master_async();
         sess.exit_drain =
             Some(ExitDrainState { code: parsed.0, signal: parsed.1, deadline: now + WIN_CONPTY_DRAIN_TIMEOUT });
@@ -61,7 +61,7 @@ pub(crate) fn drain_conpty_quantum(
 /// lost wakeups from `ConPtyBridge` output pushes), or `timeout` elapses.
 pub(crate) fn wait_for_win_mailbox(mailbox: &Mutex<ShardMailboxState>, cond: &Condvar, timeout: Duration) {
     let mut state = mailbox.lock().unwrap_or_else(|e| e.into_inner());
-    if state.queue.is_empty() && !state.woken {
+    if state.is_empty() && !state.woken {
         let (guard, _) = cond.wait_timeout(state, timeout).unwrap_or_else(|e| e.into_inner());
         state = guard;
     }
@@ -178,4 +178,18 @@ impl ShardRunner {
         }
         any_exhausted
     }
+}
+
+/// Windows [`EndingStep`] for an ending session: the job object already ended the tree when the
+/// session was asked to end; a leader still there at the grace is killed through its handle.
+pub(crate) fn progress_ending(sess: &mut LiveSession, now: Instant, grace: Duration) -> EndingStep {
+    if let Some(ending) = sess.ending.as_mut()
+        && crate::shard::sweep_due(ending.since, now, grace, ending.swept)
+    {
+        ending.swept = true;
+        if let Some(killer) = sess.killer.as_mut() {
+            let _ = killer.kill();
+        }
+    }
+    EndingStep::Reap
 }

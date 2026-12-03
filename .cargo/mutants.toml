@@ -30,8 +30,14 @@ exclude_re = [
     "crates/apack-vt-ghostty/src/image_store.rs:.*replace match guard frame.buffer_size\\(\\) == pixels \\* (4|2) with true in decode_png_into",
 
     # **`apack-os` lethal-broadcast safety & proven-equivalent exclusions:**
-    # 1. Mutating comparisons inside `KillTarget::at` allows `kill(0)`/`kill(-1)` broadcasts.
-    "crates/apack-os/src/signal.rs:.*in KillTarget::at",
+    # 1. Not run with this suite: what chooses the processes a signal goes to. A mutant of `KillTarget::at`
+    #    or `kill_target` can aim a signal at `0` or `-1` (the caller's group, every process), and one of
+    #    `find_descendant_leader` or `still_running` that answers yes for any process makes processes
+    #    outside the session members, which the teardown tests then SIGKILL: on a developer's machine,
+    #    their own apps. These run in a pass of their own against `signal::selection_tests` alone, which
+    #    send no signal (`cargo xtask mutants-selection`, run by pre-push and `mutants.yml`);
+    #    `check-exclusions` holds this pattern to the one that pass runs.
+    '^crates/apack-os/src/signal\.rs:[0-9]+:[0-9]+: replace (find_descendant_leader|still_running|kill_target|KillTarget::at) .*|^crates/apack-os/src/signal\.rs:.* in (find_descendant_leader|still_running|kill_target|KillTarget::at)$',
     # 2. Disjoint single-bit POSIX/Win32/Ghostty flags produce identical bitmasks under `|` and `^`.
     "crates/apack-vt-ghostty/src/engine/render.rs:.*replace \\| with \\^ in GhosttyEngine::feed_inner",
     "crates/apack-os/src/signal.rs:.*replace \\| with \\^ in probe_child_exit_unreaped",
@@ -50,6 +56,11 @@ exclude_re = [
     # 4. macOS half-closed socket fallback (`Shutdown::Both || Shutdown::Write`) is unobservable on Linux
     #    where `Shutdown::Both` always succeeds.
     "crates/apack-os/src/transport.rs:.*replace \\|\\| with && in hang_up",
+    #    Likewise `signal_member`'s legacy `kill` result check: on Linux the signal goes through the
+    #    `pidfd` and returns before it, so it runs only where `pidfd_open` is unavailable, as on macOS,
+    #    whose CI holds it (`Ok(true)` for a live child in
+    #    `members_are_classified_identified_and_signalled_only_while_they_are_the_same_process`).
+    "crates/apack-os/src/signal.rs:.*replace == with != in signal_member",
     # 5. Closing an exclusively-owned Win32 token handle, freeing `LocalFree` memory, or unmapping
     #    `MappedGuard` in `Drop` leaks a kernel resource not observable by functional assertions.
     "crates/apack-os/src/security_windows.rs:.*<impl Drop for (TokenHandle|LocalMem)>::drop",

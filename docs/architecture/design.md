@@ -75,6 +75,26 @@ Repeatable throughput, frame-budget, scrollback, WAL, and proxy-RTT benchmarks l
     `apack_os::pty_poller::PtyPoller` (`epoll` on Linux via `pty_poller_epoll.rs`, `poll(2)` on macOS/BSD),
     draining at most `PTY_READ_QUANTUM_BYTES` (`256 KiB`) per session per tick so one flooding session cannot
     starve peer sessions on the same shard.
+  - **Tier 0 mailbox lanes:** a shard's mailbox has a priority lane (`Shutdown`, `TeardownAll`, lease
+    teardowns, `SetKept`, `Detach`, `CancelConnWaiters`, and the shard's own feedback) and one FIFO
+    per client connection, which holds that client's requests (`Kill` among them) in the order it sent
+    them, so its pipelined requests are answered in order. Each turn runs the priority lane in full, then at most
+    `MAX_CLIENT_CMDS_PER_TURN = 64` client commands round-robin across connections, stopping early after
+    `8 ms` or when priority work arrives (but always running at least one). PTY reads and timers run between
+    every two batches, so one client pipelining expensive requests delays its own replies, not other
+    sessions. When a connection closes, its queued commands are dropped (a queued `Spawn`, `Rewind` or `Kill` still
+    runs). The reactor waits at most `SHARD_JOIN_TIMEOUT = 5 s` for shard threads at exit.
+  - **A panicking shard fails alone:** the shard thread catches a panic, tears down its sessions and reports
+    them ended, marks itself so new sessions go to other shards, and refuses every command still routed to
+    it until shutdown. Aborting instead would end every other shard's sessions too, kept ones included.
+  - **PTY in-flight credit:** everything a session's PTY output makes its shard send the reactor unasked —
+    raw output chunks and push events alike — is charged to one byte credit (`InflightCredit`) and released
+    when the reactor has put it in a connection's outbound queue (where the `16 MiB` budget applies). A
+    session's PTY reads pause at `2 MiB` in flight (or the shard's at `8 MiB`) and resume below half that, so
+    nothing a PTY emits can outrun the reactor. Inside `SessionMachine`, state-replacing events (`Title`,
+    `CwdChanged`, `Progress`, `ProgramStatus` per id) are coalesced to the latest per VT feed, and bursty
+    ones (`Bell`, `Notification`, `Clipboard`) are limited to `MAX_BURST_EVENTS_PER_WINDOW = 32` per kind per
+    second, the rest counted in `SessionSummary::dropped_events`.
   - **Windows:** `shard_windows.rs` (`ConPtyBridge`) bridges blocking ConPTY pipe I/O into the shard's
     bounded command channel, using a two-phase `Option<ExitDrainState>` (`None -> Some(ExitDrainState { code, signal, deadline })`)
     so trailing ConPTY bytes flush before `Exited`.
@@ -116,15 +136,42 @@ Session lifetimes are explicitly modeled by `SessionLifetime` (`Kept`, `LeaseBou
   `kill_target` (neither implements `Default`): `0` (own process group) and `-1` (every process owned by the
   user) are **unrepresentable**.
 - On POSIX (`crates/apack-os/src/tree.rs`, `signal.rs`), every spawned shell calls `setsid()` in `pre_exec`,
-  making the child the leader of its own session and process group. Teardown probes exit via
-  `waitid(P_PID, pid, ..., WEXITED | WNOHANG | WNOWAIT)` so the zombie pins the PID while signaling both
-  `sid == leader` processes and deepest-first `setsid()` descendants still reachable via the live parent chain,
-  then reaps once. (As with standard POSIX process-tree tracking without OS-specific cgroups or subreapers,
-  a grandchild that calls `setsid()` and whose intermediate parent exits before discovery—reparenting it to
+  making the child the leader of its own session and process group. A session's tree is read with
+  `tree_members(leader, Reach)` while the leader is alive (`Reach::Session`: `sid == leader`;
+  `Reach::Tree`: also `setsid()` descendants still linked through the parent chain) and each member is
+  remembered by PID and start time, so `signal_member` signals it later only if it is still that
+  process (through a `pidfd` on Linux). Teardown probes exit via `waitid(P_PID, pid, ..., WEXITED | WNOHANG |
+  WNOWAIT)`, which only pins the exited leader's PID as a zombie until the ending is over; it never triggers a
+  signal. (As with standard POSIX process-tree tracking without OS-specific cgroups or subreapers, a
+  grandchild that calls `setsid()` and whose intermediate parent exits before discovery—reparenting it to
   PID 1 under a new SID—cannot be traced back to the session.)
 - On Windows (`crates/apack-os/src/tree_windows.rs`), every spawned ConPTY process is attached to a dedicated
   Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` via its OS child `HANDLE`. Closing
   the handle terminates the entire process tree in the kernel.
+
+### Ending a Session: Two Verbs
+
+`ShardRunner::end_session(id, End)` is the one path that ends a live session, and every caller names the verb.
+Both send `SIGHUP` first and give the full grace (`kill_escalate_after`, `2 s` by default) before any
+`SIGKILL`; they differ in what the grace running out kills:
+
+- **`End::HangUp`** — the client went away from a session it did not keep (lease released or expired,
+  connection closed, broker shutdown). It is what a terminal closing does: every process in the session
+  (`sid == leader`) gets `SIGHUP`, and the session ends as soon as its leader has exited. If the leader has not
+  exited when the grace runs out, it is killed with its process group, and nothing else is. Jobs that outlive
+  their terminal on purpose — a `nohup` job (it ignores the hang-up) or a `setsid` child (it left the session
+  and is not hung up) — keep running, and `Exited::survivors` lists the PIDs still running when the session
+  ended (at most `MAX_EXIT_SURVIVORS = 64`). A `disown`ed job is hung up like every other member of the
+  session, as in v1: the broker cannot tell it from a job whose shell died before passing the hang-up on, so
+  it survives only if it ignores `SIGHUP`.
+- **`End::Kill`** — the explicit `Kill` command. Everything in the tree, `setsid()` descendants included, gets
+  `SIGHUP` and the same grace so handlers can finish; the session ends once nothing in the tree is left, or
+  when the grace runs out, at which point whatever is left — `nohup` and `setsid` descendants included — is
+  killed. A `Kill` arriving during a hang-up turns it into a kill.
+
+A shell that exits by itself ends its session with nothing signalled: whatever it left running is left
+running. On Windows both verbs close the session's job object, which kills the whole tree at once, so a
+hang-up cannot spare anything there.
 
 ### Windows ConPTY
 
@@ -215,7 +262,10 @@ through `safe_fs` (`O_NOFOLLOW | O_NONBLOCK` + regular-file verification):
 - **Graceful process shutdown (`crates/apack-os/src/transport.rs`, `crates/apack-broker/src/runtime.rs`):**
   `BrokerServer::run` installs async-signal-safe `SIGINT`/`SIGTERM` handlers (self-pipe on Unix) and a
   Windows `SetConsoleCtrlHandler` hook so operator termination triggers graceful `TeardownAll`, seals active
-  WAL segments, and removes the broker socket cleanly.
+  WAL segments, and removes the broker socket cleanly. The socket is unlinked as shutdown begins, so a client
+  connecting while sessions are still ending fails at once. A broker no lifecycle client has reached exits
+  once its start grace has passed and no connection is open: a client accepted within the grace keeps it up
+  while it handshakes (judged on accept, as in v1).
 - **Optional mutual HMAC-SHA256 authentication (`apack-core/src/auth.rs`, `apack-broker/src/config.rs`):**
   Local transport defaults to `AuthConfig::None` (relying on OS peer UID / pipe owner verification); setting
   `APACK_TERMINAL_AUTH_KEY` derives a 32-byte `AuthSecret` via SHA-256 and enforces the `Hello -> HelloOk -> AuthProof -> AuthOk`

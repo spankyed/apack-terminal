@@ -38,6 +38,15 @@ pub const SEARCH_COALESCE_MS: u64 = 150;
 /// Maximum concurrent `Wait` requests registered on a single session.
 pub const MAX_WAITERS_PER_SESSION: usize = 256;
 
+/// Window over which a session's bursty push events (`Bell`, `Notification`, `Clipboard`) are
+/// rate-limited (1 second).
+pub const BURST_EVENT_WINDOW_MS: u64 = 1_000;
+
+/// Most push events of one bursty kind (`Bell`, `Notification`, `Clipboard`) a session broadcasts per
+/// [`BURST_EVENT_WINDOW_MS`]; the rest are dropped and counted
+/// ([`crate::session::SessionMachine::dropped_events`]).
+pub const MAX_BURST_EVENTS_PER_WINDOW: u32 = 32;
+
 /// Maximum UTF-8 byte length for control/event metadata strings (title, CWD, command, notification).
 pub const MAX_EVENT_STRING_BYTES: usize = 4_096;
 

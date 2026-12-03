@@ -101,6 +101,11 @@ jobs:
           cargo mutants --workspace --in-diff change.diff --shard "$SHARD/8" --sharding round-robin --jobs 2 || status=$?
           if [ -s target/mutants.out/missed.txt ]; then cat target/mutants.out/missed.txt; fi
           if { [ "$status" != 0 ] && [ "$status" != 3 ]; } || [ -s target/mutants.out/missed.txt ]; then exit 1; fi
+      # The mutants of what chooses the processes a teardown signals, which the run above excludes: against
+      # `signal::selection_tests` alone, which send no signal (`.cargo/mutants.toml`, the first `apack-os` exclusion). Once, not
+      # per shard
+      - if: steps.scope.outputs.code == 'true' && matrix.shard == 0
+        run: cargo xtask mutants-selection change.diff
       - uses: actions/upload-artifact@v4
         if: always() && steps.scope.outputs.code == 'true'
         with:

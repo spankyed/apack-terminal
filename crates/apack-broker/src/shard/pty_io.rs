@@ -1,9 +1,9 @@
 //! Session effect dispatch, PTY read/write pumps, and Unix poller interest management.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+use apack_core::broker::estimate_encoded_bytes;
 use apack_core::flow::OutboundPriority;
 use apack_core::session::{SessionEffect, StreamAttachmentId, StreamKey};
 use apack_core::time::WallMs;
@@ -14,14 +14,14 @@ use apack_os::pty::{NonBlockingRead, PtyMaster};
 #[cfg(unix)]
 use apack_os::pty_poller::{Interest, PollEvent};
 use apack_proto::messages::{BrokerMsg, FrameUpdate};
-use apack_proto::types::{ErrorCode, SessionId};
+use apack_proto::types::{ErrorCode, RequestId, SessionId};
 
 #[cfg(windows)]
 use crate::shard_windows::drain_windows_pty_writes;
 use crate::{now_monotonic_ms, now_unix_ms};
 
 use super::images::{ImageRefusal, probe_named_image_load};
-use super::protocol::{FgVerifyReq, ShardCmdPermit};
+use super::protocol::{FgVerifyReq, InflightCredit, ShardCmdPermit};
 use super::{LivePty, ReactorEvent, ShardRunner};
 #[cfg(unix)]
 use super::{LiveSession, PTY_READ_QUANTUM_BYTES, PTY_WRITE_CHUNK_BYTES};
@@ -58,15 +58,44 @@ impl ShardRunner {
                         views_dirty = false;
                         self.try_publish_dirty_views(session_id);
                     }
-                    self.emit(ReactorEvent::SendMsg {
-                        conn,
-                        stream_id,
-                        attachment,
-                        req_id,
-                        priority,
-                        msg,
-                        permit: permit.clone(),
-                    });
+                    if req_id == RequestId::PUSH {
+                        // Unsolicited: charged against the session's in-flight credit like raw output.
+                        match self.charge_inflight(session_id, estimate_encoded_bytes(&msg)) {
+                            Some(credit) => self.emit(ReactorEvent::PushEvent {
+                                conn,
+                                stream_id,
+                                attachment,
+                                priority,
+                                msg,
+                                credit,
+                            }),
+                            None => self.emit(ReactorEvent::SendMsg {
+                                conn,
+                                stream_id,
+                                attachment,
+                                req_id,
+                                priority,
+                                msg,
+                                permit: permit.clone(),
+                            }),
+                        }
+                    } else {
+                        // A `Wait`'s answer carries the wait's hold, released once the reactor has it.
+                        let hold = if matches!(msg, BrokerMsg::Waited { .. } | BrokerMsg::Error { .. }) {
+                            self.sessions.get_mut(&session_id).and_then(|s| s.wait_holds.remove(&(conn, req_id)))
+                        } else {
+                            None
+                        };
+                        self.emit(ReactorEvent::SendMsg {
+                            conn,
+                            stream_id,
+                            attachment,
+                            req_id,
+                            priority,
+                            msg,
+                            permit: hold.or_else(|| permit.clone()),
+                        });
+                    }
                 }
                 SessionEffect::ResizePty { size, cell_px } => {
                     if let Some(sess) = self.sessions.get_mut(&session_id) {
@@ -203,9 +232,7 @@ impl ShardRunner {
             .collect();
         {
             let mut state = self.mailbox.lock().unwrap_or_else(|e| e.into_inner());
-            state
-                .queue
-                .push_back((super::ShardCmd::ForegroundVerified { session_id, results, from_worker: false }, None));
+            state.push_back(super::ShardCmd::ForegroundVerified { session_id, results, from_worker: false }, None);
             state.woken = true;
         }
         self.self_wake.wake();
@@ -417,37 +444,30 @@ impl ShardRunner {
 
         let committed = &bytes[..consumed];
         self.total_pty_bytes = self.total_pty_bytes.saturating_add(committed.len() as u64);
-        if has_raw_subs && !committed.is_empty() {
-            let mut raw_event = None;
-            let mut need_sync_interest = false;
-            if let Some(sess) = self.sessions.get_mut(&session_id) {
-                let len = committed.len();
-                let sess_after = sess.raw_output_inflight.fetch_add(len, Ordering::AcqRel).saturating_add(len);
-                let shard_after = self.raw_output_inflight.fetch_add(len, Ordering::AcqRel).saturating_add(len);
-                if sess.terminating_since.is_none()
-                    && super::protocol::should_pause_raw_inflight(sess_after, shard_after)
-                {
-                    sess.paused_by_raw_inflight = true;
-                    need_sync_interest = true;
-                }
-                raw_event = Some(ReactorEvent::PublishRawOutput {
-                    session: session_id,
-                    bytes: committed.to_vec(),
-                    session_inflight: Arc::clone(&sess.raw_output_inflight),
-                    shard_inflight: Arc::clone(&self.raw_output_inflight),
-                });
-            }
-            if need_sync_interest {
-                self.sync_pty_interest(session_id);
-            }
-            if let Some(ev) = raw_event {
-                self.emit(ev);
-            }
+        if has_raw_subs
+            && !committed.is_empty()
+            && let Some(credit) = self.charge_inflight(session_id, committed.len())
+        {
+            self.emit(ReactorEvent::PublishRawOutput { session: session_id, bytes: committed.to_vec(), credit });
         }
         if let Some((load, refusal, tail)) = dispatch {
             self.dispatch_image_load(session_id, load, refusal, &tail);
         }
         self.apply_effects(session_id, effects);
+    }
+
+    /// Charges `bytes` of PTY-driven output to `session_id`'s and this shard's in-flight credit,
+    /// pausing the session's PTY reads once either reaches its high-water mark. A session that is
+    /// ending is never paused: its exiting child must be able to drain the PTY.
+    pub(super) fn charge_inflight(&mut self, session_id: SessionId, bytes: usize) -> Option<InflightCredit> {
+        let sess = self.sessions.get_mut(&session_id)?;
+        let (credit, over) =
+            InflightCredit::charge(bytes, &sess.pty_inflight, &self.pty_inflight, &self.inflight_drained);
+        if over && sess.ending.is_none() && !sess.paused_by_pty_inflight {
+            sess.paused_by_pty_inflight = true;
+            self.sync_pty_interest(session_id);
+        }
+        Some(credit)
     }
 
     pub(super) fn drain_pty_writes_for(&mut self, session_id: SessionId, sync_and_reap: bool) {

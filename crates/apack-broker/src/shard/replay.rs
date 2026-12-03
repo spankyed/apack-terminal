@@ -613,10 +613,9 @@ mod tests {
             compressed_idle: false,
             paused_by_stream: false,
             paused_by_raw_flow: false,
-            paused_by_raw_inflight: false,
-            raw_output_inflight: Arc::new(AtomicUsize::new(0)),
-            terminating_since: None,
-            escalated_sigkill: false,
+            paused_by_pty_inflight: false,
+            pty_inflight: Arc::new(AtomicUsize::new(0)),
+            ending: None,
             view_slot_free: HashSet::new(),
             raw_output_subs: HashSet::new(),
             image_scanner: None,
@@ -626,6 +625,7 @@ mod tests {
             pending_image_tail: Vec::new(),
             reaped_exit: None,
             exit_drain: None,
+            wait_holds: std::collections::HashMap::new(),
         };
         let abi_hash = [0u8; 32];
 
@@ -704,10 +704,9 @@ mod tests {
             compressed_idle: false,
             paused_by_stream: false,
             paused_by_raw_flow: false,
-            paused_by_raw_inflight: false,
-            raw_output_inflight: Arc::new(AtomicUsize::new(0)),
-            terminating_since: None,
-            escalated_sigkill: false,
+            paused_by_pty_inflight: false,
+            pty_inflight: Arc::new(AtomicUsize::new(0)),
+            ending: None,
             view_slot_free: HashSet::new(),
             raw_output_subs: HashSet::new(),
             image_scanner: None,
@@ -717,6 +716,7 @@ mod tests {
             pending_image_tail: Vec::new(),
             reaped_exit: None,
             exit_drain: None,
+            wait_holds: std::collections::HashMap::new(),
         };
         let abi_hash = [0x42u8; 32];
 

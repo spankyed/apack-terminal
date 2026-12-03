@@ -294,6 +294,7 @@ impl ReactorState {
                         queued_frame_streams: HashMap::new(),
                         inflight_shard_cmds: Arc::new(AtomicUsize::new(0)),
                         inflight_input_cmds: Arc::new(AtomicUsize::new(0)),
+                        pending_waits: Arc::new(AtomicUsize::new(0)),
                         fin_pending: Arc::new(AtomicBool::new(false)),
                     },
                 );

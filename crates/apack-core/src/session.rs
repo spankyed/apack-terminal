@@ -13,8 +13,8 @@ use core::num::NonZeroU64;
 use apack_proto::messages::{BrokerMsg, ClientMsg, FrameUpdate};
 use apack_proto::types::{
     CellPos, CellPx, CellSpan, CommandRecord, CursorState, ErrorCode, GridSize, MarksKey, NonZeroStreamId, PackedRow,
-    PasteOutcome, ProgressState, RequestId, ResizePolicy, SessionId, StatusRecord, StreamId, SubFlags, ViewModes,
-    ViewportHint, WaitCondition, WaitOutcome,
+    PasteOutcome, ProgressState, RequestId, ResizePolicy, SessionId, SignalTarget, StatusRecord, StreamId, SubFlags,
+    ViewModes, ViewportHint, WaitCondition, WaitOutcome,
 };
 use apack_proto::{BULK_CHUNK_BYTES, MAX_ROWS_PER_FETCH, MAX_SEARCH_MATCHES, MAX_STRING_BYTES};
 
@@ -25,8 +25,9 @@ use crate::status::{StatusEffect, StatusTable};
 use crate::time::{TimerId, TimerWheel, TimestampMs, WallMs};
 use crate::vt::{DirtyViewport, PasteEncode, VtEngine, VtEvent, VtSnapshotMeta};
 use crate::{
-    DEFAULT_WORD_DELIMITERS, MAX_EVENT_STRING_BYTES, MAX_IMAGE_PLACEMENTS, MAX_PTY_WRITE_BYTES,
-    MAX_WAITERS_PER_SESSION, SEARCH_COALESCE_MS, SYNC_HOLD_MAX_MS, truncate_utf8,
+    BURST_EVENT_WINDOW_MS, DEFAULT_WORD_DELIMITERS, MAX_BURST_EVENTS_PER_WINDOW, MAX_EVENT_STRING_BYTES,
+    MAX_IMAGE_PLACEMENTS, MAX_PTY_WRITE_BYTES, MAX_WAITERS_PER_SESSION, SEARCH_COALESCE_MS, SYNC_HOLD_MAX_MS,
+    truncate_utf8,
 };
 
 /// Identifies one attached multiplexed stream across connections.
@@ -375,6 +376,82 @@ pub struct SessionMachine<V: VtEngine> {
     waiters: Vec<Waiter>,
     pty_write_queue: VecDeque<u8>,
     max_pty_write_bytes: usize,
+    /// State-replacing events held while one VT feed is processed (`Some` only inside a feed).
+    turn_events: Option<TurnEvents>,
+    /// Per-kind rate limit on bursty push events.
+    bursts: BurstLimiter,
+    /// Bursty push events dropped by [`Self::bursts`] over the session's life.
+    dropped_events: u64,
+}
+
+/// State-replacing push events raised during one VT feed, of which only the latest of each is sent
+/// when the feed ends: a title, progress, working directory or program status that is replaced in the
+/// same turn was never on screen, so sending it is cost with nothing to show for it.
+#[derive(Debug, Default)]
+struct TurnEvents {
+    title: Option<BrokerMsg>,
+    cwd: Option<BrokerMsg>,
+    progress: Option<BrokerMsg>,
+    /// Latest `ProgramStatus` / `ProgramStatusCleared` per status id.
+    statuses: BTreeMap<String, BrokerMsg>,
+}
+
+impl TurnEvents {
+    /// Holds `msg` if it replaces state, returning it back otherwise.
+    fn hold(&mut self, msg: BrokerMsg) -> Option<BrokerMsg> {
+        match msg {
+            BrokerMsg::Title { .. } => self.title = Some(msg),
+            BrokerMsg::CwdChanged { .. } => self.cwd = Some(msg),
+            BrokerMsg::Progress { .. } => self.progress = Some(msg),
+            BrokerMsg::ProgramStatus(ref rec) => {
+                let id = rec.id.clone();
+                self.statuses.insert(id, msg);
+            }
+            BrokerMsg::ProgramStatusCleared { ref id } => {
+                let id = id.clone();
+                self.statuses.insert(id, msg);
+            }
+            other => return Some(other),
+        }
+        None
+    }
+
+    fn into_messages(self) -> impl Iterator<Item = BrokerMsg> {
+        self.title.into_iter().chain(self.cwd).chain(self.progress).chain(self.statuses.into_values())
+    }
+}
+
+/// Bursty push event kinds rate-limited per session.
+#[derive(Debug, Clone, Copy)]
+enum BurstKind {
+    Bell = 0,
+    Notification = 1,
+    Clipboard = 2,
+}
+
+/// Fixed-window rate limit admitting at most [`MAX_BURST_EVENTS_PER_WINDOW`] events of each
+/// [`BurstKind`] per [`BURST_EVENT_WINDOW_MS`].
+#[derive(Debug, Default)]
+struct BurstLimiter {
+    window_start: Option<TimestampMs>,
+    admitted: [u32; 3],
+}
+
+impl BurstLimiter {
+    fn admit(&mut self, kind: BurstKind, now: TimestampMs) -> bool {
+        let window_over = self.window_start.is_none_or(|start| now >= start.saturating_add(BURST_EVENT_WINDOW_MS));
+        if window_over {
+            self.window_start = Some(now);
+            self.admitted = [0; 3];
+        }
+        let admitted = &mut self.admitted[kind as usize];
+        if *admitted < MAX_BURST_EVENTS_PER_WINDOW {
+            *admitted += 1;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl<V: VtEngine> SessionMachine<V> {
@@ -424,7 +501,16 @@ impl<V: VtEngine> SessionMachine<V> {
             waiters: Vec::new(),
             pty_write_queue: VecDeque::new(),
             max_pty_write_bytes,
+            turn_events: None,
+            bursts: BurstLimiter::default(),
+            dropped_events: 0,
         }
+    }
+
+    /// Returns how many bursty push events (`Bell`, `Notification`, `Clipboard`) this session dropped
+    /// for exceeding [`MAX_BURST_EVENTS_PER_WINDOW`] per [`BURST_EVENT_WINDOW_MS`].
+    pub fn dropped_events(&self) -> u64 {
+        self.dropped_events
     }
 
     /// Returns this session's ID.
@@ -868,6 +954,9 @@ impl<V: VtEngine> SessionMachine<V> {
         // Process VT side-effect events in stream order, coalescing VerifyForeground per status ID.
         let mut saw_epoch_event = false;
         let mut pending_verify: BTreeMap<String, (u64, String)> = BTreeMap::new();
+        // State-replacing events are held for the length of this feed and only the latest of each
+        // is sent (`TurnEvents`); bursty ones are rate-limited (`BurstLimiter`).
+        self.turn_events = Some(TurnEvents::default());
         for ev in vt_events {
             match ev {
                 VtEvent::Title(raw) => {
@@ -876,17 +965,23 @@ impl<V: VtEngine> SessionMachine<V> {
                     self.broadcast_event(BrokerMsg::Title { title }, effects);
                 }
                 VtEvent::Bell => {
-                    self.broadcast_event(BrokerMsg::Bell, effects);
+                    if self.admit_burst(BurstKind::Bell, now) {
+                        self.broadcast_event(BrokerMsg::Bell, effects);
+                    }
                 }
                 VtEvent::Clipboard { selection, data } => {
-                    let selection = truncate_utf8(&selection, MAX_EVENT_STRING_BYTES);
-                    let data = truncate_utf8(&data, MAX_STRING_BYTES);
-                    self.broadcast_event(BrokerMsg::Clipboard { selection, data }, effects);
+                    if self.admit_burst(BurstKind::Clipboard, now) {
+                        let selection = truncate_utf8(&selection, MAX_EVENT_STRING_BYTES);
+                        let data = truncate_utf8(&data, MAX_STRING_BYTES);
+                        self.broadcast_event(BrokerMsg::Clipboard { selection, data }, effects);
+                    }
                 }
                 VtEvent::Notification { title, body } => {
-                    let title = truncate_utf8(&title, MAX_EVENT_STRING_BYTES);
-                    let body = truncate_utf8(&body, MAX_EVENT_STRING_BYTES);
-                    self.broadcast_event(BrokerMsg::Notification { title, body }, effects);
+                    if self.admit_burst(BurstKind::Notification, now) {
+                        let title = truncate_utf8(&title, MAX_EVENT_STRING_BYTES);
+                        let body = truncate_utf8(&body, MAX_EVENT_STRING_BYTES);
+                        self.broadcast_event(BrokerMsg::Notification { title, body }, effects);
+                    }
                 }
                 VtEvent::Progress { state, percent } => {
                     let percent = normalize_progress(state, percent);
@@ -934,6 +1029,11 @@ impl<V: VtEngine> SessionMachine<V> {
                 VtEvent::DeviceResponse(reply) => {
                     let _ = self.enqueue_device_response(&reply, effects);
                 }
+            }
+        }
+        if let Some(turn) = self.turn_events.take() {
+            for msg in turn.into_messages() {
+                self.broadcast_event(msg, effects);
             }
         }
         if epoch_changed && !saw_epoch_event {
@@ -1020,12 +1120,14 @@ impl<V: VtEngine> SessionMachine<V> {
     }
 
     /// Handles session process termination: releases any sync hold, clears pending stdin bytes,
-    /// finalizes running command, clears active OSC 7501 statuses, notifies `EVENTS` subscribers,
-    /// and resolves every pending waiter.
+    /// finalizes running command, clears active OSC 7501 statuses, notifies `EVENTS` subscribers
+    /// (`Exited`, listing `survivors`: processes of the session still running when a hang-up ended
+    /// it, at most [`apack_proto::MAX_EXIT_SURVIVORS`]), and resolves every pending waiter.
     pub fn on_process_exit(
         &mut self,
         exit_code: Option<i32>,
         signal: Option<String>,
+        survivors: Vec<SignalTarget>,
         wall: WallMs,
         effects: &mut Vec<SessionEffect>,
     ) {
@@ -1048,7 +1150,9 @@ impl<V: VtEngine> SessionMachine<V> {
         self.apply_status_effects(status_effects, None, effects);
 
         self.notify_views_dirty(effects);
-        self.broadcast_event(BrokerMsg::Exited { exit_code, signal }, effects);
+        let mut survivors = survivors;
+        survivors.truncate(apack_proto::MAX_EXIT_SURVIVORS);
+        self.broadcast_event(BrokerMsg::Exited { exit_code, signal, survivors }, effects);
         self.resolve_waiters_on_exit(effects);
     }
 
@@ -1984,7 +2088,25 @@ impl<V: VtEngine> SessionMachine<V> {
         Some(truncate_utf8(&self.vt.text_of(span, MAX_STRING_BYTES), MAX_STRING_BYTES))
     }
 
-    fn broadcast_event(&self, msg: BrokerMsg, effects: &mut Vec<SessionEffect>) {
+    /// Admits one bursty event of `kind` at `now`, counting it in [`Self::dropped_events`] if refused.
+    fn admit_burst(&mut self, kind: BurstKind, now: TimestampMs) -> bool {
+        let admitted = self.bursts.admit(kind, now);
+        if !admitted {
+            self.dropped_events = self.dropped_events.saturating_add(1);
+        }
+        admitted
+    }
+
+    /// Sends `msg` to every `SUB_EVENTS` subscriber, or, inside a VT feed, holds it until the feed
+    /// ends when it replaces state ([`TurnEvents`]).
+    fn broadcast_event(&mut self, msg: BrokerMsg, effects: &mut Vec<SessionEffect>) {
+        let msg = match self.turn_events.as_mut() {
+            Some(turn) => match turn.hold(msg) {
+                Some(msg) => msg,
+                None => return,
+            },
+            None => msg,
+        };
         for (&(conn, stream_id), &(att, flags)) in &self.subscribers {
             if flags.contains(SubFlags::EVENTS) {
                 effects.push(SessionEffect::Send {

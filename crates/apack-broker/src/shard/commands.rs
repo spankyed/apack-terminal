@@ -33,7 +33,7 @@ use super::protocol::ShardCmdPermit;
 use super::replay::{
     build_keyframe_engine, build_machine_from_slice, hydrate_slice_blobs, maybe_rollover_wal, restore_machine_from_dir,
 };
-use super::{DEFAULT_SCROLLBACK_LINES, LivePty, LiveSession, ReactorEvent, ShardRunner};
+use super::{DEFAULT_SCROLLBACK_LINES, End, LivePty, LiveSession, ReactorEvent, ShardRunner};
 
 impl ShardRunner {
     pub(super) fn handle_spawn(
@@ -217,10 +217,9 @@ impl ShardRunner {
             compressed_idle: false,
             paused_by_stream: false,
             paused_by_raw_flow: false,
-            paused_by_raw_inflight: false,
-            raw_output_inflight: Arc::new(AtomicUsize::new(0)),
-            terminating_since: None,
-            escalated_sigkill: false,
+            paused_by_pty_inflight: false,
+            pty_inflight: Arc::new(AtomicUsize::new(0)),
+            ending: None,
             view_slot_free: HashSet::new(),
             raw_output_subs: HashSet::new(),
             image_scanner,
@@ -230,6 +229,7 @@ impl ShardRunner {
             pending_image_tail: Vec::new(),
             reaped_exit: None,
             exit_drain: None,
+            wait_holds: std::collections::HashMap::new(),
         };
 
         // Persist any restored image blobs BEFORE starting segment 0's KeyframeV2 via the unified
@@ -382,10 +382,9 @@ impl ShardRunner {
                 compressed_idle: false,
                 paused_by_stream: false,
                 paused_by_raw_flow: false,
-                paused_by_raw_inflight: false,
-                raw_output_inflight: Arc::new(AtomicUsize::new(0)),
-                terminating_since: None,
-                escalated_sigkill: false,
+                paused_by_pty_inflight: false,
+                pty_inflight: Arc::new(AtomicUsize::new(0)),
+                ending: None,
                 view_slot_free: HashSet::new(),
                 raw_output_subs: HashSet::new(),
                 image_scanner: None,
@@ -395,6 +394,7 @@ impl ShardRunner {
                 pending_image_tail: Vec::new(),
                 reaped_exit: None,
                 exit_drain: None,
+                wait_holds: std::collections::HashMap::new(),
             },
         );
         self.load.store(self.sessions.len(), Ordering::Relaxed);
@@ -517,7 +517,7 @@ impl ShardRunner {
             self.send_no_such_session(conn, req_id, permit);
             return;
         }
-        self.initiate_session_termination(session_id);
+        self.end_session(session_id, End::Kill);
         self.send_ok(conn, StreamId::CONTROL, req_id, permit);
     }
 

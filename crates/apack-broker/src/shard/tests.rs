@@ -2,8 +2,6 @@
 
 #[cfg(all(test, windows))]
 mod win_shard_tests {
-    use std::collections::VecDeque;
-
     use apack_core::marks::MarksMode;
     use apack_core::vt::VtEngine;
     use apack_os::pty::{PtySpawnConfig, spawn_pty};
@@ -36,7 +34,7 @@ mod win_shard_tests {
         )));
 
         // 2. maybe_wait_win_mailbox skips wait when exhausted_quantum == true, waits when false
-        let mb = Arc::new(Mutex::new(ShardMailboxState { queue: VecDeque::new(), woken: false }));
+        let mb = Arc::new(Mutex::new(ShardMailboxState::default()));
         let cv = Arc::new(Condvar::new());
         let t_skip = Instant::now();
         maybe_wait_win_mailbox(true, &mb, &cv, Duration::from_secs(2));
@@ -69,12 +67,14 @@ mod win_shard_tests {
             fg_worker: None,
             fg_inflight: HashSet::new(),
             fg_pending: HashMap::new(),
-            raw_output_inflight: Arc::new(AtomicUsize::new(0)),
+            pty_inflight: Arc::new(AtomicUsize::new(0)),
+            inflight_drained: Arc::new(|| {}),
             sessions: HashMap::new(),
             cond: Arc::clone(&cv),
             total_pty_bytes: 0,
             running: true,
             tearing_down_all: false,
+            detached_before_attach: HashSet::new(),
         };
         assert!(!runner.drain_windows_ptys(1));
 
@@ -118,10 +118,9 @@ mod win_shard_tests {
                 compressed_idle: false,
                 paused_by_stream: paused,
                 paused_by_raw_flow: false,
-                paused_by_raw_inflight: false,
-                raw_output_inflight: Arc::new(AtomicUsize::new(0)),
-                terminating_since: None,
-                escalated_sigkill: false,
+                paused_by_pty_inflight: false,
+                pty_inflight: Arc::new(AtomicUsize::new(0)),
+                ending: None,
                 view_slot_free: HashSet::new(),
                 raw_output_subs: HashSet::new(),
                 image_scanner: None,
@@ -131,6 +130,7 @@ mod win_shard_tests {
                 pending_image_tail: Vec::new(),
                 reaped_exit: None,
                 exit_drain: None,
+                wait_holds: HashMap::new(),
             }
         };
 
@@ -200,11 +200,11 @@ mod win_shard_tests {
         let drain_now = Instant::now();
         live_sess.paused_by_stream = true;
         live_sess.paused_by_raw_flow = true;
-        live_sess.paused_by_raw_inflight = true;
+        live_sess.paused_by_pty_inflight = true;
         assert_eq!(finish_or_begin_win_exit_drain(&mut live_sess, (Some(42), None), drain_now), None);
         assert!(!live_sess.paused_by_stream);
         assert!(!live_sess.paused_by_raw_flow);
-        assert!(!live_sess.paused_by_raw_inflight);
+        assert!(!live_sess.paused_by_pty_inflight);
         let drain_state = live_sess.exit_drain.as_ref().expect("exit_drain set");
         assert_eq!(drain_state.code, Some(42));
         assert_eq!(drain_state.deadline, drain_now + WIN_CONPTY_DRAIN_TIMEOUT);
@@ -319,7 +319,8 @@ mod image_source_shard_tests {
             fg_worker: None,
             fg_inflight: HashSet::new(),
             fg_pending: HashMap::new(),
-            raw_output_inflight: Arc::new(AtomicUsize::new(0)),
+            pty_inflight: Arc::new(AtomicUsize::new(0)),
+            inflight_drained: Arc::new(|| {}),
             sessions: HashMap::new(),
             #[cfg(unix)]
             poller,
@@ -334,6 +335,7 @@ mod image_source_shard_tests {
             total_pty_bytes: 0,
             running: true,
             tearing_down_all: false,
+            detached_before_attach: HashSet::new(),
         };
         (runner, rrx)
     }
@@ -376,10 +378,9 @@ mod image_source_shard_tests {
                 compressed_idle: false,
                 paused_by_stream: false,
                 paused_by_raw_flow: false,
-                paused_by_raw_inflight: false,
-                raw_output_inflight: Arc::new(AtomicUsize::new(0)),
-                terminating_since: None,
-                escalated_sigkill: false,
+                paused_by_pty_inflight: false,
+                pty_inflight: Arc::new(AtomicUsize::new(0)),
+                ending: None,
                 view_slot_free: HashSet::new(),
                 raw_output_subs: HashSet::new(),
                 image_scanner,
@@ -389,6 +390,7 @@ mod image_source_shard_tests {
                 pending_image_tail: Vec::new(),
                 reaped_exit: None,
                 exit_drain: None,
+                wait_holds: HashMap::new(),
             },
         );
     }
@@ -553,7 +555,7 @@ mod image_source_shard_tests {
             assert_eq!(runner.sessions[&sid].machine.vt().images().len(), 3);
         }
 
-        // 9. Stale ticket rejection + `None` (timeout/circuit-breaker) refusal + `initiate_session_termination` cancel.
+        // 9. Stale ticket rejection + `None` (timeout/circuit-breaker) refusal + `end_session` cancel.
         {
             let sess = runner.sessions.get_mut(&sid).unwrap();
             sess.image_ticket = 500;
@@ -580,7 +582,7 @@ mod image_source_shard_tests {
         // any open APC in `libghostty-vt` via CAN (0x18) so subsequent teardown text still renders!
         runner.ingest_pty_bytes(sid, b"\x1b_Ga=T,f=32,s=2,v=2,t=f;L2E=");
         assert!(runner.sessions[&sid].image_scanner.as_ref().is_some_and(ImageScanner::reading));
-        runner.initiate_session_termination(sid);
+        runner.end_session(sid, End::Kill);
         {
             let sess = &runner.sessions[&sid];
             assert!(sess.pending_image.is_none());
@@ -607,7 +609,7 @@ mod image_source_shard_tests {
             });
             sess.pending_image_tail = b"DROPPED".to_vec();
         }
-        runner.initiate_session_termination(sid2);
+        runner.end_session(sid2, End::Kill);
         {
             let sess = &runner.sessions[&sid2];
             assert!(sess.pending_image.is_none());
@@ -684,7 +686,7 @@ mod image_source_shard_tests {
             runner.fg_pending.contains_key(&sid2),
             "Full fg_tx must retain pending items instead of faking Unknown"
         );
-        assert!(runner.mailbox.lock().unwrap().queue.is_empty(), "Full fg_tx must NOT queue fallback Unknown");
+        assert!(runner.mailbox.lock().unwrap().is_empty(), "Full fg_tx must NOT queue fallback Unknown");
 
         // Drain slot-a from fg_rx:
         let first = fg_rx.try_recv().expect("first fg verify queued");
@@ -733,7 +735,7 @@ mod image_source_shard_tests {
         drop(fg_rx2);
         runner.fg_pending.entry(sid).or_default().insert(String::new(), (9, String::from("sh")));
         runner.flush_pending_fg_verify(sid);
-        let fb = runner.mailbox.lock().unwrap().queue.pop_front().expect("disconnected fg_tx queues fallback").0;
+        let fb = runner.mailbox.lock().unwrap().pop_front().expect("disconnected fg_tx queues fallback").0;
         assert!(matches!(
             fb,
             ShardCmd::ForegroundVerified { session_id, ref results, from_worker: false }
@@ -796,58 +798,49 @@ mod image_source_shard_tests {
         );
         assert!(runner.sessions[&sid].view_slot_free.contains(&a2));
 
-        // 3. PublishRawOutput in-flight backpressure pauses PTY at high-water and resumes via RawOutputDrained / Tier 2 (`H6`):
+        // 3. PublishRawOutput in-flight backpressure pauses PTY at high-water and resumes via PtyInflightDrained / Tier 2 (`H6`):
         while rrx.try_recv().is_ok() {}
         // Small chunk below high-water must NOT pause PTY!
         runner.ingest_pty_bytes(sid, b"small");
-        assert!(!runner.sessions[&sid].paused_by_raw_inflight, "small chunk must not pause PTY");
-        while let Ok(ev) = rrx.try_recv() {
-            if let ReactorEvent::PublishRawOutput { bytes, session_inflight, shard_inflight, .. } = ev {
-                session_inflight.fetch_sub(bytes.len(), Ordering::AcqRel);
-                shard_inflight.fetch_sub(bytes.len(), Ordering::AcqRel);
-            }
-        }
+        assert!(!runner.sessions[&sid].paused_by_pty_inflight, "small chunk must not pause PTY");
+        // Dropping each event releases any in-flight credit it carries.
+        while rrx.try_recv().is_ok() {}
         // High-water chunk during termination must NOT pause PTY (prevents ttydrain deadlock)!
-        runner.sessions.get_mut(&sid).unwrap().terminating_since = Some(Instant::now());
-        let big_chunk = vec![b'X'; protocol::RAW_OUTPUT_SESSION_HIGH_WATER];
+        runner.sessions.get_mut(&sid).unwrap().ending = Some(Ending::new(End::HangUp, Instant::now()));
+        let big_chunk = vec![b'X'; protocol::PTY_INFLIGHT_SESSION_HIGH_WATER];
         runner.ingest_pty_bytes(sid, &big_chunk);
-        assert!(!runner.sessions[&sid].paused_by_raw_inflight, "terminating session must not pause PTY");
-        while let Ok(ev) = rrx.try_recv() {
-            if let ReactorEvent::PublishRawOutput { bytes, session_inflight, shard_inflight, .. } = ev {
-                session_inflight.fetch_sub(bytes.len(), Ordering::AcqRel);
-                shard_inflight.fetch_sub(bytes.len(), Ordering::AcqRel);
-            }
-        }
-        runner.sessions.get_mut(&sid).unwrap().terminating_since = None;
+        assert!(!runner.sessions[&sid].paused_by_pty_inflight, "terminating session must not pause PTY");
+        // Dropping each event releases any in-flight credit it carries.
+        while rrx.try_recv().is_ok() {}
+        runner.sessions.get_mut(&sid).unwrap().ending = None;
 
-        // Live session hitting high-water pauses PTY, stays paused under RawOutputDrained & Tier 2 while still >= high-water,
+        // Live session hitting high-water pauses PTY, stays paused under PtyInflightDrained & Tier 2 while still >= high-water,
         // and resumes once counters drop below cap!
         runner.ingest_pty_bytes(sid, &big_chunk);
-        assert!(runner.sessions[&sid].paused_by_raw_inflight, "must pause PTY at raw high-water");
+        assert!(runner.sessions[&sid].paused_by_pty_inflight, "must pause PTY at raw high-water");
         assert!(runner.sessions[&sid].is_pty_paused());
-        runner.handle_cmd(ShardCmd::RawOutputDrained, None);
-        assert!(runner.sessions[&sid].paused_by_raw_inflight, "must stay paused while inflight >= high-water");
+        runner.handle_cmd(ShardCmd::PtyInflightDrained, None);
+        assert!(runner.sessions[&sid].paused_by_pty_inflight, "must stay paused while inflight >= high-water");
         runner.run_tier2(TimestampMs::from_millis(5));
-        assert!(runner.sessions[&sid].paused_by_raw_inflight, "Tier 2 must not unpause while inflight >= high-water");
+        assert!(runner.sessions[&sid].paused_by_pty_inflight, "Tier 2 must not unpause while inflight >= high-water");
 
         let mut saw_raw = false;
         while let Ok(ev) = rrx.try_recv() {
-            if let ReactorEvent::PublishRawOutput { session, bytes, session_inflight, shard_inflight } = ev {
+            if let ReactorEvent::PublishRawOutput { session, bytes, credit } = ev {
                 assert_eq!(session, sid);
                 assert_eq!(bytes.len(), big_chunk.len());
-                session_inflight.fetch_sub(bytes.len(), Ordering::AcqRel);
-                shard_inflight.fetch_sub(bytes.len(), Ordering::AcqRel);
+                assert_eq!(credit.bytes(), big_chunk.len());
                 saw_raw = true;
             }
         }
         assert!(saw_raw);
-        runner.handle_cmd(ShardCmd::RawOutputDrained, None);
-        assert!(!runner.sessions[&sid].paused_by_raw_inflight, "RawOutputDrained must unpause PTY");
+        runner.handle_cmd(ShardCmd::PtyInflightDrained, None);
+        assert!(!runner.sessions[&sid].paused_by_pty_inflight, "PtyInflightDrained must unpause PTY");
 
         // Also verify Tier 2 safety net unpauses if counter dropped below cap.
-        runner.sessions.get_mut(&sid).unwrap().paused_by_raw_inflight = true;
+        runner.sessions.get_mut(&sid).unwrap().paused_by_pty_inflight = true;
         runner.run_tier2(TimestampMs::from_millis(10));
-        assert!(!runner.sessions[&sid].paused_by_raw_inflight, "Tier 2 must unpause drained raw inflight");
+        assert!(!runner.sessions[&sid].paused_by_pty_inflight, "Tier 2 must unpause drained raw inflight");
     }
 
     #[test]
@@ -917,7 +910,7 @@ mod image_source_shard_tests {
             )
         });
         let exit_pos =
-            events.iter().position(|e| matches!(e, ReactorEvent::SendMsg { msg: BrokerMsg::Exited { .. }, .. }));
+            events.iter().position(|e| matches!(e, ReactorEvent::PushEvent { msg: BrokerMsg::Exited { .. }, .. }));
         assert!(frame_pos.is_some(), "expected full_sync final frame containing EXIT_FINAL");
         assert!(exit_pos.is_some(), "expected Exited message");
         assert!(frame_pos.unwrap() < exit_pos.unwrap(), "final frame must precede Exited");
@@ -1476,16 +1469,16 @@ mod image_source_shard_tests {
         assert_eq!(super::super::lifecycle::take_ready_exit_drain(&mut drain_eof, true, base), Some((Some(0), None)));
 
         // 5. `is_pty_paused`, `compute_wait_timeout` & `run_tier2` cover `exit_drain.is_some()`
-        //    and `terminating_since.is_some()` when `child` is `None` (post-reap ConPTY drain state).
+        //    and `ending.is_some()` when `child` is `None` (post-reap ConPTY drain state).
         let sid_drain = SessionId::new(44).unwrap();
         insert_image_session(&mut runner, sid_drain, false);
         {
             let sess = runner.sessions.get_mut(&sid_drain).unwrap();
             sess.paused_by_stream = true;
             assert!(sess.is_pty_paused());
-            sess.terminating_since = Some(Instant::now());
-            assert!(!sess.is_pty_paused(), "terminating_since must override flow-control pause");
-            sess.terminating_since = None;
+            sess.ending = Some(Ending::new(End::HangUp, Instant::now()));
+            assert!(!sess.is_pty_paused(), "an ending must override flow-control pause");
+            sess.ending = None;
             assert!(sess.is_pty_paused());
             sess.exit_drain = Some(super::super::ExitDrainState {
                 code: Some(9),
@@ -2085,5 +2078,331 @@ mod image_source_shard_tests {
         sess.install_restored_engine(fresh_engine, &slice, None, true, &mut fx);
         assert!(!sess.compressed_idle, "installing a fresh restored engine must reset compressed_idle");
         assert!(sess.last_activity > stale, "installing a fresh restored engine must refresh last_activity");
+    }
+
+    /// Audit M1: Tier 0 runs lifecycle commands ahead of any client backlog, serves clients
+    /// round-robin in bounded batches, and drops what a closed connection still has queued.
+    #[test]
+    fn audit_m1_tier0_runs_lifecycle_first_and_bounds_client_batches_fairly() {
+        let (mut runner, rrx) = make_test_runner();
+        let missing = SessionId::new(999).unwrap();
+        let a = ConnId::new(1).unwrap();
+        let b = ConnId::new(2).unwrap();
+        let owns = |conn, n| ShardCmd::Owns {
+            session_id: missing,
+            conn,
+            req_id: RequestId::from_raw(n),
+            pid: SignalTarget::new(1234).unwrap(),
+        };
+        let replies_to = |rrx: &mpsc::Receiver<ReactorEvent>| -> Vec<ConnId> {
+            std::iter::from_fn(|| rrx.try_recv().ok())
+                .filter_map(|e| match e {
+                    ReactorEvent::SendMsg { conn, .. } => Some(conn),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        {
+            let mut mb = ShardMailboxState::default();
+            assert!(mb.is_empty());
+            mb.push_back(ShardCmd::PtyInflightDrained, None);
+            assert!(!mb.is_empty(), "a priority command is something queued");
+            let _ = mb.pop_front();
+            mb.push_back(owns(a, 1), None);
+            assert!(!mb.is_empty(), "a client command is something queued");
+            let _ = mb.pop_front();
+            assert!(mb.is_empty());
+            // Taking one connection's commands leaves the others' reachable, in order.
+            mb.push_back(owns(a, 2), None);
+            mb.push_back(owns(b, 3), None);
+            mb.push_back(owns(a, 4), None);
+            assert_eq!(mb.take_client_commands(a).len(), 2);
+            assert!(matches!(mb.pop_client(), Some((ShardCmd::Owns { conn, .. }, _)) if conn == b));
+            assert!(mb.pop_client().is_none());
+            assert!(mb.is_empty());
+
+            // A client's `Kill` waits behind what it sent before, overtaking no request of its own,
+            // and still runs once the client is gone.
+            let kill = |conn, n| ShardCmd::Kill { session_id: missing, conn, req_id: RequestId::from_raw(n) };
+            mb.push_back(owns(a, 5), None);
+            mb.push_back(kill(a, 6), None);
+            assert_eq!(mb.priority_len(), 0, "a client's Kill is in its own lane");
+            assert!(
+                matches!(mb.pop_front(), Some((ShardCmd::Owns { req_id, .. }, _)) if req_id == RequestId::from_raw(5))
+            );
+            assert!(
+                matches!(mb.pop_front(), Some((ShardCmd::Kill { req_id, .. }, _)) if req_id == RequestId::from_raw(6))
+            );
+            mb.push_back(owns(a, 7), None);
+            mb.push_back(kill(a, 8), None);
+            assert_eq!(mb.take_client_commands(a).len(), 1, "what the client asked of a session outlives it");
+            assert!(
+                matches!(mb.pop_front(), Some((ShardCmd::Kill { req_id, .. }, _)) if req_id == RequestId::from_raw(8))
+            );
+            assert!(mb.is_empty());
+        }
+
+        // One connection's backlog of 1000 commands, then one command from another connection.
+        {
+            let mut mb = runner.mailbox.lock().unwrap();
+            for n in 0..1000 {
+                mb.push_back(owns(a, n), None);
+            }
+            mb.push_back(owns(b, 5000), None);
+        }
+        runner.drain_mailbox();
+        let first_turn = replies_to(&rrx);
+        assert!(
+            !first_turn.is_empty() && first_turn.len() <= MAX_CLIENT_CMDS_PER_TURN,
+            "{} commands in one turn",
+            first_turn.len()
+        );
+        assert!(first_turn.contains(&b), "the second connection is served in the first turn, not behind the backlog");
+
+        // A lifecycle command queued behind the backlog runs first in the next turn.
+        runner.mailbox.lock().unwrap().push_back(ShardCmd::Shutdown, None);
+        runner.drain_mailbox();
+        assert!(!runner.running, "Shutdown must run in the turn after it is queued");
+        assert!(replies_to(&rrx).is_empty(), "no client command may run ahead of a queued Shutdown");
+
+        // The connection closes: what it still has queued is dropped, a queued Spawn excepted.
+        runner.running = true;
+        {
+            let mut mb = runner.mailbox.lock().unwrap();
+            mb.push_back(
+                ShardCmd::Spawn {
+                    session_id: SessionId::new(7).unwrap(),
+                    conn: a,
+                    req_id: RequestId::from_raw(9000),
+                    spec: Box::new(apack_proto::messages::SpawnSpec {
+                        argv: vec![String::from("/nonexistent/apack-test-binary")],
+                        cwd: None,
+                        env: Vec::new(),
+                        size: GridSize::new(80, 24).unwrap(),
+                        cell_px: CellPx::default(),
+                        scrollback_limit: 10,
+                        marks_key: None,
+                        resize_policy: ResizePolicy::LatestActive,
+                        record_dir: None,
+                        restore_from: None,
+                        image_files: false,
+                        kept: true,
+                    }),
+                },
+                None,
+            );
+            mb.push_back(ShardCmd::CancelConnWaiters { conn: a }, None);
+        }
+        runner.drain_mailbox();
+        let after_close: Vec<ReactorEvent> = std::iter::from_fn(|| rrx.try_recv().ok()).collect();
+        assert!(
+            !after_close.iter().any(|e| matches!(
+                e,
+                ReactorEvent::SendMsg { msg: BrokerMsg::Error { code: ErrorCode::NoSuchSession, .. }, .. }
+            )),
+            "a closed connection's queued requests must not run"
+        );
+        assert!(
+            after_close
+                .iter()
+                .any(|e| matches!(e, ReactorEvent::SpawnOrRewindFailed | ReactorEvent::SessionRegistered { .. })),
+            "a closed connection's queued Spawn still runs"
+        );
+        assert!(runner.mailbox.lock().unwrap().is_empty());
+    }
+
+    /// Audit M1: a `Detach` (priority lane) that overtakes its own still-queued `Attach` (client
+    /// lane) leaves the stream detached, and the `Attach` is still answered.
+    #[test]
+    fn audit_m1_detach_overtaking_its_attach_leaves_the_stream_detached() {
+        use apack_proto::types::{NonZeroStreamId, SubFlags};
+
+        let (mut runner, rrx) = make_test_runner();
+        let sid = SessionId::new(30).unwrap();
+        insert_image_session(&mut runner, sid, false);
+        let conn = ConnId::new(1).unwrap();
+        let stream_id = NonZeroStreamId::new(1).unwrap();
+        let attachment_id = StreamAttachmentId::new(5).unwrap();
+        {
+            let mut mb = runner.mailbox.lock().unwrap();
+            mb.push_back(
+                ShardCmd::Attach {
+                    session_id: sid,
+                    conn,
+                    req_id: RequestId::from_raw(1),
+                    stream_id,
+                    attachment_id,
+                    flags: SubFlags::from_bits(SubFlags::VIEW | SubFlags::EVENTS).unwrap(),
+                    initial_viewport: None,
+                },
+                None,
+            );
+            mb.push_back(ShardCmd::Detach { session_id: sid, conn, stream_id, attachment_id }, None);
+        }
+        runner.drain_mailbox();
+        let events: Vec<ReactorEvent> = std::iter::from_fn(|| rrx.try_recv().ok()).collect();
+        assert!(
+            events.iter().any(|e| matches!(e, ReactorEvent::SendMsg { msg: BrokerMsg::Attached { .. }, .. })),
+            "the overtaken Attach is still answered"
+        );
+        let sess = &runner.sessions[&sid];
+        assert_eq!(sess.machine.attachment_of((conn, stream_id)), None, "the stream must end up detached");
+        assert!(!sess.view_slot_free.contains(&attachment_id));
+        assert!(runner.detached_before_attach.is_empty());
+    }
+
+    /// Audit M1: a client batch always runs its first command, and stops once a priority command
+    /// is waiting or the turn's time budget is spent.
+    #[test]
+    fn audit_m1_client_batch_stops_for_priority_work_and_the_time_budget() {
+        let budget = Duration::from_millis(8);
+        assert!(!client_batch_done(0, 1, budget * 10), "the first command of a turn always runs");
+        assert!(!client_batch_done(5, 0, Duration::ZERO));
+        assert!(client_batch_done(5, 1, Duration::ZERO), "priority work waiting ends the batch");
+        assert!(client_batch_done(5, 0, budget), "the time budget ends the batch");
+        assert!(!client_batch_done(5, 0, budget - Duration::from_millis(1)));
+    }
+
+    /// Audit M1/M3: a `Detach` for an attachment that is neither attached nor queued leaves no
+    /// tombstone, and a closed connection's tombstones and wait holds go while others' stay.
+    #[test]
+    fn audit_m1_closed_connection_state_is_dropped_for_that_connection_only() {
+        use apack_proto::types::NonZeroStreamId;
+
+        let (mut runner, _rrx) = make_test_runner();
+        let sid = SessionId::new(40).unwrap();
+        insert_image_session(&mut runner, sid, false);
+        let (a, b) = (ConnId::new(1).unwrap(), ConnId::new(2).unwrap());
+        let stream_id = NonZeroStreamId::new(1).unwrap();
+        runner.handle_cmd(
+            ShardCmd::Detach {
+                session_id: sid,
+                conn: a,
+                stream_id,
+                attachment_id: StreamAttachmentId::new(9).unwrap(),
+            },
+            None,
+        );
+        assert!(runner.detached_before_attach.is_empty(), "nothing to overtake: no tombstone");
+
+        let att = |n| StreamAttachmentId::new(n).unwrap();
+        runner.detached_before_attach.insert((a, att(1)));
+        runner.detached_before_attach.insert((b, att(2)));
+        let counter = Arc::new(AtomicUsize::new(0));
+        let hold = || Arc::new(ShardCmdPermit::try_acquire(&counter, 10).unwrap());
+        let sess = runner.sessions.get_mut(&sid).unwrap();
+        sess.wait_holds.insert((a, RequestId::from_raw(1)), hold());
+        sess.wait_holds.insert((b, RequestId::from_raw(2)), hold());
+        runner.handle_cmd(ShardCmd::CancelConnWaiters { conn: a }, None);
+        assert_eq!(runner.detached_before_attach.iter().copied().collect::<Vec<_>>(), vec![(b, att(2))]);
+        let holds: Vec<_> = runner.sessions[&sid].wait_holds.keys().copied().collect();
+        assert_eq!(holds, vec![(b, RequestId::from_raw(2))]);
+        assert_eq!(counter.load(Ordering::SeqCst), 1, "the closed connection's hold is released");
+    }
+
+    /// Audit H4: only a `Kill` turns a hang-up into a kill. A second hang-up leaves it a hang-up (which
+    /// spares the session's `setsid` jobs), and a hang-up after a kill leaves it a kill. The session
+    /// has no process, so nothing is signalled.
+    #[test]
+    fn audit_h4_only_a_kill_turns_a_hang_up_into_a_kill() {
+        let (mut runner, _rx) = make_test_runner();
+        let sid = SessionId::new(1).unwrap();
+        insert_image_session(&mut runner, sid, false);
+        let end_of = |runner: &ShardRunner| runner.sessions[&sid].ending.as_ref().map(|e| e.end);
+        runner.end_session(sid, End::HangUp);
+        assert_eq!(end_of(&runner), Some(End::HangUp));
+        runner.end_session(sid, End::HangUp);
+        assert_eq!(end_of(&runner), Some(End::HangUp), "a second hang-up is still a hang-up");
+        runner.end_session(sid, End::Kill);
+        assert_eq!(end_of(&runner), Some(End::Kill));
+        runner.end_session(sid, End::HangUp);
+        assert_eq!(end_of(&runner), Some(End::Kill), "a hang-up after a kill leaves it a kill");
+    }
+
+    /// Audit H4: what each tick of an ending does, by verb, over every combination of its inputs.
+    #[test]
+    fn audit_h4_ending_ticks_decide_waits_sweeps_and_finishes() {
+        use super::super::lifecycle::{
+            HangUpTick, KillTick, hang_up_tick, kill_tick, sweep_due, sweep_kills_leader_group, sweep_reach,
+        };
+        use apack_os::signal::Reach;
+
+        // Windows: the leader still there is killed once, from the moment the grace is over.
+        let (begun, grace) = (Instant::now(), Duration::from_secs(2));
+        assert!(!sweep_due(begun, begun, grace, false));
+        assert!(!sweep_due(begun, begun + grace - Duration::from_nanos(1), grace, false));
+        assert!(sweep_due(begun, begun + grace, grace, false), "at the grace, not after it");
+        assert!(sweep_due(begun, begun + grace * 3, grace, false));
+        assert!(!sweep_due(begun, begun + grace, grace, true), "the sweep runs once");
+        assert!(!sweep_due(begun + grace, begun, grace, false), "a clock read before the start is no time at all");
+
+        // Hang-up: wait while the leader is there, sweep once at the grace, finish when it has gone.
+        assert_eq!(hang_up_tick(true, false, false), HangUpTick::Wait);
+        assert_eq!(hang_up_tick(true, true, false), HangUpTick::SweepThenWait);
+        assert_eq!(hang_up_tick(true, true, true), HangUpTick::Wait, "the sweep runs once");
+        for (grace_over, swept) in [(false, false), (true, false), (true, true)] {
+            assert_eq!(hang_up_tick(false, grace_over, swept), HangUpTick::Finish);
+        }
+
+        let tick = |rescan, sweep, finish| KillTick { rescan, sweep, finish };
+        // Kill, leader still there: wait, sweeping once at the grace.
+        assert_eq!(kill_tick(true, true, false, false, false), tick(false, false, false));
+        assert_eq!(kill_tick(true, false, false, false, false), tick(false, false, false));
+        assert_eq!(kill_tick(true, true, false, true, false), tick(false, true, false));
+        assert_eq!(kill_tick(true, false, false, true, false), tick(false, true, false));
+        assert_eq!(kill_tick(true, true, false, true, true), tick(false, false, false));
+        // Leader gone, members still running: wait inside the grace, sweep and finish at it.
+        assert_eq!(kill_tick(false, true, false, false, false), tick(false, false, false));
+        assert_eq!(kill_tick(false, true, false, true, false), tick(false, true, true));
+        assert_eq!(kill_tick(false, true, false, true, true), tick(false, false, true));
+        // Leader gone, no member left: rescan; finish if the rescan finds nothing.
+        assert_eq!(kill_tick(false, false, false, false, false), tick(true, false, true));
+        assert_eq!(
+            kill_tick(false, false, true, false, false),
+            tick(true, false, false),
+            "a late member is waited for"
+        );
+        assert_eq!(kill_tick(false, false, true, true, false), tick(true, true, true));
+        // After the sweep there is no rescan, and the session finishes once the leader has gone.
+        assert_eq!(kill_tick(false, false, true, true, true), tick(false, false, true));
+
+        use super::super::lifecycle::kill_needs_rescan;
+        assert!(kill_needs_rescan(false, false, false));
+        assert!(!kill_needs_rescan(true, false, false));
+        assert!(!kill_needs_rescan(false, true, false));
+        assert!(!kill_needs_rescan(false, false, true));
+
+        assert_eq!(sweep_reach(true), Reach::Tree);
+        assert_eq!(sweep_reach(false), Reach::Session);
+        assert!(sweep_kills_leader_group(End::Kill, false));
+        assert!(sweep_kills_leader_group(End::Kill, true));
+        assert!(sweep_kills_leader_group(End::HangUp, true));
+        assert!(!sweep_kills_leader_group(End::HangUp, false), "a hang-up never kills a group whose leader left");
+    }
+
+    /// Audit M1: joining a shard thread is bounded; a thread still running at the deadline is left.
+    #[cfg(unix)]
+    #[test]
+    fn audit_m1_shard_join_is_bounded() {
+        let (mut handle, _mailbox) = ShardHandle::dummy_for_test();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let exited = Arc::clone(&handle.exited);
+        handle.thread = Some(std::thread::spawn(move || {
+            let _exited = protocol::ExitedOnDrop(exited);
+            let _ = release_rx.recv();
+        }));
+        let started = Instant::now();
+        assert!(!handle.join_until(Instant::now() + Duration::from_millis(100)), "a stuck shard is not waited for");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(handle.thread.is_none());
+        drop(release_tx);
+
+        let (mut handle, _mailbox) = ShardHandle::dummy_for_test();
+        let exited = Arc::clone(&handle.exited);
+        handle.thread = Some(std::thread::spawn(move || {
+            let _exited = protocol::ExitedOnDrop(exited);
+        }));
+        assert!(handle.join_until(Instant::now() + Duration::from_secs(5)), "an exiting shard is joined");
     }
 }

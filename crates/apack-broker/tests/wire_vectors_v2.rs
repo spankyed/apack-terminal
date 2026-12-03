@@ -490,6 +490,7 @@ fn build_broker_vectors() -> Vec<BrokerVector> {
                         name: Some(String::from("cargo")),
                     }),
                     created_ms: 1_700_000_000_000,
+                    dropped_events: 12,
                 }],
             },
         },
@@ -760,7 +761,17 @@ fn build_broker_vectors() -> Vec<BrokerVector> {
             name: "exited",
             stream_id: s3,
             req_id: push,
-            msg: BrokerMsg::Exited { exit_code: Some(0), signal: None },
+            msg: BrokerMsg::Exited { exit_code: Some(0), signal: None, survivors: Vec::new() },
+        },
+        BrokerVector {
+            name: "exited_with_survivors",
+            stream_id: s3,
+            req_id: push,
+            msg: BrokerMsg::Exited {
+                exit_code: None,
+                signal: Some(String::from("SIGHUP")),
+                survivors: vec![SignalTarget::new(4242).unwrap(), SignalTarget::new(70_000).unwrap()],
+            },
         },
         BrokerVector {
             name: "output",

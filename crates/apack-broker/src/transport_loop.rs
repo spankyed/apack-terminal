@@ -45,9 +45,7 @@ use interprocess::local_socket::traits::Listener as _;
 use crate::config::BrokerConfig;
 #[cfg(unix)]
 use crate::fill_random;
-use crate::shard::{
-    ReactorEvent, ShardCmd, ShardCmdPermit, ShardHandle, ShardShared, should_notify_raw_drained, spawn_shard,
-};
+use crate::shard::{ReactorEvent, SHARD_JOIN_TIMEOUT, ShardCmd, ShardCmdPermit, ShardHandle, ShardShared, spawn_shard};
 #[cfg(windows)]
 use crate::transport_windows::{
     DrainingWinConn, MAX_WIN_EVENTS_PER_TURN, WIN_EVENT_CHANNEL_CAP, WinConnHandle, WinTransportEvent, clamp_win_wait,
@@ -64,6 +62,9 @@ pub(crate) const MAX_SHARD_EVENTS_PER_TURN: usize = 256;
 /// Maximum client-initiated bulk/control commands one connection may have queued/executing in shards
 /// (and shard->reactor replies) at once.
 pub(crate) const MAX_INFLIGHT_SHARD_CMDS_PER_CONN: usize = 1_024;
+
+/// Most `Wait`s one connection may have registered and unanswered at once.
+pub(crate) const MAX_PENDING_WAITS_PER_CONN: usize = 1_024;
 
 /// Dedicated in-flight permit cap for interactive input (`Key`/`Text`/`Pointer`/`Focus`/`ViewportHint`)
 /// so bulk RPC bursts (`FetchRows`, `GetImageBlob`, etc.) can never reject typing with `Busy`.
@@ -152,6 +153,60 @@ pub(crate) fn pick_least_loaded_shard(shards: &[ShardHandle]) -> usize {
     shards.iter().enumerate().min_by_key(|(_, s)| s.session_load()).map_or(0, |(idx, _)| idx)
 }
 
+/// What a failed `accept()` means for the listener.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AcceptErrorAction {
+    /// The failure was this one connection's (`EINTR`, `ECONNABORTED`): accept the next.
+    Retry,
+    /// Nothing more is waiting (`EWOULDBLOCK`).
+    Done,
+    /// The listener itself is failing (`EMFILE`, `ENFILE`, or any other error): stop polling it
+    /// for [`ACCEPT_EMFILE_BACKOFF`] so a persistent error cannot spin the reactor.
+    BackOff,
+}
+
+/// Classifies a failed `accept()` ([`AcceptErrorAction`]).
+#[cfg(unix)]
+pub(crate) fn accept_error_action(err: &io::Error) -> AcceptErrorAction {
+    if is_fd_exhaustion_error(err) {
+        return AcceptErrorAction::BackOff;
+    }
+    match err.kind() {
+        io::ErrorKind::WouldBlock => AcceptErrorAction::Done,
+        io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted => AcceptErrorAction::Retry,
+        _ => AcceptErrorAction::BackOff,
+    }
+}
+
+/// Pause after a failed `poll()` (other than `EINTR`) before polling again (`50 ms`), so a
+/// persistent poll error cannot spin a reactor or shard thread.
+#[cfg(unix)]
+pub(crate) const POLL_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+
+/// Returns how long to pause after a `poll()` returned `result`: nothing on success or `EINTR`,
+/// [`POLL_ERROR_BACKOFF`] on any other error.
+#[cfg(unix)]
+pub(crate) fn poll_error_backoff<T>(result: &io::Result<T>) -> Option<Duration> {
+    match result {
+        Err(err) if err.kind() != io::ErrorKind::Interrupted => Some(POLL_ERROR_BACKOFF),
+        _ => None,
+    }
+}
+
+/// The deadline for joining every shard thread at exit, starting `now`.
+pub(crate) fn shard_join_deadline(now: Instant) -> Instant {
+    now + SHARD_JOIN_TIMEOUT
+}
+
+/// Returns `true` when the start grace should end the broker: no lifecycle client ever completed
+/// its handshake, the grace has passed, and no connection is open or draining. A client that
+/// connected within the grace (still handshaking, or an `inspect` mid-request) keeps the broker
+/// up until its connection closes, as v1 judged the grace on accept.
+pub(crate) fn start_grace_expired(ever_connected: bool, grace_passed: bool, no_connections: bool) -> bool {
+    !ever_connected && grace_passed && no_connections
+}
+
 /// Computes the next reactor poll/condvar wait duration from deadlines, start grace, and shutdown.
 pub(crate) fn reactor_wait_timeout(
     next_deadline: Option<TimestampMs>,
@@ -164,7 +219,9 @@ pub(crate) fn reactor_wait_timeout(
     if let Some(dl) = next_deadline {
         timeout = timeout.min(Duration::from_millis(dl.saturating_sub(now)));
     }
-    if !ever_connected {
+    // Once the grace has passed, what ends it is a connection closing (an event), not a timer: a
+    // zero wait here would spin while a client keeps its connection open.
+    if !ever_connected && !start_grace_rem.is_zero() {
         timeout = timeout.min(start_grace_rem);
     }
     if shutting_down {
@@ -381,6 +438,8 @@ pub(crate) struct ConnState {
     pub(crate) inflight_shard_cmds: Arc<AtomicUsize>,
     /// Number of interactive UI input commands (`Key`/`Text`/`Pointer`/`Focus`/`ViewportHint`) in flight.
     pub(crate) inflight_input_cmds: Arc<AtomicUsize>,
+    /// Number of registered `Wait`s from this connection not yet answered.
+    pub(crate) pending_waits: Arc<AtomicUsize>,
     /// Set once `ClientFin` arrived while in-flight shard commands were still pending.
     pub(crate) fin_pending: Arc<AtomicBool>,
 }
@@ -389,7 +448,9 @@ impl ConnState {
     pub(crate) fn has_inflight_cmds(&self) -> bool {
         // SeqCst Dekker pair with `ShardCmdPermit::drop` (`counter.fetch_sub(1, SeqCst)` +
         // `fin_pending.load(SeqCst)`).
-        self.inflight_shard_cmds.load(Ordering::SeqCst) != 0 || self.inflight_input_cmds.load(Ordering::SeqCst) != 0
+        self.inflight_shard_cmds.load(Ordering::SeqCst) != 0
+            || self.inflight_input_cmds.load(Ordering::SeqCst) != 0
+            || self.pending_waits.load(Ordering::SeqCst) != 0
     }
 }
 
@@ -505,6 +566,8 @@ pub(crate) fn run_control_reactor(
         #[cfg(unix)]
         listener,
         #[cfg(unix)]
+        socket_path: config.socket_path.clone(),
+        #[cfg(unix)]
         poller,
         #[cfg(unix)]
         token_to_conn: HashMap::new(),
@@ -552,8 +615,8 @@ pub(crate) fn run_control_reactor(
         state.core.poll_timers(now, &mut actions);
         state.execute_actions(actions, now);
 
-        // 4. Check start_grace (exit cleanly if no client ever connected).
-        if !state.ever_connected && state.started_at.elapsed() >= state.start_grace {
+        // 4. Check start_grace (exit cleanly if no client ever connected and none is connected now).
+        if state.start_grace_over() {
             state.begin_shutdown();
         }
 
@@ -592,8 +655,11 @@ pub(crate) fn run_control_reactor(
         #[cfg(unix)]
         {
             poll_events.clear();
-            if state.poller.poll(&mut poll_events, Some(wait_for)).is_ok() {
+            let polled = state.poller.poll(&mut poll_events, Some(wait_for));
+            if polled.is_ok() {
                 state.handle_unix_events(&poll_events);
+            } else if let Some(pause) = poll_error_backoff(&polled) {
+                std::thread::sleep(pause);
             }
         }
 
@@ -606,17 +672,19 @@ pub(crate) fn run_control_reactor(
     #[cfg(windows)]
     drop(win_ev_rx);
 
-    // Tear down all shards cleanly (sealing recordings and terminating remaining trees).
+    // Tear down all shards cleanly (sealing recordings and terminating remaining trees). Every
+    // shard is told first and all are waited for against one deadline, so a shard stuck in one
+    // long command cannot hold the broker's exit for longer than `SHARD_JOIN_TIMEOUT`.
+    for shard in &state.shards {
+        shard.request_shutdown();
+    }
+    let join_deadline = shard_join_deadline(Instant::now());
     for mut shard in state.shards.drain(..) {
-        shard.shutdown();
+        shard.join_until(join_deadline);
     }
     // Give healthy closing WAL workers a bounded window to finish their final segment seal on
     // broker shutdown without ever hanging on stalled storage (e.g. disconnected NFS/USB).
     let _ = wal_reaper.drain_bounded(Duration::from_secs(2));
-    #[cfg(unix)]
-    {
-        let _ = std::fs::remove_file(&config.socket_path);
-    }
     #[cfg(windows)]
     {
         // Drop our Arc<Listener> FIRST so if `accept_thread` already exited the pipe disappears
@@ -657,6 +725,8 @@ pub(crate) struct ReactorState {
     #[cfg(unix)]
     listener: Listener,
     #[cfg(unix)]
+    socket_path: String,
+    #[cfg(unix)]
     poller: PtyPoller,
     #[cfg(unix)]
     token_to_conn: HashMap<PollToken, ConnId>,
@@ -696,6 +766,15 @@ impl ReactorState {
         )
     }
 
+    /// [`start_grace_expired`] for this reactor's state.
+    pub(crate) fn start_grace_over(&self) -> bool {
+        start_grace_expired(
+            self.ever_connected,
+            self.started_at.elapsed() >= self.start_grace,
+            self.conns.is_empty() && !self.has_draining_conns(),
+        )
+    }
+
     fn has_draining_conns(&self) -> bool {
         #[cfg(unix)]
         {
@@ -728,13 +807,20 @@ impl ReactorState {
         self.reap_draining_win_conns();
     }
 
+    /// Starts shutting down, once: later calls do nothing.
     fn begin_shutdown(&mut self) {
+        if self.shutting_down {
+            return;
+        }
         self.shutting_down = true;
         self.shutdown_deadline
             .get_or_insert_with(|| compute_shutdown_deadline(Instant::now(), self.kill_escalate_after));
         self.shutdown_flag.store(true, Ordering::Release);
         #[cfg(unix)]
         {
+            // Unlinked now, not at exit, so a client connecting while sessions end fails at once
+            // (and `proxy` autostart starts a new broker) instead of waiting on a closed listener.
+            let _ = std::fs::remove_file(&self.socket_path);
             let _ = self.poller.deregister(LISTENER_TOKEN);
             for (tok, d) in self.draining_unix.drain() {
                 let _ = self.poller.deregister(tok);
@@ -884,21 +970,20 @@ impl ReactorState {
                             queued_frame_streams: HashMap::new(),
                             inflight_shard_cmds: Arc::new(AtomicUsize::new(0)),
                             inflight_input_cmds: Arc::new(AtomicUsize::new(0)),
+                            pending_waits: Arc::new(AtomicUsize::new(0)),
                             fin_pending: Arc::new(AtomicBool::new(false)),
                         },
                     );
                 }
-                Err(err) => {
-                    if is_fd_exhaustion_error(&err) {
+                Err(err) => match accept_error_action(&err) {
+                    AcceptErrorAction::Retry => continue,
+                    AcceptErrorAction::Done => break,
+                    AcceptErrorAction::BackOff => {
                         let _ = self.poller.deregister(LISTENER_TOKEN);
                         self.accept_backoff_until = Some(compute_accept_backoff_deadline(Instant::now()));
                         break;
                     }
-                    match classify_nonblocking_err(&err) {
-                        NonBlockErr::Interrupted => continue,
-                        NonBlockErr::WouldBlock | NonBlockErr::Fatal => break,
-                    }
-                }
+                },
             }
         }
     }
@@ -1383,6 +1468,37 @@ impl ReactorState {
         }
     }
 
+    /// Counts one more unanswered `Wait` for `conn`, or answers `Busy` past
+    /// [`MAX_PENDING_WAITS_PER_CONN`].
+    fn try_acquire_wait_hold(
+        &mut self,
+        conn: ConnId,
+        req_id: RequestId,
+        now: TimestampMs,
+    ) -> Option<Arc<ShardCmdPermit>> {
+        let (counter, fin_pending) =
+            self.conns.get(&conn).map(|c| (Arc::clone(&c.pending_waits), Arc::clone(&c.fin_pending)))?;
+        match ShardCmdPermit::try_acquire_with_wake(
+            &counter,
+            MAX_PENDING_WAITS_PER_CONN,
+            Some(fin_pending),
+            Some(Arc::clone(&self.wake_reactor)),
+        ) {
+            Some(hold) => Some(Arc::new(hold)),
+            None => {
+                self.enqueue_message_evicting(
+                    conn,
+                    StreamId::CONTROL,
+                    req_id,
+                    OutboundPriority::Control,
+                    BrokerMsg::Error { code: ErrorCode::Busy, message: String::from("too many pending waits") },
+                    now,
+                );
+                None
+            }
+        }
+    }
+
     fn try_acquire_shard_permit(
         &mut self,
         conn: ConnId,
@@ -1478,7 +1594,7 @@ impl ReactorState {
                     self.try_publish_or_stall_frame(conn, stream_id, attachment_id, session, frame, now);
                 }
             }
-            ReactorEvent::PublishRawOutput { session, bytes, session_inflight, shard_inflight } => {
+            ReactorEvent::PublishRawOutput { session, bytes, credit } => {
                 let len = bytes.len();
                 // Scale per confirmed `RAW_OUTPUT` stream on each connection by worst-case 3x
                 // invalid-UTF-8 (`U+FFFD`) expansion + chunk framing overhead.
@@ -1490,17 +1606,18 @@ impl ReactorState {
                     self.finish_evicted_stalled_frames(cid, &evicted);
                 }
                 self.execute_actions(actions, now);
-                let prev_sess = session_inflight.fetch_sub(len, Ordering::AcqRel);
-                let prev_shard = shard_inflight.fetch_sub(len, Ordering::AcqRel);
-                if should_notify_raw_drained(
-                    prev_sess,
-                    prev_sess.saturating_sub(len),
-                    prev_shard,
-                    prev_shard.saturating_sub(len),
-                ) && let Some(&shard_idx) = self.session_shard.get(&session)
-                {
-                    self.shards[shard_idx].send(ShardCmd::RawOutputDrained);
+                // The bytes are now in the connections' outbound queues, under their budgets.
+                drop(credit);
+            }
+            ReactorEvent::PushEvent { conn, stream_id, attachment, priority, msg, credit } => {
+                let active = attachment.is_none_or(|att| {
+                    NonZeroStreamId::new(stream_id.raw())
+                        .is_some_and(|nz| self.core.is_attachment_active(conn, nz, att))
+                });
+                if active {
+                    self.enqueue_message_evicting(conn, stream_id, RequestId::PUSH, priority, msg, now);
                 }
+                drop(credit);
             }
             ReactorEvent::SessionRegistered { session, owner, shard_idx, rewound, kept } => {
                 self.pending_spawns = self.pending_spawns.saturating_sub(1);
@@ -1697,7 +1814,7 @@ impl ReactorState {
                         PendingList { conn, req_id, remaining_shards: self.shards.len(), collected: Vec::new() },
                     );
                     for shard in &self.shards {
-                        shard.send_with_permit(ShardCmd::ListSessions { list_id }, Some(Arc::clone(&permit)));
+                        shard.send_with_permit(ShardCmd::ListSessions { list_id, conn }, Some(Arc::clone(&permit)));
                     }
                 }
                 BrokerAction::RewindRecording { conn, req_id, record_dir, at_ms } => {
@@ -1736,10 +1853,18 @@ impl ReactorState {
                 }
                 BrokerAction::WaitSession { conn, req_id, session, condition, timeout_ms } => {
                     if let Some(&shard_idx) = self.session_shard.get(&session)
+                        && let Some(hold) = self.try_acquire_wait_hold(conn, req_id, now)
                         && let Some(permit) = self.try_acquire_shard_permit(conn, StreamId::CONTROL, req_id, now)
                     {
                         self.shards[shard_idx].send_with_permit(
-                            ShardCmd::Wait { session_id: session, conn, req_id, condition, timeout_ms },
+                            ShardCmd::Wait {
+                                session_id: session,
+                                conn,
+                                req_id,
+                                condition,
+                                timeout_ms,
+                                hold: Some(hold),
+                            },
                             Some(permit),
                         );
                     }
@@ -1934,6 +2059,7 @@ mod reactor_unit_tests {
             shutdown_flag: Arc::new(AtomicBool::new(false)),
             wake_reactor: Arc::new(|| {}),
             listener,
+            socket_path: sock.clone(),
             poller,
             token_to_conn: HashMap::new(),
             draining_unix: HashMap::new(),
@@ -1970,6 +2096,7 @@ mod reactor_unit_tests {
                 queued_frame_streams: HashMap::new(),
                 inflight_shard_cmds: Arc::new(AtomicUsize::new(0)),
                 inflight_input_cmds: Arc::new(AtomicUsize::new(0)),
+                pending_waits: Arc::new(AtomicUsize::new(0)),
                 fin_pending: Arc::new(AtomicBool::new(false)),
             },
         );
@@ -2078,7 +2205,7 @@ mod reactor_unit_tests {
             state.conns[&conn2].stalled_frames.get(&att2),
             Some(StalledFrame::DeferredResync { reason: FrameStallReason::OutboundOrBudget, .. })
         ));
-        assert!(mailbox.lock().unwrap().queue.is_empty());
+        assert!(mailbox.lock().unwrap().is_empty());
 
         // When pacer closes (`max_frames = 0`) and not in queued_frame_streams, retry updates reason to Pacer!
         let mut ack_wire = Vec::new();
@@ -2113,7 +2240,7 @@ mod reactor_unit_tests {
         assert!(state.conns[&conn2].stalled_frames.contains_key(&att2), "skip=Some(att2) must skip att2");
         state.retry_budget_stalled_frames(conn2, None, now);
         assert!(!state.conns[&conn2].stalled_frames.contains_key(&att2));
-        let cmd = mailbox.lock().unwrap().queue.pop_front().expect("ViewSlotFree sent").0;
+        let cmd = mailbox.lock().unwrap().pop_front().expect("ViewSlotFree sent").0;
         assert!(
             matches!(cmd, ShardCmd::ViewSlotFree { attachment_id, force_full_sync: true, .. } if attachment_id == att2)
         );
@@ -2131,7 +2258,7 @@ mod reactor_unit_tests {
             },
         );
         state.retry_stalled_frame(conn2, stale_att, now);
-        assert!(mailbox.lock().unwrap().queue.is_empty());
+        assert!(mailbox.lock().unwrap().is_empty());
 
         // OutboundOrBudget buffered frame (P1 slot already occupied -> parks Buffered { OutboundOrBudget }),
         // then once P1 frame pops, retry_budget_stalled_frames publishes it!
@@ -2268,11 +2395,11 @@ mod reactor_unit_tests {
                 stalled_remaining: 512 - used_with_parked,
             },
         );
-        mailbox.lock().unwrap().queue.clear();
+        mailbox.lock().unwrap().clear();
         state.handle_shard_event(ReactorEvent::SessionEnded { session: sid });
         assert!(state.conns[&conn_end].stalled_frames.is_empty());
         assert_eq!(state.core.connection_budget_used(conn_end).unwrap(), 0);
-        let sib_cmd = mailbox.lock().unwrap().queue.pop_front().expect("SessionEnded must retry sibling resync").0;
+        let sib_cmd = mailbox.lock().unwrap().pop_front().expect("SessionEnded must retry sibling resync").0;
         assert!(
             matches!(sib_cmd, ShardCmd::ViewSlotFree { attachment_id, force_full_sync: true, .. } if attachment_id == att_sib)
         );
@@ -2282,7 +2409,7 @@ mod reactor_unit_tests {
         let (conn_iso, st_iso, att_iso, mut peer_iso) =
             attach_conn_stream(&sock, &mut state, sid_keep, FrameCredit { max_frames: 1, max_bytes: 65_536 });
         set_stream_nonblocking(&peer_iso, true).unwrap();
-        mailbox.lock().unwrap().queue.clear();
+        mailbox.lock().unwrap().clear();
         state.conns[&conn_iso].inflight_shard_cmds.store(MAX_INFLIGHT_SHARD_CMDS_PER_CONN, Ordering::SeqCst);
         // Bulk RPC (`Commands`) is rejected with Busy while interactive `Text` is still admitted!
         state.execute_actions(
@@ -2306,9 +2433,9 @@ mod reactor_unit_tests {
             ],
             now,
         );
-        let dispatched_input = mailbox.lock().unwrap().queue.pop_front().expect("interactive input admitted").0;
+        let dispatched_input = mailbox.lock().unwrap().pop_front().expect("interactive input admitted").0;
         assert!(matches!(dispatched_input, ShardCmd::StreamMsg { msg: ClientMsg::Text { .. }, .. }));
-        assert!(mailbox.lock().unwrap().queue.is_empty(), "saturated bulk RPC must not be dispatched");
+        assert!(mailbox.lock().unwrap().is_empty(), "saturated bulk RPC must not be dispatched");
         // Verify Busy error was flushed to peer for the bulk RPC.
         let mut busy_bytes = [0u8; 256];
         let n = peer_iso.read(&mut busy_bytes).expect("Busy reply for saturated bulk RPC");
@@ -2337,9 +2464,9 @@ mod reactor_unit_tests {
             ],
             now,
         );
-        let dispatched_bulk = mailbox.lock().unwrap().queue.pop_front().expect("bulk RPC admitted").0;
+        let dispatched_bulk = mailbox.lock().unwrap().pop_front().expect("bulk RPC admitted").0;
         assert!(matches!(dispatched_bulk, ShardCmd::StreamMsg { msg: ClientMsg::Commands, .. }));
-        assert!(mailbox.lock().unwrap().queue.is_empty(), "saturated interactive input must not be dispatched");
+        assert!(mailbox.lock().unwrap().is_empty(), "saturated interactive input must not be dispatched");
 
         // 7. `poll_draining_unix` flushes queued tail bytes to peer and removes the draining entry.
         let mut drain_peer = connect_local_stream(&sock).unwrap();
@@ -2371,7 +2498,8 @@ mod reactor_unit_tests {
             let _sat_peer = connect_local_stream(&sock).unwrap();
             let mut sat_server = state.listener.accept().unwrap();
             set_stream_nonblocking(&sat_server, true).unwrap();
-            let fill = [0x55u8; 4096];
+            // One byte at a time, so the socket is full whatever its buffer size.
+            let fill = [0x55u8; 1];
             loop {
                 match sat_server.write(&fill) {
                     Ok(0) => break,
@@ -2397,6 +2525,7 @@ mod reactor_unit_tests {
                     queued_frame_streams: HashMap::new(),
                     inflight_shard_cmds: Arc::new(AtomicUsize::new(0)),
                     inflight_input_cmds: Arc::new(AtomicUsize::new(0)),
+                    pending_waits: Arc::new(AtomicUsize::new(0)),
                     fin_pending: Arc::new(AtomicBool::new(false)),
                 },
             );
@@ -2411,9 +2540,14 @@ mod reactor_unit_tests {
                 }],
                 now,
             );
+            let after_close = Instant::now();
             let parked =
                 state.draining_unix.get(&sat_tok).expect("saturated graceful close must park in draining_unix");
-            assert!(parked.deadline > before_close, "draining_unix deadline must be in the future");
+            assert!(
+                parked.deadline >= before_close + state.graceful_drain_timeout
+                    && parked.deadline <= after_close + state.graceful_drain_timeout,
+                "draining_unix deadline must be the close time plus graceful_drain_timeout"
+            );
             state.reap_draining_conns();
             assert!(
                 state.draining_unix.contains_key(&sat_tok),
@@ -2485,11 +2619,11 @@ mod reactor_unit_tests {
             make_frame(&"Z".repeat(260)),
             now,
         );
-        mailbox.lock().unwrap().queue.clear();
+        mailbox.lock().unwrap().clear();
         // Retry with unchanged remaining: MUST stay parked (zero ViewSlotFree thrashing).
         state.retry_budget_stalled_frames(conn_thrash, None, now);
         assert!(
-            mailbox.lock().unwrap().queue.is_empty(),
+            mailbox.lock().unwrap().is_empty(),
             "DeferredResync must not thrash while remaining == stalled_remaining"
         );
         assert!(state.conns[&conn_thrash].stalled_frames.contains_key(&att_thrash));
@@ -2519,7 +2653,7 @@ mod reactor_unit_tests {
         assert!(state.core.pop_outbound(conn_thrash).is_some());
         state.retry_budget_stalled_frames(conn_thrash, None, now);
         assert!(!state.conns[&conn_thrash].stalled_frames.contains_key(&att_thrash));
-        let woke = mailbox.lock().unwrap().queue.pop_front().expect("growth above stalled_remaining must wake").0;
+        let woke = mailbox.lock().unwrap().pop_front().expect("growth above stalled_remaining must wake").0;
         assert!(
             matches!(woke, ShardCmd::ViewSlotFree { attachment_id, force_full_sync: true, .. } if attachment_id == att_thrash)
         );
@@ -2560,8 +2694,7 @@ mod reactor_unit_tests {
         assert!(state.core.pop_outbound(conn_thrash).is_some());
         assert!(state.core.pop_outbound(conn_thrash).is_some());
         state.retry_budget_stalled_frames(conn_thrash, None, now);
-        let woke_b =
-            mailbox.lock().unwrap().queue.pop_front().expect("burst drain must wake transitioned Pacer stall").0;
+        let woke_b = mailbox.lock().unwrap().pop_front().expect("burst drain must wake transitioned Pacer stall").0;
         assert!(
             matches!(woke_b, ShardCmd::ViewSlotFree { attachment_id, force_full_sync: true, .. } if attachment_id == att_thrash)
         );
@@ -2879,14 +3012,13 @@ mod reactor_unit_tests {
                 reason: FrameStallReason::Pacer,
             },
         );
-        let session_inflight = Arc::new(AtomicUsize::new(50));
-        let shard_inflight = Arc::new(AtomicUsize::new(50));
-        state.handle_shard_event(ReactorEvent::PublishRawOutput {
-            session: sid_keep,
-            bytes: vec![0xFF; 50],
-            session_inflight,
-            shard_inflight,
-        });
+        let session_inflight = Arc::new(AtomicUsize::new(0));
+        let shard_inflight = Arc::new(AtomicUsize::new(0));
+        let on_drained: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let (credit, _) = crate::shard::InflightCredit::charge(50, &session_inflight, &shard_inflight, &on_drained);
+        assert_eq!(format!("{credit:?}"), "InflightCredit { bytes: 50 }");
+        state.handle_shard_event(ReactorEvent::PublishRawOutput { session: sid_keep, bytes: vec![0xFF; 50], credit });
+        assert_eq!(session_inflight.load(Ordering::Acquire), 0, "the reactor releases the credit once enqueued");
         assert!(state.conns.contains_key(&conn_thrash), "3x UTF-8 fan-out across 2 raw streams must not SlowReader");
         for &(att, expected_need) in &[(att_thrash, 100usize), (att_active, 284usize)] {
             match state.conns[&conn_thrash].stalled_frames.get(&att) {
@@ -3069,5 +3201,89 @@ mod reactor_unit_tests {
             "L6: 1-byte split read must have evicted sibling Buffered frame"
         );
         drop(p_split);
+    }
+
+    /// Audit LOWs (start grace, shutdown): `begin_shutdown` runs once however often it is called, and
+    /// unlinks the socket as it starts, so connects fail at once while sessions are still ending.
+    #[cfg(unix)]
+    #[test]
+    fn audit_low_begin_shutdown_is_idempotent_and_unlinks_the_socket_at_once() {
+        let (_tmp, sock, mut state, mailbox) = make_test_reactor(1 << 20);
+        assert!(std::path::Path::new(&sock).exists());
+        state.begin_shutdown();
+        assert!(!std::path::Path::new(&sock).exists(), "the socket must be unlinked when shutdown begins");
+        state.begin_shutdown();
+        state.begin_shutdown();
+        let mut teardowns = 0;
+        while let Some((cmd, _)) = mailbox.lock().unwrap().pop_front() {
+            if matches!(cmd, ShardCmd::TeardownAll) {
+                teardowns += 1;
+            }
+        }
+        assert_eq!(teardowns, 1, "TeardownAll must be sent once, not on every call");
+    }
+
+    /// Audit LOWs: the start grace is over only with no connection open and none still draining,
+    /// and the shard join at exit waits the full `SHARD_JOIN_TIMEOUT`.
+    #[cfg(unix)]
+    #[test]
+    fn audit_low_start_grace_waits_for_draining_connections() {
+        let (_tmp, sock, mut state, _mailbox) = make_test_reactor(1 << 20);
+        state.start_grace = Duration::ZERO;
+        assert!(state.start_grace_over(), "past the grace with nobody connected");
+        let _peer = connect_local_stream(&sock).unwrap();
+        let server = state.listener.accept().unwrap();
+        let tok = PollToken(77);
+        state.draining_unix.insert(
+            tok,
+            DrainingUnixConn {
+                stream: server,
+                write_queue: VecDeque::new(),
+                deadline: Instant::now() + Duration::from_secs(5),
+            },
+        );
+        assert!(!state.start_grace_over(), "a connection still draining keeps the broker up");
+        state.draining_unix.clear();
+        state.ever_connected = true;
+        assert!(!state.start_grace_over());
+
+        let now = Instant::now();
+        assert_eq!(shard_join_deadline(now), now + crate::shard::SHARD_JOIN_TIMEOUT);
+    }
+
+    /// Audit LOWs: start grace waits for open connections, the wait never collapses to zero once
+    /// the grace has passed, and accept/poll errors back off instead of spinning.
+    #[cfg(unix)]
+    #[test]
+    fn audit_low_start_grace_and_error_backoff_decisions() {
+        assert!(start_grace_expired(false, true, true));
+        assert!(!start_grace_expired(false, true, false), "a connection still open keeps the broker up");
+        assert!(!start_grace_expired(false, false, true), "not before the grace has passed");
+        assert!(!start_grace_expired(true, true, true), "a lifecycle client came: the grace no longer applies");
+
+        let now = TimestampMs::from_millis(0);
+        assert_eq!(
+            reactor_wait_timeout(None, now, false, Duration::from_millis(300), false),
+            Duration::from_millis(300)
+        );
+        assert_eq!(
+            reactor_wait_timeout(None, now, false, Duration::ZERO, false),
+            Duration::from_secs(1),
+            "a passed grace must not make the reactor wait zero"
+        );
+
+        // `EMFILE` (24) and `ENFILE` (23) have the same numbers on Linux and macOS.
+        let raw = io::Error::from_raw_os_error;
+        let kind = io::Error::from;
+        assert_eq!(accept_error_action(&raw(24)), AcceptErrorAction::BackOff);
+        assert_eq!(accept_error_action(&raw(23)), AcceptErrorAction::BackOff);
+        assert_eq!(accept_error_action(&kind(io::ErrorKind::InvalidInput)), AcceptErrorAction::BackOff);
+        assert_eq!(accept_error_action(&kind(io::ErrorKind::WouldBlock)), AcceptErrorAction::Done);
+        assert_eq!(accept_error_action(&kind(io::ErrorKind::Interrupted)), AcceptErrorAction::Retry);
+        assert_eq!(accept_error_action(&kind(io::ErrorKind::ConnectionAborted)), AcceptErrorAction::Retry);
+
+        assert_eq!(poll_error_backoff(&Ok::<bool, io::Error>(true)), None);
+        assert_eq!(poll_error_backoff(&Err::<bool, _>(kind(io::ErrorKind::Interrupted))), None);
+        assert_eq!(poll_error_backoff(&Err::<bool, _>(kind(io::ErrorKind::InvalidInput))), Some(POLL_ERROR_BACKOFF));
     }
 }

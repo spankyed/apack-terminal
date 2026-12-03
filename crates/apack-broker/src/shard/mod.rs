@@ -6,13 +6,16 @@
 //! - On Windows, each live session wraps [`apack_os::pty_windows::ConPtyBridge`] waking the
 //!   shard's `Condvar` via bounded channels and dropping its master handle off-shard on exit.
 //! - Every shard turn executes strictly:
-//!   1. **Tier 0** (control/interactive mailbox: input, resize, attach/detach, kill, signal, seek)
+//!   1. **Tier 0** (mailbox: the priority lane in full, then a bounded round-robin batch of client
+//!      commands; see [`ShardRunner::drain_mailbox`])
 //!   2. **Tier 1** (live PTY output round-robin, capped at `256 KiB` per session per turn)
 //!   3. **Tier 2** (session timers, child reap, 2 s kill escalation, cooperative idle compression)
 
 mod commands;
 mod images;
 mod lifecycle;
+#[cfg(windows)]
+pub(crate) use lifecycle::sweep_due;
 mod protocol;
 mod pty_io;
 mod replay;
@@ -41,7 +44,7 @@ use apack_os::pty_poller::{PollEvent, PollToken, PtyPoller};
 use apack_os::pty_windows::ConPtyBridge;
 use apack_os::tree::TreeGuard;
 use apack_proto::messages::{BrokerMsg, SessionSummary};
-use apack_proto::types::{BlobHash, ErrorCode, RequestId, SessionId, SignalTarget, StreamId};
+use apack_proto::types::{BlobHash, ErrorCode, NonZeroStreamId, RequestId, SessionId, SignalTarget, StreamId};
 use apack_vt_ghostty::GhosttyEngine;
 use apack_wal::{WalHandle, WalReader};
 
@@ -56,17 +59,24 @@ pub(crate) use images::should_forward_probe_reply;
 pub(crate) use lifecycle::shard_session_wait_timeout;
 #[cfg(test)]
 pub(crate) use lifecycle::{maybe_compress_idle, parse_exit_status};
+#[cfg(all(test, unix))]
+pub(crate) use protocol::PTY_INFLIGHT_SESSION_HIGH_WATER;
 #[cfg(test)]
-pub(crate) use protocol::{RAW_OUTPUT_SESSION_LOW_WATER, RAW_OUTPUT_SHARD_LOW_WATER, crossed_raw_low_water};
-pub use protocol::{ReactorEvent, ShardCmd, ShardHandle, ShardShared};
-pub(crate) use protocol::{ShardCmdPermit, ShardMailboxState, should_notify_raw_drained, should_pause_raw_inflight};
+pub(crate) use protocol::should_notify_pty_drained;
+pub use protocol::{InflightCredit, ReactorEvent, SHARD_JOIN_TIMEOUT, ShardCmd, ShardHandle, ShardShared};
+#[cfg(test)]
+pub(crate) use protocol::{PTY_INFLIGHT_SESSION_LOW_WATER, PTY_INFLIGHT_SHARD_LOW_WATER, crossed_low_water};
+pub(crate) use protocol::{ShardCmdPermit, ShardMailboxState, should_pause_pty_inflight};
 #[cfg(all(test, unix))]
 pub(crate) use pty_io::{drain_unix_pty_nonblocking, unix_pty_interest};
 #[cfg(test)]
 pub(crate) use replay::{build_keyframe_engine, capture_keyframe, hydrate_slice_blobs, restore_machine_from_slice};
 
 use images::PendingImageLoad;
-use protocol::{FgVerifyReq, ShardTelemetryAtomics, ShardWake};
+#[cfg(windows)]
+pub(crate) use lifecycle::EndingStep;
+pub(crate) use lifecycle::{End, Ending};
+use protocol::{ExitedOnDrop, FgVerifyReq, ShardTelemetryAtomics, ShardWake, ThreadExited};
 
 /// Per-session PTY read cap per shard turn (`256 KiB`) preventing one flood from starving siblings.
 pub const PTY_READ_QUANTUM_BYTES: usize = 262_144;
@@ -87,6 +97,18 @@ const TERMINATE_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Default scrollback line cap when a caller passes `scrollback_limit == 0` on `SpawnSpec`.
 const DEFAULT_SCROLLBACK_LINES: usize = 10_000;
+
+/// Most client commands one Tier 0 pass runs before PTY output and timers get their turn.
+pub(crate) const MAX_CLIENT_CMDS_PER_TURN: usize = 64;
+
+/// Tier 0 takes no further client command once its batch has run this long (`8 ms`).
+const TIER0_CLIENT_BUDGET: Duration = Duration::from_millis(8);
+
+/// Returns `true` when a Tier 0 client batch that has run `ran` commands for `elapsed` must stop:
+/// a priority command is waiting or [`TIER0_CLIENT_BUDGET`] is spent. The first command always runs.
+pub(crate) fn client_batch_done(ran: usize, priority_waiting: usize, elapsed: Duration) -> bool {
+    ran != 0 && (priority_waiting != 0 || elapsed >= TIER0_CLIENT_BUDGET)
+}
 
 /// Bounded queue depth for off-shard OSC 7501 foreground-process verification requests.
 const FG_VERIFY_QUEUE_CAP: usize = 64;
@@ -132,21 +154,35 @@ pub fn spawn_shard(
                 .collect();
             {
                 let mut state = fg_mailbox.lock().unwrap_or_else(|e| e.into_inner());
-                state.queue.push_back((
+                state.push_back(
                     ShardCmd::ForegroundVerified { session_id: req.session_id, results, from_worker: true },
                     None,
-                ));
+                );
                 state.woken = true;
             }
             fg_wake.wake();
         }
     })?;
 
+    let drained_mailbox = Arc::clone(&mailbox);
+    let drained_wake = wake.clone();
+    let inflight_drained: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        {
+            let mut state = drained_mailbox.lock().unwrap_or_else(|e| e.into_inner());
+            state.push_back(ShardCmd::PtyInflightDrained, None);
+            state.woken = true;
+        }
+        drained_wake.wake();
+    });
+
     let worker_mailbox = Arc::clone(&mailbox);
     let worker_load = Arc::clone(&load);
     let worker_telemetry = Arc::clone(&telemetry);
     let worker_wake = wake.clone();
+    let exited = Arc::new(ThreadExited::default());
+    let worker_exited = Arc::clone(&exited);
     let thread = thread::Builder::new().name(format!("apack-shard-{shard_idx}")).spawn(move || {
+        let _exited = ExitedOnDrop(worker_exited);
         let mut runner = ShardRunner {
             shard_idx,
             shared,
@@ -160,7 +196,8 @@ pub fn spawn_shard(
             fg_worker: Some(fg_worker),
             fg_inflight: HashSet::new(),
             fg_pending: HashMap::new(),
-            raw_output_inflight: Arc::new(AtomicUsize::new(0)),
+            pty_inflight: Arc::new(AtomicUsize::new(0)),
+            inflight_drained,
             sessions: HashMap::new(),
             #[cfg(unix)]
             poller,
@@ -175,11 +212,16 @@ pub fn spawn_shard(
             total_pty_bytes: 0,
             running: true,
             tearing_down_all: false,
+            detached_before_attach: HashSet::new(),
         };
-        runner.run();
+        // A panic is a bug in handling one input. It fails this shard alone (`ShardRunner::fail`):
+        // aborting the process would also end every other shard's sessions, kept ones included.
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runner.run())).is_err() {
+            runner.fail();
+        }
     })?;
 
-    Ok(ShardHandle { mailbox, wake, load, telemetry, thread: Some(thread) })
+    Ok(ShardHandle { mailbox, wake, load, telemetry, thread: Some(thread), exited })
 }
 
 pub(crate) enum LivePty {
@@ -201,7 +243,7 @@ pub(crate) struct LiveSession {
     pub(crate) machine: SessionMachine<GhosttyEngine>,
     pub(crate) pty: Option<LivePty>,
     child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
-    killer: Option<Box<dyn portable_pty::ChildKiller + Send + Sync>>,
+    pub(crate) killer: Option<Box<dyn portable_pty::ChildKiller + Send + Sync>>,
     tree: Option<TreeGuard>,
     pid: Option<SignalTarget>,
     kept: bool,
@@ -226,10 +268,10 @@ pub(crate) struct LiveSession {
     compressed_idle: bool,
     pub(crate) paused_by_stream: bool,
     pub(crate) paused_by_raw_flow: bool,
-    pub(crate) paused_by_raw_inflight: bool,
-    raw_output_inflight: Arc<AtomicUsize>,
-    terminating_since: Option<Instant>,
-    escalated_sigkill: bool,
+    pub(crate) paused_by_pty_inflight: bool,
+    pty_inflight: Arc<AtomicUsize>,
+    /// Set once the session is asked to end ([`lifecycle::End`]).
+    pub(crate) ending: Option<Ending>,
     /// View attachments currently ready to accept the next `FrameUpdate` (1-slot lossless handshake).
     view_slot_free: HashSet<StreamAttachmentId>,
     /// Active `SUB_RAW_OUTPUT` subscriber attachments (avoids sending `PublishRawOutput` when empty).
@@ -248,14 +290,16 @@ pub(crate) struct LiveSession {
     reaped_exit: Option<(Option<i32>, Option<String>)>,
     /// Post-exit ConPTY drain window (`ChildExited -> DrainingConPtyToEof(deadline)` on Windows).
     pub(crate) exit_drain: Option<ExitDrainState>,
+    /// Per registered `Wait` (by connection and request), the hold released with its answer.
+    pub(crate) wait_holds: HashMap<(ConnId, RequestId), Arc<ShardCmdPermit>>,
 }
 
 impl LiveSession {
     pub(crate) fn is_pty_paused(&self) -> bool {
         self.pending_image.is_some()
-            || (self.terminating_since.is_none()
+            || (self.ending.is_none()
                 && self.exit_drain.is_none()
-                && (self.paused_by_stream || self.paused_by_raw_flow || self.paused_by_raw_inflight))
+                && (self.paused_by_stream || self.paused_by_raw_flow || self.paused_by_pty_inflight))
     }
 
     /// Replaces the session's VT engine with a freshly built replay engine and resets idle
@@ -297,6 +341,7 @@ impl LiveSession {
             pid: self.pid,
             foreground,
             created_ms: self.created_ms,
+            dropped_events: self.machine.dropped_events(),
         }
     }
 }
@@ -314,7 +359,10 @@ pub(crate) struct ShardRunner {
     fg_worker: Option<JoinHandle<()>>,
     fg_inflight: HashSet<SessionId>,
     fg_pending: HashMap<SessionId, BTreeMap<String, (u64, String)>>,
-    raw_output_inflight: Arc<AtomicUsize>,
+    /// Shard-wide PTY-driven bytes in flight to the reactor ([`InflightCredit`]).
+    pty_inflight: Arc<AtomicUsize>,
+    /// Called by an [`InflightCredit`] released below a low-water mark: queues `PtyInflightDrained`.
+    inflight_drained: Arc<dyn Fn() + Send + Sync>,
     pub(crate) sessions: HashMap<SessionId, LiveSession>,
     #[cfg(unix)]
     poller: PtyPoller,
@@ -329,6 +377,9 @@ pub(crate) struct ShardRunner {
     total_pty_bytes: u64,
     running: bool,
     tearing_down_all: bool,
+    /// Attachments whose `Detach` (priority lane) overtook their still-queued `Attach` (client
+    /// lane): the `Attach` is answered as usual and then detached at once.
+    detached_before_attach: HashSet<(ConnId, StreamAttachmentId)>,
 }
 
 impl ShardRunner {
@@ -357,13 +408,19 @@ impl ShardRunner {
             // Wait until next PTY readiness, mailbox wakeup, or earliest deadline.
             #[cfg(unix)]
             {
-                // Skip blocking poll if new mailbox commands arrived during Tier 1/2.
-                if !self.mailbox.lock().unwrap_or_else(|e| e.into_inner()).queue.is_empty() {
-                    continue;
-                }
+                // With commands still queued, poll without blocking: PTY output is read (Tier 1)
+                // between every two Tier 0 batches, however many commands are waiting.
+                let timeout = if self.mailbox.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+                    timeout
+                } else {
+                    Duration::ZERO
+                };
                 poll_events.clear();
-                if self.poller.poll(&mut poll_events, Some(timeout)).is_ok() {
+                let polled = self.poller.poll(&mut poll_events, Some(timeout));
+                if polled.is_ok() {
                     self.handle_unix_poll_events(&poll_events);
+                } else if let Some(pause) = crate::transport_loop::poll_error_backoff(&polled) {
+                    thread::sleep(pause);
                 }
             }
 
@@ -401,7 +458,7 @@ impl ShardRunner {
             timeout = timeout.min(shard_session_wait_timeout(
                 sess.machine.next_deadline(),
                 now_ms,
-                sess.terminating_since.is_some()
+                sess.ending.is_some()
                     || sess.exit_drain.is_some()
                     || (sess.machine.vt().at_ground()
                         && sess
@@ -422,14 +479,37 @@ impl ShardRunner {
         timeout
     }
 
-    fn drain_mailbox(&mut self) {
-        while self.running {
-            let entry = {
-                let mut state = self.mailbox.lock().unwrap_or_else(|e| e.into_inner());
-                state.queue.pop_front()
-            };
+    /// Tier 0: runs the priority lane in full (what was queued when the turn began), then a bounded
+    /// batch of client commands round-robin across connections: at most
+    /// [`MAX_CLIENT_CMDS_PER_TURN`], and no more once [`TIER0_CLIENT_BUDGET`] has passed or a
+    /// priority command has arrived. At least one client command runs per turn, so a backlog always
+    /// moves, and PTY reads and timers run between every two batches however long one command takes.
+    pub(crate) fn drain_mailbox(&mut self) {
+        let priority = self.mailbox.lock().unwrap_or_else(|e| e.into_inner()).priority_len();
+        for _ in 0..priority {
+            if !self.running {
+                return;
+            }
+            let entry = self.mailbox.lock().unwrap_or_else(|e| e.into_inner()).pop_priority();
             let Some((cmd, permit)) = entry else {
                 break;
+            };
+            self.handle_cmd(cmd, permit);
+        }
+        let started = Instant::now();
+        for ran in 0..MAX_CLIENT_CMDS_PER_TURN {
+            if !self.running {
+                return;
+            }
+            let entry = {
+                let mut state = self.mailbox.lock().unwrap_or_else(|e| e.into_inner());
+                if client_batch_done(ran, state.priority_len(), started.elapsed()) {
+                    return;
+                }
+                state.pop_client()
+            };
+            let Some((cmd, permit)) = entry else {
+                return;
             };
             self.handle_cmd(cmd, permit);
         }
@@ -475,10 +555,13 @@ impl ShardRunner {
                     self.send_no_such_session(conn, req_id, permit);
                 }
             }
-            ShardCmd::Wait { session_id, conn, req_id, condition, timeout_ms } => {
+            ShardCmd::Wait { session_id, conn, req_id, condition, timeout_ms, hold } => {
                 let now = now_monotonic_ms();
                 let mut effects = Vec::new();
                 if let Some(sess) = self.sessions.get_mut(&session_id) {
+                    if let Some(hold) = hold {
+                        sess.wait_holds.insert((conn, req_id), hold);
+                    }
                     sess.machine.register_wait(conn, req_id, condition, timeout_ms, now, &mut effects);
                     self.apply_effects_with_permit(session_id, effects, permit);
                 } else {
@@ -487,22 +570,30 @@ impl ShardRunner {
             }
             ShardCmd::Attach { session_id, conn, req_id, stream_id, attachment_id, flags, initial_viewport } => {
                 self.handle_attach(session_id, conn, req_id, stream_id, attachment_id, flags, initial_viewport, permit);
-            }
-            ShardCmd::Detach { session_id, conn, stream_id, attachment_id } => {
-                let key = (conn, stream_id);
-                let mut effects = Vec::new();
-                if let Some(sess) = self.sessions.get_mut(&session_id) {
-                    sess.view_slot_free.remove(&attachment_id);
-                    sess.raw_output_subs.remove(&attachment_id);
-                    if sess.machine.attachment_of(key) == Some(attachment_id) {
-                        sess.machine.detach_stream(key, &mut effects);
-                        self.apply_effects(session_id, effects);
-                    }
+                if self.detached_before_attach.remove(&(conn, attachment_id)) {
+                    self.detach(session_id, conn, stream_id, attachment_id);
                 }
             }
+            ShardCmd::Detach { session_id, conn, stream_id, attachment_id } => {
+                let attached = self
+                    .sessions
+                    .get(&session_id)
+                    .is_some_and(|s| s.machine.attachment_of((conn, stream_id)) == Some(attachment_id));
+                if !attached
+                    && self.mailbox.lock().unwrap_or_else(|e| e.into_inner()).has_queued_attach(conn, attachment_id)
+                {
+                    self.detached_before_attach.insert((conn, attachment_id));
+                }
+                self.detach(session_id, conn, stream_id, attachment_id);
+            }
             ShardCmd::CancelConnWaiters { conn } => {
+                // The connection is gone: what it still has queued answers nobody.
+                let dropped = self.mailbox.lock().unwrap_or_else(|e| e.into_inner()).take_client_commands(conn);
+                drop(dropped);
+                self.detached_before_attach.retain(|(c, _)| *c != conn);
                 for sess in self.sessions.values_mut() {
                     sess.machine.cancel_waiters_for_conn(conn);
+                    sess.wait_holds.retain(|(c, _), _| *c != conn);
                 }
             }
             ShardCmd::StreamMsg { session_id, conn, stream_id, attachment_id, req_id, msg } => {
@@ -533,20 +624,20 @@ impl ShardRunner {
                     self.try_publish_dirty_views(session_id);
                 }
             }
-            ShardCmd::RawOutputDrained => {
-                let shard_bytes = self.raw_output_inflight.load(Ordering::Acquire);
+            ShardCmd::PtyInflightDrained => {
+                let shard_bytes = self.pty_inflight.load(Ordering::Acquire);
                 let to_resume: Vec<SessionId> = self
                     .sessions
                     .iter()
                     .filter_map(|(&id, s)| {
-                        (s.paused_by_raw_inflight
-                            && !should_pause_raw_inflight(s.raw_output_inflight.load(Ordering::Acquire), shard_bytes))
+                        (s.paused_by_pty_inflight
+                            && !should_pause_pty_inflight(s.pty_inflight.load(Ordering::Acquire), shard_bytes))
                         .then_some(id)
                     })
                     .collect();
                 for id in to_resume {
                     if let Some(sess) = self.sessions.get_mut(&id) {
-                        sess.paused_by_raw_inflight = false;
+                        sess.paused_by_pty_inflight = false;
                     }
                     self.sync_pty_interest(id);
                 }
@@ -557,7 +648,7 @@ impl ShardRunner {
                     self.sync_pty_interest(session_id);
                 }
             }
-            ShardCmd::ListSessions { list_id } => {
+            ShardCmd::ListSessions { list_id, conn: _ } => {
                 let sessions = self.sessions.values().map(LiveSession::summary).collect();
                 self.emit(ReactorEvent::SessionListPart { list_id, sessions, permit });
             }
@@ -568,15 +659,17 @@ impl ShardRunner {
                     .filter(|(id, s)| !s.kept && !s.rewound && !pinned.contains(id))
                     .map(|(id, _)| *id)
                     .collect();
+                // The lease that held them is gone: their client went away.
                 for id in victims {
-                    self.initiate_session_termination(id);
+                    self.end_session(id, End::HangUp);
                 }
             }
             ShardCmd::TeardownAll => {
+                // The broker is shutting down, which for every session is its terminal closing.
                 self.tearing_down_all = true;
                 let victims: Vec<SessionId> = self.sessions.keys().copied().collect();
                 for id in victims {
-                    self.initiate_session_termination(id);
+                    self.end_session(id, End::HangUp);
                 }
             }
             ShardCmd::SessionUnpinned { session_id, broker_lease_active } => {
@@ -585,11 +678,11 @@ impl ShardRunner {
                     && !sess.rewound
                     && !broker_lease_active
                 {
-                    self.initiate_session_termination(session_id);
+                    self.end_session(session_id, End::HangUp);
                 }
             }
             ShardCmd::TeardownSession { session_id } => {
-                self.initiate_session_termination(session_id);
+                self.end_session(session_id, End::HangUp);
             }
             ShardCmd::ForegroundVerified { session_id, results, from_worker } => {
                 if from_worker {
@@ -611,6 +704,103 @@ impl ShardRunner {
             }
             ShardCmd::Shutdown => {
                 self.running = false;
+            }
+            #[cfg(test)]
+            ShardCmd::PanicForTest => panic!("shard panic requested by a test"),
+        }
+    }
+
+    /// Takes over after `run` panicked: the shard is marked failed so no new session is placed on it
+    /// while another shard is usable, its sessions are torn down and reported ended (so the reactor
+    /// stops routing to them and their clients see the streams close), and until `Shutdown` every
+    /// command still routed to it is refused rather than left without an answer.
+    fn fail(&mut self) {
+        self.load.store(usize::MAX, Ordering::Relaxed);
+        let ids: Vec<SessionId> = self.sessions.keys().copied().collect();
+        for id in ids {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.force_drop_session(id)));
+            self.sessions.remove(&id);
+            self.emit(ReactorEvent::SessionEnded { session: id });
+        }
+        // Again, now the sessions are gone: ending one stores the session count.
+        self.load.store(usize::MAX, Ordering::Relaxed);
+        #[cfg(unix)]
+        for (token, _) in self.token_to_session.drain() {
+            let _ = self.poller.deregister(token);
+        }
+        self.running = true;
+        while self.running {
+            loop {
+                let entry = self.mailbox.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+                let Some((cmd, permit)) = entry else {
+                    break;
+                };
+                self.refuse(cmd, permit);
+            }
+            if !self.running {
+                break;
+            }
+            #[cfg(unix)]
+            {
+                let mut events = Vec::new();
+                let _ = self.poller.poll(&mut events, None);
+            }
+            #[cfg(windows)]
+            crate::shard_windows::wait_for_win_mailbox(&self.mailbox, &self.cond, Duration::from_secs(3_600));
+        }
+        self.fg_tx.take();
+        if let Some(worker) = self.fg_worker.take() {
+            let _ = worker.join();
+        }
+    }
+
+    /// Answers a command sent to a failed shard (`fail`) with a refusal.
+    fn refuse(&mut self, cmd: ShardCmd, permit: Option<Arc<ShardCmdPermit>>) {
+        match cmd {
+            ShardCmd::Shutdown => self.running = false,
+            ShardCmd::Spawn { conn, req_id, .. } | ShardCmd::Rewind { conn, req_id, .. } => {
+                self.emit(ReactorEvent::SpawnOrRewindFailed);
+                self.send_error(conn, StreamId::CONTROL, req_id, ErrorCode::Busy, "shard failed", permit);
+            }
+            ShardCmd::Kill { conn, req_id, .. }
+            | ShardCmd::Signal { conn, req_id, .. }
+            | ShardCmd::Owns { conn, req_id, .. }
+            | ShardCmd::SetKept { conn, req_id, .. }
+            | ShardCmd::Wait { conn, req_id, .. }
+            | ShardCmd::Seek { conn, req_id, .. }
+            | ShardCmd::Attach { conn, req_id, .. } => self.send_no_such_session(conn, req_id, permit),
+            ShardCmd::StreamMsg { conn, stream_id, attachment_id, req_id, .. } => self.send_stream_error(
+                conn,
+                stream_id.as_stream_id(),
+                Some(attachment_id),
+                req_id,
+                ErrorCode::NoSuchSession,
+                "no such session",
+                permit,
+            ),
+            ShardCmd::ListSessions { list_id, .. } => {
+                self.emit(ReactorEvent::SessionListPart { list_id, sessions: Vec::new(), permit });
+            }
+            _ => {}
+        }
+    }
+
+    /// Detaches `(conn, stream_id)` from `session_id` if it is still bound to `attachment_id`.
+    fn detach(
+        &mut self,
+        session_id: SessionId,
+        conn: ConnId,
+        stream_id: NonZeroStreamId,
+        attachment_id: StreamAttachmentId,
+    ) {
+        let key = (conn, stream_id);
+        let mut effects = Vec::new();
+        if let Some(sess) = self.sessions.get_mut(&session_id) {
+            sess.view_slot_free.remove(&attachment_id);
+            sess.raw_output_subs.remove(&attachment_id);
+            if sess.machine.attachment_of(key) == Some(attachment_id) {
+                sess.machine.detach_stream(key, &mut effects);
+                self.apply_effects(session_id, effects);
             }
         }
     }

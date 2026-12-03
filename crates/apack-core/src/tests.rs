@@ -581,7 +581,10 @@ fn outbound_queue_priority_frame_caps_wfq_and_stream_removal() {
     )
     .unwrap();
     q.push_ordered(OutboundPriority::Event, s2, RequestId::PUSH, BrokerMsg::Bell, 10, &mut budget).unwrap();
+    assert_eq!(q.stream_message_count(s1), 4);
     q.remove_stream(s1, &mut budget);
+    assert!(!q.has_stream_messages(s1), "every tier's messages for s1 are gone, and counted gone");
+    assert_eq!(q.stream_message_count(s2), 4);
     assert_eq!(q.pending_frames(), 1);
     assert_eq!(q.frame_bytes(), 20);
     assert_eq!(q.ordered_bytes(), 20);
@@ -1132,14 +1135,17 @@ fn broker_multiplexing_frame_pacing_exit_ordering_and_slow_reader() {
         nz_stream(1).as_stream_id(),
         RequestId::PUSH,
         OutboundPriority::Event,
-        BrokerMsg::Exited { exit_code: Some(0), signal: None },
+        BrokerMsg::Exited { exit_code: Some(0), signal: None, survivors: Vec::new() },
         ts(219),
         &mut actions,
     );
     broker.unregister_session(sid(1), "exited", ts(220), &mut actions);
 
     // Expect: Exited (Event) -> Output("bye!") (RawOutput s1) -> StreamClosed (RawOutput s3) -> StreamClosed (RawOutput s1)
-    assert_eq!(broker.pop_outbound(conn(1)).unwrap().msg, BrokerMsg::Exited { exit_code: Some(0), signal: None });
+    assert_eq!(
+        broker.pop_outbound(conn(1)).unwrap().msg,
+        BrokerMsg::Exited { exit_code: Some(0), signal: None, survivors: Vec::new() }
+    );
     assert_eq!(broker.pop_outbound(conn(1)).unwrap().msg, BrokerMsg::Output { text: "bye!".into() });
     let c_a = broker.pop_outbound(conn(1)).unwrap();
     let c_b = broker.pop_outbound(conn(1)).unwrap();
@@ -1900,7 +1906,7 @@ fn pr4_stream_attachment_phase_decoders_unified_budget_and_exited_suppression() 
         nz_stream(1).as_stream_id(),
         RequestId::PUSH,
         OutboundPriority::Event,
-        BrokerMsg::Exited { exit_code: Some(0), signal: None },
+        BrokerMsg::Exited { exit_code: Some(0), signal: None, survivors: Vec::new() },
         ts(27),
         &mut actions,
     );
@@ -1949,7 +1955,7 @@ fn pr4_stream_attachment_phase_decoders_unified_budget_and_exited_suppression() 
     // Pop Exited (stream 1) -> clears closing_streams immediately EVEN BEFORE unregister_session runs!
     let m1 = broker.pop_outbound(conn(1)).unwrap();
     assert_eq!(m1.stream_id, nz_stream(1).as_stream_id());
-    assert_eq!(m1.msg, BrokerMsg::Exited { exit_code: Some(0), signal: None });
+    assert_eq!(m1.msg, BrokerMsg::Exited { exit_code: Some(0), signal: None, survivors: Vec::new() });
     // Immediate reuse of stream_id 1 for sid(2) BEFORE unregister_session(sid(1)) succeeds cleanly!
     actions.clear();
     broker.feed_bytes(
@@ -2401,7 +2407,7 @@ fn pr3_final_frame_delivery_stalled_budget_pacer_precheck_and_inspect_client() {
         nz_stream(1).as_stream_id(),
         RequestId::PUSH,
         OutboundPriority::Event,
-        BrokerMsg::Exited { exit_code: Some(0), signal: None },
+        BrokerMsg::Exited { exit_code: Some(0), signal: None, survivors: Vec::new() },
         ts(13),
         &mut actions,
     );
@@ -2414,7 +2420,9 @@ fn pr3_final_frame_delivery_stalled_budget_pacer_precheck_and_inspect_client() {
     assert!(
         matches!(&msgs[0], BrokerMsg::Frame(f) if f.seq == 1 && f.full_sync && f.scroll_delta == 0 && f.rows[0].text == "EXIT_SNAPSHOT")
     );
-    assert!(matches!(&msgs[1], BrokerMsg::Exited { exit_code: Some(0), signal: None }));
+    assert!(
+        matches!(&msgs[1], BrokerMsg::Exited { exit_code: Some(0), signal: None, survivors } if survivors.is_empty())
+    );
 
     // Also verify publish_final_frame + Exited + unregister_session on SUB_VIEW | SUB_RAW_OUTPUT:
     let attach2 = encode_client(
@@ -2442,7 +2450,7 @@ fn pr3_final_frame_delivery_stalled_budget_pacer_precheck_and_inspect_client() {
         nz_stream(2).as_stream_id(),
         RequestId::PUSH,
         OutboundPriority::Event,
-        BrokerMsg::Exited { exit_code: Some(7), signal: None },
+        BrokerMsg::Exited { exit_code: Some(7), signal: None, survivors: Vec::new() },
         ts(15),
         &mut actions,
     );
@@ -2453,7 +2461,9 @@ fn pr3_final_frame_delivery_stalled_budget_pacer_precheck_and_inspect_client() {
     }
     assert_eq!(seq_msgs.len(), 3, "stale P1 dropped, ordered final Frame + Exited + StreamClosed preserved");
     assert!(matches!(&seq_msgs[0], BrokerMsg::Frame(f) if f.seq == 2 && f.full_sync));
-    assert!(matches!(&seq_msgs[1], BrokerMsg::Exited { exit_code: Some(7), signal: None }));
+    assert!(
+        matches!(&seq_msgs[1], BrokerMsg::Exited { exit_code: Some(7), signal: None, survivors } if survivors.is_empty())
+    );
     assert!(matches!(&seq_msgs[2], BrokerMsg::StreamClosed { .. }));
 
     // 3. `apack-inspect` client is ready for RPCs but does NOT count as a lifecycle client.
@@ -2779,6 +2789,167 @@ fn pr114_round6_estimate_frame_approx_bytes_dominates_encoded() {
         assert!(
             approx >= exact,
             "estimate_frame_approx_bytes ({approx}) must conservatively bound estimate_frame_encoded_bytes ({exact})"
+        );
+    }
+}
+
+fn attach_events_stream(broker: &mut BrokerCore, c: ConnId, session: SessionId, stream: u32, req: u32) {
+    let mut actions = Vec::new();
+    broker.feed_bytes(
+        c,
+        &encode_client(
+            StreamId::CONTROL,
+            req,
+            &ClientMsg::Attach {
+                session,
+                stream_id: nz_stream(stream),
+                flags: SubFlags::from_bits(SubFlags::EVENTS).unwrap(),
+                initial_viewport: None,
+                initial_output_credit: 0,
+                initial_frame_credit: FrameCredit { max_frames: 1, max_bytes: 65_536 },
+            },
+        ),
+        ts(2),
+        &mut actions,
+    );
+}
+
+/// Audit M2: streams whose session ended stay held (their final messages are queued) and count
+/// against `MAX_STREAMS_PER_CONN`, and draining a queue full of messages on such streams costs work
+/// proportional to the messages, not their square.
+#[test]
+fn audit_m2_closing_streams_count_against_cap_and_drain_in_linear_work() {
+    let cap = MAX_STREAMS_PER_CONN as u32;
+    let mut broker = BrokerCore::new(AuthConfig::None);
+    let mut actions = Vec::new();
+    handshake_ready(&mut broker, conn(1), ts(1));
+    broker.register_session(sid(1), crate::broker::SessionLifetime::Kept, false, &mut actions);
+    broker.register_session(sid(2), crate::broker::SessionLifetime::Kept, false, &mut actions);
+    for st in 1..=cap {
+        attach_events_stream(&mut broker, conn(1), sid(1), st, 10);
+        confirm_attach_stream(&mut broker, conn(1), nz_stream(st));
+    }
+    // The session ends: every stream is closed with a `StreamClosed` still queued.
+    broker.unregister_session(sid(1), "exited", ts(3), &mut actions);
+    assert_eq!(broker.held_stream_count(conn(1)), Some(MAX_STREAMS_PER_CONN));
+
+    // A new attach is refused while the closed streams still hold their ids.
+    attach_events_stream(&mut broker, conn(1), sid(2), cap + 1, 11);
+    assert_eq!(broker.stream_attachment(conn(1), nz_stream(cap + 1)), None);
+    let refused = broker.pop_outbound(conn(1)).expect("attach reply");
+    assert!(
+        matches!(refused.msg, BrokerMsg::Error { code: ErrorCode::ResourceLimit, .. }),
+        "attach past the cap of held streams must be refused, got {:?}",
+        refused.msg
+    );
+
+    // One cheap message on every closed stream queues one error per stream.
+    for st in 1..=cap {
+        broker.feed_bytes(
+            conn(1),
+            &encode_client(
+                StreamId::from_raw(st),
+                12,
+                &ClientMsg::FrameAck { seq: 0, credit: FrameCredit { max_frames: 1, max_bytes: 1 } },
+            ),
+            ts(4),
+            &mut actions,
+        );
+    }
+    let before = broker.outbound_scan_steps(conn(1)).unwrap();
+    let mut popped = 0u64;
+    while broker.pop_outbound(conn(1)).is_some() {
+        popped += 1;
+    }
+    assert_eq!(popped, 2 * u64::from(cap), "one error and one StreamClosed per closed stream");
+    let work = broker.outbound_scan_steps(conn(1)).unwrap() - before;
+    assert!(work <= popped, "draining {popped} messages examined {work} queue entries");
+    assert_eq!(broker.held_stream_count(conn(1)), Some(0), "drained closed streams release their ids");
+
+    // With the ids released, attaching succeeds again.
+    attach_events_stream(&mut broker, conn(1), sid(2), cap + 1, 13);
+    assert!(broker.stream_attachment(conn(1), nz_stream(cap + 1)).is_some());
+}
+
+/// Audit M2 (same class): detaching a stream removes everything queued for it, including control
+/// replies, so nothing from the old attachment reaches a stream later attached under the same id;
+/// and the removal never walks other streams' queued messages.
+#[test]
+fn audit_m2_detach_removes_its_control_replies_without_walking_other_streams() {
+    let mut broker = BrokerCore::new(AuthConfig::None);
+    let mut actions = Vec::new();
+    handshake_ready(&mut broker, conn(1), ts(1));
+    broker.register_session(sid(1), crate::broker::SessionLifetime::Kept, false, &mut actions);
+    attach_events_stream(&mut broker, conn(1), sid(1), 1, 10);
+    confirm_attach_stream(&mut broker, conn(1), nz_stream(1));
+    // A client that is not reading has many events queued on stream 1.
+    const QUEUED_EVENTS: u64 = 10_000;
+    for _ in 0..QUEUED_EVENTS {
+        broker.enqueue_message(
+            conn(1),
+            StreamId::from_raw(1),
+            RequestId::PUSH,
+            OutboundPriority::Event,
+            BrokerMsg::Bell,
+            ts(2),
+            &mut actions,
+        );
+    }
+    // One bulk reply queued on stream 1 too, so each detach of stream 2 below (which also has one)
+    // walks the two-stream bulk round-robin order: the only scan left, and it counts.
+    broker.enqueue_message(
+        conn(1),
+        StreamId::from_raw(1),
+        RequestId::from_raw(7),
+        OutboundPriority::Bulk,
+        BrokerMsg::Ok,
+        ts(2),
+        &mut actions,
+    );
+    let before = broker.outbound_scan_steps(conn(1)).unwrap();
+    const CYCLES: u32 = 100;
+    for cycle in 0..CYCLES {
+        attach_events_stream(&mut broker, conn(1), sid(1), 2, 20 + cycle);
+        confirm_attach_stream(&mut broker, conn(1), nz_stream(2));
+        broker.enqueue_message(
+            conn(1),
+            StreamId::from_raw(2),
+            RequestId::from_raw(8),
+            OutboundPriority::Bulk,
+            BrokerMsg::Ok,
+            ts(3),
+            &mut actions,
+        );
+        // A view-only request on an events stream queues a control-priority error on stream 2.
+        broker.feed_bytes(
+            conn(1),
+            &encode_client(
+                StreamId::from_raw(2),
+                500 + cycle,
+                &ClientMsg::FrameAck { seq: 0, credit: FrameCredit { max_frames: 1, max_bytes: 1 } },
+            ),
+            ts(3),
+            &mut actions,
+        );
+        broker.feed_bytes(
+            conn(1),
+            &encode_client(StreamId::CONTROL, 900 + cycle, &ClientMsg::Detach { stream_id: nz_stream(2) }),
+            ts(3),
+            &mut actions,
+        );
+    }
+    let work = broker.outbound_scan_steps(conn(1)).unwrap() - before;
+    assert_eq!(work, 2 * u64::from(CYCLES), "each detach walks the two-stream bulk order once");
+    assert!(
+        work <= u64::from(CYCLES) * 4,
+        "{CYCLES} detaches examined {work} queue entries with {QUEUED_EVENTS} events queued on another stream"
+    );
+    // The last attachment of stream 2 is gone; nothing queued for any earlier one may be delivered.
+    while let Some(out) = broker.pop_outbound(conn(1)) {
+        assert!(
+            out.stream_id != StreamId::from_raw(2),
+            "a message for a detached attachment of stream 2 was delivered: {:?}",
+            out.msg
         );
     }
 }

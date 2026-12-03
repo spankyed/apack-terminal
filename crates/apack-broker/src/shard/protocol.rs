@@ -1,13 +1,11 @@
 //! Shard mailbox command/event protocol, wake primitives, and shared broker handles.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
-#[cfg(windows)]
-use std::sync::Condvar;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use apack_core::flow::OutboundPriority;
 use apack_core::lease::ConnId;
@@ -23,37 +21,100 @@ use apack_proto::types::{
 use apack_vt_ghostty::ImageStore;
 use apack_wal::{RecordingRegistry, WalConfig, WalReaper};
 
-/// Per-session high-water cap (`2 MiB`) on raw PTY output bytes in flight to the Control Reactor.
-pub(crate) const RAW_OUTPUT_SESSION_HIGH_WATER: usize = 2_097_152;
+// One in-flight byte credit covers everything a session's PTY output makes the shard send the
+// Control Reactor without a client asking for it: raw output chunks and push events alike. The
+// reactor applies the per-connection `16 MiB` budget only when it dequeues, so what sits in the
+// shard -> reactor channel is bounded here instead: once a session (or the shard) has this much in
+// flight its PTY reads pause, and they resume when the reactor drains below the low-water mark.
 
-/// Per-session low-water resume threshold (`1 MiB`) for in-flight raw PTY output bytes.
-pub(crate) const RAW_OUTPUT_SESSION_LOW_WATER: usize = 1_048_576;
+/// Per-session high-water cap (`2 MiB`) on PTY-driven bytes (raw output and push events) in flight
+/// to the Control Reactor.
+pub(crate) const PTY_INFLIGHT_SESSION_HIGH_WATER: usize = 2_097_152;
 
-/// Per-shard aggregate high-water cap (`8 MiB`) on raw PTY output bytes in flight to the Control Reactor.
-pub(crate) const RAW_OUTPUT_SHARD_HIGH_WATER: usize = 8_388_608;
+/// Per-session low-water resume threshold (`1 MiB`) for PTY-driven bytes in flight.
+pub(crate) const PTY_INFLIGHT_SESSION_LOW_WATER: usize = 1_048_576;
 
-/// Per-shard aggregate low-water resume threshold (`4 MiB`) for in-flight raw PTY output bytes.
-pub(crate) const RAW_OUTPUT_SHARD_LOW_WATER: usize = 4_194_304;
+/// Per-shard aggregate high-water cap (`8 MiB`) on PTY-driven bytes in flight to the Control Reactor.
+pub(crate) const PTY_INFLIGHT_SHARD_HIGH_WATER: usize = 8_388_608;
 
-/// Returns `true` when in-flight `PublishRawOutput` bytes hit either the per-session or per-shard cap.
-pub(crate) const fn should_pause_raw_inflight(session_bytes: usize, shard_bytes: usize) -> bool {
-    session_bytes >= RAW_OUTPUT_SESSION_HIGH_WATER || shard_bytes >= RAW_OUTPUT_SHARD_HIGH_WATER
+/// Per-shard aggregate low-water resume threshold (`4 MiB`) for PTY-driven bytes in flight.
+pub(crate) const PTY_INFLIGHT_SHARD_LOW_WATER: usize = 4_194_304;
+
+/// Returns `true` when in-flight PTY-driven bytes hit either the per-session or per-shard cap.
+pub(crate) const fn should_pause_pty_inflight(session_bytes: usize, shard_bytes: usize) -> bool {
+    session_bytes >= PTY_INFLIGHT_SESSION_HIGH_WATER || shard_bytes >= PTY_INFLIGHT_SHARD_HIGH_WATER
 }
 
-/// Returns `true` when draining `PublishRawOutput` crossed from `>= low_water` to `< low_water`.
-pub(crate) const fn crossed_raw_low_water(prev_bytes: usize, next_bytes: usize, low_water: usize) -> bool {
+/// Returns `true` when draining crossed from `>= low_water` to `< low_water`.
+pub(crate) const fn crossed_low_water(prev_bytes: usize, next_bytes: usize, low_water: usize) -> bool {
     prev_bytes >= low_water && next_bytes < low_water
 }
 
-/// Returns `true` when draining `PublishRawOutput` crossed either the per-session or per-shard low-water mark.
-pub(crate) const fn should_notify_raw_drained(
+/// Returns `true` when draining crossed either the per-session or per-shard low-water mark.
+pub(crate) const fn should_notify_pty_drained(
     prev_sess: usize,
     next_sess: usize,
     prev_shard: usize,
     next_shard: usize,
 ) -> bool {
-    crossed_raw_low_water(prev_sess, next_sess, RAW_OUTPUT_SESSION_LOW_WATER)
-        || crossed_raw_low_water(prev_shard, next_shard, RAW_OUTPUT_SHARD_LOW_WATER)
+    crossed_low_water(prev_sess, next_sess, PTY_INFLIGHT_SESSION_LOW_WATER)
+        || crossed_low_water(prev_shard, next_shard, PTY_INFLIGHT_SHARD_LOW_WATER)
+}
+
+/// Bytes of PTY-driven output charged against a session's and its shard's in-flight credit.
+///
+/// Created by the shard when it sends the reactor a raw output chunk or a push event, and released
+/// when the reactor drops it, which it does once the message is in the connection's outbound queue
+/// (or discarded). Releasing below a low-water mark calls `on_drained`, which tells the shard to
+/// resume paused PTY reads.
+pub struct InflightCredit {
+    bytes: usize,
+    session: Arc<AtomicUsize>,
+    shard: Arc<AtomicUsize>,
+    on_drained: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl fmt::Debug for InflightCredit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InflightCredit").field("bytes", &self.bytes).finish()
+    }
+}
+
+impl InflightCredit {
+    /// Charges `bytes` to `session` and `shard`, returning the credit and whether the session's PTY
+    /// reads must now pause ([`should_pause_pty_inflight`]).
+    pub(crate) fn charge(
+        bytes: usize,
+        session: &Arc<AtomicUsize>,
+        shard: &Arc<AtomicUsize>,
+        on_drained: &Arc<dyn Fn() + Send + Sync>,
+    ) -> (Self, bool) {
+        let session_after = session.fetch_add(bytes, Ordering::AcqRel).saturating_add(bytes);
+        let shard_after = shard.fetch_add(bytes, Ordering::AcqRel).saturating_add(bytes);
+        let credit =
+            Self { bytes, session: Arc::clone(session), shard: Arc::clone(shard), on_drained: Arc::clone(on_drained) };
+        (credit, should_pause_pty_inflight(session_after, shard_after))
+    }
+
+    /// Bytes this credit holds.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+impl Drop for InflightCredit {
+    fn drop(&mut self) {
+        let prev_sess = self.session.fetch_sub(self.bytes, Ordering::AcqRel);
+        let prev_shard = self.shard.fetch_sub(self.bytes, Ordering::AcqRel);
+        if should_notify_pty_drained(
+            prev_sess,
+            prev_sess.saturating_sub(self.bytes),
+            prev_shard,
+            prev_shard.saturating_sub(self.bytes),
+        ) {
+            (self.on_drained)();
+        }
+    }
 }
 
 /// RAII permit bounding concurrent in-flight shard commands and shard->reactor replies per client.
@@ -151,10 +212,23 @@ pub enum ReactorEvent {
         session: SessionId,
         /// Raw output bytes.
         bytes: Vec<u8>,
-        /// Per-session in-flight byte counter decremented on reactor drain.
-        session_inflight: Arc<AtomicUsize>,
-        /// Per-shard aggregate in-flight byte counter decremented on reactor drain.
-        shard_inflight: Arc<AtomicUsize>,
+        /// In-flight credit for `bytes`, released when the reactor drops the event.
+        credit: InflightCredit,
+    },
+    /// Enqueue an unsolicited push event (`req_id == PUSH`) a session raised for one subscriber.
+    PushEvent {
+        /// Destination connection.
+        conn: ConnId,
+        /// Destination wire stream.
+        stream_id: StreamId,
+        /// Attachment lifecycle ID of the subscriber.
+        attachment: Option<StreamAttachmentId>,
+        /// Outbound priority tier.
+        priority: OutboundPriority,
+        /// Event message.
+        msg: BrokerMsg,
+        /// In-flight credit for the event's encoded size, released when the reactor drops the event.
+        credit: InflightCredit,
     },
     /// Confirm a session was spawned or rewound and registered on `shard_idx`.
     SessionRegistered {
@@ -288,6 +362,9 @@ pub enum ShardCmd {
         condition: WaitCondition,
         /// Deadline in milliseconds.
         timeout_ms: u32,
+        /// Held until the `Waited` answer (or an error) is handed to the reactor, so a connection
+        /// half-closed with `ClientFin` stays open until its pending waits are answered.
+        hold: Option<Arc<ShardCmdPermit>>,
     },
     /// Attach a multiplexed stream to `session_id`.
     Attach {
@@ -352,8 +429,8 @@ pub enum ShardCmd {
         /// deferred frame had to be dropped under `MemoryBudget` pressure).
         force_full_sync: bool,
     },
-    /// Notify the shard that in-flight `PublishRawOutput` bytes drained below low-water mark.
-    RawOutputDrained,
+    /// Notify the shard that in-flight PTY-driven bytes ([`InflightCredit`]) drained below a low-water mark.
+    PtyInflightDrained,
     /// Engage or release `BACKPRESSURE_PTY` pause on `session_id`.
     SetPtyPaused {
         /// Target session ID.
@@ -365,6 +442,8 @@ pub enum ShardCmd {
     ListSessions {
         /// Broker-allocated aggregation ID.
         list_id: u64,
+        /// Requesting connection.
+        conn: ConnId,
     },
     /// Tear down all non-kept sessions whose IDs are NOT in `pinned`.
     TeardownNonKept {
@@ -406,14 +485,163 @@ pub enum ShardCmd {
     },
     /// Gracefully tear down all sessions and exit the shard thread.
     Shutdown,
+    /// Panics the shard thread (tests of the shard-failure path only).
+    #[cfg(test)]
+    PanicForTest,
 }
 
-/// Mailbox queue paired with a `woken` flag under the same mutex so Windows `ConPtyBridge`
-/// notifications can never be lost between draining output and waiting on `Condvar`.
+/// Which queue of a shard's mailbox a command waits in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lane {
+    /// Lifecycle commands and the shard's own feedback: cheap, never more of them than sessions,
+    /// connections or permits allow, and run in full at the start of every turn.
+    Priority,
+    /// A client's own requests: one FIFO per connection, served round-robin, a bounded batch per turn.
+    Client(ConnId),
+}
+
+impl ShardCmd {
+    /// The mailbox lane this command waits in.
+    ///
+    /// A client's requests wait in its own lane, in the order it sent them: round-robin across
+    /// connections already serves another client's `Kill` in the first round of a turn, so a request
+    /// gains nothing from overtaking its own client's earlier ones and the client would see its
+    /// pipelined requests answered out of order (a `Kill` before the `ListSessions` sent ahead of it).
+    /// Two of a client's requests are exceptions. `SetKept` rides the priority lane so a client's "keep this" can never be overtaken by the
+    /// teardown its own disconnect triggers; `Detach` does so that a client leaving a stream stops
+    /// its queued work at once (`ShardRunner::detach` handles a `Detach` that overtakes its `Attach`).
+    pub(crate) fn lane(&self) -> Lane {
+        match self {
+            Self::Spawn { conn, .. }
+            | Self::Rewind { conn, .. }
+            | Self::Seek { conn, .. }
+            | Self::Signal { conn, .. }
+            | Self::Owns { conn, .. }
+            | Self::Wait { conn, .. }
+            | Self::Attach { conn, .. }
+            | Self::StreamMsg { conn, .. }
+            | Self::ViewSlotFree { conn, .. }
+            | Self::ListSessions { conn, .. }
+            | Self::Kill { conn, .. } => Lane::Client(*conn),
+            Self::SetKept { .. }
+            | Self::Detach { .. }
+            | Self::CancelConnWaiters { .. }
+            | Self::PtyInflightDrained
+            | Self::SetPtyPaused { .. }
+            | Self::TeardownNonKept { .. }
+            | Self::TeardownAll
+            | Self::SessionUnpinned { .. }
+            | Self::TeardownSession { .. }
+            | Self::ForegroundVerified { .. }
+            | Self::ImageSourceLoaded { .. }
+            | Self::Shutdown => Lane::Priority,
+            #[cfg(test)]
+            Self::PanicForTest => Lane::Priority,
+        }
+    }
+}
+
+/// One queued mailbox entry: a command and the permit (if any) it holds.
+pub(crate) type QueuedCmd = (ShardCmd, Option<Arc<ShardCmdPermit>>);
+
+/// A shard's mailbox: a priority lane and one client lane per connection, paired with a `woken`
+/// flag under the same mutex so Windows `ConPtyBridge` notifications can never be lost between
+/// draining output and waiting on `Condvar`.
 #[derive(Default)]
 pub(crate) struct ShardMailboxState {
-    pub(crate) queue: VecDeque<(ShardCmd, Option<Arc<ShardCmdPermit>>)>,
+    priority: VecDeque<QueuedCmd>,
+    clients: HashMap<ConnId, VecDeque<QueuedCmd>>,
+    /// Round-robin order of the connections with queued client commands (each listed once).
+    client_order: VecDeque<ConnId>,
     pub(crate) woken: bool,
+}
+
+impl ShardMailboxState {
+    /// Queues `cmd` in its lane ([`ShardCmd::lane`]).
+    pub(crate) fn push_back(&mut self, cmd: ShardCmd, permit: Option<Arc<ShardCmdPermit>>) {
+        match cmd.lane() {
+            Lane::Priority => self.priority.push_back((cmd, permit)),
+            Lane::Client(conn) => {
+                let queue = self.clients.entry(conn).or_default();
+                if queue.is_empty() {
+                    self.client_order.push_back(conn);
+                }
+                queue.push_back((cmd, permit));
+            }
+        }
+    }
+
+    /// Returns `true` when no command is queued in any lane.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.priority.is_empty() && self.clients.is_empty()
+    }
+
+    /// Number of commands waiting in the priority lane.
+    pub(crate) fn priority_len(&self) -> usize {
+        self.priority.len()
+    }
+
+    /// Takes the oldest priority command.
+    pub(crate) fn pop_priority(&mut self) -> Option<QueuedCmd> {
+        self.priority.pop_front()
+    }
+
+    /// Takes the next client command, round-robin across connections.
+    pub(crate) fn pop_client(&mut self) -> Option<QueuedCmd> {
+        while let Some(conn) = self.client_order.pop_front() {
+            let Some(queue) = self.clients.get_mut(&conn) else {
+                continue;
+            };
+            let entry = queue.pop_front();
+            if queue.is_empty() {
+                self.clients.remove(&conn);
+            } else {
+                self.client_order.push_back(conn);
+            }
+            if entry.is_some() {
+                return entry;
+            }
+        }
+        None
+    }
+
+    /// Takes the next command in the order a turn runs them: priority lane first, then clients.
+    pub(crate) fn pop_front(&mut self) -> Option<QueuedCmd> {
+        self.pop_priority().or_else(|| self.pop_client())
+    }
+
+    /// Drops every queued command.
+    #[cfg(all(test, unix))]
+    pub(crate) fn clear(&mut self) {
+        self.priority.clear();
+        self.clients.clear();
+        self.client_order.clear();
+    }
+
+    /// Removes and returns every queued client command of `conn` except `Spawn`, `Rewind` and `Kill`,
+    /// which stay queued: what they do outlives the request (a kept session started, or ended), and
+    /// the reactor counts spawns and rewinds until they report back.
+    pub(crate) fn take_client_commands(&mut self, conn: ConnId) -> Vec<QueuedCmd> {
+        let Some(queue) = self.clients.remove(&conn) else {
+            return Vec::new();
+        };
+        let (kept, taken): (VecDeque<QueuedCmd>, VecDeque<QueuedCmd>) = queue.into_iter().partition(|(cmd, _)| {
+            matches!(cmd, ShardCmd::Spawn { .. } | ShardCmd::Rewind { .. } | ShardCmd::Kill { .. })
+        });
+        if kept.is_empty() {
+            self.client_order.retain(|c| *c != conn);
+        } else {
+            self.clients.insert(conn, kept);
+        }
+        taken.into_iter().collect()
+    }
+
+    /// Returns `true` if an `Attach` for `attachment_id` from `conn` is still queued.
+    pub(crate) fn has_queued_attach(&self, conn: ConnId, attachment_id: StreamAttachmentId) -> bool {
+        self.clients.get(&conn).is_some_and(|queue| {
+            queue.iter().any(|(cmd, _)| matches!(cmd, ShardCmd::Attach { attachment_id: a, .. } if *a == attachment_id))
+        })
+    }
 }
 
 /// Platform-neutral wake handle for notifying a sleeping shard thread.
@@ -456,6 +684,7 @@ pub struct ShardHandle {
     pub(super) load: Arc<AtomicUsize>,
     pub(super) telemetry: Arc<ShardTelemetryAtomics>,
     pub(super) thread: Option<JoinHandle<()>>,
+    pub(super) exited: Arc<ThreadExited>,
 }
 
 impl ShardHandle {
@@ -469,6 +698,7 @@ impl ShardHandle {
             load: Arc::new(AtomicUsize::new(0)),
             telemetry: Arc::new(ShardTelemetryAtomics::default()),
             thread: None,
+            exited: Arc::new(ThreadExited::default()),
         };
         (handle, mailbox)
     }
@@ -496,18 +726,78 @@ impl ShardHandle {
     pub fn send_with_permit(&self, cmd: ShardCmd, permit: Option<Arc<ShardCmdPermit>>) {
         {
             let mut state = self.mailbox.lock().unwrap_or_else(|e| e.into_inner());
-            state.queue.push_back((cmd, permit));
+            state.push_back(cmd, permit);
             state.woken = true;
         }
         self.wake.wake();
     }
 
-    /// Signals shutdown and joins the shard thread cleanly.
-    pub fn shutdown(&mut self) {
+    /// Asks the shard to tear down its sessions and exit, without waiting.
+    pub fn request_shutdown(&self) {
         self.send(ShardCmd::Shutdown);
+    }
+
+    /// Waits until `deadline` for the shard thread to exit, joining it if it did. A shard still
+    /// running at the deadline (stuck in one expensive command) is left to finish on its own, so a
+    /// broker shutting down never waits on it without bound. Returns `true` if the thread exited.
+    pub fn join_until(&mut self, deadline: Instant) -> bool {
+        if self.thread.is_none() {
+            return true;
+        }
+        if !self.exited.wait_until(deadline) {
+            self.thread.take();
+            return false;
+        }
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
+        true
+    }
+
+    /// Signals shutdown and joins the shard thread, waiting at most [`SHARD_JOIN_TIMEOUT`].
+    pub fn shutdown(&mut self) {
+        self.request_shutdown();
+        self.join_until(Instant::now() + SHARD_JOIN_TIMEOUT);
+    }
+}
+
+/// Longest a broker shutting down waits for a shard thread to exit (`5 s`).
+pub const SHARD_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Set when a shard thread exits, whether it returned or unwound, so a join can be bounded.
+#[derive(Default)]
+pub(crate) struct ThreadExited {
+    done: Mutex<bool>,
+    cond: Condvar,
+}
+
+impl ThreadExited {
+    /// Marks the thread exited.
+    pub(crate) fn set(&self) {
+        *self.done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.cond.notify_all();
+    }
+
+    /// Waits until the thread exits or `deadline` passes, returning whether it exited.
+    pub(crate) fn wait_until(&self, deadline: Instant) -> bool {
+        let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            done = self.cond.wait_timeout(done, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        true
+    }
+}
+
+/// Marks a [`ThreadExited`] when dropped, which happens on return and on unwind alike.
+pub(crate) struct ExitedOnDrop(pub(crate) Arc<ThreadExited>);
+
+impl Drop for ExitedOnDrop {
+    fn drop(&mut self) {
+        self.0.set();
     }
 }
 

@@ -9,6 +9,7 @@ import {
   BULK_CHUNK_BYTES,
   MAX_CLIENT_NAME_BYTES,
   MAX_COMMANDS,
+  MAX_EXIT_SURVIVORS,
   MAX_IMAGES_REPLY,
   MAX_PROGRESS_PERCENT,
   MAX_ROWS_PER_FETCH,
@@ -268,6 +269,7 @@ export interface SessionSummary {
   readonly pid: number | null
   readonly foreground: ForegroundProcess | null
   readonly createdMs: number
+  readonly droppedEvents: number
 }
 
 function encodeSessionSummary(w: WireWriter, v: SessionSummary): void {
@@ -282,6 +284,7 @@ function encodeSessionSummary(w: WireWriter, v: SessionSummary): void {
     w.opt(v.pid, encodeSignalTarget)
     w.opt(v.foreground, encodeForegroundProcess)
     w.varU64(v.createdMs)
+    w.varU64(v.droppedEvents)
   })
 }
 function decodeSessionSummary(r: WireReader): SessionSummary {
@@ -296,6 +299,7 @@ function decodeSessionSummary(r: WireReader): SessionSummary {
     pid: r.opt(decodeSignalTarget),
     foreground: r.opt(decodeForegroundProcess),
     createdMs: r.varU64(),
+    droppedEvents: r.varU64(),
   }
 }
 
@@ -429,7 +433,7 @@ export type BrokerMsg =
   | { readonly kind: 'commandStarted'; readonly record: CommandRecord }
   | { readonly kind: 'commandFinished'; readonly record: CommandRecord }
   | { readonly kind: 'cwdChanged'; readonly cwd: string }
-  | { readonly kind: 'exited'; readonly exitCode: number | null; readonly signal: string | null }
+  | { readonly kind: 'exited'; readonly exitCode: number | null; readonly signal: string | null; readonly survivors: readonly number[] }
   | { readonly kind: 'output'; readonly text: string }
   | { readonly kind: 'throttled'; readonly waitedUs: number }
   | { readonly kind: 'outputDropped'; readonly bytes: number }
@@ -1042,8 +1046,10 @@ export function encodeBrokerPayload(msg: BrokerMsg): { readonly msgType: number;
       w.str(msg.cwd)
       return { msgType: MsgType.CWD_CHANGED, payload: w.toBytes() }
     case 'exited':
+      if (msg.survivors.length > MAX_EXIT_SURVIVORS) throw new WireError('LimitExceeded', 'wire limit exceeded: exit survivors')
       w.opt(msg.exitCode, (wr, item) => { wr.i32(item) })
       w.opt(msg.signal, (wr, item) => { wr.str(item) })
+      w.slice(msg.survivors, encodeSignalTarget)
       return { msgType: MsgType.EXITED, payload: w.toBytes() }
     case 'output':
       w.str(msg.text)
@@ -1344,6 +1350,7 @@ export function decodeBrokerMsg(msgType: number, payload: Uint8Array): BrokerMsg
         kind: 'exited',
         exitCode: r.opt((rd) => rd.i32()),
         signal: r.opt((rd) => rd.str()),
+        survivors: r.vecBounded(MAX_EXIT_SURVIVORS, 'exit survivors', decodeSignalTarget),
       }
       break
     }

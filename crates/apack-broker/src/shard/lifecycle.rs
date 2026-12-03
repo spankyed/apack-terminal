@@ -1,4 +1,4 @@
-//! Session termination, SIGHUP/SIGKILL escalation, child reaping, and Tier-2 idle compression.
+//! Ending sessions (`End::HangUp` / `End::Kill`), child reaping, and Tier-2 idle compression.
 
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -6,12 +6,21 @@ use std::time::{Duration, Instant};
 use apack_core::time::TimestampMs;
 use apack_core::vt::VtEngine;
 use apack_os::image_sources::Scanner as ImageScanner;
+#[cfg(any(unix, test))]
+use apack_os::signal::Reach;
+use apack_os::signal::signal_name_from_description;
 #[cfg(unix)]
-use apack_os::signal::{ChildExitProbe, hang_up_session_descendants, probe_child_exit_unreaped};
-use apack_os::signal::{deliver_signal, kill_session_descendants, signal_name_from_description};
-use apack_proto::types::{SessionId, SignalKind, SignalScope};
+use apack_os::signal::{
+    ChildExitProbe, Member, deliver_signal, merge_members, probe_child_exit_unreaped, retain_running, signal_member,
+    tree_members,
+};
+use apack_proto::types::{SessionId, SignalTarget};
+#[cfg(unix)]
+use apack_proto::types::{SignalKind, SignalScope};
 
 use crate::now_wall_ms;
+#[cfg(windows)]
+use crate::shard_windows::progress_ending;
 
 #[cfg(unix)]
 use super::PTY_READ_BUF_BYTES;
@@ -21,8 +30,70 @@ use super::{
     COMPRESS_PAGES_PER_TURN, LivePty, PTY_READ_QUANTUM_BYTES, ReactorEvent, ShardRunner, TERMINATE_POLL_INTERVAL,
 };
 
+/// How a session is ended. Every caller of [`ShardRunner::end_session`] names one; there is no default.
+///
+/// Both give the session's processes a `SIGHUP` and the full grace (`kill_escalate_after`) to act on
+/// it. They differ in what is killed when the grace runs out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum End {
+    /// The client went away from a session it did not keep (lease released or expired, connection
+    /// closed, broker shutting down): what a terminal closing does. Every process in the session
+    /// (`sid == leader`) is sent `SIGHUP`; if the leader has still not exited when the grace runs
+    /// out, it is killed with its process group. Nothing else is: a `nohup` job (which ignores the
+    /// hang-up) or a `setsid` child (which left the session and is not hung up) outlives the
+    /// terminal, as it asked to, and is listed in `Exited::survivors`. A `disown`ed job is hung up
+    /// like any member of the session, as in v1. The session ends as soon as its leader has.
+    /// On Windows nothing can be spared: the job object kills the whole tree.
+    HangUp,
+    /// The explicit `Kill` command: everything in the session's tree, `setsid()` descendants
+    /// included, is sent `SIGHUP` and given the same grace so handlers can finish; whatever is left
+    /// when it runs out, `nohup` and `setsid` descendants included, is killed. The session ends
+    /// once nothing in the tree is left, or at the grace. The same meaning as the Windows job object.
+    Kill,
+}
+
+/// A session being ended.
+pub(crate) struct Ending {
+    /// What it is being ended as. A `Kill` arriving during a `HangUp` turns it into a `Kill`.
+    pub(crate) end: End,
+    /// When it was asked to end; the SIGKILL sweep runs at `since + kill_escalate_after`.
+    pub(crate) since: Instant,
+    /// Processes in the session's tree when it was asked to end (found while the leader was still
+    /// there to link them), narrowed to those still running as it goes.
+    #[cfg(unix)]
+    pub(crate) members: Vec<Member>,
+    /// Set once the SIGKILL sweep has run.
+    pub(crate) swept: bool,
+    /// PIDs still running when a hang-up ended the session, for `Exited::survivors`.
+    pub(crate) survivors: Vec<SignalTarget>,
+}
+
+impl Ending {
+    pub(crate) fn new(end: End, since: Instant) -> Self {
+        Self {
+            end,
+            since,
+            #[cfg(unix)]
+            members: Vec::new(),
+            swept: false,
+            survivors: Vec::new(),
+        }
+    }
+}
+
+/// What ending a session needs next.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum EndingStep {
+    /// Something is still to be waited for.
+    Wait,
+    /// The leader may be reaped and the session finished.
+    Reap,
+}
+
 impl ShardRunner {
-    pub(super) fn initiate_session_termination(&mut self, session_id: SessionId) {
+    /// Ends `session_id` as `end` ([`End`]). A session already ending is left as it is, except that
+    /// a `Kill` turns a hang-up into a kill. A rewound session has no process and ends at once.
+    pub(super) fn end_session(&mut self, session_id: SessionId, end: End) {
         let Some(sess) = self.sessions.get_mut(&session_id) else {
             return;
         };
@@ -30,10 +101,20 @@ impl ShardRunner {
             self.finish_and_remove_session(session_id, None, None);
             return;
         }
-        if sess.terminating_since.is_some() {
+        if let Some(ending) = sess.ending.as_mut() {
+            if end == End::Kill && ending.end == End::HangUp {
+                ending.end = End::Kill;
+                // What the hang-up spared (left the session with `setsid`) is now hung up too.
+                #[cfg(unix)]
+                if let Some(leader) = sess.pid.map(|p| p.pid() as u32) {
+                    for member in ending.members.iter().filter(|m| !m.in_session_of(leader)) {
+                        let _ = signal_member(member, SignalKind::Hup);
+                    }
+                }
+            }
             return;
         }
-        sess.terminating_since = Some(Instant::now());
+        sess.ending = Some(Ending::new(end, Instant::now()));
         // If `libghostty-vt` is currently sitting inside an open APC (either awaiting an off-shard
         // image load or mid-scan), abort it with CAN (0x18) so subsequent teardown output is not
         // swallowed inside the unclosed APC string.
@@ -51,17 +132,22 @@ impl ShardRunner {
         // exiting child in `?Es` state waiting for unread master PTY bytes!
         sess.paused_by_stream = false;
         sess.paused_by_raw_flow = false;
-        sess.paused_by_raw_inflight = false;
+        sess.paused_by_pty_inflight = false;
         #[cfg(unix)]
         let raw_pid = sess.pid.map(|p| p.pid() as u32);
         self.sync_pty_interest(session_id);
 
         #[cfg(unix)]
-        {
-            if let Some(raw) = raw_pid {
-                // Signal non-leader descendants WHILE the leader is still alive, then SIGHUP leader group!
-                hang_up_session_descendants(&[raw]);
-                let _ = deliver_signal(raw, SignalKind::Hup, SignalScope::Group);
+        if let Some(raw) = raw_pid {
+            // The tree is read WHILE the leader is alive (its `setsid()` children are linked to it
+            // only through it), the descendants are hung up first, then the leader's group.
+            let members = tree_members(raw, Reach::Tree);
+            for member in members.iter().filter(|m| end == End::Kill || m.in_session_of(raw)) {
+                let _ = signal_member(member, SignalKind::Hup);
+            }
+            let _ = deliver_signal(raw, SignalKind::Hup, SignalScope::Group);
+            if let Some(ending) = self.sessions.get_mut(&session_id).and_then(|s| s.ending.as_mut()) {
+                ending.members = members;
             }
         }
         #[cfg(windows)]
@@ -84,6 +170,7 @@ impl ShardRunner {
 
     pub(crate) fn try_reap_session(&mut self, session_id: SessionId) {
         let now_instant = Instant::now();
+        let grace = self.shared.kill_escalate_after;
         let exit_opt = {
             let Some(sess) = self.sessions.get_mut(&session_id) else {
                 return;
@@ -108,23 +195,11 @@ impl ShardRunner {
             } else if let Some(exit) = sess.reaped_exit.take() {
                 Some(exit)
             } else {
-                // On Unix explicit teardown, probe leader exit via `waitid(..., WNOHANG | WNOWAIT)`
-                // FIRST so the zombie leader pins its PID (preventing PID reuse) while we `SIGKILL`
-                // any surviving `sid == leader` session descendants; `setsid()` descendants are
-                // signaled pre-exit via `hang_up_session_descendants` / escalation. Then reap and
-                // clear `sess.pid = None` immediately.
-                #[cfg(unix)]
-                if sess.terminating_since.is_some()
-                    && let Some(pid) = sess.pid
-                {
-                    let raw = pid.pid() as u32;
-                    match probe_child_exit_unreaped(raw) {
-                        ChildExitProbe::StillRunning => return,
-                        ChildExitProbe::ExitedZombie => {
-                            kill_session_descendants(&[raw]);
-                        }
-                        ChildExitProbe::NotChild => {}
-                    }
+                // A session being ended is reaped only once its `End` has nothing left to wait for;
+                // until then the leader, even exited, stays an unreaped zombie so its PID (and so its
+                // process group ID) cannot be reused while the sweep may still signal them.
+                if progress_ending(sess, now_instant, grace) == EndingStep::Wait {
+                    return;
                 }
                 let Some(child) = sess.child.as_mut() else {
                     return;
@@ -233,7 +308,8 @@ impl ShardRunner {
             if sess.rewound {
                 sess.machine.on_rewound_close(&mut effects);
             } else {
-                sess.machine.on_process_exit(code, signal, now_wall_ms(), &mut effects);
+                let survivors = sess.ending.as_mut().map(|e| std::mem::take(&mut e.survivors)).unwrap_or_default();
+                sess.machine.on_process_exit(code, signal, survivors, now_wall_ms(), &mut effects);
             }
         }
         // Apply exit effects while `sess` is still in `self.sessions` (after WAL seal/shutdown and
@@ -244,7 +320,11 @@ impl ShardRunner {
         self.emit(ReactorEvent::SessionEnded { session: session_id });
     }
 
+    /// Drops `session_id` at once (the shard is exiting): a session not yet ending is hung up
+    /// first, then the SIGKILL sweep its `End` would run at the end of the grace runs now.
     pub(super) fn force_drop_session(&mut self, session_id: SessionId) {
+        // (A no-op for a session already ending; a rewound session ends here and now.)
+        self.end_session(session_id, End::HangUp);
         self.fg_pending.remove(&session_id);
         self.fg_inflight.remove(&session_id);
         if let Some(mut sess) = self.sessions.remove(&session_id) {
@@ -254,11 +334,10 @@ impl ShardRunner {
                     let _ = self.poller.deregister(token);
                     self.token_to_session.remove(&token);
                 }
-                if let Some(pid) = sess.pid {
-                    let raw = pid.pid() as u32;
-                    // SIGKILL non-leader descendants BEFORE killing the leader!
-                    kill_session_descendants(&[raw]);
-                    let _ = deliver_signal(raw, SignalKind::Kill, SignalScope::Group);
+                let leader = sess.pid.map(|p| p.pid() as u32);
+                if let (Some(ending), Some(raw)) = (sess.ending.as_mut(), leader) {
+                    let leader_running = probe_child_exit_unreaped(raw) == ChildExitProbe::StillRunning;
+                    sweep(ending, raw, leader_running);
                 }
             }
             #[cfg(windows)]
@@ -293,15 +372,15 @@ impl ShardRunner {
         for id in ids {
             // 0. Liveness safety check: if in-flight raw-output bytes drained below caps, unpause PTY.
             let should_resume_raw = self.sessions.get(&id).is_some_and(|s| {
-                s.paused_by_raw_inflight
-                    && !super::protocol::should_pause_raw_inflight(
-                        s.raw_output_inflight.load(Ordering::Acquire),
-                        self.raw_output_inflight.load(Ordering::Acquire),
+                s.paused_by_pty_inflight
+                    && !super::protocol::should_pause_pty_inflight(
+                        s.pty_inflight.load(Ordering::Acquire),
+                        self.pty_inflight.load(Ordering::Acquire),
                     )
             });
             if should_resume_raw {
                 if let Some(sess) = self.sessions.get_mut(&id) {
-                    sess.paused_by_raw_inflight = false;
+                    sess.paused_by_pty_inflight = false;
                 }
                 self.sync_pty_interest(id);
                 // Wake the shard (crucial on Windows, where Tier 2 runs after Tier 1 ConPTY drain)
@@ -309,29 +388,14 @@ impl ShardRunner {
                 self.self_wake.wake();
             }
 
-            // 1. Child reap & 2-second SIGKILL escalation BEFORE firing timers so tail PTY bytes
-            //    from an exited child satisfy pending `Wait` conditions before any deadline expires.
+            // 1. Child reap and an ending's SIGKILL sweep (`progress_ending`) BEFORE firing timers so
+            //    tail PTY bytes from an exited child satisfy pending `Wait` conditions before any
+            //    deadline expires.
             let is_live = self
                 .sessions
                 .get(&id)
                 .is_some_and(|s| s.child.is_some() || s.reaped_exit.is_some() || s.exit_drain.is_some());
             if is_live {
-                if let Some(sess) = self.sessions.get_mut(&id)
-                    && let Some(since) = sess.terminating_since
-                    && !sess.escalated_sigkill
-                    && now_instant.saturating_duration_since(since) >= self.shared.kill_escalate_after
-                {
-                    sess.escalated_sigkill = true;
-                    if let Some(pid) = sess.pid {
-                        let raw = pid.pid() as u32;
-                        // SIGKILL non-leader descendants BEFORE killing the leader!
-                        kill_session_descendants(&[raw]);
-                        let _ = deliver_signal(raw, SignalKind::Kill, SignalScope::Group);
-                    }
-                    if let Some(killer) = sess.killer.as_mut() {
-                        let _ = killer.kill();
-                    }
-                }
                 self.try_reap_session(id);
             }
 
@@ -373,6 +437,164 @@ impl ShardRunner {
         let scrollback_bytes: u64 = self.sessions.values().map(|s| s.machine.vt().scrollback_bytes()).sum();
         self.telemetry.scrollback_bytes.store(scrollback_bytes, Ordering::Relaxed);
         self.telemetry.total_pty_bytes.store(self.total_pty_bytes, Ordering::Relaxed);
+    }
+}
+
+/// What a hang-up does on one tick ([`End::HangUp`]).
+#[cfg(any(unix, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HangUpTick {
+    /// The leader is still there inside the grace: wait.
+    Wait,
+    /// The leader is still there at the grace: kill it with its group, then wait for it to go.
+    SweepThenWait,
+    /// The leader has gone: list what still runs and finish.
+    Finish,
+}
+
+/// Whether an ending begun at `since` has had its `grace` by `now` and not yet been swept: when the
+/// Windows ending step kills a leader still there. Pure, so it is held on every platform.
+#[cfg(any(windows, test))]
+pub(crate) fn sweep_due(since: Instant, now: Instant, grace: Duration, swept: bool) -> bool {
+    !swept && now.saturating_duration_since(since) >= grace
+}
+
+/// Decides a hang-up's tick from the leader's state, the grace, and whether the sweep already ran.
+#[cfg(any(unix, test))]
+pub(crate) fn hang_up_tick(leader_running: bool, grace_over: bool, swept: bool) -> HangUpTick {
+    match (leader_running, grace_over && !swept) {
+        (false, _) => HangUpTick::Finish,
+        (true, true) => HangUpTick::SweepThenWait,
+        (true, false) => HangUpTick::Wait,
+    }
+}
+
+/// What a kill does on one tick ([`End::Kill`]), after narrowing its members to those running.
+#[cfg(any(unix, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KillTick {
+    /// Look once more for session members started after the hang-up before calling it over.
+    pub(crate) rescan: bool,
+    /// Run the SIGKILL sweep now.
+    pub(crate) sweep: bool,
+    /// The leader may be reaped and the session finished.
+    pub(crate) finish: bool,
+}
+
+/// Whether a kill looks once more for session members before calling it over: the leader and
+/// every member found so far have gone, and the sweep has not run.
+#[cfg(any(unix, test))]
+pub(crate) fn kill_needs_rescan(leader_running: bool, members_left: bool, swept: bool) -> bool {
+    !leader_running && !members_left && !swept
+}
+
+/// Decides a kill's tick. `members_left` is read before a rescan; `members_left_after_rescan` is
+/// what a rescan (if `rescan`) found.
+#[cfg(any(unix, test))]
+pub(crate) fn kill_tick(
+    leader_running: bool,
+    members_left: bool,
+    members_left_after_rescan: bool,
+    grace_over: bool,
+    swept: bool,
+) -> KillTick {
+    let rescan = kill_needs_rescan(leader_running, members_left, swept);
+    let members_left = if rescan { members_left_after_rescan } else { members_left };
+    let nothing_left = !leader_running && !members_left;
+    let sweep = !nothing_left && grace_over && !swept;
+    let finish = !leader_running && (nothing_left || swept || sweep);
+    KillTick { rescan, sweep, finish }
+}
+
+/// Which of the tree a kill's sweep reads afresh: the whole tree while the leader still links it,
+/// only the session (by session ID) once the leader has gone.
+#[cfg(any(unix, test))]
+pub(crate) fn sweep_reach(leader_running: bool) -> Reach {
+    if leader_running { Reach::Tree } else { Reach::Session }
+}
+
+/// Whether the sweep kills the leader's process group: always for a kill; for a hang-up only while
+/// the leader is still there, since once it has left what remains outlived its terminal.
+#[cfg(any(unix, test))]
+pub(crate) fn sweep_kills_leader_group(end: End, leader_running: bool) -> bool {
+    end == End::Kill || leader_running
+}
+
+/// Advances an ending session ([`End`]) and says whether its leader may now be reaped. A session
+/// that is not ending (its shell exited by itself) is reaped as soon as it exits, and nothing is
+/// signalled: whatever it left running is left running.
+#[cfg(unix)]
+fn progress_ending(sess: &mut super::LiveSession, now: Instant, grace: Duration) -> EndingStep {
+    let Some(ending) = sess.ending.as_mut() else {
+        return EndingStep::Reap;
+    };
+    let Some(leader) = sess.pid.map(|p| p.pid() as u32) else {
+        return EndingStep::Reap;
+    };
+    // The probe only reads the leader's state; it never reaps (`WNOWAIT`), so an exited leader stays
+    // a zombie pinning its PID until `try_wait` reaps it.
+    let leader_running = probe_child_exit_unreaped(leader) == ChildExitProbe::StillRunning;
+    let grace_over = now.saturating_duration_since(ending.since) >= grace;
+    match ending.end {
+        End::HangUp => match hang_up_tick(leader_running, grace_over, ending.swept) {
+            HangUpTick::Wait => EndingStep::Wait,
+            HangUpTick::SweepThenWait => {
+                sweep(ending, leader, true);
+                if let Some(killer) = sess.killer.as_mut() {
+                    let _ = killer.kill();
+                }
+                EndingStep::Wait
+            }
+            HangUpTick::Finish => {
+                // Nothing is left to wait for: what still runs outlived its terminal.
+                merge_members(&mut ending.members, tree_members(leader, Reach::Session));
+                retain_running(&mut ending.members);
+                ending.survivors = ending
+                    .members
+                    .iter()
+                    .filter_map(|m| i32::try_from(m.pid()).ok().and_then(SignalTarget::new))
+                    .take(apack_proto::MAX_EXIT_SURVIVORS)
+                    .collect();
+                EndingStep::Reap
+            }
+        },
+        End::Kill => {
+            retain_running(&mut ending.members);
+            let members_left = !ending.members.is_empty();
+            let rescanned = kill_needs_rescan(leader_running, members_left, ending.swept)
+                .then(|| tree_members(leader, Reach::Session));
+            let found_late = rescanned.as_ref().is_some_and(|found| !found.is_empty());
+            let tick = kill_tick(leader_running, members_left, found_late, grace_over, ending.swept);
+            if let Some(found) = rescanned {
+                ending.members = found;
+            }
+            if tick.sweep {
+                sweep(ending, leader, leader_running);
+                if let Some(killer) = sess.killer.as_mut() {
+                    let _ = killer.kill();
+                }
+            }
+            if tick.finish { EndingStep::Reap } else { EndingStep::Wait }
+        }
+    }
+}
+
+/// The SIGKILL an ending's grace running out sends, by its [`End`]: for a hang-up, the leader that
+/// would not leave and its process group; for a kill, every member of the tree still running (those
+/// found when it began, and any found now), then the leader's group. Members are killed deepest
+/// first and only while they are still the processes that were found.
+#[cfg(unix)]
+fn sweep(ending: &mut Ending, leader: u32, leader_running: bool) {
+    ending.swept = true;
+    if ending.end == End::Kill {
+        merge_members(&mut ending.members, tree_members(leader, sweep_reach(leader_running)));
+        for member in &ending.members {
+            let _ = signal_member(member, SignalKind::Kill);
+        }
+    }
+    // The leader is unreaped here (alive or a zombie), so its PID and process group ID are its own.
+    if sweep_kills_leader_group(ending.end, leader_running) {
+        let _ = deliver_signal(leader, SignalKind::Kill, SignalScope::Group);
     }
 }
 
