@@ -3,14 +3,14 @@
 use std::sync::Arc;
 use std::thread;
 
-use apack_core::session::{SessionEffect, SessionMachine};
+use apack_core::session::SessionEffect;
 use apack_core::time::WallMs;
 use apack_core::vt::{VtEngine, VtEvent};
 use apack_os::image_sources::{
     Load, Loaded, QUIET as IMAGE_SOURCE_QUIET, Quiet as ImageQuiet, Refused as ImageRefused, says_unreadable,
 };
 use apack_proto::types::SessionId;
-use apack_vt_ghostty::{GhosttyEngine, NamedImageProbe};
+use apack_vt_ghostty::NamedImageProbe;
 
 use crate::{now_monotonic_ms, now_unix_ms};
 
@@ -81,6 +81,8 @@ impl ShardRunner {
         let wall = WallMs::from_millis(now_ms);
         let now = now_monotonic_ms();
         let mut effects = Vec::new();
+        // The tail's first bytes when they are the String Terminator fed with an image body.
+        let mut st = Vec::new();
         let tail = {
             let Some(sess) = self.sessions.get_mut(&session_id) else {
                 return;
@@ -89,7 +91,7 @@ impl ShardRunner {
                 return;
             }
             let pending = sess.pending_image.take().expect("checked pending_image");
-            let tail = std::mem::take(&mut sess.pending_image_tail);
+            let mut tail = std::mem::take(&mut sess.pending_image_tail);
             let body_res = match loaded {
                 Some(loaded) => loaded.body(),
                 None => Err(ImageRefused::InvalidData),
@@ -102,75 +104,36 @@ impl ShardRunner {
                         sess.machine.vt_mut().set_kitty_command_bytes(query_bytes);
                     }
                     super::replay::detach_failed_wal(sess, &self.shared.wal_reaper);
+                    // The body leaves the parser inside its APC between pieces, so it is recorded
+                    // whole or not at all, with the String Terminator that closes the command
+                    // (the tail's first bytes), which is fed with it.
+                    sess.begin_whole_wal_batch();
                     let st_len = if is_query { 0 } else { leading_st_len(&tail) };
-                    let st_prefix = &tail[..st_len];
-                    let wal_max_backlog = if !is_query && sess.wal_has_segment {
-                        sess.wal.as_ref().map(|w| w.max_backlog_bytes())
-                    } else {
-                        None
+                    let mut feed = |sess: &mut super::LiveSession, piece: &[u8]| {
+                        sess.feed_vt(piece, |machine, _, input| {
+                            machine.on_vt_feed_with(now, wall, &mut effects, |vt, evs| vt.feed(input, evs));
+                            (input.len(), ())
+                        });
                     };
-                    let mut wal_chunks: Vec<(Vec<u8>, bool)> = Vec::new();
-                    let mut wal_total_bytes = 0usize;
-                    let mut wal_overflow = false;
                     for piece in body {
-                        sess.machine.on_vt_feed_with(now, wall, &mut effects, |vt, evs| vt.feed(&piece, evs));
-                        if let Some(max_backlog) = wal_max_backlog {
-                            // Collect resolved `t=f`/`t=s` chunks + closing ST up to `max_backlog`
-                            // and submit atomically so trailing `m=0;` / `\x1b\\` terminators can
-                            // never be shed leaving an unclosed APC in the WAL.
-                            wal_total_bytes = wal_total_bytes.saturating_add(piece.len());
-                            if !wal_overflow {
-                                if should_shed_wal_image_stream(wal_total_bytes, max_backlog) {
-                                    wal_chunks.clear();
-                                    wal_overflow = true;
-                                } else if let Some((before, after)) = split_st_ground_chunk(&piece) {
-                                    if !before.is_empty() {
-                                        wal_chunks.push((before.to_vec(), true));
-                                    }
-                                    if !after.is_empty() {
-                                        wal_chunks.push((after.to_vec(), false));
-                                    }
-                                } else {
-                                    wal_chunks.push((piece, false));
-                                }
+                        // Fed in two at the piece's String Terminator, so the recording sees the
+                        // return to ground before the next chunk's APC opens.
+                        match split_st_ground_chunk(&piece) {
+                            Some((before, after)) => {
+                                feed(sess, before);
+                                feed(sess, after);
                             }
+                            None => feed(sess, &piece),
                         }
                     }
-                    if let Some(max_backlog) = wal_max_backlog
-                        && !st_prefix.is_empty()
-                    {
-                        wal_total_bytes = wal_total_bytes.saturating_add(st_prefix.len());
-                        if !wal_overflow {
-                            if should_shed_wal_image_stream(wal_total_bytes, max_backlog) {
-                                wal_chunks.clear();
-                                wal_overflow = true;
-                            } else {
-                                wal_chunks.push((st_prefix.to_vec(), true));
-                            }
-                        }
-                    }
-                    if wal_max_backlog.is_some()
-                        && let Some(wal) = &sess.wal
-                    {
-                        let wrote_all = if wal_overflow {
-                            let _ = wal.record_backlog_gap(now_ms, wal_total_bytes as u64);
-                            false
-                        } else if !wal_chunks.is_empty() {
-                            wal.write_output_atomic(now_ms, wal_chunks)
-                        } else {
-                            true
-                        };
-                        if wrote_all {
-                            // Leading ST was committed atomically into WAL with `body`; skip only
-                            // its WAL re-write in `ingest_pty_bytes` while preserving VT & raw output.
-                            sess.wal_skip_prefix = st_len;
-                        } else {
-                            sess.pending_wal_rollover = true;
-                        }
+                    feed(sess, &tail[..st_len]);
+                    if !sess.flush_wal_output_whole(now_ms) {
+                        sess.pending_wal_rollover = true;
                     }
                     if is_query {
                         sess.machine.vt_mut().set_kitty_command_bytes(None);
                     }
+                    st = tail.drain(..st_len).collect();
                     if tail.is_empty() {
                         let at_ground = sess.machine.vt().at_ground();
                         super::replay::sync_wal_image_blobs(sess, &self.shared.image_store, &self.shared.wal_reaper);
@@ -193,20 +156,18 @@ impl ShardRunner {
                     }
                     ImageRefusal::ByCore(refusal_probe) => {
                         if let Some(probe) = refusal_probe {
-                            let mut probe_events = Vec::new();
-                            sess.machine.vt_mut().feed_named_probe(&probe, &mut probe_events);
-                            for ev in probe_events {
-                                if let VtEvent::DeviceResponse(resp) = ev {
-                                    sess.machine.enqueue_pty_reply(&resp, &mut effects);
-                                }
-                            }
+                            feed_probe(sess, &probe, &mut effects, |_| true);
                         }
                     }
                 },
             }
+            // A refusal's probe is given to the WAL with the tail, which a dispatched load always
+            // has: it starts with the command's String Terminator.
             tail
         };
 
+        // Read with the tail, fed with the body: counted and published as output before the rest.
+        self.publish_pty_output(session_id, &st);
         self.apply_effects_inner(session_id, effects, false, None);
         if !tail.is_empty() {
             self.ingest_pty_bytes(session_id, &tail);
@@ -228,12 +189,6 @@ pub(crate) fn leading_st_len(bytes: &[u8]) -> usize {
     }
 }
 
-/// Returns `true` when an inline resolved `t=f`/`t=s` stream exceeds the WAL async backlog cap
-/// and must be shed atomically as a single `BacklogOverflow` gap instead of buffered in RAM.
-pub(crate) const fn should_shed_wal_image_stream(total_bytes: usize, max_backlog: usize) -> bool {
-    total_bytes > max_backlog
-}
-
 /// Splits a resolved Kitty chunk right after its `\x1b\\` String Terminator so the WAL writer
 /// observes the return-to-ground transition before opening the next inline APC chunk.
 pub(crate) fn split_st_ground_chunk(piece: &[u8]) -> Option<(&[u8], &[u8])> {
@@ -251,26 +206,50 @@ pub(crate) fn should_forward_probe_reply(reply: &str, quiet: ImageQuiet) -> bool
     }
 }
 
+/// Feeds `probe` to the session's VT engine (through [`super::LiveSession::feed_vt`], so it is
+/// recorded as it is fed), queueing as PTY replies the device responses `forward` accepts and
+/// returning the first one.
+fn feed_probe(
+    sess: &mut super::LiveSession,
+    probe: &NamedImageProbe,
+    effects: &mut Vec<SessionEffect>,
+    mut forward: impl FnMut(&str) -> bool,
+) -> Option<String> {
+    let (_, events) = sess.feed_vt(probe.as_bytes(), |machine, _, input| {
+        let mut events = Vec::new();
+        machine.vt_mut().feed_named_probe(probe, &mut events);
+        (input.len(), events)
+    });
+    let mut first = None;
+    for ev in events {
+        if let VtEvent::DeviceResponse(resp) = ev {
+            let text = String::from_utf8_lossy(&resp).into_owned();
+            if forward(&text) {
+                sess.machine.enqueue_pty_reply(&resp, effects);
+            }
+            first.get_or_insert(text);
+        }
+    }
+    first
+}
+
 /// Probes a named Kitty graphics command against `libghostty-vt` with NUL payload (`AA==`) and
 /// returns `Some(ImageRefusal)` when the command should be dispatched to the off-shard `Worker`.
+/// The probe is fed like any output ([`feed_probe`]), so the recording holds it.
 pub(super) fn probe_named_image_load(
-    machine: &mut SessionMachine<GhosttyEngine>,
+    sess: &mut super::LiveSession,
     load: &Load,
     effects: &mut Vec<SessionEffect>,
 ) -> Option<ImageRefusal> {
     if load.askable() {
         let probe = NamedImageProbe::parse(load.asked())?;
-        let mut probe_events = Vec::new();
-        machine.vt_mut().feed_named_probe(&probe, &mut probe_events);
-        let reply = probe_events.into_iter().find_map(|ev| match ev {
-            VtEvent::DeviceResponse(bytes) => String::from_utf8(bytes).ok(),
-            _ => None,
-        })?;
+        // The asked probe's reply is forwarded (or not) below, once it is known what it says.
+        let reply = feed_probe(sess, &probe, effects, |_| false)?;
         if says_unreadable(&reply) {
             Some(ImageRefusal::Said { reply, quiet: load.quiet() })
         } else {
             if should_forward_probe_reply(&reply, load.quiet()) {
-                machine.enqueue_pty_reply(reply.as_bytes(), effects);
+                sess.machine.enqueue_pty_reply(reply.as_bytes(), effects);
             }
             None
         }
@@ -278,13 +257,7 @@ pub(super) fn probe_named_image_load(
         Some(ImageRefusal::ByCore(NamedImageProbe::parse(load.refusal())))
     } else {
         if let Some(probe) = NamedImageProbe::parse(load.refusal()) {
-            let mut probe_events = Vec::new();
-            machine.vt_mut().feed_named_probe(&probe, &mut probe_events);
-            for ev in probe_events {
-                if let VtEvent::DeviceResponse(resp) = ev {
-                    machine.enqueue_pty_reply(&resp, effects);
-                }
-            }
+            feed_probe(sess, &probe, effects, |_| true);
         }
         None
     }

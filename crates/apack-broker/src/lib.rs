@@ -67,9 +67,13 @@ pub fn fill_random(buf: &mut [u8]) -> Result<(), String> {
 }
 
 /// Computes the 32-byte ABI tag identifying a `libghostty-vt` build and feature set.
+///
+/// The prefix also names the engine's own snapshot format: `v2.1` appends the Kitty transfer
+/// trailer to the library's snapshot, so a build from before it restores such a snapshot from the
+/// visual keyframe instead of reading bytes it does not know.
 pub(crate) fn abi_hash_for_features(f: apack_vt_ghostty::VtFeatures) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(b"apack-vt-ghostty-v2:");
+    hasher.update(b"apack-vt-ghostty-v2.1:");
     hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
     hasher.update([
         u8::from(f.render_state),

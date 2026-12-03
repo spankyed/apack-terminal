@@ -91,6 +91,16 @@ Repeatable throughput, frame-budget, scrollback, WAL, and proxy-RTT benchmarks l
     that exits ends once its backlog is fed, and its PTY's tail is read only behind it. No option in
     the shipped `libghostty-vt` headers pins mode 40 off (`MODE_DEFAULT` sets a reset default the
     program can still change); pinning it would need an upstream option.
+  - **Replays keep to the same budget:** a recording can hold output just as costly, and a client
+    chooses which recording a `Rewind`, `Seek` or `Spawn { restore_from }` replays, so only the
+    keyframe is restored in the command's turn. The records after it are fed by the shard at the start
+    of each turn (`feed_replays`, ahead of backlogs and reads) within the session's VT budget, in the
+    same slices as PTY output, a resize record charged as it costs; the next turn comes at once while
+    any is left. Views are not sent the replay part way: a replay that is over forces them a full
+    sync. A restored session's shell output waits in its backlog behind the replay, its exit waits for
+    it, and its recording's first keyframe is taken only once it is over; ending the session ends the
+    replay where it is, with a CAN if that is inside a sequence, so the shell's last output is not
+    taken as the rest of it.
   - **Tier 0 mailbox lanes:** a shard's mailbox has a priority lane (`Shutdown`, `TeardownAll`, lease
     teardowns, `SetKept`, `Detach`, `CancelConnWaiters`, and the shard's own feedback) and one FIFO
     per client connection, which holds that client's requests (`Kill` among them) in the order it sent
@@ -252,6 +262,16 @@ Everything written into a PTY is treated as **hostile untrusted bytes**:
   allocator backed by Rust's (`engine/alloc.rs`, no `remap`): with the library's default allocator,
   the buffers of ended transfers kept adding to resident memory (+443 MB after 587 MB of transfer),
   where now they are reused (+228 MB, flat).
+- **The engine's own Kitty commands replay as they were written:** a recording holds what the engine was
+  fed, not the deletes and endings it writes itself; replaying recomputes them, and lands them at the same
+  place in the output however it is cut into feeds and slices (a recording joins and cuts output its own
+  way): every Kitty command ends a slice (APC starts and ends are always stops), so each check runs right
+  after the command that can pass a limit, and what waits for ground is written at the first ground after
+  it. What the engine counts of a transfer in flight is engine state the library's snapshot does not
+  hold, so `export_snapshot` appends it as a trailer (each screen's count, the screen whose transfer is
+  to be ended, and where the parser is relative to APC strings), and `restore_snapshot` counts on from it:
+  a terminal restored from a keyframe ends a transfer where the live one did. A snapshot without the
+  trailer restores with nothing counted.
 - **Lazily synced image cache & content-addressed `ImageStore` (`256 MiB` LRU cap):** `GhosttyEngine` syncs
   decoded Kitty image metadata into its bounded local cache when images, rows or blobs are next read after
   an image changed (once per frame or `images()` call, not per feed), reading placements through the
@@ -265,6 +285,10 @@ Everything written into a PTY is treated as **hostile untrusted bytes**:
     (compared in constant time via `ct_eq_32`) AND a strictly increasing sequence number can produce
     `VouchedExitCode` (`CommandOutcome::Exited`) or emit `PromptArrived`. Invalid or replayed keyed marks are
     rejected and counted in `refused`, never downgraded to claims.
+  - A restored tracker holds only what a live one could, since a keyframe comes from a client-chosen
+    directory: in `Claimed` mode no command is `Exited` (a restored or replayed-in vouched exit becomes the
+    claim of the same code, and so does the history a keyed recording brings to a shell without a key), and
+    no two commands share an ID (a repeated ID, or `0`, is given a fresh one above the rest).
   - `MARKS_KEY_ENV` (`APACK_TERMINAL_KEY`) is kept distinct from the broker auth env var
     (`APACK_TERMINAL_AUTH_KEY`), which `serve` reads and removes from its process environment before spawning
     any worker thread or shell.
@@ -281,6 +305,7 @@ through `safe_fs` (`O_NOFOLLOW | O_NONBLOCK` + regular-file verification):
 
 ```text
 <recording-dir>/
+├── .lock                    # Held under an exclusive OS lock (flock / LockFileEx) by the one writer
 ├── meta.apkm                # 40B CRC32C-verified metadata header (magic APKREC2\0, format v2, UUID)
 ├── blobs/<sha256>.png|zst   # Immutable content-addressed image blobs (written live & verified on read)
 ├── seg-000001.apks          # Sealed immutable segment (KeyframeV2 + records + 72B APKFTR2\0 SHA-256 footer)
@@ -293,15 +318,59 @@ through `safe_fs` (`O_NOFOLLOW | O_NONBLOCK` + regular-file verification):
   bytes inside a record can never spoof a sealed footer), and syncs the directory. Sealed historical segments
   verify via their SHA-256 footer; the tail/active segment and any live claimed directory always verify
   sequentially and truncate torn tails cleanly at `valid_records_end`.
+- **One writer per recording, across processes:** a writer takes an exclusive OS lock on `<dir>/.lock`
+  (`File::try_lock`: `flock` on Unix, `LockFileEx` on Windows) before it recovers or writes anything, and holds
+  it for its life; the in-process `RecordingRegistry` cannot see another broker, so without the lock a second
+  one adopted the first's tail and both wrote it. A second writer is refused with `AlreadyClaimed`. A foreign
+  directory is refused before the lock file is written into it. On Unix segment files are also opened
+  `O_APPEND`, so a writer the lock does not stop still cannot overwrite a record (not on Windows, where an
+  append-only handle cannot be truncated to roll back a failed write).
+- **Timestamps a TypeScript peer reads exactly:** `created_ms` in `meta.apkm`, a footer's `first_ms` and
+  `last_ms`, and every record's `at_ms` are refused past `MAX_WAL_TIMESTAMP_MS` (`2^53 - 1`) when read, and the
+  writer clamps the clock it is given to that bound, so it never writes a recording it cannot read back.
 - **$O(1)$ budget eviction:** When total size exceeds `DEFAULT_BUDGET_BYTES` (`32 MiB`), oldest unpinned
   sealed segments are unlinked directly (zero full-file rewrites, zero Windows rename-sharing failures) and
-  unreferenced blobs are swept.
+  unreferenced blobs are swept. Eviction stops at the first pinned segment, so it never leaves a hole in the
+  timeline; so a segment is pinned only while it is read. `WalReader::open` pins every segment while it
+  indexes them and then releases them all: a rewound session keeps its reader for its life and must not stop
+  the eviction of a recording still being written. A read (`pin_moment`, `pin_latest`) pins the one segment
+  it reads for as long as its `PinnedSlice` is held, which the shard holds only until the keyframe's blobs
+  are loaded. A segment evicted since the reader indexed it is history the recording no longer has: a seek
+  to it lands on the oldest indexed segment left (from its keyframe), and `Sought` / `Rewound` report that
+  later moment.
+- **Image blobs within the budget, rollover or not:** the writer accounts for every blob file in memory
+  (listed once at open) and charges a blob to the budget when it is written, evicting history then if it
+  is over. A blob is kept while a retained segment's keyframe references it, or, if written since the latest
+  keyframe, while the terminal still holds it: the shard sends the images the terminal holds
+  (`WalHandle::set_live_blobs`) whenever they change, and the writer deletes the rest
+  (`WalWriter::retain_live_blobs`). Without that, blobs waited for the next keyframe, which output that
+  never returns to ground never lets come (a rollover is not forced off ground: a keyframe is a screen
+  snapshot, not the parser's place inside an unfinished sequence, and output off ground is already capped
+  and recorded as a gap, so only blobs grew).
+- **Images on screen get at most half the budget:** the blobs a recording cannot evict (on screen since the
+  latest keyframe, or referenced by it) are held to `WalConfig::live_blob_cap` (half the budget). A blob
+  that would take them past it is not kept (`WalWriter::write_blob` refuses it, and the worker goes on); one
+  larger than that is never sent (`WalHandle::max_blob_bytes`), and the shard skips it like any blob that
+  can never be written. So no image, or set of images, on screen can evict more than half the history, as
+  one image larger than the budget used to evict all of it. Budgeting the two apart, rather than refusing
+  only a single blob over a fraction, is what bounds several images together. A restore then shows such
+  an image only if the engine checkpoint holds it; nothing is recorded as a gap, since no output was lost.
+- **A recording holds what the engine was fed:** every feed of a live session's engine goes through
+  `LiveSession::feed_vt`, which stages exactly the bytes fed for the WAL: PTY reads (however the VT budget
+  cuts them), passthrough through the Kitty APC scanner, a resolved file load's body with the String
+  Terminator that closes it (recorded whole or, past the backlog cap, as a gap), the probes a named load
+  is checked with, and the CAN that closes an APC left open when a session ending cancels its load. Before,
+  the probes and the CAN reached the engine only, so a session killed during a file load left a recording
+  whose last bytes opened an APC: a rewind swallowed what followed, and a session restored from it started
+  inside the APC. A named load's path, which the scanner swallows and the engine is never fed, is never
+  recorded.
 - **Dual-layer `KeyframeV2` & transactional replay:** Record 0 of every segment is a zlib-compressed
   `KeyframeV2` (capped at `32 MiB` uncompressed; multi-keyframe amplification bombs after record 0 are
   rejected before inflation). Live shards persist image blobs (`write_blob`) and vouched marks (`write_marks`)
   alongside output, and `Rewind`/`Seek`/`restore_from` hydrate referenced blobs from `<dir>/blobs/` and restore
-  through `restore_machine_from_slice` -> `SessionMachine::restore_from_replay` (monotonically advancing `epoch`,
-  resetting/replaying marks & statuses, refreshing `SearchWatch`es, and forcing full sync):
+  through `SessionMachine::restore_replaying` / `replaying`, the tail fed a slice at a time within the VT
+  budget (`replay_output_with`), then `finish_replay` (monotonically advancing `epoch`, resetting/replaying
+  marks & statuses, refreshing `SearchWatch`es, and forcing full sync):
   1. `VisualKeyframe` — broker-owned, version-stable snapshot of screen rows, up to `1_000` history rows,
      cursor, modes, palette, image placements, `MarksKey` state, and command history (sanitized on fallback).
   2. Optional `EngineCheckpoint` — ABI-hashed `libghostty-vt` binary snapshot (`<= 8 MiB`) enabling lossless

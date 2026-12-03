@@ -115,12 +115,26 @@ impl ShardRunner {
             return;
         }
         sess.ending = Some(Ending::new(end, Instant::now()));
+        // A session being ended stops replaying the recording it was restored from: its shell's
+        // last output and its end are not held behind the rest of a replay (which a recording a
+        // client chose could make last hours of VT time).
+        let mut replay_effects = Vec::new();
+        if super::replay::abandon_replay(sess, &mut replay_effects) {
+            self.apply_effects(session_id, replay_effects);
+        }
+        let Some(sess) = self.sessions.get_mut(&session_id) else {
+            return;
+        };
         // If `libghostty-vt` is currently sitting inside an open APC (either awaiting an off-shard
         // image load or mid-scan), abort it with CAN (0x18) so subsequent teardown output is not
-        // swallowed inside the unclosed APC string.
+        // swallowed inside the unclosed APC string. Fed like any output, so the recording, whose
+        // last bytes opened that APC, is closed too.
         if sess.pending_image.is_some() || sess.image_scanner.as_ref().is_some_and(ImageScanner::reading) {
-            let mut evs = Vec::new();
-            sess.machine.vt_mut().feed(&[0x18], &mut evs);
+            sess.feed_vt(&[0x18], |machine, _, input| {
+                machine.vt_mut().feed(input, &mut Vec::new());
+                (input.len(), ())
+            });
+            sess.flush_wal_output(crate::now_unix_ms());
         }
         // Cancel any in-flight named-source read immediately so Kill / teardown never stalls on a
         // stuck mount, and stop scanning new named sources while draining teardown bytes.
@@ -234,7 +248,7 @@ impl ShardRunner {
 
         // Output still waiting for VT budget is fed (in later turns) before the tail is read.
         if let Some(sess) = self.sessions.get_mut(&session_id)
-            && !sess.vt_backlog.is_empty()
+            && (!sess.vt_backlog.is_empty() || sess.replay.is_some())
         {
             sess.reaped_exit = Some((code, signal));
             return;

@@ -68,6 +68,12 @@ pub const MAX_ENGINE_SNAPSHOT_BYTES: usize = 8 << 20;
 /// Record flag bit indicating payload is zlib-compressed.
 pub const RECORD_FLAG_ZLIB: u8 = 0x01;
 
+/// Largest timestamp a recording may hold (`2^53 - 1`, the largest integer a JavaScript number
+/// holds exactly): `created_ms` in `meta.apkm`, `first_ms` / `last_ms` in a segment footer, and every
+/// record's `at_ms`. A larger one is refused where it is read, since it reaches TypeScript peers.
+/// The same value as stream 5's `apack_proto::MAX_WIRE_U64`, which is to replace it.
+pub const MAX_WAL_TIMESTAMP_MS: u64 = (1 << 53) - 1;
+
 const KIND_KEYFRAME_V2: u8 = 1;
 const KIND_OUTPUT: u8 = 2;
 const KIND_RESIZE: u8 = 3;
@@ -127,6 +133,9 @@ impl RecordingMeta {
             return Err(WalError::InvalidFormat("unknown meta.apkm flags"));
         }
         let created_ms = u64::from_le_bytes(bytes[12..20].try_into().expect("8 bytes"));
+        if created_ms > MAX_WAL_TIMESTAMP_MS {
+            return Err(WalError::InvalidFormat("meta.apkm created_ms past MAX_WAL_TIMESTAMP_MS"));
+        }
         let session_uuid: [u8; 16] = bytes[20..36].try_into().expect("16 bytes");
         Ok(Self { format_version, created_ms, session_uuid })
     }
@@ -189,6 +198,10 @@ impl SegmentFooter {
         let records_sha256: [u8; 32] = bytes[36..68].try_into().expect("32 bytes");
         if last_ms < first_ms || record_count == 0 || records_end_offset < MIN_RECORD_LEN as u64 {
             return Err(WalError::CorruptSegment("invalid footer bounds"));
+        }
+        // `first_ms <= last_ms`, so bounding `last_ms` bounds both.
+        if last_ms > MAX_WAL_TIMESTAMP_MS {
+            return Err(WalError::CorruptSegment("footer timestamp past MAX_WAL_TIMESTAMP_MS"));
         }
         Ok(Self { first_ms, last_ms, records_end_offset, record_count, records_sha256 })
     }
@@ -705,6 +718,9 @@ fn decode_one_record_checked(bytes: &[u8], allow_keyframe: bool) -> Result<(Time
         return Err(WalError::InvalidFormat("unknown record flag bits"));
     }
     let at_ms = u64::from_le_bytes(bytes[4..12].try_into().expect("8 bytes"));
+    if at_ms > MAX_WAL_TIMESTAMP_MS {
+        return Err(WalError::InvalidFormat("record timestamp past MAX_WAL_TIMESTAMP_MS"));
+    }
     let payload_len = u32::from_le_bytes(bytes[12..16].try_into().expect("4 bytes")) as usize;
     check_payload_limit(payload_len, MAX_RECORD_PAYLOAD, "WAL record payload")?;
     let total = RECORD_HEADER_LEN

@@ -5,6 +5,7 @@
 //!
 //! ```text
 //! <recording-dir>/
+//! ├── .lock                    # Held under an exclusive OS lock by the one writer (any process)
 //! ├── meta.apkm                # 40B CRC32C-verified metadata header
 //! ├── blobs/<sha256>.png|zst   # Immutable content-addressed image blobs
 //! ├── seg-000001.apks          # Sealed immutable segment (KEYFRAME_V2 + records + 72B SHA-256 footer)
@@ -48,11 +49,11 @@ pub use blobs::{WalBlob, blob_filename, hash_blob, parse_blob_filename, read_blo
 pub use directory::{PinGuard, RecordingRegistry, WRITER_SETTLE_TIMEOUT, WriterClaim};
 pub use format::{
     EngineCheckpoint, FORMAT_VERSION, GapReason, KeyframeV2, MAX_ENGINE_SNAPSHOT_BYTES, MAX_KEYFRAME_HISTORY_ROWS,
-    MAX_KEYFRAME_UNCOMPRESSED, MAX_RECORD_PAYLOAD, META_LEN, META_MAGIC, RECORD_HEADER_LEN, RECORD_TRAILER_LEN,
-    RecordingMeta, SEGMENT_FOOTER_LEN, SEGMENT_FOOTER_MAGIC, SegmentFooter, TimedRecord, VisualKeyframe, WalRecord,
-    hash_segment_records,
+    MAX_KEYFRAME_UNCOMPRESSED, MAX_RECORD_PAYLOAD, MAX_WAL_TIMESTAMP_MS, META_LEN, META_MAGIC, RECORD_HEADER_LEN,
+    RECORD_TRAILER_LEN, RecordingMeta, SEGMENT_FOOTER_LEN, SEGMENT_FOOTER_MAGIC, SegmentFooter, TimedRecord,
+    VisualKeyframe, WalRecord, hash_segment_records,
 };
-pub use reader::{SeekSlice, SegmentSummary, WalReader};
+pub use reader::{PinnedSlice, SeekSlice, SegmentSummary, WalReader};
 pub use reaper::{MAX_REAP_HANDLES, WalReaper};
 pub use writer::{EvictionReport, RolloverHint, WalConfig, WalHandle, WalWorker, WalWriter};
 
@@ -91,7 +92,7 @@ pub enum WalError {
     ForeignDirectory,
     /// Target directory or file path is a symbolic link (refused for security).
     SymlinkRefused,
-    /// Another active writer in this process already owns the recording directory.
+    /// Another active writer, in this process or another, already owns the recording directory.
     AlreadyClaimed,
     /// Unsupported format magic, non-regular file, or version mismatch.
     InvalidFormat(&'static str),

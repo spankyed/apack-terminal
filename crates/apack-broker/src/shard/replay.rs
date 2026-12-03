@@ -3,16 +3,18 @@
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use apack_core::marks::MarksMode;
-use apack_core::session::{ReplayRecord, RestoreKeyframe, SessionEffect, SessionMachine};
+use apack_core::session::{Replay, ReplayRecord, RestoreKeyframe, SessionEffect, SessionMachine};
 use apack_core::time::WallMs;
 use apack_core::vt::VtEngine;
 use apack_proto::types::{CellPx, GridSize, ImageEncoding, MarksKey, PackedRow, ResizePolicy, SessionId};
 use apack_vt_ghostty::{GhosttyConfig, GhosttyEngine, GhosttyError, ImageStore};
 use apack_wal::{
     EngineCheckpoint, KeyframeV2, MAX_ENGINE_SNAPSHOT_BYTES, MAX_KEYFRAME_HISTORY_ROWS, MAX_KEYFRAME_UNCOMPRESSED,
-    MAX_RECORD_PAYLOAD, RecordingRegistry, SeekSlice, VisualKeyframe, WalHandle, WalReader, WalReaper, WalRecord,
+    MAX_RECORD_PAYLOAD, RecordingRegistry, SeekSlice, TimedRecord, VisualKeyframe, WalHandle, WalReader, WalReaper,
+    WalRecord,
 };
 
 use crate::{now_unix_ms, now_wall_ms};
@@ -53,7 +55,8 @@ pub(super) fn sync_wal_image_blobs(
 }
 
 /// Persists every blob in `blobs` that is not currently recorded in `sess.wal_written_blobs`,
-/// returning `true` iff every persistable blob was accepted by `write_blob`.
+/// returning `true` iff every persistable blob was accepted by `write_blob`. A blob larger than
+/// `max_blob_bytes` or than the recording keeps ([`WalHandle::max_blob_bytes`]) is never written.
 fn persist_wal_blob_set(
     sess: &mut LiveSession,
     blobs: &[apack_proto::types::BlobHash],
@@ -64,6 +67,7 @@ fn persist_wal_blob_set(
     let Some(wal) = &sess.wal else {
         return true;
     };
+    let max_blob_bytes = max_blob_bytes.min(wal.max_blob_bytes());
     let mut all_persisted = true;
     for &blob in blobs {
         if sess.wal_written_blobs.contains(&blob) {
@@ -85,8 +89,8 @@ fn persist_wal_blob_set(
                     all_persisted = false;
                 }
             }
-            // Permanently unpersistable (evicted without rehydration, empty, or exceeding WAL's
-            // hard blob cap): record as skipped so `wal_images_gen` advances and rollover/seal
+            // Permanently unpersistable (evicted without rehydration, empty, or larger than the
+            // recording keeps): record as skipped so `wal_images_gen` advances and rollover/seal
             // never wedge in a 50 Hz clone/lock spin.
             _ => {
                 sess.wal_written_blobs.insert(blob);
@@ -112,6 +116,11 @@ pub(crate) fn sync_wal_image_blobs_with(
     }
     let blobs = sess.machine.vt().active_image_blobs();
     let all_persisted = persist_wal_blob_set(sess, &blobs, image_store, max_blob_bytes, &mut write_blob);
+    // The writer keeps blobs written since the latest keyframe only while they are on screen: the
+    // next keyframe may never come while output stays off ground.
+    if let Some(wal) = &sess.wal {
+        let _ = wal.set_live_blobs(blobs.iter().copied());
+    }
     let active: HashSet<_> = blobs.into_iter().collect();
     sess.wal_written_blobs.retain(|h| active.contains(h));
     if all_persisted {
@@ -180,6 +189,10 @@ fn maybe_rollover_wal_inner(
     if detach_failed_wal(sess, wal_reaper) {
         return;
     }
+    // A keyframe of a replay part way would record a screen the session never showed: it waits.
+    if sess.replay.is_some() {
+        return;
+    }
     if sess.wal.as_ref().is_some_and(WalHandle::take_rollover_needed) {
         sess.pending_wal_rollover = true;
     }
@@ -222,7 +235,10 @@ fn maybe_rollover_wal_inner(
 /// 2. If a rollover keyframe (e.g. from a shed `> 16 MiB` `t=f`/`t=s` image or deferred initial
 ///    segment) is pending and all referenced blobs are persisted, commits one terminal keyframe via
 ///    `start_segment_on_close` so short-lived image commands are never lost.
-/// 3. Seals the active segment iff a segment exists and all referenced blobs were persisted.
+/// 3. Seals the active segment if there is one (sealing none is a no-op), whether or not that
+///    keyframe could be committed: the active segment's own keyframe had its blobs persisted when
+///    it was started, and the records after it carry their images as output, so sealing it only
+///    commits what is there.
 /// 4. Hands the worker thread to `wal_reaper` without blocking the shard thread.
 pub(super) fn close_session_wal(
     sess: &mut LiveSession,
@@ -265,9 +281,7 @@ pub(crate) fn close_session_wal_with(
         }
     }
     if let Some(wal) = sess.wal.take() {
-        if sess.wal_has_segment && all_refs_persisted {
-            let _ = wal.seal();
-        }
+        let _ = wal.seal();
         wal_reaper.close_async(wal);
     }
     sess.wal_has_segment = false;
@@ -335,6 +349,25 @@ pub(crate) fn hydrate_slice_blobs(reader: &WalReader, slice: &SeekSlice, image_s
             let _ = store.insert_encoded(ImageEncoding::Png, bytes);
         }
     }
+}
+
+/// Reads the moment `target_ms` of `reader`'s recording and loads its keyframe's blobs into
+/// `image_store` while its segment is pinned, then releases the pin: a rewound session keeps its
+/// reader, which pins nothing, so a recording still being written goes on evicting. Returns the
+/// slice and the moment it landed on, which is later than `target_ms` when that moment has been
+/// evicted since the recording was indexed (the oldest keyframe left). `None` once nothing is left.
+pub(crate) fn read_moment(
+    reader: &WalReader,
+    target_ms: u64,
+    image_store: &Arc<Mutex<ImageStore>>,
+) -> Result<Option<(SeekSlice, u64)>, apack_wal::WalError> {
+    let Some(pinned) = reader.pin_moment(target_ms)? else {
+        return Ok(None);
+    };
+    hydrate_slice_blobs(reader, &pinned, image_store);
+    let slice = pinned.into_slice();
+    let landed = target_ms.max(slice.keyframe_at_ms);
+    Ok(Some((slice, landed)))
 }
 
 /// Reconstructs sanitized printable text for a [`PackedRow`], stripping all C0 (`< 0x20`, `0x7F`)
@@ -476,19 +509,23 @@ pub(crate) fn build_keyframe_engine(
     Ok(engine)
 }
 
-fn slice_to_replay_inputs(
-    slice: &SeekSlice,
-    trailing_resize: Option<(GridSize, CellPx)>,
-) -> (RestoreKeyframe, Vec<ReplayRecord<'_>>) {
-    let visual = &slice.keyframe.visual;
-    let restore_kf = RestoreKeyframe {
+fn restore_keyframe(visual: &VisualKeyframe) -> RestoreKeyframe {
+    RestoreKeyframe {
         cell_px: visual.cell_px,
         marks_mode: visual.marks_key.map_or(MarksMode::Claimed, MarksMode::Keyed),
         marks_last_seq: visual.marks_last_seq,
         marks_active_vouched_seq: visual.marks_active_vouched_seq,
         marks_refused: visual.marks_refused,
         commands: visual.commands.clone(),
-    };
+    }
+}
+
+#[cfg(test)]
+fn slice_to_replay_inputs(
+    slice: &SeekSlice,
+    trailing_resize: Option<(GridSize, CellPx)>,
+) -> (RestoreKeyframe, Vec<ReplayRecord<'_>>) {
+    let restore_kf = restore_keyframe(&slice.keyframe.visual);
     let mut tail: Vec<ReplayRecord<'_>> = slice
         .tail_records
         .iter()
@@ -505,15 +542,9 @@ fn slice_to_replay_inputs(
     (restore_kf, tail)
 }
 
-pub(super) fn build_machine_from_slice(
-    session_id: SessionId,
-    fresh_engine: GhosttyEngine,
-    slice: &SeekSlice,
-) -> SessionMachine<GhosttyEngine> {
-    let (restore_kf, tail) = slice_to_replay_inputs(slice, None);
-    SessionMachine::from_replay(session_id, fresh_engine, ResizePolicy::ExplicitOverride, restore_kf, &tail)
-}
-
+/// Replays `slice` into `machine` in one go, however long that takes: what the shard does a slice at
+/// a time ([`PendingReplay`]), kept for checks that compare against it.
+#[cfg(test)]
 pub(crate) fn restore_machine_from_slice(
     machine: &mut SessionMachine<GhosttyEngine>,
     fresh_engine: GhosttyEngine,
@@ -526,6 +557,155 @@ pub(crate) fn restore_machine_from_slice(
     machine.restore_from_replay(fresh_engine, restore_kf, &tail, emit_status_events, effects);
 }
 
+/// A recording replayed into a session a slice at a time within the session's VT budget
+/// ([`feed_replay`]): what a recording holds can cost the VT engine far more than its bytes (a
+/// `DECCOLM` storm), and a client chooses the recording, so a `Rewind`, `Seek` or
+/// `Spawn { restore_from }` never holds the shard's thread more than one slice past the budget a
+/// turn. Holds the records after the keyframe, how far they are fed, and what follows them.
+pub(crate) struct PendingReplay {
+    records: Vec<TimedRecord>,
+    /// The record fed next, and how many of its bytes (an output record's) are fed already.
+    next: usize,
+    offset: usize,
+    trailing_resize: Option<(GridSize, CellPx)>,
+    progress: Replay,
+    /// For a session restored into a new shell: the marks mode the shell takes up once replayed.
+    then_live: Option<MarksMode>,
+}
+
+impl PendingReplay {
+    /// Records fed whole, and bytes of the next one fed.
+    #[cfg(test)]
+    pub(crate) fn fed(&self) -> (usize, usize) {
+        (self.next, self.offset)
+    }
+}
+
+/// Starts replaying `slice` into a new rewound session's machine built on `fresh_engine`.
+pub(super) fn replaying_machine(
+    session_id: SessionId,
+    fresh_engine: GhosttyEngine,
+    slice: SeekSlice,
+) -> (SessionMachine<GhosttyEngine>, PendingReplay) {
+    let keyframe = restore_keyframe(&slice.keyframe.visual);
+    let (machine, progress) =
+        SessionMachine::replaying(session_id, fresh_engine, ResizePolicy::ExplicitOverride, keyframe);
+    let replay = PendingReplay {
+        records: slice.tail_records,
+        next: 0,
+        offset: 0,
+        trailing_resize: None,
+        progress,
+        then_live: None,
+    };
+    (machine, replay)
+}
+
+/// Starts replaying `slice` into `machine`, replacing its engine with `fresh_engine` now.
+pub(crate) fn replay_into(
+    machine: &mut SessionMachine<GhosttyEngine>,
+    fresh_engine: GhosttyEngine,
+    slice: SeekSlice,
+    trailing_resize: Option<(GridSize, CellPx)>,
+    emit_status_events: bool,
+    effects: &mut Vec<SessionEffect>,
+) -> PendingReplay {
+    let keyframe = restore_keyframe(&slice.keyframe.visual);
+    let progress = machine.restore_replaying(fresh_engine, keyframe, emit_status_events, effects);
+    PendingReplay { records: slice.tail_records, next: 0, offset: 0, trailing_resize, progress, then_live: None }
+}
+
+/// Feeds `sess`'s pending replay within its VT budget for `turn`, as its PTY output is fed (in
+/// slices, the clock read between them): stops once the budget is spent, to go on next turn.
+/// Returns `true` once the replay is over and finished on the machine (its trailing resize applied,
+/// and a restored shell's marks mode taken up), and `false` while some is left, or if there was none.
+pub(super) fn feed_replay(sess: &mut LiveSession, turn: u64, effects: &mut Vec<SessionEffect>) -> bool {
+    let Some(mut pending) = sess.replay.take() else {
+        return false;
+    };
+    let budget = &mut sess.vt_budget;
+    let machine = &mut sess.machine;
+    budget.enter(turn);
+    let mut last = Instant::now();
+    while !budget.exhausted(turn)
+        && let Some(timed) = pending.records.get(pending.next)
+    {
+        match &timed.record {
+            WalRecord::Output(bytes) => {
+                let rest = &bytes[pending.offset..];
+                if !rest.is_empty() {
+                    let fed = machine.replay_output_with(WallMs::from_millis(timed.at_ms), |vt, events| {
+                        let mut pace = |fed: usize| {
+                            let at = Instant::now();
+                            if fed != 0 {
+                                budget.charge_slice(fed, at.saturating_duration_since(last));
+                                last = at;
+                            }
+                            budget.allowance(turn)
+                        };
+                        vt.feed_paced(rest, false, events, &mut pace).0
+                    });
+                    pending.offset += fed;
+                    // Not all of it was fed: the budget ran out, and the rest waits for a turn.
+                    if pending.offset != bytes.len() {
+                        continue;
+                    }
+                }
+            }
+            WalRecord::Resize { size, cell_px } => {
+                machine.replay_record(&ReplayRecord::Resize { size: *size, cell_px: *cell_px });
+            }
+            WalRecord::Marks { key, last_seq } => {
+                machine.replay_record(&ReplayRecord::Marks { key: *key, last_seq: *last_seq });
+            }
+            WalRecord::Keyframe(_) | WalRecord::Gap { .. } => {}
+        }
+        pending.next += 1;
+        pending.offset = 0;
+        // What a record costs outside the engine's slices (a resize's reflow) counts too.
+        let at = Instant::now();
+        budget.charge(at.saturating_duration_since(last));
+        last = at;
+    }
+    if pending.next < pending.records.len() {
+        sess.replay = Some(pending);
+        return false;
+    }
+    finish_replay(sess, pending, effects);
+    true
+}
+
+/// Finishes `pending` on `sess`'s machine with whatever of it has been fed (its trailing resize is
+/// one reflow at most, like one slice).
+fn finish_replay(sess: &mut LiveSession, pending: PendingReplay, effects: &mut Vec<SessionEffect>) {
+    if let Some((size, cell_px)) = pending.trailing_resize {
+        sess.machine.replay_record(&ReplayRecord::Resize { size, cell_px });
+    }
+    sess.machine.finish_replay(pending.progress, effects);
+    if let Some(mode) = pending.then_live {
+        sess.machine.prepare_for_live_after_restore(mode, now_wall_ms());
+    }
+}
+
+/// Ends `sess`'s pending replay where it is (a session being ended stops replaying), finishing it
+/// on the machine with what has been fed. Returns `false` if there was none.
+pub(super) fn abandon_replay(sess: &mut LiveSession, effects: &mut Vec<SessionEffect>) -> bool {
+    let Some(pending) = sess.replay.take() else {
+        return false;
+    };
+    // A replay ended part way can leave the parser inside a sequence its record went on to
+    // finish, which would take the shell's next bytes as its own: CAN ends any sequence. It is the
+    // replay's, not the shell's output, so it is not recorded.
+    if !sess.machine.vt().at_ground() {
+        sess.machine.vt_mut().feed(&[0x18], &mut Vec::new());
+    }
+    finish_replay(sess, pending, effects);
+    true
+}
+
+/// Starts restoring `machine` from the latest segment of the recording in `dir` for a new shell:
+/// its keyframe now, the rest replayed by the shard within the session's VT budget (the returned
+/// [`PendingReplay`]), then resized to `target_size` and given the live shell's marks mode.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn restore_machine_from_dir(
     machine: &mut SessionMachine<GhosttyEngine>,
@@ -537,19 +717,20 @@ pub(super) fn restore_machine_from_dir(
     live_marks_key: Option<MarksKey>,
     target_size: GridSize,
     target_cell_px: CellPx,
-) -> Result<(), apack_wal::WalError> {
+) -> Result<Option<PendingReplay>, apack_wal::WalError> {
     let reader = WalReader::open(dir, registry)?;
-    let Some(slice) = reader.latest_segment_records()? else {
-        return Ok(());
+    let Some(pinned) = reader.pin_latest()? else {
+        return Ok(None);
     };
-    hydrate_slice_blobs(&reader, &slice, image_store);
+    hydrate_slice_blobs(&reader, &pinned, image_store);
+    let slice = pinned.into_slice();
     let fresh_engine = build_keyframe_engine(&slice, abi_hash, image_store, scrollback_lines)
         .map_err(|e| apack_wal::WalError::Io(std::io::Error::other(e.to_string())))?;
     let mut effects = Vec::new();
-    restore_machine_from_slice(machine, fresh_engine, &slice, Some((target_size, target_cell_px)), false, &mut effects);
-    let live_mode = live_marks_key.map_or(MarksMode::Claimed, MarksMode::Keyed);
-    machine.prepare_for_live_after_restore(live_mode, now_wall_ms());
-    Ok(())
+    let mut replay =
+        replay_into(machine, fresh_engine, slice, Some((target_size, target_cell_px)), false, &mut effects);
+    replay.then_live = Some(live_marks_key.map_or(MarksMode::Claimed, MarksMode::Keyed));
+    Ok(Some(replay))
 }
 
 #[cfg(test)]
@@ -603,7 +784,7 @@ mod tests {
             created_ms: 0,
             wal: Some(wal),
             wal_has_segment: false,
-            wal_skip_prefix: 0,
+            wal_stage: Default::default(),
             pending_wal_rollover: true,
             wal_images_gen: 0,
             wal_written_blobs: HashSet::new(),
@@ -628,6 +809,7 @@ mod tests {
             wait_holds: std::collections::HashMap::new(),
             vt_budget: crate::shard::VtBudget::default(),
             vt_backlog: Vec::new(),
+            replay: None,
         };
         let abi_hash = [0u8; 32];
 
@@ -696,7 +878,7 @@ mod tests {
             created_ms: 0,
             wal: Some(wal),
             wal_has_segment: false,
-            wal_skip_prefix: 0,
+            wal_stage: Default::default(),
             pending_wal_rollover: true,
             wal_images_gen: 0,
             wal_written_blobs: HashSet::new(),
@@ -721,6 +903,7 @@ mod tests {
             wait_holds: std::collections::HashMap::new(),
             vt_budget: crate::shard::VtBudget::default(),
             vt_backlog: Vec::new(),
+            replay: None,
         };
         let abi_hash = [0x42u8; 32];
 
@@ -836,5 +1019,244 @@ mod tests {
         assert!(reaper.drain_bounded(std::time::Duration::from_secs(3)));
         let r_fail = WalReader::open(&rec_dir_fail, &reg).unwrap();
         assert!(r_fail.segments().is_empty(), "close must not commit/seal a keyframe with unpersisted swept blobs");
+    }
+
+    fn dir_bytes(dir: &std::path::Path) -> u64 {
+        let mut total = 0;
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let meta = entry.metadata().unwrap();
+            total += if meta.is_dir() { dir_bytes(&entry.path()) } else { meta.len() };
+        }
+        total
+    }
+
+    fn live_session(machine: SessionMachine<GhosttyEngine>, wal: WalHandle) -> LiveSession {
+        LiveSession {
+            machine,
+            pty: None,
+            child: None,
+            killer: None,
+            tree: None,
+            pid: None,
+            kept: false,
+            rewound: false,
+            created_ms: 0,
+            wal: Some(wal),
+            wal_has_segment: false,
+            wal_stage: Default::default(),
+            pending_wal_rollover: true,
+            wal_images_gen: 0,
+            wal_written_blobs: HashSet::new(),
+            rewind_reader: None,
+            rewind_at_ms: 0,
+            last_activity: Instant::now(),
+            compressed_idle: false,
+            paused_by_stream: false,
+            paused_by_raw_flow: false,
+            paused_by_pty_inflight: false,
+            pty_inflight: Arc::new(AtomicUsize::new(0)),
+            ending: None,
+            view_slot_free: HashSet::new(),
+            raw_output_subs: HashSet::new(),
+            image_scanner: None,
+            image_worker: None,
+            image_ticket: 0,
+            pending_image: None,
+            pending_image_tail: Vec::new(),
+            reaped_exit: None,
+            exit_drain: None,
+            wait_holds: std::collections::HashMap::new(),
+            vt_budget: crate::shard::VtBudget::default(),
+            vt_backlog: Vec::new(),
+            replay: None,
+        }
+    }
+
+    /// Records 200 PTY reads each carrying a new image (`i=7`, replacing the last), each read
+    /// ending inside an unterminated OSC when `never_ground`, through the same calls a shard makes
+    /// per read and per idle tick. Returns `(bytes on disk, blob files on disk)`.
+    fn record_images(budget: u64, never_ground: bool) -> (u64, usize) {
+        let tmp = tempfile::tempdir().unwrap();
+        let rec_dir = tmp.path().join("rec");
+        let reg = RecordingRegistry::new();
+        let store = Arc::new(Mutex::new(ImageStore::new(16 << 20)));
+        let reaper = WalReaper::new();
+        let mut cfg = GhosttyConfig::new(GridSize::new(20, 4).unwrap());
+        cfg.cell_px = CellPx { width: 8, height: 16 };
+        cfg.image_store = Some(store.clone());
+        let machine = SessionMachine::new(
+            SessionId::new(97).unwrap(),
+            GhosttyEngine::new(cfg).unwrap(),
+            ResizePolicy::LatestActive,
+            MarksMode::Claimed,
+            CellPx::default(),
+        );
+        let wal_cfg = WalConfig {
+            segment_target_bytes: 4096,
+            budget_bytes: budget,
+            max_backlog_bytes: 16 << 20,
+            max_non_ground_bytes: 8 * 1024,
+        };
+        let writer = WalWriter::open_or_create(&rec_dir, [0x66; 16], 100, wal_cfg, reg.clone()).unwrap();
+        let mut sess = live_session(machine, WalWorker::spawn(writer));
+        let abi_hash = [0x42u8; 32];
+        maybe_rollover_wal(&mut sess, 100, true, &abi_hash, &store, &reaper);
+        assert!(sess.wal_has_segment);
+        let mut seed = 0x1234_5678u32;
+        let mut max_disk = 0;
+        for i in 0u64..200 {
+            let mut px = vec![0u8; 16 * 16 * 4];
+            for b in &mut px {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *b = (seed >> 24) as u8;
+            }
+            let png = encode_png_rgba(16, 16, &px).unwrap();
+            let b64 = apack_os::image_sources::encoded(&png);
+            let mut chunk = Vec::new();
+            if never_ground {
+                chunk.extend_from_slice(b"\x1b\\");
+            }
+            chunk.extend_from_slice(
+                format!("\x1b_Ga=T,f=100,i=7,q=2;{}\x1b\\", std::str::from_utf8(&b64).unwrap()).as_bytes(),
+            );
+            if never_ground {
+                chunk.extend_from_slice(b"\x1b]0;x");
+            }
+            let mut fx = Vec::new();
+            let now_ms = 200 + i;
+            sess.machine.on_pty_output(
+                &chunk,
+                apack_core::time::TimestampMs::from_millis(now_ms),
+                WallMs::from_millis(now_ms),
+                &mut fx,
+            );
+            // What the shard does after feeding a read (`ingest_pty_bytes`)...
+            let at_ground = sess.machine.vt().at_ground();
+            assert_eq!(at_ground, !never_ground);
+            sync_wal_image_blobs(&mut sess, &store, &reaper);
+            if sess.wal_has_segment
+                && let Some(wal) = &sess.wal
+            {
+                let _ = wal.write_output(now_ms, chunk.clone(), at_ground);
+            }
+            maybe_rollover_wal(&mut sess, now_ms, at_ground, &abi_hash, &store, &reaper);
+            sess.wal.as_ref().unwrap().flush_barrier().unwrap();
+            // ...and on an idle tick (`run_tier2`).
+            maybe_rollover_wal(&mut sess, now_ms, at_ground, &abi_hash, &store, &reaper);
+            sess.wal.as_ref().unwrap().flush_barrier().unwrap();
+            max_disk = max_disk.max(dir_bytes(&rec_dir));
+        }
+        assert!(!sess.wal.as_ref().unwrap().is_failed());
+        let blobs = std::fs::read_dir(rec_dir.join("blobs")).map(|d| d.count()).unwrap_or(0);
+        close_session_wal(&mut sess, &abi_hash, &store, &reaper);
+        assert!(reaper.drain_bounded(std::time::Duration::from_secs(5)));
+        (max_disk, blobs)
+    }
+
+    /// Audit H2: PTY output that never returns to ground (each read a complete image, then the
+    /// start of an OSC) never lets a rollover keyframe come; the blobs it writes are still kept only
+    /// while on screen, and the recording stays within its budget, as it does on ground.
+    #[test]
+    fn audit_hostile_output_never_at_ground_keeps_blobs_within_budget() {
+        let budget = 64 * 1024;
+        for never_ground in [false, true] {
+            let (max_disk, blobs) = record_images(budget, never_ground);
+            // The budget less the active segment, which is never evicted (a target of 4 KiB, then
+            // the read that passed it).
+            assert!(max_disk <= budget + 8 * 1024, "never_ground={never_ground}: {max_disk} bytes on disk");
+            if never_ground {
+                // No keyframe since the first: only the image on screen (and perhaps the one the
+                // keyframe holds). On ground each retained keyframe keeps the image it showed.
+                assert!(blobs <= 2, "{blobs} blob files");
+            }
+        }
+    }
+
+    /// Audit finding 18: an image larger than the recording keeps (half its budget) is skipped
+    /// like any blob that can never be written, so it never wedges a rollover retrying it.
+    #[test]
+    fn audit_m18_an_image_larger_than_the_recording_keeps_is_skipped_not_retried() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rec_dir = tmp.path().join("rec");
+        let store = Arc::new(Mutex::new(ImageStore::new(16 << 20)));
+        let reaper = WalReaper::new();
+        let mut cfg = GhosttyConfig::new(GridSize::new(20, 4).unwrap());
+        cfg.image_store = Some(store.clone());
+        let mut machine = SessionMachine::new(
+            SessionId::new(96).unwrap(),
+            GhosttyEngine::new(cfg).unwrap(),
+            ResizePolicy::LatestActive,
+            MarksMode::Claimed,
+            CellPx::default(),
+        );
+        let mut seed = 7u32;
+        let px: Vec<u8> = (0..32 * 32 * 4)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 24) as u8
+            })
+            .collect();
+        let png = encode_png_rgba(32, 32, &px).unwrap();
+        let wal_cfg = WalConfig { budget_bytes: png.len() as u64, ..WalConfig::default() };
+        assert!(png.len() as u64 > wal_cfg.max_blob_bytes());
+        let b64 = apack_os::image_sources::encoded(&png);
+        let cmd = format!("\x1b_Ga=T,f=100,i=3,q=2;{}\x1b\\", std::str::from_utf8(&b64).unwrap());
+        let mut fx = Vec::new();
+        machine.on_pty_output(cmd.as_bytes(), apack_core::time::TimestampMs::from_millis(1), now_wall_ms(), &mut fx);
+        assert_eq!(machine.vt().active_image_blobs().len(), 1);
+        let writer = WalWriter::open_or_create(&rec_dir, [3; 16], 1, wal_cfg, RecordingRegistry::new()).unwrap();
+        let mut sess = live_session(machine, WalWorker::spawn(writer));
+        sync_wal_image_blobs(&mut sess, &store, &reaper);
+        assert_eq!(sess.wal_images_gen, sess.machine.vt().generations().images, "skipped, not retried");
+        maybe_rollover_wal(&mut sess, 10, true, &[0u8; 32], &store, &reaper);
+        assert!(sess.wal_has_segment && !sess.pending_wal_rollover, "the rollover went ahead");
+        close_session_wal(&mut sess, &[0u8; 32], &store, &reaper);
+        assert!(reaper.drain_bounded(std::time::Duration::from_secs(5)));
+        assert_eq!(std::fs::read_dir(rec_dir.join("blobs")).map(|d| d.count()).unwrap_or(0), 0);
+    }
+
+    /// Audit finding 26 (replay): a session that ends while its final keyframe cannot be committed
+    /// (a blob it references cannot be written) still seals the segment it was recording: that
+    /// segment's own keyframe had its blobs written when it started, and the records after it carry
+    /// their images as output.
+    #[test]
+    fn audit_m26_the_last_segment_is_sealed_when_the_final_keyframe_cannot_be_committed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rec_dir = tmp.path().join("rec");
+        let reg = RecordingRegistry::new();
+        let store = Arc::new(Mutex::new(ImageStore::new(16 << 20)));
+        let reaper = WalReaper::new();
+        let mut cfg = GhosttyConfig::new(GridSize::new(20, 4).unwrap());
+        cfg.image_store = Some(store.clone());
+        let machine = SessionMachine::new(
+            SessionId::new(95).unwrap(),
+            GhosttyEngine::new(cfg).unwrap(),
+            ResizePolicy::LatestActive,
+            MarksMode::Claimed,
+            CellPx::default(),
+        );
+        let writer = WalWriter::open_or_create(&rec_dir, [5; 16], 1, WalConfig::default(), reg.clone()).unwrap();
+        let mut sess = live_session(machine, WalWorker::spawn(writer));
+        maybe_rollover_wal(&mut sess, 10, true, &[0u8; 32], &store, &reaper);
+        assert!(sess.wal_has_segment);
+        let png = encode_png_rgba(1, 1, &[1, 2, 3, 255]).unwrap();
+        let b64 = apack_os::image_sources::encoded(&png);
+        let cmd = format!("\x1b_Ga=T,f=100,i=4,q=2;{}\x1b\\", std::str::from_utf8(&b64).unwrap());
+        let mut fx = Vec::new();
+        sess.machine.on_pty_output(
+            cmd.as_bytes(),
+            apack_core::time::TimestampMs::from_millis(20),
+            now_wall_ms(),
+            &mut fx,
+        );
+        let _ = sess.wal.as_ref().unwrap().write_output(20, cmd.into_bytes(), true);
+        sess.pending_wal_rollover = true;
+        close_session_wal_with(&mut sess, &[0u8; 32], &store, &reaper, |_, _, _| false);
+        assert!(reaper.drain_bounded(std::time::Duration::from_secs(5)));
+        let reader = WalReader::open(&rec_dir, &reg).unwrap();
+        assert_eq!(reader.segments().len(), 1, "the final keyframe was not committed");
+        assert!(reader.segments()[0].sealed, "the segment being recorded is sealed");
+        assert_eq!(reader.latest_segment_records().unwrap().unwrap().tail_records.len(), 1);
     }
 }

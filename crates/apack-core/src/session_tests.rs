@@ -4035,3 +4035,67 @@ fn audit_m6_scanning_for_only_empty_text_reads_nothing() {
     assert_eq!(found, vec![false, false]);
     assert_eq!(*vt.text_of_spans.borrow(), vec![(0, 3)]);
 }
+
+/// Stream 2's finding on replay: a recorded output record replayed in parts (as the shard does
+/// within a VT budget) leaves the machine as replaying it whole does, each part's events driving
+/// marks and the title at the record's time, and the epoch past the replaced engine's.
+#[test]
+fn audit_b3_a_record_replayed_in_parts_is_the_record_replayed_whole() {
+    use crate::session::{ReplayRecord, RestoreKeyframe};
+    let keyframe = || RestoreKeyframe {
+        cell_px: CellPx { width: 8, height: 16 },
+        marks_mode: MarksMode::Claimed,
+        marks_last_seq: 0,
+        marks_active_vouched_seq: None,
+        marks_refused: 0,
+        commands: Vec::new(),
+    };
+    let events = || vec![VtEvent::Title("T1".into()), VtEvent::Osc133 { payload: "C".into(), cursor_line: 0 }];
+    let mut whole = SessionMachine::new(
+        sid(1),
+        StubVt::new(40, 4),
+        ResizePolicy::ExplicitOverride,
+        MarksMode::Claimed,
+        CellPx::default(),
+    );
+    let mut fresh = StubVt::new(40, 4);
+    fresh.next_events = events();
+    let resized = GridSize::new(50, 4).unwrap();
+    let tail = [
+        ReplayRecord::Output { at_ms: wall(7), bytes: b"abcdef" },
+        ReplayRecord::Resize { size: resized, cell_px: CellPx { width: 9, height: 18 } },
+    ];
+    whole.restore_from_replay(fresh, keyframe(), &tail, false, &mut Vec::new());
+
+    let mut parts = SessionMachine::new(
+        sid(2),
+        StubVt::new(40, 4),
+        ResizePolicy::ExplicitOverride,
+        MarksMode::Claimed,
+        CellPx::default(),
+    );
+    let before = parts.vt().meta().epoch;
+    let replay = parts.restore_replaying(StubVt::new(40, 4), keyframe(), false, &mut Vec::new());
+    let mut pending = events();
+    let first = pending.remove(0);
+    let fed = parts.replay_output_with(wall(7), |_, out| {
+        out.push(first);
+        3
+    });
+    assert_eq!(fed, 3, "what the feed fed is returned");
+    assert_eq!(parts.title(), "T1", "a part's events apply as it is fed");
+    let fed = parts.replay_output_with(wall(7), |_, out| {
+        out.append(&mut pending);
+        2
+    });
+    assert_eq!(fed, 2);
+    parts.replay_record(&tail[1]);
+    parts.finish_replay(replay, &mut Vec::new());
+
+    assert_eq!(parts.title(), whole.title());
+    assert_eq!(parts.commands(), whole.commands());
+    assert_eq!(parts.commands().len(), 1);
+    assert_eq!(parts.commands()[0].started_ms, Some(7), "marks take the record's time");
+    assert_eq!((parts.current_size(), parts.current_cell_px()), (resized, CellPx { width: 9, height: 18 }));
+    assert!(parts.vt().meta().epoch > before, "the epoch moves past the replaced engine's");
+}

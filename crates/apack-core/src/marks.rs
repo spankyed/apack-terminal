@@ -5,7 +5,7 @@
 //! monotonic command sequence number can ever produce [`CommandOutcome::Exited`] ([`VouchedExitCode`])
 //! or transition a keyed session to idle.
 
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeSet, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -76,6 +76,10 @@ impl MarksTracker {
     ///
     /// Historical line coordinates are invalidated unconditionally because a restored VT begins a
     /// fresh line-numbering space rather than inheriting the live session's evicted-line offset.
+    /// A keyframe is read from a client-chosen directory, so it is held to what a live tracker
+    /// could hold: in [`MarksMode::Claimed`] no command is [`CommandOutcome::Exited`] (nothing
+    /// vouches for it; it becomes the claim [`CommandOutcome::Claimed`] with the same code), and no
+    /// two commands share an ID (a repeated ID, or `0`, is given a fresh one).
     pub fn restore_from_keyframe(
         &mut self,
         mode: MarksMode,
@@ -86,6 +90,10 @@ impl MarksTracker {
     ) {
         let drop_n = commands.len().saturating_sub(MAX_COMMANDS);
         commands.drain(..drop_n);
+        unique_command_ids(&mut commands);
+        if matches!(mode, MarksMode::Claimed) {
+            unvouch(&mut commands);
+        }
         let active_index = commands.iter().rposition(|c| matches!(c.outcome, CommandOutcome::Running));
         for (idx, cmd) in commands.iter_mut().enumerate() {
             cmd.prompt_line = None;
@@ -117,11 +125,16 @@ impl MarksTracker {
         self.at_prompt = false;
     }
 
-    /// Applies a replayed WAL `Marks` checkpoint record, restoring the trust mode and monotonic sequence.
+    /// Applies a replayed WAL `Marks` checkpoint record, restoring the trust mode and monotonic
+    /// sequence. A record turning the tracker [`MarksMode::Claimed`] unvouches its commands, as
+    /// [`Self::restore_from_keyframe`] does.
     pub fn apply_wal_marks(&mut self, key: Option<MarksKey>, last_seq: u64) {
         self.mode = match key {
             Some(k) => MarksMode::Keyed(k),
-            None => MarksMode::Claimed,
+            None => {
+                unvouch(self.commands.make_contiguous());
+                MarksMode::Claimed
+            }
         };
         self.last_seq = self.last_seq.max(last_seq);
         if let Some(next) = self.last_seq.checked_add(1) {
@@ -132,6 +145,8 @@ impl MarksTracker {
     /// Transitions a historically restored tracker into a fresh live shell process:
     /// finalizes any still-running command from the dead recording, resets prompt/sequence state
     /// unconditionally for the new shell, and preserves historical commands with non-colliding IDs.
+    /// A shell without a key ([`MarksMode::Claimed`]) vouches for nothing, so its history is
+    /// unvouched, as [`Self::restore_from_keyframe`] does.
     pub fn prepare_for_live_after_restore(&mut self, mode: MarksMode, now: WallMs) {
         if let Some(idx) = self.active_index.take()
             && let Some(cmd) = self.commands.get_mut(idx)
@@ -147,6 +162,9 @@ impl MarksTracker {
         self.pending_command = None;
         self.at_prompt = false;
         self.mode = mode;
+        if matches!(mode, MarksMode::Claimed) {
+            unvouch(self.commands.make_contiguous());
+        }
         self.last_seq = 0;
     }
 
@@ -494,6 +512,36 @@ impl MarksTracker {
     }
 }
 
+/// Turns every vouched exit ([`CommandOutcome::Exited`]) into the claim of the same code: what a
+/// tracker in [`MarksMode::Claimed`], which nothing vouches for, may hold.
+fn unvouch(commands: &mut [CommandRecord]) {
+    for cmd in commands {
+        if let CommandOutcome::Exited(code) = cmd.outcome {
+            cmd.outcome = CommandOutcome::Claimed(Some(code.code()));
+        }
+    }
+}
+
+/// Gives each command whose ID is `0` or an earlier command's a fresh ID, unused by any of them,
+/// so IDs are unique as a live tracker's are. The first command with an ID keeps it.
+fn unique_command_ids(commands: &mut [CommandRecord]) {
+    let mut taken: BTreeSet<u64> = commands.iter().map(|c| c.id).filter(|&id| id != 0).collect();
+    let mut next = taken.last().copied().unwrap_or(0);
+    let mut seen = BTreeSet::new();
+    for cmd in commands {
+        if cmd.id != 0 && seen.insert(cmd.id) {
+            continue;
+        }
+        loop {
+            next = next.wrapping_add(1).max(1);
+            if taken.insert(next) {
+                break;
+            }
+        }
+        cmd.id = next;
+    }
+}
+
 /// Strictly positive canonical decimal sequence number (`1..u64::MAX`, no leading zero, no sign).
 ///
 /// Rejecting `u64::MAX` guarantees `last_seq + 1` never overflows and a single mark cannot wedge
@@ -578,5 +626,83 @@ mod tests {
             matches!(fx.as_slice(), [MarkEffect::CommandStarted(rec)] if rec.command.is_none()),
             "on_session_exit must clear pending_command: {fx:?}"
         );
+    }
+
+    fn record(id: u64, outcome: CommandOutcome) -> CommandRecord {
+        CommandRecord {
+            id,
+            command: None,
+            cwd: None,
+            started_ms: Some(1),
+            finished_ms: Some(2),
+            outcome,
+            prompt_line: None,
+            output_line: None,
+            end_line: None,
+        }
+    }
+
+    fn ids_and_outcomes(t: &MarksTracker) -> Vec<(u64, CommandOutcome)> {
+        t.commands().into_iter().map(|c| (c.id, c.outcome)).collect()
+    }
+
+    /// Audit (keyframe trust): a keyframe comes from a client-chosen directory, so a restored
+    /// tracker holds only what a live one could: unkeyed, nothing is vouched for; keyed, what the
+    /// recording's key vouched for stays; and no two commands share an ID, whatever the keyframe says.
+    #[test]
+    fn audit_restore_from_keyframe_vouches_for_nothing_unkeyed_and_keeps_ids_unique() {
+        let key = MarksKey::parse(b"0123456789abcdef0123456789abcdef").unwrap();
+        let exited = CommandOutcome::Exited(VouchedExitCode::from_vouched(3));
+        let claimed = CommandOutcome::Claimed(Some(3));
+        let unknown = CommandOutcome::Unknown(UnknownReason::NoStatus);
+        let keyframe = vec![
+            record(5, exited),
+            record(5, CommandOutcome::Claimed(Some(1))),
+            record(0, CommandOutcome::Claimed(None)),
+            record(7, exited),
+            record(5, unknown),
+        ];
+
+        let mut t = MarksTracker::new(MarksMode::Claimed);
+        t.restore_from_keyframe(MarksMode::Claimed, 0, None, 0, keyframe.clone());
+        assert_eq!(
+            ids_and_outcomes(&t),
+            vec![
+                (5, claimed),
+                (8, CommandOutcome::Claimed(Some(1))),
+                (9, CommandOutcome::Claimed(None)),
+                (7, claimed),
+                (10, unknown),
+            ]
+        );
+        let mut fx = Vec::new();
+        t.on_osc133("C", 0, WallMs::from_millis(3), &mut fx);
+        assert!(matches!(fx.as_slice(), [MarkEffect::CommandStarted(c)] if c.id == 11), "{fx:?}");
+
+        // Keyed: what the recording's key vouched for stays vouched, and IDs are still unique.
+        let mut t = MarksTracker::new(MarksMode::Keyed(key));
+        t.restore_from_keyframe(MarksMode::Keyed(key), 9, None, 0, keyframe);
+        let restored = ids_and_outcomes(&t);
+        assert_eq!(restored.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![5, 8, 9, 7, 10]);
+        assert_eq!((restored[0].1, restored[3].1), (exited, exited));
+
+        // A replayed `Marks` record without a key, and a live shell without one, vouch for nothing.
+        t.apply_wal_marks(Some(key), 9);
+        assert_eq!(ids_and_outcomes(&t)[0].1, exited);
+        t.apply_wal_marks(None, 9);
+        assert_eq!((ids_and_outcomes(&t)[0].1, ids_and_outcomes(&t)[3].1), (claimed, claimed));
+        let mut t = MarksTracker::new(MarksMode::Keyed(key));
+        t.restore_from_keyframe(MarksMode::Keyed(key), 9, None, 0, vec![record(4, exited)]);
+        t.prepare_for_live_after_restore(MarksMode::Keyed(key), WallMs::from_millis(5));
+        assert_eq!(ids_and_outcomes(&t), vec![(4, exited)]);
+        t.prepare_for_live_after_restore(MarksMode::Claimed, WallMs::from_millis(5));
+        assert_eq!(ids_and_outcomes(&t), vec![(4, claimed)]);
+
+        // A fresh ID wraps past the largest one there can be, never to `0` or one in use.
+        let mut t = MarksTracker::new(MarksMode::Claimed);
+        let top =
+            vec![record(u64::MAX, unknown), record(1, unknown), record(u64::MAX, unknown), record(u64::MAX, unknown)];
+        t.restore_from_keyframe(MarksMode::Claimed, 0, None, 0, top);
+        assert_eq!(t.commands().iter().map(|c| c.id).collect::<Vec<_>>(), vec![u64::MAX, 1, 2, 3]);
     }
 }

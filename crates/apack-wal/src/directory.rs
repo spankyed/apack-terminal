@@ -4,12 +4,13 @@
 //! - Never clobbers a pre-existing non-empty directory that lacks a valid `meta.apkm` (while
 //!   recovering cleanly from a crash mid-creation that left only `.meta.tmp-*` staging files).
 //! - Refuses symbolic links and non-regular files at the recording root, `meta.apkm`, or segments.
-//! - Enforces single-writer exclusivity per canonical recording directory within the process.
+//! - Enforces single-writer exclusivity per canonical recording directory within the process, and
+//!   across processes with an exclusive OS lock on `<dir>/.lock` ([`lock_recording_dir`]).
 //! - Coordinates segment discovery + pinning with budget eviction under one registry lock so
 //!   $O(1)$ eviction never unlinks an open segment or races Windows delete-pending handles.
 
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,8 +20,8 @@ use std::time::{Duration, Instant};
 use crate::WalError;
 use crate::format::{META_LEN, RecordingMeta};
 use crate::safe_fs::{
-    create_private_dir, create_private_file, read_regular_file_bounded, sync_dir, verify_private_dir_meta,
-    verify_real_dir,
+    create_private_dir, create_private_file, open_regular_rw, read_regular_file_bounded, sync_dir,
+    verify_private_dir_meta, verify_real_dir,
 };
 
 /// Maximum duration [`RecordingRegistry::claim_writer`] and [`WalReader::open`] wait for a
@@ -29,6 +30,9 @@ pub const WRITER_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Canonical filename for recording metadata inside the recording directory.
 pub const META_FILENAME: &str = "meta.apkm";
+
+/// File in the recording directory a writer holds an exclusive OS lock on ([`lock_recording_dir`]).
+pub const LOCK_FILENAME: &str = ".lock";
 
 static META_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -69,27 +73,74 @@ pub(crate) fn ensure_recording_dir(dir: &Path) -> Result<(), WalError> {
     }
 }
 
-fn inspect_or_clean_recording_dir(dir: &Path) -> Result<Option<RecordingMeta>, WalError> {
+/// What a directory about to hold a recording holds, read without changing it.
+pub(crate) enum DirContents {
+    /// `meta.apkm` exists: a recording.
+    Recording,
+    /// No `meta.apkm`; nothing but these `.meta.tmp-*` files left by a crash mid-creation, and
+    /// perhaps the `.lock` file.
+    Fresh(Vec<PathBuf>),
+}
+
+/// Reads what `dir` holds without changing it, refusing a directory with files of its own
+/// ([`WalError::ForeignDirectory`]) before anything is written into it.
+pub(crate) fn inspect_recording_dir(dir: &Path) -> Result<DirContents, WalError> {
     let meta_path = dir.join(META_FILENAME);
     if fs::symlink_metadata(&meta_path).is_ok() {
-        return Ok(Some(read_meta(dir)?));
+        return Ok(DirContents::Recording);
     }
     let mut stale_temps = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
-        let is_meta_tmp = entry.file_name().to_str().is_some_and(|s| s.starts_with(".meta.tmp-"))
-            && fs::symlink_metadata(&path).is_ok_and(|m| m.is_file());
-        if is_meta_tmp {
+        let name = entry.file_name();
+        let is_regular = fs::symlink_metadata(&path).is_ok_and(|m| m.is_file());
+        if name.to_str().is_some_and(|s| s.starts_with(".meta.tmp-")) && is_regular {
             stale_temps.push(path);
-        } else {
+        } else if !(name == LOCK_FILENAME && is_regular) {
             return Err(WalError::ForeignDirectory);
         }
     }
-    for tmp in stale_temps {
-        let _ = fs::remove_file(tmp);
+    Ok(DirContents::Fresh(stale_temps))
+}
+
+fn inspect_or_clean_recording_dir(dir: &Path) -> Result<Option<RecordingMeta>, WalError> {
+    match inspect_recording_dir(dir)? {
+        DirContents::Recording => Ok(Some(read_meta(dir)?)),
+        DirContents::Fresh(stale_temps) => {
+            for tmp in stale_temps {
+                let _ = fs::remove_file(tmp);
+            }
+            Ok(None)
+        }
     }
-    Ok(None)
+}
+
+/// An exclusive OS lock on a recording directory's [`LOCK_FILENAME`], held for as long as a writer
+/// owns the directory: `flock` on Unix, `LockFileEx` on Windows (`File::try_lock`), released when
+/// dropped or when the process ends however it ends.
+#[derive(Debug)]
+pub(crate) struct DirLock {
+    _file: File,
+}
+
+/// Takes the exclusive OS lock on `<dir>/.lock` without waiting, creating the file (`0o600`) if it
+/// is not there. Another process (or another open of the lock in this one) holding it is
+/// [`WalError::AlreadyClaimed`]: the [`RecordingRegistry`] only sees writers in this process.
+pub(crate) fn lock_recording_dir(dir: &Path) -> Result<DirLock, WalError> {
+    let path = dir.join(LOCK_FILENAME);
+    let file = match create_private_file(&path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            open_regular_rw(&path, "recording lock is not a regular file")?.0
+        }
+        Err(err) => return Err(WalError::Io(err)),
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(DirLock { _file: file }),
+        Err(TryLockError::WouldBlock) => Err(WalError::AlreadyClaimed),
+        Err(TryLockError::Error(err)) => Err(WalError::Io(err)),
+    }
 }
 
 /// Inspects an already-claimed recording directory, returning `Ok(Some(meta))` if `meta.apkm` is
@@ -342,6 +393,25 @@ impl RecordingRegistry {
         Err(WalError::Timeout)
     }
 
+    /// Pins `(canonical_dir, seg_id)` if its file at `path` is still there, checked under the same
+    /// lock eviction unlinks under, so a segment pinned here cannot vanish until the guard drops.
+    /// `Ok(None)` when it has already been evicted.
+    pub(crate) fn pin_if_present(
+        &self,
+        canonical_dir: &Path,
+        seg_id: u64,
+        path: &Path,
+    ) -> Result<Option<PinGuard>, WalError> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match fs::symlink_metadata(path) {
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(WalError::Io(err)),
+        }
+        *inner.pinned_segments.entry((canonical_dir.to_path_buf(), seg_id)).or_insert(0) += 1;
+        Ok(Some(PinGuard { canonical: canonical_dir.to_path_buf(), seg_ids: vec![seg_id], registry: self.clone() }))
+    }
+
     /// Atomically checks whether `(canonical_dir, seg_id)` is pinned and, if unpinned, runs
     /// `mutate` while holding the registry lock so no `discover_and_pin` can observe a half-mutated
     /// or half-deleted segment. Returns `Ok(None)` when pinned.
@@ -422,12 +492,19 @@ impl Drop for WriterClaim {
     }
 }
 
-/// RAII guard pinning a set of segment IDs against $O(1)$ budget eviction while a reader is open.
+/// RAII guard pinning a set of segment IDs against $O(1)$ budget eviction while it is held.
 #[derive(Debug)]
 pub struct PinGuard {
     canonical: PathBuf,
     seg_ids: Vec<u64>,
     registry: RecordingRegistry,
+}
+
+impl PinGuard {
+    /// The canonical recording directory the pinned segments are in.
+    pub(crate) fn canonical_dir(&self) -> &Path {
+        &self.canonical
+    }
 }
 
 impl Drop for PinGuard {

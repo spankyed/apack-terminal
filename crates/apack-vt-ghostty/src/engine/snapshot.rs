@@ -15,12 +15,81 @@ use super::callbacks::{
 };
 use super::ffi_queries::{handle_at_ground, query_alt_screen, query_scrollback_rows, read_u16, track_active_top};
 use super::vt_impl::apply_cursor_defaults;
-use super::{CURSOR_BLINK_MODE, CallbackState, GhosttyEngine};
+use super::{ApcState, CURSOR_BLINK_MODE, CallbackState, GhosttyEngine};
 
 const CONTINUATION_MAX_BYTES: usize = 4096;
 
+/// Ends the engine's trailer on a snapshot ([`KittyTrailer`]).
+const KITTY_TRAILER_MAGIC: [u8; 8] = *b"APKKTX1\0";
+
+/// Bytes of the engine's trailer: each screen's transfer count (`u64` LE), the screen whose
+/// transfer is to be ended (`0` none, `1` primary, `2` alternate), where the parser is relative to
+/// APC strings (`0` outside, `1` just opened, `2` in a Kitty command, `3` in another), then
+/// [`KITTY_TRAILER_MAGIC`].
+pub(crate) const KITTY_TRAILER_LEN: usize = 8 + 8 + 1 + 1 + KITTY_TRAILER_MAGIC.len();
+
+/// What the engine counts of the Kitty transfers in flight ([`super::KittyTransfers`]), appended to
+/// the library's snapshot so a terminal restored from it ends a transfer where the one it was
+/// taken from would: a recording replayed from a keyframe then shows what the live session did.
+/// The library's snapshot keeps the transfer itself (`RETAIN_CONTINUATION`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct KittyTrailer {
+    pub(crate) bytes: [u64; 2],
+    pub(crate) abort_pending: Option<usize>,
+    pub(crate) apc: ApcState,
+}
+
+impl KittyTrailer {
+    fn encode(self) -> [u8; KITTY_TRAILER_LEN] {
+        let mut out = [0u8; KITTY_TRAILER_LEN];
+        out[0..8].copy_from_slice(&self.bytes[0].to_le_bytes());
+        out[8..16].copy_from_slice(&self.bytes[1].to_le_bytes());
+        out[16] = match self.abort_pending {
+            None => 0,
+            Some(0) => 1,
+            Some(_) => 2,
+        };
+        out[17] = match self.apc {
+            ApcState::Outside => 0,
+            ApcState::Opened => 1,
+            ApcState::Kitty => 2,
+            ApcState::Other => 3,
+        };
+        out[18..].copy_from_slice(&KITTY_TRAILER_MAGIC);
+        out
+    }
+
+    /// Splits `snapshot` into the library's snapshot and the engine's trailer; one without a
+    /// trailer (or with a screen or APC byte out of range) is all the library's, with nothing counted.
+    pub(crate) fn split(snapshot: &[u8]) -> (&[u8], Self) {
+        let Some(at) = snapshot.len().checked_sub(KITTY_TRAILER_LEN) else {
+            return (snapshot, Self::default());
+        };
+        let (library, trailer) = snapshot.split_at(at);
+        if trailer[18..] != KITTY_TRAILER_MAGIC {
+            return (snapshot, Self::default());
+        }
+        let abort_pending = match trailer[16] {
+            0 => None,
+            1 => Some(0),
+            2 => Some(1),
+            _ => return (snapshot, Self::default()),
+        };
+        let apc = match trailer[17] {
+            0 => ApcState::Outside,
+            1 => ApcState::Opened,
+            2 => ApcState::Kitty,
+            3 => ApcState::Other,
+            _ => return (snapshot, Self::default()),
+        };
+        let count = |b: &[u8]| u64::from_le_bytes(b.try_into().expect("8 bytes"));
+        (library, Self { bytes: [count(&trailer[0..8]), count(&trailer[8..16])], abort_pending, apc })
+    }
+}
+
 impl GhosttyEngine {
-    /// Encodes a bounded binary `libghostty-vt` snapshot (at most `max_bytes`) for v2 keyframes.
+    /// Encodes a bounded binary `libghostty-vt` snapshot (at most `max_bytes`) for v2 keyframes,
+    /// followed by the engine's [`KittyTrailer`].
     ///
     /// Fails with `OUT_OF_SPACE` if the snapshot exceeds `max_bytes` (never returns a truncated,
     /// unrestorable snapshot missing its `FINISH` record).
@@ -53,10 +122,13 @@ impl GhosttyEngine {
         let writer = sys::Writer { write: Some(write_cb), userdata: (&raw mut cap).cast() };
         // SAFETY: `handle` is live for `&self` and `cap` outlives the synchronous encode call.
         let res = unsafe { sys::ghostty_snapshot_encode(self.handle, writer) };
-        if cap.cut {
+        if cap.cut || cap.out.len() + KITTY_TRAILER_LEN > max_bytes {
             return Err(GhosttyError { call: "export_snapshot", code: sys::Result::OUT_OF_SPACE });
         }
         GhosttyError::check("ghostty_snapshot_encode", res)?;
+        let trailer =
+            KittyTrailer { bytes: self.kitty.bytes, abort_pending: self.kitty.abort_pending, apc: self.kitty.apc };
+        cap.out.extend_from_slice(&trailer.encode());
         Ok(cap.out)
     }
 
@@ -94,6 +166,7 @@ impl GhosttyEngine {
     }
 
     fn restore_snapshot_with(&mut self, snapshot: &[u8], alloc: &CappedAllocator) -> Result<(), GhosttyError> {
+        let (snapshot, trailer) = KittyTrailer::split(snapshot);
         let mut decoder: sys::SnapshotDecoder = std::ptr::null_mut();
         // SAFETY: `decoder` is a valid out-pointer; `snapshot` outlives the decoder below, and `alloc`
         // outlives the decoder and the terminal it returns (kept in `self.alloc` on success,
@@ -237,11 +310,20 @@ impl GhosttyEngine {
         cache.virtual_lowest.clear();
         self.gens.images = self.gens.images.saturating_add(1);
         self.raw_images_gen = super::ffi_queries::query_images_generation(self.handle);
-        // A restored terminal has no Kitty transfer in flight, and ended transfers count anew. What it
-        // stores needs no noting here: the write after a restore is never inside a counted APC (one is
-        // counted only from the write after the one that opens it), and that write reads the stored
-        // bytes, since a terminal holding images has a storage generation other than 0.
-        self.kitty = super::KittyTransfers::default();
+        // The transfers in flight are counted on from where the snapshot's terminal had counted them
+        // (its trailer), against what the restored terminal stores now, so only a later change to
+        // that ends them; the parser's place relative to APC strings is restored with them (the
+        // library keeps an unfinished sequence). Ended transfers count anew.
+        // The storage generation is left at `0`, so the first write reads the stored bytes and
+        // finds them as noted here.
+        self.kitty = super::KittyTransfers {
+            apc: trailer.apc,
+            bytes: trailer.bytes,
+            image_bytes: super::ffi_queries::image_bytes_per_screen(self.handle),
+            generation: 0,
+            abort_pending: trailer.abort_pending,
+            aborted: 0,
+        };
         // The restored placements are checked against the cap on the next feed.
         self.placement_cap_gen = 0;
         self.placement_cap_pending = false;

@@ -4,7 +4,7 @@
 //! owner-only (`0o600`) permissions on Unix, verified by SHA-256 via bounded regular-file reads,
 //! and garbage-collected whenever closed segments are evicted or new segments roll over.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
@@ -202,6 +202,7 @@ fn existing_blobs_dir(recording_dir: &Path) -> Result<Option<std::path::PathBuf>
 }
 
 /// Computes total on-disk bytes occupied by canonical files inside `<recording_dir>/blobs/`.
+#[cfg(test)]
 pub(crate) fn blobs_total_bytes(recording_dir: &Path) -> Result<u64, WalError> {
     let Some(blobs_dir) = existing_blobs_dir(recording_dir)? else {
         return Ok(0);
@@ -216,6 +217,40 @@ pub(crate) fn blobs_total_bytes(recording_dir: &Path) -> Result<u64, WalError> {
         }
     }
     Ok(total)
+}
+
+/// The blob files in a recording's `blobs/`, by hash: each file's encoding and size.
+pub(crate) type BlobFiles = HashMap<BlobHash, Vec<(ImageEncoding, u64)>>;
+
+/// Lists the blob files in `<recording_dir>/blobs/` by hash, each with its encoding and size, and
+/// their total size, deleting leftover `.tmp-*` staging files. Other files are left alone and not
+/// counted.
+pub(crate) fn scan_blob_files(recording_dir: &Path) -> Result<(BlobFiles, u64), WalError> {
+    let mut files = BlobFiles::new();
+    let mut total = 0u64;
+    let Some(blobs_dir) = existing_blobs_dir(recording_dir)? else {
+        return Ok((files, total));
+    };
+    for entry in fs::read_dir(&blobs_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        if let Some((hash, encoding)) = parse_blob_filename(name_str) {
+            files.entry(hash).or_default().push((encoding, meta.len()));
+            total = total.saturating_add(meta.len());
+        } else if name_str.starts_with(".tmp-") {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    Ok((files, total))
 }
 
 /// Sweeps `<recording_dir>/blobs/`, deleting any blob whose hash is absent from `live` (plus any
