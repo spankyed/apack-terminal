@@ -2942,34 +2942,66 @@ fn audit7_kitty_offground_chains_alt_toggle_bitmask_delete_and_deccolm_disarm() 
         total_placements(&vt)
     );
 
-    // 3. Off-ground chained `m=1` chunks (including SOS `\x1bX` and PM `\x1b^` transitions) must
-    //    abort without ever hitting ground, and keep SOS/PM payloads out of the screen.
+    // Build ONE near-cap snapshot (calling `kitty_count_to` once instead of repeating 95 MiB feeds)
+    // and reuse it across all transfer sub-checks so debug/mutant builds stay well under 2s.
+    let mut base_vt = GhosttyEngine::new(GhosttyConfig::new(grid(40, 5))).unwrap();
+    kitty_count_to(&mut base_vt, crate::KITTY_TRANSFER_MAX_BYTES - 64);
+    let near_cap_snap = base_vt.export_snapshot(8 << 20).unwrap();
+    let restore_near_cap = || {
+        let mut e = GhosttyEngine::new(GhosttyConfig::new(grid(40, 5))).unwrap();
+        e.restore_snapshot(&near_cap_snap).unwrap();
+        e
+    };
+
+    // 3. Off-ground chained `m=1` chunks across APC (`\x1b_`), SOS (`\x1bX`), and PM (`\x1b^`)
+    //    must abort IMMEDIATELY at the bridge introducer without needing a later `\x1b_` or ground,
+    //    and keep reopened SOS/PM bodies off the screen.
     for (label, bridge) in [("APC", "\x1b_Gm=1;AAAA"), ("SOS", "\x1bXHIDDEN_SOS"), ("PM", "\x1b^HIDDEN_PM")] {
-        let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(40, 5))).unwrap();
-        kitty_count_to(&mut vt, crate::KITTY_TRANSFER_MAX_BYTES - 64);
-        let chained_m1 =
-            format!("\x1b_Ga=T,f=32,s=2,v=2,i=7,q=2,m=1;{}{bridge}\x1b_Gm=0;{}\x1b\\", "A".repeat(128), "A".repeat(24));
+        let mut vt = restore_near_cap();
+        let chained_m1 = format!("\x1b_Ga=T,f=32,s=2,v=2,i=7,q=2,m=1;{}{bridge}", "A".repeat(128));
         vt.feed(chained_m1.as_bytes(), &mut Vec::new());
-        assert_eq!(vt.kitty_transfers_aborted(), 1, "{label}: chained off-ground m=1 must abort at APC_START");
+        assert_eq!(vt.kitty_transfers_aborted(), 1, "{label}: chained off-ground m=1 must abort at bridge introducer");
+        vt.feed(format!("\x1b_Gm=0;{}\x1b\\", "A".repeat(24)).as_bytes(), &mut Vec::new());
         assert!(vt.images().is_empty(), "{label}: aborted chained transfer must not store image");
         assert!(!screen_text(&vt).contains("HIDDEN_"), "{label}: reopened SOS/PM must swallow its body, not print it");
     }
 
-    // 3b. Snapshot round-trip preserves alt-screen `abort_pending = [false, true]` and `[true, true]`.
-    let mut vt_alt = GhosttyEngine::new(GhosttyConfig::new(grid(40, 5))).unwrap();
-    vt_alt.feed(b"\x1b[?1049h", &mut Vec::new());
-    kitty_count_to(&mut vt_alt, crate::KITTY_TRANSFER_MAX_BYTES - 32);
+    // 3b. `wait_ground` with ONLY `abort_pending[0]` (no `placement_cap_pending`) must stop at
+    //     primary ground mid-slice (`[0m\x1b[?1049h`) BEFORE switching to alt screen.
+    let mut vt_wg = restore_near_cap();
+    vt_wg.feed(format!("\x1b_Ga=T,f=32,s=2,v=2,i=7,q=2,m=1;{}\x1b", "A".repeat(128)).as_bytes(), &mut Vec::new());
+    assert_eq!(vt_wg.kitty_transfers_aborted(), 0);
+    vt_wg.feed(b"[0m\x1b[?1049h", &mut Vec::new());
+    assert_eq!(
+        vt_wg.kitty_transfers_aborted(),
+        1,
+        "wait_ground must stop at primary ground before \\x1b[?1049h switches to alt screen"
+    );
+
+    // 3c. Snapshot round-trip preserves alt-screen `abort_pending = [false, true]` and `[true, true]`.
+    let make_screen_near_cap = |primary_bytes: u64, alt_bytes: u64, on_alt: bool| {
+        let mut e = GhosttyEngine::new(GhosttyConfig::new(grid(40, 5))).unwrap();
+        if on_alt {
+            e.feed(b"\x1b[?1049h", &mut Vec::new());
+        }
+        let mut snap = e.export_snapshot(8 << 20).unwrap();
+        let trailer_start = snap.len() - crate::engine::KITTY_TRAILER_LEN;
+        snap[trailer_start..trailer_start + 8].copy_from_slice(&primary_bytes.to_le_bytes());
+        snap[trailer_start + 8..trailer_start + 16].copy_from_slice(&alt_bytes.to_le_bytes());
+        e.restore_snapshot(&snap).unwrap();
+        e
+    };
+    let mut vt_alt = make_screen_near_cap(0, crate::KITTY_TRANSFER_MAX_BYTES - 32, true);
     vt_alt.feed(format!("\x1b_Ga=T,f=32,s=2,v=2,i=9,q=2,m=1;{}", "A".repeat(64)).as_bytes(), &mut Vec::new());
     let alt_snap = vt_alt.export_snapshot(8 << 20).unwrap();
     assert_eq!(crate::engine::KittyTrailer::split(&alt_snap).1.abort_pending, [false, true]);
-    // Switch to primary and also cross cap there -> both screens pending (`[true, true]`).
-    vt_alt.feed(b"\x1b\\".as_slice(), &mut Vec::new()); // aborts alt screen
+    vt_alt.feed(b"\x1b\\", &mut Vec::new());
     assert_eq!(vt_alt.kitty_transfers_aborted(), 1);
-    let mut vt_both = GhosttyEngine::new(GhosttyConfig::new(grid(40, 5))).unwrap();
-    kitty_count_to(&mut vt_both, crate::KITTY_TRANSFER_MAX_BYTES - 32);
+
+    let mut vt_both =
+        make_screen_near_cap(crate::KITTY_TRANSFER_MAX_BYTES - 32, crate::KITTY_TRANSFER_MAX_BYTES - 32, false);
     vt_both
         .feed(format!("\x1b_Ga=T,f=32,s=2,v=2,i=9,q=2,m=1;{}\x1b[?1049h", "A".repeat(64)).as_bytes(), &mut Vec::new());
-    kitty_count_to(&mut vt_both, crate::KITTY_TRANSFER_MAX_BYTES - 32);
     vt_both.feed(format!("\x1b_Ga=T,f=32,s=2,v=2,i=9,q=2,m=1;{}", "A".repeat(64)).as_bytes(), &mut Vec::new());
     let both_snap = vt_both.export_snapshot(8 << 20).unwrap();
     assert_eq!(crate::engine::KittyTrailer::split(&both_snap).1.abort_pending, [true, true]);
@@ -2977,8 +3009,7 @@ fn audit7_kitty_offground_chains_alt_toggle_bitmask_delete_and_deccolm_disarm() 
     // 4. `a=d` deleting an unrelated image must not reset an in-flight transfer byte counter.
     let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(40, 5))).unwrap();
     vt.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=2,q=2;{px}\x1b\\").as_bytes(), &mut Vec::new());
-    let before = vt.kitty_transfer_bytes();
-    assert_eq!(before, 0);
+    assert_eq!(vt.kitty_transfer_bytes(), 0);
     vt.feed(b"\x1b_Ga=T,f=32,s=2,v=2,i=3,q=2,m=1;AAAAAAAA\x1b\\", &mut Vec::new());
     let mid = vt.kitty_transfer_bytes();
     assert!(mid > 0);
@@ -2989,19 +3020,18 @@ fn audit7_kitty_offground_chains_alt_toggle_bitmask_delete_and_deccolm_disarm() 
         vt.kitty_transfer_bytes()
     );
 
-    // 5. `0x18` (CAN) / `0x9C` (C1 ST) under `wait_ground` returns `APC_END | GROUND` and must
-    //    clear `ApcState::Kitty` so subsequent plain stdout text is not counted as Kitty APC bytes.
-    let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(40, 5))).unwrap();
-    kitty_count_to(&mut vt, crate::KITTY_TRANSFER_MAX_BYTES - 32);
-    // Feed an open Kitty APC crossing the cap (sets `abort_pending[0] = true` while still in APC).
-    let open = format!("\x1b_Ga=T,f=32,s=2,v=2,i=8,q=2,m=1;{}", "A".repeat(64));
+    // 5. `0x18` (CAN) under `wait_ground` returns `APC_END | GROUND` and must clear `ApcState::Kitty`,
+    //    and `OSC_END` followed immediately by `G` must not enter `ApcState::Kitty`.
+    let mut vt = restore_near_cap();
+    let open = format!("\x1b_Ga=T,f=32,s=2,v=2,i=8,q=2,m=1;{}", "A".repeat(128));
     vt.feed(open.as_bytes(), &mut Vec::new());
-    // Now `wait_ground == true` on the next feed: CAN (`0x18`) triggers `APC_END | GROUND`.
     let mut tail = vec![0x18u8];
     tail.extend_from_slice(b"PLAIN_STDOUT_TEXT_NOT_KITTY");
     vt.feed(&tail, &mut Vec::new());
     assert_eq!(vt.kitty_transfers_aborted(), 1);
     assert_eq!(vt.kitty_transfer_bytes(), 0, "plain stdout after CAN under wait_ground must not count as Kitty");
+    vt.feed(b"\x1b]0;title\x07GHOSTS_AFTER_OSC\r\n", &mut Vec::new());
+    assert_eq!(vt.kitty_transfer_bytes(), 0, "OSC_END followed by 'G' must not be misclassified as APC_START");
 
     // 6. DECCOLM reconciliation disarms DEC mode 40 so a later `\x1b[?3l` without `?40h` does not resize.
     let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(120, 24))).unwrap();

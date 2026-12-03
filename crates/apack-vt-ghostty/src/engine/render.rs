@@ -815,10 +815,12 @@ impl GhosttyEngine {
                 }
             }
             let hit_apc_start = res == sys::Result::SUCCESS && (stop.reached & sys::TerminalBoundary::APC_START) != 0;
-            let hit_apc_end = res == sys::Result::SUCCESS && (stop.reached & sys::TerminalBoundary::APC_END) != 0;
             if hit_apc_start {
                 self.kitty.apc = ApcState::Opened;
-            } else if hit_apc_end {
+            } else if res == sys::Result::SUCCESS {
+                // `boundaries` only requests `OSC_END`, `APC_START`, `APC_END`, and `GROUND`:
+                // every non-`APC_START` stop leaves the parser outside any APC string (including
+                // `APC_END | GROUND` on `CAN`/`0x9C`).
                 self.kitty.apc = ApcState::Outside;
             }
 

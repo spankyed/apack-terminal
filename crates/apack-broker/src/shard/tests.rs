@@ -3497,6 +3497,21 @@ mod image_source_shard_tests {
             !runner.sessions[&sid].wait_holds.contains_key(&(conn, RequestId::PUSH)),
             "req_id==0 hold must not leak in wait_holds"
         );
+        // A non-Waited/Error CONTROL reply (`BrokerMsg::Ok` via `apply_effects`) sharing `req_id=5`
+        // must NOT pop the pending `Wait(req_id=5)` hold.
+        runner.apply_effects(
+            sid,
+            vec![apack_core::session::SessionEffect::Send {
+                conn,
+                stream_id: apack_proto::types::StreamId::CONTROL,
+                attachment: None,
+                req_id: RequestId::from_raw(5),
+                priority: apack_core::flow::OutboundPriority::Control,
+                msg: BrokerMsg::Ok,
+            }],
+        );
+        while rrx.try_recv().is_ok() {}
+        assert_eq!(counter.load(Ordering::SeqCst), 1, "BrokerMsg::Ok on CONTROL must not pop Wait hold");
 
         // 2. (#12a) `force_drop_session` resolves the remaining pending Wait and releases its hold.
         runner.force_drop_session(sid);
