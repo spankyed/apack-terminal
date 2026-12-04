@@ -103,6 +103,25 @@ describe('Audit-9 B4/H6/L6 view hardening', () => {
     expect(localTextOf(pStore, { start: { line: 0, col: 0 }, end: { line: 1, col: 9 } })).toBe(
       'https://example.com ．evil.com',
     )
+
+    // Round-2 #8: explicit trailing `' '` run emitted by `rows.rs` for an unresolved Kitty
+    // placeholder (`U+10EEEE` with empty `pieces`) or `ECH 1` at `columns - 1` prevents `．evil.com`
+    // (width 2) from splicing onto `https://example.com`.
+    const u0 = packedRow(0, 'https://example.com ', true)
+    const uMap = new Map<number, PackedRow>([
+      [0, u0],
+      [1, p1],
+    ])
+    expect(linkAt(u0, 4, [urls], (l) => uMap.get(l), 20)?.target).toBe('https://example.com')
+    const uStore = new RowStore()
+    uStore.apply(frame({ size: { cols: 20, rows: 2 }, rows: [u0, p1], fullSync: true }))
+    expect(localWordAt(uStore, { line: 0, col: 4 }, ' ()[]{}')).toEqual({
+      start: { line: 0, col: 0 },
+      end: { line: 0, col: 18 },
+    })
+    expect(localTextOf(uStore, { start: { line: 0, col: 0 }, end: { line: 1, col: 9 } })).toBe(
+      'https://example.com ．evil.com',
+    )
   })
 
   it('H6: ImageCache bounds concurrent getImageBlob RPCs, caps queue depth, and prioritizes visible over nearby', async () => {

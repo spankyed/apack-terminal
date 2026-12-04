@@ -395,8 +395,21 @@ pub(crate) fn spawn(config: &PtySpawnConfig) -> Result<SpawnedPty, OsError> {
         &output_write,
     )
     .map_err(|err| OsError::io("opening pty", err))?;
+    // ConPTY duplicated its pipe ends inside `CreatePseudoConsole`; drop our copies and wrap
+    // `(output_read, input_write, console)` in `MasterInner` BEFORE `JobGuard::create()` /
+    // `create_in_job()` so any early `?` error closes `readable`/`writable` strictly BEFORE
+    // `ClosePseudoConsole` (preventing `OpenConsole.exe` from stalling on an undrained pipe).
+    drop(input_read);
+    drop(output_write);
+    let master = ConPtyMaster {
+        inner: Mutex::new(MasterInner { readable: output_read, writable: Some(input_write), console, size }),
+    };
     let job = JobGuard::create().map_err(|err| OsError::io("creating the session job", err))?;
-    let (process, pid) = create_in_job(&mut launch, &console, job.raw()).map_err(|err| {
+    let (process, pid) = {
+        let guard = master.lock();
+        create_in_job(&mut launch, &guard.console, job.raw())
+    }
+    .map_err(|err| {
         OsError::io(
             "spawning shell",
             io::Error::new(
@@ -405,14 +418,6 @@ pub(crate) fn spawn(config: &PtySpawnConfig) -> Result<SpawnedPty, OsError> {
             ),
         )
     })?;
-    // The pseudoconsole's ends of the pipes are closed once the child is created: ConPTY holds its own
-    // copies, and the master sees the output pipe break only when no copy of its write end is left
-    // (<https://learn.microsoft.com/en-us/windows/console/creating-a-pseudoconsole-session>).
-    drop(input_read);
-    drop(output_write);
-    let master = ConPtyMaster {
-        inner: Mutex::new(MasterInner { readable: output_read, writable: Some(input_write), console, size }),
-    };
     let killer_handle = match process.try_clone() {
         Ok(h) => h,
         Err(err) => {
@@ -596,12 +601,38 @@ fn has_path_structure(exe: &OsStr) -> bool {
     exe.encode_wide().any(|u| u == u16::from(b'\\') || u == u16::from(b'/') || u == u16::from(b':'))
 }
 
+/// Returns `true` when `exe` resolves to a Windows batch script (`.bat` / `.cmd`), which
+/// `CreateProcessW` cannot run directly and would otherwise forward through `cmd.exe /c` under
+/// MSVC quoting (CVE-2024-24576 / BatBadBut).
+fn is_batch_file(exe: &OsStr) -> bool {
+    Path::new(exe)
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"))
+}
+
+/// Appends one argument for `cmd.exe /d /v:off /c "..."` wrapped in double quotes, rejecting
+/// characters (`\0`, `\r`, `\n`, `"`, `%`) that can split commands, break `cmd.exe` quote parity,
+/// or expand environment variables (CVE-2024-24576 / BatBadBut).
+fn append_bat_arg(arg: &OsStr, line: &mut Vec<u16>) -> io::Result<()> {
+    if arg.encode_wide().any(|u| matches!(u, 0 | 0x0a | 0x0d | 0x22 | 0x25)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("batch argument {arg:?} contains unsafe cmd.exe character"),
+        ));
+    }
+    line.push(u16::from(b'"'));
+    line.extend(arg.encode_wide());
+    line.push(u16::from(b'"'));
+    Ok(())
+}
+
 /// The resolved program (guaranteed to be an existing regular file, never `NULL`) and the full
 /// command line: the default program is non-empty `%ComSpec%` (else `%SystemRoot%\System32\cmd.exe`,
 /// else `<System32>\cmd.exe`); a named bare program is looked for on the child's `PATH` with its
-/// `PATHEXT` extensions (files only, never directories or CWD); each argument is quoted by
-/// [`append_quoted`]. Unresolved programs fail closed with `NotFound` so `CreateProcessW` never
-/// receives a null `lpApplicationName` that would search the broker's current working directory.
+/// `PATHEXT` extensions (files only, never directories or CWD); native executables quote arguments
+/// with [`append_quoted`], while `.bat`/`.cmd` scripts run explicitly through `<System32>\cmd.exe
+/// /d /v:off /c "..."` via [`append_bat_arg`] to block BatBadBut argument injection.
 fn command_line(cmd: &CommandBuilder) -> io::Result<(Vec<u16>, Vec<u16>)> {
     let argv = cmd.get_argv();
     let raw_prog = match argv.first() {
@@ -613,6 +644,20 @@ fn command_line(cmd: &CommandBuilder) -> io::Result<(Vec<u16>, Vec<u16>)> {
     }
     let exe = search_path(cmd, &raw_prog)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("program {raw_prog:?} not found")))?;
+    if is_batch_file(&exe) {
+        let cmd_exe = system_cmd_exe()?;
+        let mut line = Vec::new();
+        append_quoted(&cmd_exe, &mut line);
+        line.extend(" /d /v:off /c \"".encode_utf16());
+        append_bat_arg(&exe, &mut line)?;
+        for arg in argv.iter().skip(1) {
+            line.push(u16::from(b' '));
+            append_bat_arg(arg, &mut line)?;
+        }
+        line.push(u16::from(b'"'));
+        line.push(0);
+        return Ok((to_wide_nul(&cmd_exe), line));
+    }
     let mut line = Vec::new();
     append_quoted(&exe, &mut line);
     for arg in argv.iter().skip(1) {
@@ -655,26 +700,50 @@ fn drive_letter(units: &[u16]) -> Option<u8> {
     }
 }
 
+fn is_sep(u: u16) -> bool {
+    u == u16::from(b'\\') || u == u16::from(b'/')
+}
+
+/// Strips a leading verbatim `\\?\` prefix so canonicalized CWDs (`\\?\C:\proj`) still expose `<letter>:`.
+fn strip_verbatim_prefix(units: &[u16]) -> &[u16] {
+    if units.len() >= 4
+        && units[0] == u16::from(b'\\')
+        && units[1] == u16::from(b'\\')
+        && units[2] == u16::from(b'?')
+        && units[3] == u16::from(b'\\')
+    {
+        &units[4..]
+    } else {
+        units
+    }
+}
+
 /// Anchors relative, drive-relative (`C:tool`), and drive-rooted (`\tool`) paths to `child_cwd`
 /// so `search_path` and `CreateProcessW` resolve executables in the child's working directory
-/// rather than the broker's CWD or broker's current drive.
+/// rather than the broker's CWD or broker's current drive. Rejects malformed double-separator
+/// non-absolute UNC prefixes (`\\foo`, `//foo`, `\/foo`, `/\foo`).
 fn anchor_to_cwd(path: &Path, child_cwd: Option<&Path>) -> Option<PathBuf> {
     if path.is_absolute() {
         return Some(path.to_path_buf());
     }
     let cwd = child_cwd?;
     let units: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let cwd_units: Vec<u16> = cwd.as_os_str().encode_wide().collect();
+    let cwd_drive_slice = strip_verbatim_prefix(&cwd_units);
     // Drive-relative (`C:tool`): only resolve when `child_cwd` is on the same drive.
     if let Some(path_drive) = drive_letter(&units) {
-        let cwd_units: Vec<u16> = cwd.as_os_str().encode_wide().collect();
-        return (drive_letter(&cwd_units) == Some(path_drive))
+        return (drive_letter(cwd_drive_slice) == Some(path_drive))
             .then(|| cwd.join(std::ffi::OsString::from_wide(&units[2..])));
     }
-    // Drive-rooted (`\tool` or `/tool`): anchor to `child_cwd`'s drive (`C:\tool`), never the broker's.
-    if units.first().is_some_and(|&u| u == u16::from(b'\\') || u == u16::from(b'/')) {
-        let cwd_units: Vec<u16> = cwd.as_os_str().encode_wide().collect();
-        if drive_letter(&cwd_units).is_some() {
-            let mut rooted = cwd_units[..2].to_vec();
+    // Single leading separator (`\tool` or `/tool`): anchor to `child_cwd`'s drive (`C:\tool`).
+    // Double leading separators (`\\foo`, `//foo`, `\/foo`, `/\foo`) are malformed UNC paths and
+    // must fail closed rather than rewriting into `C:\foo`.
+    if units.first().is_some_and(|&u| is_sep(u)) {
+        if units.get(1).is_some_and(|&u| is_sep(u)) {
+            return None;
+        }
+        if drive_letter(cwd_drive_slice).is_some() {
+            let mut rooted = cwd_drive_slice[..2].to_vec();
             rooted.extend_from_slice(&units);
             return Some(PathBuf::from(std::ffi::OsString::from_wide(&rooted)));
         }
@@ -805,17 +874,15 @@ fn environment_block(cmd: &CommandBuilder) -> io::Result<Vec<u16>> {
 }
 
 /// The child's resolved working directory as `portable-pty` chose it: the configured one if it is
-/// a directory, else `%USERPROFILE%` if that is, made absolute against the broker's own.
+/// a directory, else `%USERPROFILE%` if that is, made strictly absolute via Win32 `GetFullPathNameW`
+/// (`std::path::absolute`) so drive-relative values like `C:` or `C:subdir` are never left relative.
 fn resolved_child_cwd(cmd: &CommandBuilder) -> Option<PathBuf> {
     let is_dir = |dir: &&OsStr| Path::new(dir).is_dir();
     let home = cmd.get_env("USERPROFILE").filter(is_dir);
     let configured = cmd.get_cwd().map(std::ffi::OsString::as_os_str).filter(is_dir);
     let dir = configured.or(home)?;
-    Some(if Path::new(dir).is_relative() {
-        std::env::current_dir().map_or_else(|_| PathBuf::from(dir), |base| base.join(dir))
-    } else {
-        PathBuf::from(dir)
-    })
+    let abs = std::path::absolute(dir).ok()?;
+    abs.is_absolute().then_some(abs)
 }
 
 /// The child's working directory encoded as a NUL-terminated UTF-16 buffer for `CreateProcessW`.
@@ -1407,6 +1474,57 @@ mod tests {
             Some(PathBuf::from("D:/tool.exe"))
         );
         assert_eq!(anchor_to_cwd(Path::new("\\tool.exe"), Some(Path::new("\\\\server\\share"))), None);
+        // Round-2 #14: malformed double-separator UNC paths must fail closed, never map to `C:\`.
+        for bad_unc in ["\\\\tool", "//tool", "\\/tool", "/\\tool"] {
+            assert_eq!(
+                anchor_to_cwd(Path::new(bad_unc), Some(Path::new("C:\\proj"))),
+                None,
+                "malformed UNC {bad_unc:?} must return None"
+            );
+        }
+        // Round-2 #15: verbatim `\\?\C:\proj` CWD exposes drive letter for `C:tool` and `\tool.exe`.
+        assert_eq!(
+            anchor_to_cwd(Path::new("C:tool"), Some(Path::new("\\\\?\\C:\\proj"))),
+            Some(PathBuf::from("\\\\?\\C:\\proj\\tool"))
+        );
+        assert_eq!(
+            anchor_to_cwd(Path::new("\\tool.exe"), Some(Path::new("\\\\?\\C:\\proj"))),
+            Some(PathBuf::from("C:\\tool.exe"))
+        );
+        for non_verbatim in ["\\\\?\\", "\\\\.\\C:\\proj", "\\?\\C:\\proj", "\\\\?aC:\\proj", "\\\\?"] {
+            let units: Vec<u16> = OsStr::new(non_verbatim).encode_wide().collect();
+            if non_verbatim == "\\\\?\\" {
+                assert!(strip_verbatim_prefix(&units).is_empty());
+            } else {
+                assert_eq!(strip_verbatim_prefix(&units), units.as_slice(), "non-verbatim {non_verbatim:?}");
+            }
+        }
+        // Round-2 #15: `resolved_child_cwd` resolves drive-relative `C:` into a true absolute path.
+        let cur_dir = std::env::current_dir().expect("current_dir");
+        let cur_units: Vec<u16> = cur_dir.as_os_str().encode_wide().collect();
+        if let Some(d) = drive_letter(strip_verbatim_prefix(&cur_units)) {
+            let drive_rel = format!("{}:", (d as char).to_ascii_uppercase());
+            let mut drv_cmd = CommandBuilder::new("cmd.exe");
+            drv_cmd.cwd(&drive_rel);
+            let resolved = resolved_child_cwd(&drv_cmd).expect("drive-relative cwd resolves");
+            assert!(resolved.is_absolute(), "resolved_child_cwd must return an absolute path, got {resolved:?}");
+        }
+
+        // Round-2 #5: BatBadBut (CVE-2024-24576) batch detection, escaping, and rejection.
+        for bat in ["C:\\a\\run.bat", "C:\\a\\run.BAT", "C:\\a\\run.cmd", "C:\\a\\run.CMD"] {
+            assert!(is_batch_file(OsStr::new(bat)), "must detect batch {bat:?}");
+        }
+        for non_bat in ["C:\\a\\run.exe", "C:\\a\\run", "C:\\a\\run.cmd.exe"] {
+            assert!(!is_batch_file(OsStr::new(non_bat)), "must not treat {non_bat:?} as batch");
+        }
+        for bad_bat_arg in ["a\0b", "a\nb", "a\rb", "a\"&whoami", "%COMSPEC%"] {
+            let mut out = Vec::new();
+            let err = append_bat_arg(OsStr::new(bad_bat_arg), &mut out).expect_err("must reject unsafe bat arg");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+        let mut quoted_bat = Vec::new();
+        append_bat_arg(OsStr::new("build&calc.exe"), &mut quoted_bat).expect("safe bat arg");
+        assert_eq!(String::from_utf16_lossy(&quoted_bat), "\"build&calc.exe\"");
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let dotted = tmp.path().join("python3.12.EXE");
@@ -1467,5 +1585,53 @@ mod tests {
         assert!(search_path(&cmd, OsStr::new(&dir_backslash)).is_none());
         assert!(search_path(&cmd, OsStr::new(&dir_slash)).is_none());
         assert!(search_path(&cmd, OsStr::new(&dir_dot)).is_none());
+
+        // Round-2 #5 end-to-end: `.CMD` command_line routes through `<System32>\cmd.exe /d /v:off /c "..."`
+        // and blocks metacharacter argument injection (`&echo ... > canary.txt`) when actually spawned!
+        let bat_script = tmp.path().join("echo_args.cmd");
+        let canary = tmp.path().join("canary.txt");
+        let payload = format!("x&echo BATBADBUT_INJECTED>{}", canary.display());
+        std::fs::write(&bat_script, b"@echo off\r\necho ARG1=%1\r\necho ARG2=%2\r\n").expect("write echo_args.cmd");
+        let mut bat_cmd = CommandBuilder::new(&bat_script);
+        bat_cmd.arg("safe");
+        bat_cmd.arg(&payload);
+        let (app_w, line_w) = command_line(&bat_cmd).expect("batch command_line");
+        let app_s = String::from_utf16_lossy(&app_w[..app_w.len() - 1]);
+        let line_s = String::from_utf16_lossy(&line_w[..line_w.len() - 1]);
+        assert!(app_s.to_ascii_lowercase().ends_with("\\cmd.exe"), "batch must launch cmd.exe, got {app_s}");
+        assert!(line_s.contains(" /d /v:off /c \""), "batch line must use /d /v:off /c: {line_s}");
+        assert!(line_s.contains(&format!("\"{payload}\"")), "batch arg must be quoted: {line_s}");
+        let mut bad_bat_cmd = CommandBuilder::new(&bat_script);
+        bad_bat_cmd.arg("a\"&whoami");
+        assert_eq!(command_line(&bad_bat_cmd).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        // Spawn the batch file under ConPTY (draining stdout on a background thread BEFORE waiting
+        // and dropping `master` so `ClosePseudoConsole` never blocks on an undrained pipe) and
+        // verify neither the canary file nor a standalone injected command was executed.
+        let mut spawned = spawn(&crate::pty::PtySpawnConfig {
+            shell: Some(bat_script.to_string_lossy().into_owned()),
+            args: vec![String::from("safe"), payload.clone()],
+            cwd: Some(tmp.path().to_string_lossy().into_owned()),
+            env: Vec::new(),
+            unset: Vec::new(),
+            size: GridSize::new(120, 24).unwrap(),
+            cell_px: CellPx { width: 8, height: 16 },
+        })
+        .expect("spawn batch via conpty");
+        let mut reader = spawned.master.master.try_clone_reader().expect("clone reader");
+        let reader_thread = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            let _ = reader.read_to_end(&mut out);
+            out
+        });
+        let wait_deadline = Instant::now() + Duration::from_secs(15);
+        while spawned.child.try_wait().expect("try_wait").is_none() && Instant::now() < wait_deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(spawned.master);
+        let out = reader_thread.join().expect("join reader thread");
+        let text = String::from_utf8_lossy(&out);
+        assert!(!canary.exists(), "BatBadBut injection created canary file! output: {text:?}");
+        assert!(text.contains("ARG1=\"safe\""), "expected ARG1 in batch output: {text:?}");
+        assert!(text.contains(&format!("ARG2=\"{payload}\"")), "expected literal ARG2 in output: {text:?}");
     }
 }

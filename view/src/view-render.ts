@@ -136,12 +136,15 @@ export class ViewRenderer {
       const row = this.host.commands.foldStartingAt(line) ? undefined : this.host.store.row(line)
       if (row) drawn.set(line, row)
     }
+    const { cellWidth, cellHeight } = this.host.painter.metrics
     this.host.pointer.commitPainted({
       lines,
       offset: this.host.viewport.offset,
       rows: drawn,
       columns: frame.size.cols,
       rowCount: frame.size.rows,
+      cellWidth,
+      cellHeight,
     })
 
     let blinking = false

@@ -55,7 +55,7 @@ pub use format::{
 };
 pub use reader::{PinnedSlice, SeekSlice, SegmentSummary, WalReader};
 pub use reaper::{MAX_REAP_HANDLES, WalReaper};
-pub use writer::{EvictionReport, RolloverHint, WalConfig, WalHandle, WalWorker, WalWriter};
+pub use writer::{EvictionReport, RefusedLiveBlobs, RolloverHint, WalConfig, WalHandle, WalWorker, WalWriter};
 
 /// Default target size for sealing an active segment (`2 MiB`).
 pub const DEFAULT_SEGMENT_TARGET_BYTES: u64 = 2 << 20;

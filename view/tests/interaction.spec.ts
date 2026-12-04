@@ -615,4 +615,27 @@ describe('hovering a detected link', () => {
     point('pointerup', 4, 0, { button: 0, metaKey: true, at: 14 })
     expect(opened).toEqual(['https://good.com'])
   })
+
+  it('Round-2 #17: pre-paint font/metric change does not shift hit-testing on the last painted frame', () => {
+    const clock = new TestClock()
+    const opened: string[] = []
+    const { source, painter, painted, point } = mountedView({ mac: true, clock, onLink: (l) => opened.push(l.target) })
+    // Frame 1 paints at cellWidth=10, cellHeight=20: row 0 is y=[0,20), row 1 is y=[20,40).
+    source.send(frame({
+      seq: 1,
+      size: { cols: 40, rows: 4 },
+      rows: [row(0, 'https://row0.example'), row(1, 'https://row1.example')],
+    }))
+    painted()
+
+    // Simulate synchronous setFont()/DPR metric mutation BEFORE the next rAF paints.
+    // `point(..., 2, 1)` dispatches at clientY=30 (row 1 as painted at cellHeight=20, which
+    // would mis-resolve to row 0 if hit-testing read live `painter.metrics.cellHeight = 40`).
+    painter.metrics.cellHeight = 40
+    painter.metrics.cellWidth = 20
+    point('pointermove', 2, 1, { at: 10 })
+    point('pointerdown', 2, 1, { button: 0, metaKey: true, at: 12 })
+    point('pointerup', 2, 1, { button: 0, metaKey: true, at: 14 })
+    expect(opened).toEqual(['https://row1.example'])
+  })
 })

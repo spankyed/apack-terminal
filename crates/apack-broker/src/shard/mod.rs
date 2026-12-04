@@ -271,6 +271,9 @@ pub(crate) struct LiveSession {
     wal_images_gen: u64,
     /// Content hashes already persisted to `<record_dir>/blobs/` during this session.
     wal_written_blobs: HashSet<BlobHash>,
+    /// Set when `sync_wal_image_blobs_with` saw transient WAL backlog backpressure so it retries
+    /// on subsequent turns even if `cur_gen == wal_images_gen` and `headroom_freed` was consumed.
+    wal_blob_retry_needed: bool,
     rewind_reader: Option<WalReader>,
     rewind_at_ms: u64,
     last_activity: Instant,
@@ -624,10 +627,13 @@ impl ShardRunner {
                 sess.is_draining_exit()
                     || (sess.pending_image_feed.is_none()
                         && sess.machine.vt().at_ground()
-                        && sess
-                            .wal
-                            .as_ref()
-                            .is_some_and(|w| !w.is_failed() && (sess.pending_wal_rollover || w.rollover_needed()))),
+                        && sess.wal.as_ref().is_some_and(|w| {
+                            !w.is_failed()
+                                && (sess.pending_wal_rollover
+                                    || w.rollover_needed()
+                                    || w.has_live_blob_headroom_freed()
+                                    || sess.wal_blob_retry_needed)
+                        })),
                 sess.is_pty_paused(),
                 pty_eof,
                 sess.compressed_idle,
@@ -1070,6 +1076,7 @@ pub(crate) fn is_mutating_stream_msg(msg: &apack_proto::messages::ClientMsg) -> 
             | ClientMsg::Focus { .. }
             | ClientMsg::Paste { .. }
             | ClientMsg::Write { .. }
+            | ClientMsg::SetCursorDefaults { .. }
             | ClientMsg::Pause
             | ClientMsg::Resume
     )

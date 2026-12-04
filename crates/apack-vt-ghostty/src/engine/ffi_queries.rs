@@ -250,6 +250,15 @@ pub(super) fn query_image_generation(img: sys::KittyGraphicsImage) -> u64 {
     generation
 }
 
+/// Returns the current `KittyGraphicsImageData::GENERATION` for explicit `image_id` on the
+/// active screen, or `None` if no image with that ID is currently stored.
+pub(super) fn query_image_generation_by_id(handle: sys::Terminal, image_id: u32) -> Option<u64> {
+    let graphics = query_graphics(handle)?;
+    // SAFETY: `graphics` is live for `handle`; returns NULL when `image_id` is absent.
+    let img = unsafe { sys::ghostty_kitty_graphics_image(graphics, image_id) };
+    (!img.is_null()).then(|| query_image_generation(img))
+}
+
 pub(super) fn read_placement_u32(
     iter: sys::KittyGraphicsPlacementIterator,
     key: sys::KittyGraphicsPlacementData::Type,

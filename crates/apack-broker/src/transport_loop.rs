@@ -49,7 +49,7 @@ use crate::fill_random;
 use crate::shard::{ReactorEvent, SHARD_JOIN_TIMEOUT, ShardCmd, ShardCmdPermit, ShardHandle, ShardShared, spawn_shard};
 #[cfg(windows)]
 use crate::transport_windows::{
-    DrainingWinConn, MAX_WIN_EVENTS_PER_TURN, WIN_EVENT_CHANNEL_CAP, WinConnHandle, WinTransportEvent,
+    DrainingWinConn, MAX_WIN_EVENTS_PER_TURN, WIN_EVENT_CHANNEL_CAP, WinAcceptHandle, WinConnHandle, WinTransportEvent,
     abort_draining_win_conns, clamp_win_wait, drain_win_events_bounded, spawn_win_accept_thread, wait_for_win_wake,
 };
 use crate::{engine_abi_hash, now_monotonic_ms};
@@ -481,10 +481,14 @@ impl ReactorWake {
 }
 
 /// Runs the Control & Transport Reactor on the calling thread until shutdown or idle teardown.
+///
+/// Parameter order (`hold` declared before `listener`) is load-bearing on Unix: on any early `?`
+/// error before `ReactorState` is constructed, reverse-order parameter drop destroys `listener`
+/// (`ReclaimGuard::drop` -> `unlink`) strictly while `hold` (`flock`) is still locked.
 pub(crate) fn run_control_reactor(
     config: BrokerConfig,
-    listener: Listener,
     hold: SocketHold,
+    listener: Listener,
     shutdown_flag: Arc<AtomicBool>,
     on_wake_ready: impl FnOnce(ReactorWake),
 ) -> io::Result<()> {
@@ -745,7 +749,7 @@ pub(crate) struct ReactorState {
     #[cfg(windows)]
     win_listener: Option<Arc<Listener>>,
     #[cfg(windows)]
-    win_accept_thread: Option<std::thread::JoinHandle<()>>,
+    win_accept_thread: Option<WinAcceptHandle>,
     #[cfg(windows)]
     pub(crate) win_ev_tx: mpsc::SyncSender<WinTransportEvent>,
     #[cfg(windows)]

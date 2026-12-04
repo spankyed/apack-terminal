@@ -115,6 +115,7 @@ mod win_shard_tests {
                 pending_wal_rollover: false,
                 wal_images_gen: 0,
                 wal_written_blobs: HashSet::new(),
+                wal_blob_retry_needed: false,
                 rewind_reader: None,
                 rewind_at_ms: 0,
                 last_activity: Instant::now(),
@@ -387,6 +388,7 @@ mod image_source_shard_tests {
                 pending_wal_rollover: false,
                 wal_images_gen: 0,
                 wal_written_blobs: HashSet::new(),
+                wal_blob_retry_needed: false,
                 rewind_reader: None,
                 rewind_at_ms: 0,
                 last_activity: Instant::now(),
@@ -4207,6 +4209,7 @@ mod image_source_shard_tests {
             pending_wal_rollover: false,
             wal_images_gen: 0,
             wal_written_blobs: HashSet::new(),
+            wal_blob_retry_needed: false,
             rewind_reader: None,
             rewind_at_ms: 0,
             last_activity: Instant::now(),
@@ -4332,7 +4335,7 @@ mod image_source_shard_tests {
         };
         let writer = apack_wal::WalWriter::open_or_create(&wal_dir, [9; 16], 1, cfg, RecordingRegistry::new()).unwrap();
         let handle = WalWorker::spawn(writer);
-        assert!(handle.take_refused_live_blobs().is_empty());
+        assert_eq!(handle.take_refused_live_blobs(), apack_wal::RefusedLiveBlobs::Hashes(Vec::new()));
         assert!(!handle.take_live_blob_headroom_freed());
         let blob_a = vec![1u8; 24 * 1024];
         let blob_b = vec![2u8; 24 * 1024];
@@ -4342,10 +4345,14 @@ mod image_source_shard_tests {
         handle.flush_barrier().unwrap();
         assert_eq!(
             handle.take_refused_live_blobs(),
-            vec![hash_b],
+            apack_wal::RefusedLiveBlobs::Hashes(vec![hash_b]),
             "LIVE_BLOB_REFUSAL must report ONLY the exact refused blob hash"
         );
-        assert!(handle.take_refused_live_blobs().is_empty(), "take_refused_live_blobs() must drain atomically");
+        assert_eq!(
+            handle.take_refused_live_blobs(),
+            apack_wal::RefusedLiveBlobs::Hashes(Vec::new()),
+            "take_refused_live_blobs() must drain atomically"
+        );
         // Evicting A via set_live_blobs({B}) frees headroom and sets take_live_blob_headroom_freed().
         assert!(handle.set_live_blobs([hash_b]));
         handle.flush_barrier().unwrap();
@@ -4357,8 +4364,10 @@ mod image_source_shard_tests {
         drop(handle);
 
         // End-to-end shard test: place two incompressible Kitty images A & B (> 16 KiB each,
-        // budget_bytes = 64 KiB -> live_blob_cap = 32 KiB), delete A after B was optimistically
-        // cached and asynchronously refused, then sync + close and verify B exists in `<dir>/blobs/`!
+        // budget_bytes = 64 KiB -> live_blob_cap = 32 KiB).
+        // Case A: A is pinned by Segment 1's active keyframe; B is refused against Segment 1;
+        // A is deleted; rollover (via `run_tier2`) AND `close_session_wal` MUST persist B after
+        // sealing Segment 1 so Segment 2 never references a missing blob (#7, #21)!
         let l4_shard_dir = tmp.path().join("l4_shard_wal");
         let sid_l4 = SessionId::new(209).unwrap();
         insert_image_session(&mut runner, sid_l4, false);
@@ -4379,44 +4388,128 @@ mod image_source_shard_tests {
         let b64_b = String::from_utf8(encoded(&make_noisy_rgba(22))).unwrap();
         let cmd_a = format!("\x1b_Ga=T,f=32,s=80,v=80,i=1,p=1,q=2,C=1;{b64_a}\x1b\\");
         let cmd_b = format!("\x1b_Ga=T,f=32,s=80,v=80,i=2,p=1,q=2,C=1;{b64_b}\x1b\\");
-        // Reproduce the exact async race: ingest A, B, and delete-A WITHOUT flushing in between
-        // (simulating the worker still writing A while shard already advances `wal_images_gen` to 3).
         runner.ingest_pty_bytes(sid_l4, cmd_a.as_bytes());
+        // Force Segment 1 to commit with keyframe pinning A (`active.referenced_blobs = {A}`).
+        runner.sessions.get_mut(&sid_l4).unwrap().pending_wal_rollover = true;
+        runner.run_tier2(crate::now_monotonic_ms());
+        runner.sessions[&sid_l4].wal.as_ref().unwrap().flush_barrier().unwrap();
+        // Place B (refused against Segment 1's active keyframe {A}), then delete A.
         runner.ingest_pty_bytes(sid_l4, cmd_b.as_bytes());
+        runner.sessions[&sid_l4].wal.as_ref().unwrap().flush_barrier().unwrap();
+        let active_both = runner.sessions[&sid_l4].machine.vt().active_image_blobs();
+        assert_eq!(active_both.len(), 2);
         runner.ingest_pty_bytes(sid_l4, b"\x1b_Ga=d,d=I,i=1,q=2\x1b\\");
+        runner.sessions[&sid_l4].wal.as_ref().unwrap().flush_barrier().unwrap();
         let active_after = runner.sessions[&sid_l4].machine.vt().active_image_blobs();
         assert_eq!(active_after.len(), 1);
         let sole_live_hash = active_after[0];
-        // Now flush worker: worker writes A, refuses B (`LIVE_BLOB_REFUSAL`), then runs
-        // `LiveBlobs({B})` evicting A (`headroom_freed = true`) while `cur_gen == wal_images_gen`!
-        runner.sessions[&sid_l4].wal.as_ref().unwrap().flush_barrier().unwrap();
         let blobs_dir = l4_shard_dir.join("blobs");
         let persisted_b = blobs_dir.join(apack_wal::blobs::blob_filename(sole_live_hash, ImageEncoding::Png));
-        // If `delete-A` happened fast enough that worker hadn't run yet, B was refused before
-        // `LiveBlobs({B})` freed A; force the exact same-gen state and prove `sync_wal_image_blobs`
-        // retries B when `cur_gen == wal_images_gen && headroom_freed`!
-        let _ = std::fs::remove_file(&persisted_b);
-        runner.sessions.get_mut(&sid_l4).unwrap().wal_written_blobs.insert(sole_live_hash);
-        // Ensure worker has recorded a fresh refusal + headroom_freed (deterministic even on slow CI).
-        let wal_l4 = runner.sessions[&sid_l4].wal.as_ref().unwrap();
-        let _ = wal_l4.write_blob(ImageEncoding::Png, vec![7u8; 24 * 1024]);
-        let (b_enc, b_bytes) = runner.shared.image_store.lock().unwrap().get_blob(sole_live_hash).unwrap();
-        let _ = wal_l4.write_blob(b_enc, b_bytes);
-        let _ = wal_l4.set_live_blobs([sole_live_hash]);
-        wal_l4.flush_barrier().unwrap();
-        assert!(!persisted_b.is_file(), "B must be absent before same-gen headroom_freed recovery");
-        super::super::replay::sync_wal_image_blobs(
-            runner.sessions.get_mut(&sid_l4).unwrap(),
-            &runner.shared.image_store,
-            &runner.shared.wal_reaper,
-        );
+        assert!(!persisted_b.is_file(), "B must still be refused while Segment 1 pins A");
+        // Trigger rollover via `run_tier2`: StartSegment seals Seg 1 (freeing A) and writes B
+        // BEFORE creating Seg 2 on disk!
+        runner.sessions.get_mut(&sid_l4).unwrap().pending_wal_rollover = true;
+        runner.run_tier2(crate::now_monotonic_ms());
         runner.sessions[&sid_l4].wal.as_ref().unwrap().flush_barrier().unwrap();
         assert!(
             persisted_b.is_file(),
-            "L4 async recovery must persist sole live blob B when cur_gen == wal_images_gen && headroom_freed (expected {:?})",
+            "rollover via run_tier2 must persist B after sealing Segment 1 (expected {:?})",
             persisted_b
         );
-        // Same-gen sync with `headroom_freed == false` must short-circuit without calling write_blob.
+        // Case B (#7 on close): verify `close_session_wal` also persists B when Segment 1 pins A!
+        // Use `segment_target_bytes: 256 KiB` so ingesting A + B does not auto-rollover before close.
+        let close_cfg = WalConfig { segment_target_bytes: 256 * 1024, ..cfg };
+        let l4_close_dir = tmp.path().join("l4_close_wal");
+        let sid_l4_close = SessionId::new(210).unwrap();
+        insert_image_session(&mut runner, sid_l4_close, false);
+        record_session(&mut runner, sid_l4_close, &l4_close_dir, close_cfg);
+        runner.ingest_pty_bytes(sid_l4_close, cmd_a.as_bytes());
+        runner.sessions.get_mut(&sid_l4_close).unwrap().pending_wal_rollover = true;
+        runner.run_tier2(crate::now_monotonic_ms());
+        runner.sessions[&sid_l4_close].wal.as_ref().unwrap().flush_barrier().unwrap();
+        runner.ingest_pty_bytes(sid_l4_close, cmd_b.as_bytes());
+        runner.sessions[&sid_l4_close].wal.as_ref().unwrap().flush_barrier().unwrap();
+        runner.ingest_pty_bytes(sid_l4_close, b"\x1b_Ga=d,d=I,i=1,q=2\x1b\\");
+        runner.sessions[&sid_l4_close].wal.as_ref().unwrap().flush_barrier().unwrap();
+        let close_b_path =
+            l4_close_dir.join("blobs").join(apack_wal::blobs::blob_filename(sole_live_hash, ImageEncoding::Png));
+        assert!(!close_b_path.is_file(), "B must still be absent before close_session_wal");
+        runner.sessions.get_mut(&sid_l4_close).unwrap().pending_wal_rollover = true;
+        super::super::replay::close_session_wal(
+            runner.sessions.get_mut(&sid_l4_close).unwrap(),
+            &runner.shared.engine_abi_hash,
+            &runner.shared.image_store,
+            &runner.shared.wal_reaper,
+        );
+        assert!(runner.shared.wal_reaper.drain_bounded(Duration::from_secs(3)));
+        assert!(
+            close_b_path.is_file(),
+            "close_session_wal must persist B via start_segment_on_close_with_blobs after sealing Seg 1"
+        );
+        // Case C (#13): transient backlog backpressure (`write_blob == false`) coinciding with
+        // `headroom_freed` while `cur_gen == wal_images_gen` must set `wal_blob_retry_needed` so
+        // the next `sync_wal_image_blobs` retries instead of short-circuiting permanently!
+        // Isolate `sid_l4` so `compute_wait_timeout` reflects ONLY `sid_l4`'s idle/wakeup state.
+        runner.sessions.retain(|&id, _| id == sid_l4);
+        assert!(
+            runner.compute_wait_timeout(crate::now_monotonic_ms()) > Duration::from_millis(20),
+            "idle session with no pending rollover/headroom/retry must sleep > 20ms"
+        );
+        runner.sessions.get_mut(&sid_l4).unwrap().pending_wal_rollover = true;
+        assert!(
+            runner.compute_wait_timeout(crate::now_monotonic_ms()) <= Duration::from_millis(20),
+            "idle shard must wake promptly when pending_wal_rollover is true"
+        );
+        runner.sessions.get_mut(&sid_l4).unwrap().pending_wal_rollover = false;
+        // Stage a 4 KiB pending blob (fits alongside active ~20 KiB under 32 KiB cap) then evict
+        // it via `set_live_blobs([sole_live_hash])` to trigger `headroom_freed = true`.
+        runner.sessions.get_mut(&sid_l4).unwrap().wal_written_blobs.remove(&sole_live_hash);
+        let wal_l4 = runner.sessions[&sid_l4].wal.as_ref().unwrap();
+        assert!(wal_l4.write_blob(ImageEncoding::Png, vec![7u8; 4 * 1024]));
+        assert!(wal_l4.set_live_blobs([sole_live_hash]));
+        wal_l4.flush_barrier().unwrap();
+        assert!(wal_l4.has_live_blob_headroom_freed(), "evicting 4 KiB pending blob must set headroom_freed");
+        // Verify `compute_wait_timeout` wakes promptly (`<= 20ms`) when `has_live_blob_headroom_freed` is true.
+        assert!(
+            runner.compute_wait_timeout(crate::now_monotonic_ms()) <= Duration::from_millis(20),
+            "idle shard must wake promptly when headroom_freed is pending"
+        );
+        // First sync consumes `headroom_freed` but simulates backlog full (`write_blob` -> false).
+        super::super::replay::sync_wal_image_blobs_with(
+            runner.sessions.get_mut(&sid_l4).unwrap(),
+            &runner.shared.image_store,
+            &runner.shared.wal_reaper,
+            apack_wal::MAX_BLOB_FILE_BYTES,
+            |_, _, _| false,
+        );
+        assert!(
+            runner.sessions[&sid_l4].wal_blob_retry_needed,
+            "failed persist under backlog must set wal_blob_retry_needed"
+        );
+        // Verify `compute_wait_timeout` STILL wakes promptly (`<= 20ms`) when only `wal_blob_retry_needed` is true.
+        assert!(
+            runner.compute_wait_timeout(crate::now_monotonic_ms()) <= Duration::from_millis(20),
+            "idle shard must wake promptly when wal_blob_retry_needed is true"
+        );
+        // Next sync has `headroom_freed == false` AND `cur_gen == wal_images_gen`, yet MUST retry!
+        let mut retried = false;
+        super::super::replay::sync_wal_image_blobs_with(
+            runner.sessions.get_mut(&sid_l4).unwrap(),
+            &runner.shared.image_store,
+            &runner.shared.wal_reaper,
+            apack_wal::MAX_BLOB_FILE_BYTES,
+            |wal, enc, bytes| {
+                retried = true;
+                wal.write_blob(enc, bytes)
+            },
+        );
+        assert!(retried, "wal_blob_retry_needed must retry even when cur_gen == wal_images_gen and !headroom_freed");
+        assert!(!runner.sessions[&sid_l4].wal_blob_retry_needed);
+        assert!(
+            runner.compute_wait_timeout(crate::now_monotonic_ms()) > Duration::from_millis(20),
+            "once retry clears, idle shard must return to > 20ms sleep"
+        );
+        // Same-gen sync with `headroom_freed == false` and `!wal_blob_retry_needed` must short-circuit.
         let mut called_write = false;
         super::super::replay::sync_wal_image_blobs_with(
             runner.sessions.get_mut(&sid_l4).unwrap(),
@@ -4429,6 +4522,11 @@ mod image_source_shard_tests {
             },
         );
         assert!(!called_write, "same-gen sync with headroom_freed=false must not re-enqueue blobs");
+        // Verify #18: `SetCursorDefaults` is classified as mutating (rejected on read-only rewound sessions).
+        assert!(is_mutating_stream_msg(&ClientMsg::SetCursorDefaults {
+            shape: apack_proto::types::CursorShape::Block,
+            blinking: true,
+        }));
 
         // 6. Mutant kill for `replay.rs:692`: rewound recording (`then_live: None`) ending inside
         //    an unclosed APC must NOT inject CAN (only live restore does).

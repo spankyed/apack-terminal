@@ -14,9 +14,9 @@ use crate::{KITTY_TRANSFER_MAX_BYTES, MAX_FEED_SLICE_BYTES, MAX_IMAGE_PLACEMENTS
 
 use super::ffi_queries::{
     copy_kitty_pixels, handle_at_ground, hash_viewport_row, placement_counts, placement_total, query_alt_screen,
-    query_graphics, query_image_generation, query_images_generation, query_mouse_tracking, query_palette_overrides,
-    query_scrollback_rows, read_placement_u32, read_u16, track_active_top, tracked_screen_row,
-    viewport_row_has_placeholder,
+    query_graphics, query_image_generation, query_image_generation_by_id, query_images_generation,
+    query_mouse_tracking, query_palette_overrides, query_scrollback_rows, read_placement_u32, read_u16,
+    track_active_top, tracked_screen_row, viewport_row_has_placeholder,
 };
 use super::vt_impl::coalesce_feed_events;
 use super::{ApcState, GhosttyEngine, NamedImageProbe};
@@ -640,44 +640,73 @@ impl GhosttyEngine {
     /// transmit (`a=t`/`a=T`/`a=f`, `m=0`) that advances the screen's Kitty storage generation
     /// ends that screen's transfer and records the stored image deterministically per screen, and a
     /// transfer past [`KITTY_TRANSFER_MAX_BYTES`] is ended at ground with an empty final chunk.
-    fn track_kitty_transfers(&mut self, completed_cmd: Option<(usize, super::KittyCmdOutcome)>) {
+    pub(super) fn track_kitty_transfers(&mut self, completed_cmd: Option<(usize, super::KittyCmdOutcome)>) {
         if self.callbacks.with_mut(|cb| std::mem::take(&mut cb.full_reset)) {
             self.kitty.bytes = [0, 0];
             self.kitty.abort_pending = [false; 2];
+            self.kitty.in_chunked_transmit = [false; 2];
             self.kitty.active_transmit_id = [0, 0];
-            self.stored_image_ids = [std::collections::HashSet::new(), std::collections::HashSet::new()];
+            self.stored_image_gens = [std::collections::HashMap::new(), std::collections::HashMap::new()];
             self.stored_images_auto = [0, 0];
         }
         let screen = usize::from(self.alt_screen);
         let mut final_transmit = None;
+        let mut refused_cmd = false;
         match completed_cmd {
-            Some((cmd_screen, super::KittyCmdOutcome::MoreTransmit { id })) => {
-                if id > 0 {
-                    self.kitty.active_transmit_id[cmd_screen] = id;
+            Some((cmd_screen, super::KittyCmdOutcome::MoreTransmit { id, is_frame })) => {
+                // Only the opening `m=1` chunk defines `a=` and `i=` in Kitty protocol; ignore
+                // spoofed `i=` on continuation chunks, and never let `a=f` alias an explicit ID.
+                if !self.kitty.in_chunked_transmit[cmd_screen] {
+                    self.kitty.in_chunked_transmit[cmd_screen] = true;
+                    self.kitty.active_transmit_id[cmd_screen] = if is_frame { 0 } else { id };
                 }
             }
-            Some((cmd_screen, super::KittyCmdOutcome::FinalTransmit { id })) => {
+            Some((cmd_screen, super::KittyCmdOutcome::FinalTransmit { id, is_frame })) => {
                 // Always consume and reset in-flight `m=1` metadata on ANY `m=0` command (even if
                 // `libghostty-vt` rejects the transfer without advancing `images_generation`) so a
                 // failed `m=0` or `NAMED_PROBE_ABANDON` can never leak a stale `i=` onto a later
                 // auto-assigned `a=t` commit (`H1`).
-                let eff_id = if id > 0 { id } else { self.kitty.active_transmit_id[cmd_screen] };
+                let eff_id = if self.kitty.in_chunked_transmit[cmd_screen] {
+                    self.kitty.active_transmit_id[cmd_screen]
+                } else if is_frame {
+                    0
+                } else {
+                    id
+                };
+                self.kitty.in_chunked_transmit[cmd_screen] = false;
                 self.kitty.active_transmit_id[cmd_screen] = 0;
                 final_transmit = Some((cmd_screen, eff_id));
+            }
+            Some((_, super::KittyCmdOutcome::Refused)) => {
+                refused_cmd = true;
             }
             Some((_, super::KittyCmdOutcome::Other)) | None => {}
         }
         let generation = query_images_generation(self.handle);
         if generation != self.kitty.generation[screen] {
             self.kitty.generation[screen] = generation;
-            if let Some((cmd_screen, eff_id)) = final_transmit {
-                self.kitty.bytes[cmd_screen] = 0;
-                self.kitty.abort_pending[cmd_screen] = false;
-                if eff_id == 0 {
-                    self.stored_images_auto[cmd_screen] = self.stored_images_auto[cmd_screen].saturating_add(1);
-                } else {
-                    self.stored_image_ids[cmd_screen].insert(eff_id);
+            match final_transmit {
+                Some((cmd_screen, eff_id)) => {
+                    self.kitty.bytes[cmd_screen] = 0;
+                    self.kitty.abort_pending[cmd_screen] = false;
+                    // Ground-truth explicit `i=` deduplication against `libghostty-vt`'s
+                    // `KittyGraphicsImageData::GENERATION` (`H1`): only deduplicate when `eff_id`
+                    // actually exists and its generation changed; otherwise (auto-assigned commit,
+                    // `a=f`, or poisoned/spoofed `i=`) charge `stored_images_auto`.
+                    let dedup_gen = (eff_id != 0).then(|| query_image_generation_by_id(self.handle, eff_id)).flatten();
+                    if let Some(img_gen) = dedup_gen
+                        && self.stored_image_gens[cmd_screen].get(&eff_id).copied().flatten() != Some(img_gen)
+                    {
+                        self.stored_image_gens[cmd_screen].insert(eff_id, Some(img_gen));
+                    } else {
+                        self.stored_images_auto[cmd_screen] = self.stored_images_auto[cmd_screen].saturating_add(1);
+                    }
                 }
+                None if refused_cmd => {
+                    // Fail closed if any header `KittyCmd` refused still committed in `libghostty-vt`.
+                    self.stored_images_auto[screen] = self.stored_images_auto[screen].saturating_add(1);
+                }
+                None => {}
             }
         }
         if self.kitty.abort_pending[screen] && handle_at_ground(self.handle) {
@@ -689,6 +718,7 @@ impl GhosttyEngine {
             self.callbacks.with_mut(|cb| cb.events.clear());
             self.kitty.bytes[screen] = 0;
             self.kitty.abort_pending[screen] = false;
+            self.kitty.in_chunked_transmit[screen] = false;
             self.kitty.active_transmit_id[screen] = 0;
             self.kitty.aborted = self.kitty.aborted.saturating_add(1);
             self.kitty.generation[screen] = query_images_generation(self.handle);
@@ -722,7 +752,7 @@ impl GhosttyEngine {
             // SAFETY: `self.handle` is live for `&mut self` and the parser is at ground.
             unsafe { sys::ghostty_terminal_vt_write(self.handle, delete_all.as_ptr(), delete_all.len()) };
             self.callbacks.with_mut(|cb| cb.events.clear());
-            self.stored_image_ids[screen].clear();
+            self.stored_image_gens[screen].clear();
             self.stored_images_auto[screen] = 0;
             self.placement_cap_pending[screen] = false;
             self.placement_check_budget[screen] = 0;
@@ -784,7 +814,7 @@ impl GhosttyEngine {
             // SAFETY: `self.handle` is live for `&mut self` and the parser is at ground, so this
             // whole command is parsed on its own and cannot split a sequence from the PTY.
             unsafe { sys::ghostty_terminal_vt_write(self.handle, delete.as_ptr(), delete.len()) };
-            self.stored_image_ids[screen].remove(&image_id);
+            self.stored_image_gens[screen].remove(&image_id);
             total = total.saturating_sub(placements);
         }
         // Nothing a delete raises is the program's: drop it.
@@ -924,10 +954,12 @@ impl GhosttyEngine {
                 None
             } else if res == sys::Result::SUCCESS {
                 // `boundaries` only requests `OSC_END`, `APC_START`, `APC_END`, and `GROUND`:
-                // every non-`APC_START` stop leaves the parser outside any APC string (including
-                // `APC_END | GROUND` on `CAN`/`0x9C`).
+                // every non-`APC_START` stop leaves the parser outside any APC string. Only true
+                // APC execution terminators (`0x1b` ESC or `0x9c` 8-bit ST) execute the command in
+                // `libghostty-vt`; `CAN (0x18)` / `SUB (0x1a)` / other C1 drops abort without executing.
                 self.kitty.apc = ApcState::Outside;
-                (region == ApcState::Kitty).then(|| (screen, self.kitty.cmd.outcome()))
+                (region == ApcState::Kitty && matches!(stop.byte, 0x1b | 0x9c))
+                    .then(|| (screen, self.kitty.cmd.outcome()))
             } else {
                 None
             };

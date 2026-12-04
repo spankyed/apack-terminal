@@ -246,6 +246,11 @@ fn is_only_unsafe_fn_decl(code: &str) -> bool {
     }
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
     code.match_indices("unsafe").any(|(at, _)| {
+        // Reject `unsafe` appearing inside or after an unstripped attribute fragment (e.g.
+        // `)] #[unsafe(no_mangle)] pub fn exported()` following a multi-line attribute).
+        if code[..at].contains(['#', '[']) {
+            return false;
+        }
         let before_ok = !code[..at].chars().next_back().is_some_and(is_word);
         let after_pos = at + "unsafe".len();
         let after_ok = !code[after_pos..].chars().next().is_some_and(is_word);
@@ -254,6 +259,12 @@ fn is_only_unsafe_fn_decl(code: &str) -> bool {
         }
         let header = code[after_pos..].split(['{', ';', '=']).next().unwrap_or("");
         header.match_indices("fn").any(|(fn_at, _)| {
+            let between = header[..fn_at].trim();
+            // Only whitespace and optional `extern` (ABI strings are already space-stripped) may
+            // sit between `unsafe` and `fn`, blocking `unsafe impl r#fn for ...` and similar.
+            if !between.is_empty() && between != "extern" {
+                return false;
+            }
             let fb = !header[..fn_at].chars().next_back().is_some_and(is_word);
             let after_fn = &header[fn_at + 2..];
             let fa = !after_fn.chars().next().is_some_and(is_word);
@@ -261,6 +272,21 @@ fn is_only_unsafe_fn_decl(code: &str) -> bool {
             fb && fa && named
         })
     })
+}
+
+/// Returns `true` if `s` contains a `,` outside `(...)` and `[...]` (top-level separator such as
+/// between `match` arms or struct fields, unlike `let (a, b) = unsafe { ... }` or `f(a, unsafe { ... })`).
+fn has_top_level_comma(s: &str) -> bool {
+    let mut depth = 0usize;
+    for ch in s.chars() {
+        match ch {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// A `// SAFETY: <reason>` comment: the marker first, and something after it.
@@ -342,7 +368,10 @@ fn justified(stripped: &[StrippedLine<'_>], index: usize) -> bool {
     if count_word(&stripped[index].code, "unsafe") > 1 {
         return false;
     }
-    if any_word_pos(&stripped[index].code, "unsafe", |pos| stripped[index].code[..pos].contains([';', '}'])) {
+    if any_word_pos(&stripped[index].code, "unsafe", |pos| {
+        let before = &stripped[index].code[..pos];
+        before.contains([';', '{', '}']) || has_top_level_comma(before)
+    }) {
         return false;
     }
     if stripped[index].trailing_comment.is_some_and(is_safety_comment) {
@@ -399,9 +428,9 @@ fn justified(stripped: &[StrippedLine<'_>], index: usize) -> bool {
             }
         };
         // A line of the same statement (`let rc =` above a wrapped `unsafe { ... }`) is passed over;
-        // any statement/block delimiter (`;`, `{`, `}`) anywhere on the line or a trailing `,` separates it.
+        // any statement/block delimiter (`;`, `{`, `}`) or top-level `,` separates it.
         let code = remainder.trim_end();
-        if code.contains([';', '{', '}']) || code.ends_with(',') {
+        if code.contains([';', '{', '}']) || has_top_level_comma(code) {
             return false;
         }
     }
@@ -580,6 +609,37 @@ mod tests {
         assert!(!is_justified(&midline_semi, 2));
         let midline_brace = ["// SAFETY: unrelated", "if cond { let _ =", "    unsafe { boom() };", "}"];
         assert!(!is_justified(&midline_brace, 2));
+        // Round-2 #9 & #10: multi-line attr + `#[unsafe(no_mangle)] pub fn`, `unsafe impl r#fn`,
+        // same-line `{` before `unsafe`, and same-line / mid-line top-level `,` must be rejected;
+        // parenthesized tuple/arg commas and `unsafe extern "C" fn` remain accepted.
+        let multiline_attr_unsafe_no_mangle =
+            ["/// # Safety", "/// Valid.", "#[cfg(", "    all()", ")] #[unsafe(no_mangle)] pub fn exported() {}"];
+        assert!(!is_justified(&multiline_attr_unsafe_no_mangle, 4));
+        let unsafe_impl_raw_fn = ["/// # Safety", "/// Valid.", "unsafe impl r#fn for MyType {}"];
+        assert!(!is_justified(&unsafe_impl_raw_fn, 2));
+        let extern_unsafe_fn = ["/// # Safety", "/// Valid.", "pub unsafe extern \"C\" fn exported() {}"];
+        assert!(is_justified(&extern_unsafe_fn, 2));
+        let same_line_open_brace = ["// SAFETY: unrelated", "fn safe_fn() { unsafe { boom() } }"];
+        assert!(!is_justified(&same_line_open_brace, 1));
+        let same_line_comma_arm = [
+            "match cond {",
+            "    // SAFETY: covers true arm only",
+            "    true => safe(), false => unsafe { boom() },",
+            "}",
+        ];
+        assert!(!is_justified(&same_line_comma_arm, 2));
+        let midline_comma_arm = [
+            "match cond {",
+            "    // SAFETY: covers true arm only",
+            "    true => safe(), false =>",
+            "        unsafe { boom() },",
+            "}",
+        ];
+        assert!(!is_justified(&midline_comma_arm, 3));
+        let paren_tuple_comma = ["// SAFETY: valid", "let (a, b) = unsafe { pair() };"];
+        assert!(is_justified(&paren_tuple_comma, 1));
+        let paren_arg_comma = ["// SAFETY: valid", "wrap(1, [2, 3],", "    unsafe { call() })"];
+        assert!(is_justified(&paren_arg_comma, 2));
         // 8. `ROOTS` includes `benches`.
         assert!(ROOTS.contains(&"benches"));
     }

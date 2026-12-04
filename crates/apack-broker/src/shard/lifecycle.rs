@@ -513,11 +513,12 @@ impl ShardRunner {
             }
             self.apply_effects(id, effects);
 
-            // 3. Process async WAL rollover hints or retry deferred rollover while the session is idle.
+            // 3. Process async WAL blob headroom retries and pending rollover while idle.
             if let Some(sess) = self.sessions.get_mut(&id)
                 && sess.wal.is_some()
                 && sess.pending_image_feed.is_none()
             {
+                super::replay::sync_wal_image_blobs(sess, &self.shared.image_store, &self.shared.wal_reaper);
                 let at_ground = sess.machine.vt().at_ground();
                 super::replay::maybe_rollover_wal(
                     sess,

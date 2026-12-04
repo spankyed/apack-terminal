@@ -326,9 +326,13 @@ pub(crate) fn extract_row(
             0
         };
 
-        // Blank cell with default style and no hyperlink is omitted completely.
+        // Blank cell with default style and no hyperlink is omitted completely — EXCEPT the final
+        // column of a wrapped row when it is NOT a `SPACER_HEAD` (e.g. an `ECH 1`-erased cell or
+        // an unresolved Kitty placeholder). Emitting an explicit `' '` run lets the view's wrapped
+        // link/text joiners distinguish true `SPACER_HEAD` padding from real trailing gaps (`B4`).
         if text.len() == before {
-            if style == PackedStyle::default() && link_idx == 0 {
+            let keep_wrapped_tail_blank = wrapped && col + 1 == safe_cols && wide != sys::CellWide::SPACER_HEAD;
+            if !keep_wrapped_tail_blank && style == PackedStyle::default() && link_idx == 0 {
                 continue;
             }
             text.push(' ');

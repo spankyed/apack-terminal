@@ -11,7 +11,7 @@
 
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 
 use apack_proto::types::{CellPx, GridSize};
 use portable_pty::MasterPty;
@@ -187,6 +187,7 @@ impl ConPtyBridge {
         master: PtyMaster,
         on_ready: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, (PtyMaster, OsError)> {
+        let _ = conpty_reaper_tx();
         let raw_master = master.master;
         let mut reader = match raw_master.try_clone_reader() {
             Ok(r) => r,
@@ -299,9 +300,31 @@ impl ConPtyBridge {
     pub fn try_recv_output(&self) -> Option<ConPtyOutput> {
         self.output_rx.try_recv().ok()
     }
+}
 
-    /// Releases the ConPTY master handle on a background thread so closing the pseudo-console
-    /// flushes remaining output to the reader thread without stalling the calling shard thread.
+/// Pre-spawned background reaper thread that drops `PtyMaster` (`ClosePseudoConsole`) off-shard
+/// without risking per-close OS thread-creation failures falling back to synchronous shard-thread drops.
+fn conpty_reaper_tx() -> Option<&'static mpsc::Sender<PtyMaster>> {
+    static REAPER: OnceLock<Option<mpsc::Sender<PtyMaster>>> = OnceLock::new();
+    REAPER
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<PtyMaster>();
+            std::thread::Builder::new()
+                .name(String::from("conpty-reaper"))
+                .spawn(move || {
+                    while let Ok(master) = rx.recv() {
+                        drop(master);
+                    }
+                })
+                .ok()
+                .map(|_| tx)
+        })
+        .as_ref()
+}
+
+impl ConPtyBridge {
+    /// Releases the ConPTY master handle on the pre-spawned background reaper thread so closing
+    /// the pseudo-console flushes remaining output without stalling the calling shard thread.
     pub fn close_master_async(&self) {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
@@ -309,8 +332,10 @@ impl ConPtyBridge {
         self.input.close();
         self.pause.begin_drain();
         let master = self.master.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-        if let Some(master) = master {
-            let _ = std::thread::Builder::new().name("conpty-drop".to_owned()).spawn(move || drop(master));
+        if let Some(master) = master
+            && let Some(tx) = conpty_reaper_tx()
+        {
+            let _ = tx.send(master);
         }
     }
 }
@@ -330,6 +355,7 @@ mod tests {
 
     #[test]
     fn pause_gate_blocks_unblocks_and_drains_permanently() {
+        assert!(conpty_reaper_tx().is_some(), "conpty background reaper thread must initialize");
         let gate = Arc::new(PauseGate::default());
         gate.set_paused(true);
         let gate_bg = Arc::clone(&gate);

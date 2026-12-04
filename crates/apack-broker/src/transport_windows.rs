@@ -139,21 +139,52 @@ pub(crate) fn wait_for_win_wake(win_cond: &(Mutex<bool>, Condvar), wait_for: Dur
     *woken = false;
 }
 
-/// Drops the broker's `Arc<Listener>`, wakes the parked accept thread with a probe connect so it
-/// observes `shutdown_flag` and drops the last `Arc<Listener>` (releasing `FILE_FLAG_FIRST_PIPE_INSTANCE`),
+/// Handle to the Windows named-pipe accept thread paired with its exit notification latch.
+pub(crate) struct WinAcceptHandle {
+    handle: JoinHandle<()>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+}
+
+/// Signals `done` unconditionally when the Windows accept thread exits.
+struct SignalDone(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for SignalDone {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        *lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        cvar.notify_all();
+    }
+}
+
+/// Drops the broker's `Arc<Listener>`, wakes the parked accept thread with a probe connect kept
+/// open until the accept thread exits (preventing `interprocess`'s `ERROR_NO_DATA` retry loop
+/// from deadlocking `ConnectNamedPipe` when the probe fires before `accept()` enters the kernel),
 /// and joins the accept thread cleanly. Idempotent.
 pub(crate) fn release_win_listener(
     win_listener: &mut Option<Arc<Listener>>,
-    win_accept_thread: &mut Option<JoinHandle<()>>,
+    win_accept_thread: &mut Option<WinAcceptHandle>,
     socket_path: &str,
 ) {
-    if let Some(listener) = win_listener.take() {
-        drop(listener);
-        let _ = apack_os::transport::connect_local_stream(socket_path);
+    drop(win_listener.take());
+    let Some(accept) = win_accept_thread.take() else {
+        return;
+    };
+    let (lock, cvar) = &*accept.done;
+    let mut probe: Option<Stream> = None;
+    let mut guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    while !*guard {
+        drop(guard);
+        // Hold `probe` open across the condvar wait so `ConnectNamedPipe` observes
+        // `ERROR_PIPE_CONNECTED` -> `Ok` rather than `ERROR_NO_DATA` (which loops forever).
+        probe = apack_os::transport::connect_local_stream(socket_path).ok();
+        let (next, _) = cvar
+            .wait_timeout(lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner), Duration::from_millis(25))
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard = next;
     }
-    if let Some(handle) = win_accept_thread.take() {
-        let _ = handle.join();
-    }
+    drop(guard);
+    drop(probe);
+    let _ = accept.handle.join();
 }
 
 /// Spawns the Windows named-pipe accept thread bridging connections to `ev_tx`.
@@ -162,8 +193,11 @@ pub(crate) fn spawn_win_accept_thread(
     shutdown: Arc<AtomicBool>,
     ev_tx: mpsc::SyncSender<WinTransportEvent>,
     wake: Arc<dyn Fn() + Send + Sync>,
-) -> io::Result<JoinHandle<()>> {
-    std::thread::Builder::new().name(String::from("apack-win-accept")).spawn(move || {
+) -> io::Result<WinAcceptHandle> {
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let done_signal = Arc::clone(&done);
+    let handle = std::thread::Builder::new().name(String::from("apack-win-accept")).spawn(move || {
+        let _signal = SignalDone(done_signal);
         while !shutdown.load(Ordering::Acquire) {
             match listener.accept() {
                 Ok(stream) => {
@@ -207,7 +241,8 @@ pub(crate) fn spawn_win_accept_thread(
                 }
             }
         }
-    })
+    })?;
+    Ok(WinAcceptHandle { handle, done })
 }
 
 /// Spawns paired reader and writer threads for an accepted Windows named-pipe client stream.
@@ -545,12 +580,58 @@ mod tests {
     /// `HELD_EXIT` starvation) and `BrokerServer::run` finishes sealing recordings before returning.
     #[test]
     fn console_close_returns_only_after_the_broker_has_shut_down() {
+        use apack_core::auth::AuthConfig;
+        use apack_proto::messages::SpawnSpec;
+        use apack_proto::types::{CellPx, GridSize, ResizePolicy, WaitCondition, WaitOutcome};
+        use apack_wal::{RecordingRegistry, WalReader};
+
+        use crate::client::BrokerClient;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let rec_dir = tmp.path().join("close-wal");
         let name = format!(r"\\.\pipe\apack-v2-broker-close-{}", std::process::id());
         let mut cfg = BrokerConfig::for_socket(&name);
         cfg.shard_count = 1;
         cfg.start_grace = Duration::from_secs(60);
         let server = BrokerServer::bind(cfg).expect("bind");
         let run = std::thread::spawn(move || server.run());
+
+        // Spawn a live recorded session so we verify full teardown + WAL sealing (not merely
+        // `begin_shutdown()` releasing the pipe) completes before `CTRL_CLOSE_EVENT` returns.
+        let mut client = {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                match BrokerClient::connect(&name, &AuthConfig::None, "close-test") {
+                    Ok(c) => break c,
+                    Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+                    Err(e) => panic!("broker never accepted client: {e:?}"),
+                }
+            }
+        };
+        let (sid, _) = client
+            .spawn(SpawnSpec {
+                argv: vec![
+                    String::from("cmd.exe"),
+                    String::from("/C"),
+                    String::from("echo CLOSE_SEAL_OK & ping -n 10 127.0.0.1 >nul"),
+                ],
+                cwd: None,
+                env: Vec::new(),
+                size: GridSize::new(80, 24).unwrap(),
+                cell_px: CellPx { width: 8, height: 16 },
+                scrollback_limit: 500,
+                marks_key: None,
+                resize_policy: ResizePolicy::LatestActive,
+                record_dir: Some(rec_dir.to_string_lossy().into_owned()),
+                restore_from: None,
+                image_files: false,
+                kept: false,
+            })
+            .expect("spawn recorded session");
+        assert_eq!(
+            client.wait(sid, WaitCondition::Text(String::from("CLOSE_SEAL_OK")), 10_000).expect("wait"),
+            WaitOutcome::Met
+        );
 
         // Until `run` has installed its handler no handler takes the event, and nothing happens.
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -565,6 +646,14 @@ mod tests {
             matches!(&after, Err(err) if err.kind() == std::io::ErrorKind::NotFound),
             "the close handler returned while the broker still served its pipe: {after:?}"
         );
+        let wal = WalReader::open(&rec_dir, &RecordingRegistry::new())
+            .expect("WAL must be readable immediately after close handler returns");
+        assert!(
+            wal.segments().last().is_some_and(|s| s.sealed),
+            "WAL segment must be sealed before the close handler returns"
+        );
+        drop(wal);
+        drop(client);
         run.join().expect("join run thread").expect("run");
     }
 
@@ -634,5 +723,28 @@ mod tests {
         // A replacement broker must be able to bind the exact same pipe immediately.
         let replacement = bind_local_listener(&name).expect("replacement bind after release_win_listener");
         drop(replacement);
+        // Second call is an idempotent no-op.
+        release_win_listener(&mut opt_listener, &mut opt_thread, &name);
+
+        // Hammer the spawn -> immediate shutdown race window (`ERROR_NO_DATA` deadlock check) and
+        // parked-in-`accept()` probe wakeup across 8 iterations.
+        for iter in 0..8u32 {
+            let iter_name = format!(r"\\.\pipe\apack-v2-h4-race-{}-{iter}", std::process::id());
+            let listener = Arc::new(bind_local_listener(&iter_name).expect("bind race listener"));
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let (ev_tx, _ev_rx) = mpsc::sync_channel::<WinTransportEvent>(4);
+            let accept_thread =
+                spawn_win_accept_thread(Arc::clone(&listener), Arc::clone(&shutdown), ev_tx, Arc::new(|| {}))
+                    .expect("spawn race accept thread");
+            if iter % 2 == 1 {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            shutdown.store(true, Ordering::Release);
+            let mut opt_l = Some(listener);
+            let mut opt_t = Some(accept_thread);
+            release_win_listener(&mut opt_l, &mut opt_t, &iter_name);
+            let rebound = bind_local_listener(&iter_name).expect("rebind after race release");
+            drop(rebound);
+        }
     }
 }

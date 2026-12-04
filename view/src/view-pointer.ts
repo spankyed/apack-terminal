@@ -34,6 +34,10 @@ export interface PaintedView {
   readonly columns: number
   /** Terminal row count when drawn */
   readonly rowCount: number
+  /** Cell pixel width when drawn (prevents pre-paint font/DPR changes from shifting hit-testing) */
+  readonly cellWidth: number
+  /** Cell pixel height when drawn */
+  readonly cellHeight: number
 }
 
 interface Hover {
@@ -506,7 +510,7 @@ export class PointerController {
     if (!painted || painted.lines.length === 0 || painted.columns <= 0 || painted.rowCount <= 0) return null
     const cols = painted.columns
     const rows = painted.rowCount
-    const { cellWidth, cellHeight } = this.host.painter.metrics
+    const { cellWidth, cellHeight } = painted
     if (!(cellWidth > 0) || !(cellHeight > 0)) return null
     const { x, y } = this.pointIn(point)
     if (!(x >= 0) || !(y >= 0) || y >= rows * cellHeight) return null

@@ -26,9 +26,10 @@ const KITTY_TRAILER_MAGIC: [u8; 8] = *b"APKKTX3\0";
 /// little-endian `u32` explicit stored-image IDs so both screens' exact `stored_image_ids` sets
 /// round-trip bit-for-bit deterministically across `KeyframeV2` snapshot/restore.
 ///
-/// Footer layout: `bytes` (`2 × u64` LE), 2-bit `abort_pending` mask (valid `0..=3`), `apc`
-/// (`0..=3`), `KittyCmd` (`10` bytes), `active_transmit_id` (`2 × u32` LE), `stored_images_auto`
-/// (`2 × u32` LE), `stored_id_lens` (`2 × u16` LE), then [`KITTY_TRAILER_MAGIC`] (`8` bytes).
+/// Footer layout: `bytes` (`2 × u64` LE), 4-bit flags (`abort_pending[0..2]` in bits `0..=1`,
+/// `in_chunked_transmit[0..2]` in bits `2..=3`; valid `0..=15`), `apc` (`0..=3`), `KittyCmd` (`10`
+/// bytes), `active_transmit_id` (`2 × u32` LE), `stored_images_auto` (`2 × u32` LE),
+/// `stored_id_lens` (`2 × u16` LE), then [`KITTY_TRAILER_MAGIC`] (`8` bytes).
 pub(crate) const KITTY_TRAILER_LEN: usize =
     8 + 8 + 1 + 1 + super::KittyCmd::ENCODED_LEN + 8 + 8 + 4 + KITTY_TRAILER_MAGIC.len();
 
@@ -45,6 +46,7 @@ pub(crate) const MAX_TRAILER_STORED_IDS: usize = super::MAX_STORED_IMAGES_PER_SC
 pub(crate) struct KittyTrailer {
     pub(crate) bytes: [u64; 2],
     pub(crate) abort_pending: [bool; 2],
+    pub(crate) in_chunked_transmit: [bool; 2],
     pub(crate) apc: ApcState,
     pub(crate) cmd: super::KittyCmd,
     pub(crate) active_transmit_id: [u32; 2],
@@ -69,12 +71,10 @@ impl KittyTrailer {
         let mut footer = [0u8; KITTY_TRAILER_LEN];
         footer[0..8].copy_from_slice(&self.bytes[0].to_le_bytes());
         footer[8..16].copy_from_slice(&self.bytes[1].to_le_bytes());
-        footer[16] = match self.abort_pending {
-            [false, false] => 0,
-            [true, false] => 1,
-            [false, true] => 2,
-            [true, true] => 3,
-        };
+        footer[16] = u8::from(self.abort_pending[0])
+            + u8::from(self.abort_pending[1]) * 2
+            + u8::from(self.in_chunked_transmit[0]) * 4
+            + u8::from(self.in_chunked_transmit[1]) * 8;
         footer[17] = match self.apc {
             ApcState::Outside => 0,
             ApcState::Opened => 1,
@@ -106,10 +106,11 @@ impl KittyTrailer {
         if footer[48..] != KITTY_TRAILER_MAGIC {
             return (snapshot, Self::default());
         }
-        if footer[16] > 3 {
+        if footer[16] > 15 {
             return (snapshot, Self::default());
         }
         let abort_pending = [(footer[16] & 1) != 0, (footer[16] & 2) != 0];
+        let in_chunked_transmit = [(footer[16] & 4) != 0, (footer[16] & 8) != 0];
         let apc = match footer[17] {
             0 => ApcState::Outside,
             1 => ApcState::Opened,
@@ -142,6 +143,7 @@ impl KittyTrailer {
             Self {
                 bytes: [count_u64(&footer[0..8]), count_u64(&footer[8..16])],
                 abort_pending,
+                in_chunked_transmit,
                 apc,
                 cmd,
                 active_transmit_id: [count_u32(&footer[28..32]), count_u32(&footer[32..36])],
@@ -187,13 +189,14 @@ impl GhosttyEngine {
         let writer = sys::Writer { write: Some(write_cb), userdata: (&raw mut cap).cast() };
         // SAFETY: `handle` is live for `&self` and `cap` outlives the synchronous encode call.
         let res = unsafe { sys::ghostty_snapshot_encode(self.handle, writer) };
-        let mut ids0: Vec<u32> = self.stored_image_ids[0].iter().copied().collect();
-        let mut ids1: Vec<u32> = self.stored_image_ids[1].iter().copied().collect();
+        let mut ids0: Vec<u32> = self.stored_image_gens[0].keys().copied().collect();
+        let mut ids1: Vec<u32> = self.stored_image_gens[1].keys().copied().collect();
         ids0.sort_unstable();
         ids1.sort_unstable();
         let trailer = KittyTrailer {
             bytes: self.kitty.bytes,
             abort_pending: self.kitty.abort_pending,
+            in_chunked_transmit: self.kitty.in_chunked_transmit,
             apc: self.kitty.apc,
             cmd: self.kitty.cmd,
             active_transmit_id: self.kitty.active_transmit_id,
@@ -287,11 +290,20 @@ impl GhosttyEngine {
                     bytes: trailer.bytes,
                     generation: kitty_gen,
                     abort_pending: trailer.abort_pending,
+                    in_chunked_transmit: trailer.in_chunked_transmit,
                     active_transmit_id: trailer.active_transmit_id,
                     aborted: 0,
                 };
+                // `libghostty-vt` snapshots only the active screen's Kitty storage, so hydrating
+                // `maps[active_screen]` covers every restored image (`maps[1 - active_screen]` has
+                // no stored images in `libghostty-vt`, so `None` is already exact ground truth).
                 let [ids0, ids1] = trailer.stored_image_ids;
-                self.stored_image_ids = [ids0.into_iter().collect(), ids1.into_iter().collect()];
+                let mut maps: [std::collections::HashMap<u32, Option<u64>>; 2] =
+                    [ids0.into_iter().map(|id| (id, None)).collect(), ids1.into_iter().map(|id| (id, None)).collect()];
+                for (&id, slot) in &mut maps[active_screen] {
+                    *slot = super::ffi_queries::query_image_generation_by_id(self.handle, id);
+                }
+                self.stored_image_gens = maps;
                 self.stored_images_auto = trailer.stored_images_auto;
                 // The restored placements are checked against the cap on the next feed.
                 self.placement_cap_gen = [0; 2];
