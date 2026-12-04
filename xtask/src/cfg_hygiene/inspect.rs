@@ -231,6 +231,20 @@ fn skip_qualifiers(tokens: &[Tok], mut i: usize) -> usize {
     }
 }
 
+pub(super) fn external_mod_name(slice: &[Tok]) -> Option<&str> {
+    if slice.is_empty() {
+        return None;
+    }
+    let kw_idx = skip_qualifiers(slice, 0);
+    if !slice.get(kw_idx).is_some_and(|t| t.is_ident("mod")) {
+        return None;
+    }
+    let Some(TokKind::Ident(name)) = slice.get(kw_idx + 1).map(|t| &t.kind) else {
+        return None;
+    };
+    if slice.get(kw_idx + 2).is_some_and(|t| t.is_punct(";")) { Some(name.as_str()) } else { None }
+}
+
 pub(super) fn inspect_windows_construct(slice: &[Tok]) -> Option<String> {
     if slice.is_empty() {
         return None;
@@ -263,13 +277,16 @@ pub(super) fn inspect_windows_construct(slice: &[Tok]) -> Option<String> {
             }
             return None;
         }
+        if tok.is_ident("const") || tok.is_ident("static") {
+            let eq_pos = find_top_level_punct(&slice[kw_idx..], "=")?;
+            return find_mutable_logic_reason(&slice[kw_idx + eq_pos + 1..])
+                .map(|reason| format!("mutable Windows-only logic ({reason}) outside .cargo/windows-only"));
+        }
         if tok.is_ident("use")
             || tok.is_ident("type")
             || tok.is_ident("struct")
             || tok.is_ident("enum")
             || tok.is_ident("union")
-            || tok.is_ident("const")
-            || tok.is_ident("static")
             || tok.is_ident("extern")
             || tok.is_ident("macro_rules")
         {
@@ -450,6 +467,12 @@ fn find_mutable_logic_reason(tokens: &[Tok]) -> Option<&'static str> {
         }
         if tok.is_ident("if") && !tokens.get(i + 1).is_some_and(|t| t.is_ident("let")) {
             return Some("conditional `if` branch");
+        }
+        if tok.is_ident("else") {
+            return Some("`else` branch");
+        }
+        if tok.is_ident("for") {
+            return Some("`for` loop");
         }
         if tok.is_ident("while") {
             return Some("`while` loop");

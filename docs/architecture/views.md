@@ -44,9 +44,9 @@ Each `BrokerMsg::Frame(FrameUpdate)` carries (`crates/apack-proto/src/messages.r
   `full_sync`), encoded compactly (`crates/apack-proto/src/types.rs`):
   - `line`: absolute epoch line index
   - `flags`: `FLAG_WRAPPED`, `FLAG_PROMPT`, `FLAG_HAS_BLINK`, `FLAG_HAS_PLACEHOLDER`
-  - `styles: Vec<PackedStyle>`: deduplicated style palette for the row (fg, bg, underline color/style, attrs, `link_idx`)
-  - `links: Vec<String>`: deduplicated per-row OSC 8 hyperlink URIs (`link_idx` indexes directly into `links[link_idx]`)
-  - `runs: Vec<PackedRun>`: contiguous styled text runs (`col_start`, `col_len`, `style_idx`, UTF-8 text or `PER_CELL` grapheme/wide breakdown)
+  - `styles: Vec<PackedStyle>`: deduplicated style palette for the row (fg, bg, underline color/style, attrs)
+  - `links: Vec<String>`: deduplicated per-row OSC 8 hyperlink URIs (index `0` is empty / no link)
+  - `runs: Vec<PackedRun>`: contiguous styled text runs (`col_start`, `col_len`, `style_idx`, `link_idx` indexing into `links[link_idx]`, UTF-8 text or `PER_CELL` grapheme/wide breakdown)
   - `pieces`: optional Kitty Unicode placeholder runs on the row
 - `cursor`, `modes`, `palette`, `images_gen`: authoritative cursor shape/position/visibility, active DEC/input
   modes, optional palette overrides, and monotonic `images_gen` counter (incremented whenever Kitty image

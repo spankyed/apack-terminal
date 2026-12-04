@@ -16,7 +16,7 @@ use apack_proto::types::{
     ErrorCode, FrameCredit, LeaseKind, MetricsSnapshot, NonZeroStreamId, RequestId, SessionId, SignalKind, SignalScope,
     SignalTarget, StreamId, SubFlags, ViewportHint, WaitCondition,
 };
-use apack_proto::{FRAME_HEADER_LEN, MAX_AUTH_FRAME_PAYLOAD, MAX_HELLO_FRAME_PAYLOAD, PROTOCOL_VERSION};
+use apack_proto::{FIN_FRAME, FRAME_HEADER_LEN, MAX_AUTH_FRAME_PAYLOAD, MAX_HELLO_FRAME_PAYLOAD, PROTOCOL_VERSION};
 
 use crate::auth::{AuthConfig, compute_server_proof, verify_client_proof};
 use crate::flow::{FramePacer, MemoryBudget, OutboundPriority, OutboundQueue, QueuedMessage, RawOutputFlow};
@@ -316,7 +316,10 @@ struct AttachedStream {
 struct ConnState {
     phase: ConnPhase,
     is_inspect: bool,
-    fin_received: bool,
+    /// `Some(n)` once `FIN_FRAME` was received, recording up to `FIN_FRAME.len()` trailing zero
+    /// bytes tolerated when a zero-sniff stdio proxy appends `FIN_FRAME` on stdin EOF after an
+    /// explicit client `send_fin()`.
+    fin_trailing_zeros: Option<u8>,
     budget: MemoryBudget,
     outbound: OutboundQueue,
     streams: BTreeMap<NonZeroStreamId, AttachedStream>,
@@ -329,6 +332,18 @@ struct SessionRecord {
     lifetime: SessionLifetime,
     rewound: bool,
     pty_paused: bool,
+}
+
+/// Accepts up to one duplicate `FIN_FRAME` (`[0, 0, 0, 0]`) after `FIN` so a zero-sniff stdio
+/// proxy appending `FIN_FRAME` on stdin EOF after an explicit client `send_fin()` closes cleanly,
+/// while any non-zero trailing byte or any bytes beyond one extra `FIN_FRAME` fail closed.
+fn accept_post_fin_bytes(trailing_zeros: &mut u8, bytes: &[u8]) -> bool {
+    let room = FIN_FRAME.len().saturating_sub(usize::from(*trailing_zeros));
+    if bytes.len() > room || !bytes.iter().all(|&b| b == 0) {
+        return false;
+    }
+    *trailing_zeros = trailing_zeros.saturating_add(bytes.len() as u8);
+    true
 }
 
 /// Deterministic, sans-IO broker core coordinating connections, auth, leases, timers, and flow control.
@@ -667,7 +682,7 @@ impl BrokerCore {
                     timeout,
                 },
                 is_inspect: false,
-                fin_received: false,
+                fin_trailing_zeros: None,
                 budget: MemoryBudget::new(self.max_queue_bytes),
                 outbound: OutboundQueue::new(),
                 streams: BTreeMap::new(),
@@ -684,7 +699,20 @@ impl BrokerCore {
                 let Some(state) = self.conns.get_mut(&conn) else {
                     return;
                 };
-                if state.fin_received {
+                if let Some(trailing_zeros) = &mut state.fin_trailing_zeros {
+                    if accept_post_fin_bytes(trailing_zeros, bytes) {
+                        return;
+                    }
+                    self.fail_and_close(
+                        conn,
+                        StreamId::CONTROL,
+                        RequestId::PUSH,
+                        ErrorCode::Malformed,
+                        "unexpected bytes after FIN",
+                        CloseReason::ProtocolError,
+                        now,
+                        actions,
+                    );
                     return;
                 }
                 state.phase.decoder_mut().step(bytes)
@@ -693,9 +721,23 @@ impl BrokerCore {
                 Ok((consumed, None)) => {
                     bytes = &bytes[consumed..];
                 }
-                Ok((_, Some(DecodedFrame::Fin))) => {
+                Ok((consumed, Some(DecodedFrame::Fin))) => {
+                    let mut trailing_zeros = 0u8;
+                    if !accept_post_fin_bytes(&mut trailing_zeros, &bytes[consumed..]) {
+                        self.fail_and_close(
+                            conn,
+                            StreamId::CONTROL,
+                            RequestId::PUSH,
+                            ErrorCode::Malformed,
+                            "unexpected bytes after FIN",
+                            CloseReason::ProtocolError,
+                            now,
+                            actions,
+                        );
+                        return;
+                    }
                     if let Some(state) = self.conns.get_mut(&conn) {
-                        state.fin_received = true;
+                        state.fin_trailing_zeros = Some(trailing_zeros);
                     }
                     actions.push(BrokerAction::ClientFin(conn));
                     return;

@@ -637,8 +637,11 @@ fn rollover_budget_eviction_pin_protection_live_blob_safety_and_gc() {
     // Once seg-1 is unpinned, chronological eviction removes seg-1 AND seg-2 and sweeps blob1 + blob2,
     // while keeping mid-segment live blob written during seg-3!
     let live_mid = writer.write_blob(ImageEncoding::Png, b"mid-segment-live-blob").unwrap();
-    drop(reader_pinning_seg1);
     writer.record_output(3_100, &vec![b'C'; 4_500], true).unwrap();
+    // While seg-1 stays pinned, active output cannot evict past it.
+    assert!(rec_dir.join("seg-000001.apks").exists());
+    assert!(rec_dir.join("seg-000002.apks").exists());
+    drop(reader_pinning_seg1);
     let ev3 = writer.evict_to_budget().unwrap();
     assert_eq!(ev3.evicted_segments, 2);
     assert_eq!(ev3.swept_blobs, 2); // blob1 + blob2 swept once seg-1 and seg-2 are gone!
@@ -1275,10 +1278,10 @@ fn evict_credits_freed_blob_bytes_before_cascading_segments() {
     let kf1 = sample_keyframe(Some(hash), None, None);
     w.start_segment_with_keyframe(100, &kf1).unwrap();
 
-    // Segment 2 has no blobs (~small keyframe), plus 24 KB of output so seg1+seg2+seg3+blob > 40_000
-    // while seg2+seg3 alone < 40_000.
+    // Segment 2 has no blobs (~small keyframe), plus 23.1 KiB of output so seg1+seg2+blob <= 40_000
+    // while adding seg3 crosses 40_000 (and seg2+seg3 alone < 40_000).
     w.start_segment_with_keyframe(200, &sample_keyframe(None, None, None)).unwrap();
-    w.record_output(210, &vec![b'a'; 24_000], true).unwrap();
+    w.record_output(210, &vec![b'a'; 23_100], true).unwrap();
     let ev = w.start_segment_with_keyframe(300, &sample_keyframe(None, None, None)).unwrap();
     // Evicting seg1 sweeps the 16 KiB blob immediately and credits it to `total`, so seg2 MUST survive!
     assert_eq!(ev.evicted_segments, 1);
@@ -2791,7 +2794,8 @@ fn audit_t2_an_open_reader_does_not_disable_budget_eviction() {
     let report = w.start_segment_with_keyframe(1_000, &sample_keyframe(None, None, None)).unwrap();
     w.record_output(1_000, &[b'z'; 8192], true).unwrap();
     let report2 = w.start_segment_with_keyframe(1_001, &sample_keyframe(None, None, None)).unwrap();
-    assert_eq!(report.skipped_pinned + report2.skipped_pinned, 2);
+    w.record_output(1_001, &[b'z'; 8192], true).unwrap();
+    assert_eq!(report2.skipped_pinned, 1);
     assert_eq!(report.evicted_segments + report2.evicted_segments, 0);
     assert!(dir.join(segment_filename(oldest.id)).exists());
     drop(held);
@@ -3120,4 +3124,228 @@ fn audit_t2_a_segment_that_cannot_be_looked_at_is_an_error_not_evicted() {
     fs::write(&file, b"x").unwrap();
     let got = RecordingRegistry::new().pin_if_present(tmp.path(), 1, &file.join("seg"));
     assert!(matches!(got, Err(WalError::Io(_))));
+}
+
+/// Audit-8 H9: rollover keyframe blob pinning is capped at `live_blob_cap()`, and `write_blob`
+/// accounts for all on-disk encodings of a hash when re-pinning an evictable blob.
+#[test]
+fn audit8_h9_keyframe_blob_cap_and_multi_encoding_accounting() {
+    let budget = 200 * 1024;
+    let cfg = WalConfig {
+        segment_target_bytes: 4096,
+        budget_bytes: budget,
+        max_backlog_bytes: 1 << 20,
+        max_non_ground_bytes: 1 << 20,
+    };
+    let cap = cfg.live_blob_cap();
+    assert_eq!(cap, 100 * 1024);
+
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("rec-h9");
+    let reg = RecordingRegistry::new();
+    let mut w = WalWriter::open_or_create(&dir, [9; 16], 1, cfg, reg.clone()).unwrap();
+
+    // 1. Keyframe rollover cap: write two 60 KiB blobs in separate segments so both exist on disk,
+    //    then roll over with a keyframe referencing BOTH (120 KiB > 100 KiB cap). Only the subset
+    //    fitting within `live_blob_cap()` may be pinned by the new active keyframe.
+    let img_a = numbered_blob(10, 60 * 1024);
+    let hash_a = w.write_blob(ImageEncoding::Png, &img_a).unwrap();
+    w.start_segment_with_keyframe(1, &sample_keyframe(Some(hash_a), None, None)).unwrap();
+
+    // Release hash_a from the active keyframe so hash_b can be written under cap (hash_a stays on
+    // disk referenced only by closed seg-1).
+    w.start_segment_with_keyframe(2, &sample_keyframe(None, None, None)).unwrap();
+    let img_b = numbered_blob(11, 60 * 1024);
+    let hash_b = w.write_blob(ImageEncoding::Png, &img_b).unwrap();
+    w.start_segment_with_keyframe(3, &sample_keyframe(Some(hash_b), None, None)).unwrap();
+
+    // Roll over referencing BOTH hash_a and hash_b (120 KiB > 100 KiB cap) while adding history
+    // that forces eviction of seg-1 and seg-3.
+    w.start_segment_with_keyframe(4, &sample_keyframe(Some(hash_a), Some(hash_b), None)).unwrap();
+    for i in 0u64..18 {
+        w.record_output(10 + i, &[b'z'; 8192], true).unwrap();
+        w.start_segment_with_keyframe(10 + i, &sample_keyframe(Some(hash_a), Some(hash_b), None)).unwrap();
+    }
+    assert!(w.blob_bytes() <= cap, "keyframe blob cap must keep retained blobs <= {cap}, got {}", w.blob_bytes());
+    assert_eq!(w.blob_bytes(), 60 * 1024, "exactly one 60 KiB blob fits under the 100 KiB cap");
+
+    // Exact boundary check: a keyframe referencing blobs totaling *exactly* `live_blob_cap()` keeps both.
+    let dir_exact = tmp.path().join("rec-h9-exact");
+    let mut w_exact = WalWriter::open_or_create(&dir_exact, [14; 16], 1, cfg, reg.clone()).unwrap();
+    w_exact.start_segment_with_keyframe(100, &sample_keyframe(None, None, None)).unwrap();
+    let exact_a = numbered_blob(12, 40 * 1024);
+    let exact_b = numbered_blob(13, 60 * 1024);
+    let ha = w_exact.write_blob(ImageEncoding::Png, &exact_a).unwrap();
+    let hb = w_exact.write_blob(ImageEncoding::Png, &exact_b).unwrap();
+    w_exact.start_segment_with_keyframe(101, &sample_keyframe(Some(ha), Some(hb), None)).unwrap();
+    assert_eq!(w_exact.blob_bytes(), cap, "blobs totaling exactly live_blob_cap() must both stay pinned");
+
+    // 2. Multi-encoding accounting: write the SAME bytes under two encodings (40 KiB each = 80 KiB)
+    //    so both files exist on disk under one hash, move it to an older closed segment (evictable),
+    //    fill 30 KiB of live cap with another blob, then attempt to re-pin the 80 KiB multi-encoding
+    //    hash (30 + 80 = 110 KiB > 100 KiB cap -> MUST be refused, whereas single-file accounting
+    //    would have seen 30 + 40 = 70 KiB and accepted it!).
+    let dir2 = tmp.path().join("rec-h9-multi");
+    let mut w2 = WalWriter::open_or_create(&dir2, [10; 16], 1, cfg, reg).unwrap();
+    let dual = numbered_blob(20, 40 * 1024);
+    let dual_hash = w2.write_blob(ImageEncoding::Png, &dual).unwrap();
+    assert_eq!(w2.write_blob(ImageEncoding::ZstdRgba, &dual).unwrap(), dual_hash);
+    assert_eq!(w2.blob_bytes(), 80 * 1024);
+    w2.start_segment_with_keyframe(1, &sample_keyframe(Some(dual_hash), None, None)).unwrap();
+    w2.start_segment_with_keyframe(2, &sample_keyframe(None, None, None)).unwrap();
+    assert_eq!(w2.blob_bytes(), 80 * 1024, "dual-encoding blob stays on disk via closed seg-1");
+
+    // Pin 30 KiB live; now only 70 KiB of live_blob_cap remains.
+    let _other = w2.write_blob(ImageEncoding::Png, &numbered_blob(21, 30 * 1024)).unwrap();
+    let err = w2.write_blob(ImageEncoding::Png, &dual).expect_err("re-pinning 80 KiB hash past cap must fail");
+    assert!(matches!(err, WalError::LimitExceeded(crate::writer::LIVE_BLOB_REFUSAL)));
+
+    // Also test adding a second encoding of an evictable on-disk hash: 60 KiB Png on disk (evictable)
+    // + writing ZstdRgba of same bytes pins BOTH files (120 KiB > 100 KiB cap) -> refused!
+    let dir3 = tmp.path().join("rec-h9-second-enc");
+    let mut w3 = WalWriter::open_or_create(&dir3, [11; 16], 1, cfg, RecordingRegistry::new()).unwrap();
+    let sixty = numbered_blob(22, 60 * 1024);
+    let sixty_hash = w3.write_blob(ImageEncoding::Png, &sixty).unwrap();
+    w3.start_segment_with_keyframe(1, &sample_keyframe(Some(sixty_hash), None, None)).unwrap();
+    w3.start_segment_with_keyframe(2, &sample_keyframe(None, None, None)).unwrap();
+    let err2 = w3.write_blob(ImageEncoding::ZstdRgba, &sixty).expect_err("adding second encoding past cap must fail");
+    assert!(matches!(err2, WalError::LimitExceeded(crate::writer::LIVE_BLOB_REFUSAL)));
+    assert_eq!(w3.blob_bytes(), 60 * 1024, "refused second encoding must not write a file");
+
+    // 3. Crash/reopen active keyframe cap: an unsealed active segment whose keyframe references
+    //    blobs totaling > `live_blob_cap()` (either after a capped rollover or after reopening
+    //    with a smaller budget) must be re-capped on `open_or_create` so excess blobs are swept.
+    let dir4 = tmp.path().join("rec-h9-reopen-cap");
+    let reg4 = RecordingRegistry::new();
+    let roomy = WalConfig { budget_bytes: 400 * 1024, ..cfg };
+    let mut w4 = WalWriter::open_or_create(&dir4, [16; 16], 1, roomy, reg4.clone()).unwrap();
+    let r_a = w4.write_blob(ImageEncoding::Png, &numbered_blob(30, 60 * 1024)).unwrap();
+    let r_b = w4.write_blob(ImageEncoding::Png, &numbered_blob(31, 60 * 1024)).unwrap();
+    // Under roomy (cap 200 KiB), active seg-1 pins both (120 KiB) and stays unsealed (crash).
+    w4.start_segment_with_keyframe(1, &sample_keyframe(Some(r_a), Some(r_b), None)).unwrap();
+    assert_eq!(w4.blob_bytes(), 120 * 1024);
+    drop(w4);
+
+    // Reopen with `cfg` (budget 200 KiB -> live_blob_cap = 100 KiB): active seg-1 must cap its
+    // referenced_blobs to 60 KiB and sweep the other 60 KiB blob immediately on reopen!
+    let w4_reopen = WalWriter::open_or_create(&dir4, [16; 16], 1, cfg, reg4).unwrap();
+    assert_eq!(
+        w4_reopen.blob_bytes(),
+        60 * 1024,
+        "reopened active keyframe must cap referenced blobs to live_blob_cap() and sweep excess"
+    );
+}
+
+/// Audit-8 M8: active-segment output growth enforces `budget_bytes` by evicting closed segments
+/// immediately (even without rollover), and reopening with a smaller budget or orphan blobs evicts
+/// and sweeps immediately inside `open_or_create`.
+#[test]
+fn audit8_m8_active_output_and_reopen_enforce_budget() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("rec-m8");
+    let reg = RecordingRegistry::new();
+    let cfg = WalConfig {
+        segment_target_bytes: 4096,
+        budget_bytes: 24 * 1024,
+        max_backlog_bytes: 1 << 20,
+        max_non_ground_bytes: 1 << 20,
+    };
+    let mut w = WalWriter::open_or_create(&dir, [12; 16], 1, cfg, reg.clone()).unwrap();
+    w.start_segment_with_keyframe(1, &sample_keyframe(None, None, None)).unwrap();
+    w.record_output(2, &[b'a'; 6 * 1024], true).unwrap();
+    w.start_segment_with_keyframe(3, &sample_keyframe(None, None, None)).unwrap();
+    w.record_output(4, &[b'b'; 6 * 1024], true).unwrap();
+    w.start_segment_with_keyframe(5, &sample_keyframe(None, None, None)).unwrap();
+    assert_eq!(w.segment_count(), 3);
+    assert!(dir.join(segment_filename(1)).exists());
+    assert!(dir.join(segment_filename(2)).exists());
+
+    // Grow the active segment WITHOUT rolling over (e.g. non-ground output or ignored rollover hint):
+    // closed segments must be evicted immediately to stay within `budget_bytes`.
+    for i in 0u64..5 {
+        w.record_output(10 + i, &[b'c'; 4 * 1024], false).unwrap();
+    }
+    assert!(!dir.join(segment_filename(1)).exists(), "active output growth must evict closed seg-1");
+    assert!(!dir.join(segment_filename(2)).exists(), "active output growth must evict closed seg-2");
+    assert_eq!(w.segment_count(), 1);
+    assert!(w.total_segment_bytes() <= cfg.budget_bytes);
+
+    // Also test hard-cap path in `record_output_capped` evicts closed segments when the flushed
+    // overflow gap record pushes total size past `budget_bytes`.
+    let dir_hc = tmp.path().join("rec-m8-hardcap");
+    let hc_cfg = WalConfig {
+        segment_target_bytes: 4096,
+        budget_bytes: 64 * 1024,
+        max_backlog_bytes: 1 << 20,
+        max_non_ground_bytes: 1 << 20,
+    };
+    let mut w_hc = WalWriter::open_or_create(&dir_hc, [15; 16], 1, hc_cfg, reg.clone()).unwrap();
+    w_hc.start_segment_with_keyframe(1, &sample_keyframe(None, None, None)).unwrap();
+    w_hc.record_output(2, &[b'a'; 6 * 1024], true).unwrap();
+    w_hc.start_segment_with_keyframe(3, &sample_keyframe(None, None, None)).unwrap();
+    w_hc.record_output(4, &[b'b'; 5 * 1024], false).unwrap();
+    let exact_before_gap = w_hc.total_segment_bytes();
+    drop(w_hc);
+    // Reopen with budget = exact_before_gap so flushing the hard-cap Gap record crosses budget.
+    let mut w_hc = WalWriter::open_or_create(
+        &dir_hc,
+        [15; 16],
+        1,
+        WalConfig { budget_bytes: exact_before_gap, ..hc_cfg },
+        reg.clone(),
+    )
+    .unwrap();
+    assert_eq!(w_hc.segment_count(), 2);
+    let hint = w_hc.record_output_capped(5, &[b'd'; 8 * 1024], false, 10 * 1024).unwrap();
+    assert_eq!(hint, RolloverHint::NeedKeyframe);
+    assert_eq!(w_hc.segment_count(), 1, "hard-cap output must still evict over-budget closed segments");
+
+    // Reopen with a tighter budget + an orphan blob: `open_or_create` must evict and sweep immediately
+    // without waiting for the caller to invoke `evict_to_budget()` or roll over.
+    let dir2 = tmp.path().join("rec-m8-reopen");
+    let roomy = WalConfig { budget_bytes: 256 * 1024, ..cfg };
+    let mut w2 = WalWriter::open_or_create(&dir2, [13; 16], 1, roomy, reg.clone()).unwrap();
+    w2.start_segment_with_keyframe(1, &sample_keyframe(None, None, None)).unwrap();
+    w2.record_output(2, &[b'x'; 8 * 1024], true).unwrap();
+    w2.start_segment_with_keyframe(3, &sample_keyframe(None, None, None)).unwrap();
+    w2.record_output(4, &[b'y'; 8 * 1024], true).unwrap();
+    let orphan = w2.write_blob(ImageEncoding::Png, &numbered_blob(99, 2048)).unwrap();
+    w2.seal_active().unwrap();
+    let seg2_size = fs::metadata(dir2.join(segment_filename(2))).unwrap().len();
+    drop(w2);
+
+    // Reopen with budget that fits only seg-2 (and orphan blob is unreferenced since pending_blobs is empty).
+    let tight = WalConfig { budget_bytes: seg2_size + 512, ..roomy };
+    let w3 = WalWriter::open_or_create(&dir2, [13; 16], 1, tight, reg.clone()).unwrap();
+    assert_eq!(w3.segment_count(), 1, "open_or_create must evict over-budget closed segments immediately");
+    assert!(!dir2.join(segment_filename(1)).exists());
+    assert!(dir2.join(segment_filename(2)).exists());
+    assert_eq!(w3.total_segment_bytes(), seg2_size, "closed_bytes accounting must match remaining closed segment");
+    assert!(
+        !dir2.join("blobs").join(blob_filename(orphan, ImageEncoding::Png)).exists(),
+        "orphan blob swept on reopen"
+    );
+    assert_eq!(w3.blob_bytes(), 0);
+
+    // PR #143 review #12: `record_control_capped` (e.g. `record_resize`) must also evict closed
+    // segments immediately once appending a control record pushes total size past `budget_bytes`.
+    let dir_ctrl = tmp.path().join("rec-m8-ctrl-evict");
+    let mut w_ctrl = WalWriter::open_or_create(&dir_ctrl, [16; 16], 1, hc_cfg, reg.clone()).unwrap();
+    w_ctrl.start_segment_with_keyframe(1, &sample_keyframe(None, None, None)).unwrap();
+    w_ctrl.record_output(2, &[b'a'; 6 * 1024], true).unwrap();
+    w_ctrl.start_segment_with_keyframe(3, &sample_keyframe(None, None, None)).unwrap();
+    let exact_before_resize = w_ctrl.total_segment_bytes();
+    drop(w_ctrl);
+    let mut w_ctrl = WalWriter::open_or_create(
+        &dir_ctrl,
+        [16; 16],
+        1,
+        WalConfig { budget_bytes: exact_before_resize, ..hc_cfg },
+        reg,
+    )
+    .unwrap();
+    assert_eq!(w_ctrl.segment_count(), 2);
+    let hint = w_ctrl.record_resize(4, GridSize::new(100, 40).unwrap(), CellPx { width: 8, height: 16 }).unwrap();
+    assert_eq!(hint, RolloverHint::Continue);
+    assert_eq!(w_ctrl.segment_count(), 1, "record_resize pushing past budget must evict closed segment immediately");
 }

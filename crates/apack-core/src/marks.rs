@@ -94,11 +94,14 @@ impl MarksTracker {
         if matches!(mode, MarksMode::Claimed) {
             unvouch(&mut commands);
         }
+        let last_seq = last_seq.min(MAX_WIRE_U64);
         let active_index = commands.iter().rposition(|c| matches!(c.outcome, CommandOutcome::Running));
         for (idx, cmd) in commands.iter_mut().enumerate() {
             cmd.prompt_line = None;
             cmd.output_line = None;
             cmd.end_line = None;
+            cmd.started_ms = cmd.started_ms.map(|ms| ms.min(MAX_WIRE_U64));
+            cmd.finished_ms = cmd.finished_ms.map(|ms| ms.min(MAX_WIRE_U64));
             if matches!(cmd.outcome, CommandOutcome::Running) && Some(idx) != active_index {
                 cmd.outcome = match mode {
                     MarksMode::Keyed(_) => CommandOutcome::Unknown(UnknownReason::Superseded),
@@ -136,7 +139,7 @@ impl MarksTracker {
                 MarksMode::Claimed
             }
         };
-        self.last_seq = self.last_seq.max(last_seq);
+        self.last_seq = self.last_seq.max(last_seq.min(MAX_WIRE_U64));
         if self.last_seq < MAX_WIRE_U64 {
             self.next_id = self.next_id.max(self.last_seq + 1);
         }
@@ -522,14 +525,15 @@ fn unvouch(commands: &mut [CommandRecord]) {
     }
 }
 
-/// Gives each command whose ID is `0` or an earlier command's a fresh ID, unused by any of them,
-/// so IDs are unique as a live tracker's are. The first command with an ID keeps it.
+/// Gives each command whose ID is `0`, `> MAX_WIRE_U64`, or an earlier command's a fresh ID in
+/// `1..=MAX_WIRE_U64`, unused by any of them, so IDs are unique and wire-addressable as a live
+/// tracker's are. The first valid command with an ID keeps it.
 fn unique_command_ids(commands: &mut [CommandRecord]) {
-    let mut taken: BTreeSet<u64> = commands.iter().map(|c| c.id).filter(|&id| id != 0).collect();
+    let mut taken: BTreeSet<u64> = commands.iter().map(|c| c.id).filter(|&id| id != 0 && id <= MAX_WIRE_U64).collect();
     let mut next = taken.last().copied().unwrap_or(0);
     let mut seen = BTreeSet::new();
     for cmd in commands {
-        if cmd.id != 0 && seen.insert(cmd.id) {
+        if cmd.id != 0 && cmd.id <= MAX_WIRE_U64 && seen.insert(cmd.id) {
             continue;
         }
         loop {
@@ -705,12 +709,18 @@ mod tests {
         t.prepare_for_live_after_restore(MarksMode::Claimed, WallMs::from_millis(5));
         assert_eq!(ids_and_outcomes(&t), vec![(4, claimed)]);
 
-        // A fresh ID wraps past the largest one there can be, never to `0` or one in use.
+        // IDs above `MAX_WIRE_U64` are reassigned into `1..=MAX_WIRE_U64`, wrapping past
+        // `MAX_WIRE_U64` without colliding with `0` or existing IDs.
         let mut t = MarksTracker::new(MarksMode::Claimed);
-        let top =
-            vec![record(u64::MAX, unknown), record(1, unknown), record(u64::MAX, unknown), record(u64::MAX, unknown)];
-        t.restore_from_keyframe(MarksMode::Claimed, 0, None, 0, top);
-        assert_eq!(t.commands().iter().map(|c| c.id).collect::<Vec<_>>(), vec![u64::MAX, 1, 2, 3]);
+        let top = vec![
+            record(MAX_WIRE_U64, unknown),
+            record(1, unknown),
+            record(u64::MAX, unknown),
+            record(MAX_WIRE_U64, unknown),
+        ];
+        t.restore_from_keyframe(MarksMode::Claimed, u64::MAX, None, 0, top);
+        assert_eq!(t.commands().iter().map(|c| c.id).collect::<Vec<_>>(), vec![MAX_WIRE_U64, 1, 2, 3]);
+        assert_eq!(t.last_seq(), MAX_WIRE_U64);
     }
 
     /// `2^53 - 1`, the largest u64 a TypeScript peer decodes. Spelled out so this test does not

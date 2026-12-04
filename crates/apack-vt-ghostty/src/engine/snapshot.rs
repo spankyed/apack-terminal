@@ -20,14 +20,14 @@ use super::{ApcState, CURSOR_BLINK_MODE, CallbackState, GhosttyEngine};
 const CONTINUATION_MAX_BYTES: usize = 4096;
 
 /// Ends the engine's trailer on a snapshot ([`KittyTrailer`]).
-const KITTY_TRAILER_MAGIC: [u8; 8] = *b"APKKTX1\0";
+const KITTY_TRAILER_MAGIC: [u8; 8] = *b"APKKTX2\0";
 
 /// Bytes of the engine's trailer: each screen's transfer count (`u64` LE), a 2-bit mask of screens
 /// whose transfer is to be ended (`bit 0` primary, `bit 1` alternate, valid values `0..=3`), where
 /// the parser is relative to APC strings (`0` outside, `1` just opened, `2` in a Kitty command, `3`
-/// in another), one byte for the in-flight Kitty control-header parser ([`super::KittyCmd`]), then
+/// in another), 4 bytes for the in-flight Kitty control-header parser ([`super::KittyCmd`]), then
 /// [`KITTY_TRAILER_MAGIC`].
-pub(crate) const KITTY_TRAILER_LEN: usize = 8 + 8 + 1 + 1 + 1 + KITTY_TRAILER_MAGIC.len();
+pub(crate) const KITTY_TRAILER_LEN: usize = 8 + 8 + 1 + 1 + 4 + KITTY_TRAILER_MAGIC.len();
 
 /// What the engine counts of the Kitty transfers in flight ([`super::KittyTransfers`]), appended to
 /// the library's snapshot so a terminal restored from it ends a transfer where the one it was
@@ -58,8 +58,8 @@ impl KittyTrailer {
             ApcState::Kitty => 2,
             ApcState::Other => 3,
         };
-        out[18] = self.cmd.encode();
-        out[19..].copy_from_slice(&KITTY_TRAILER_MAGIC);
+        out[18..22].copy_from_slice(&self.cmd.encode());
+        out[22..].copy_from_slice(&KITTY_TRAILER_MAGIC);
         out
     }
 
@@ -71,7 +71,7 @@ impl KittyTrailer {
             return (snapshot, Self::default());
         };
         let (library, trailer) = snapshot.split_at(at);
-        if trailer[19..] != KITTY_TRAILER_MAGIC {
+        if trailer[22..] != KITTY_TRAILER_MAGIC {
             return (snapshot, Self::default());
         }
         if trailer[16] > 3 {
@@ -85,7 +85,7 @@ impl KittyTrailer {
             3 => ApcState::Other,
             _ => return (snapshot, Self::default()),
         };
-        let Some(cmd) = super::KittyCmd::decode(trailer[18]) else {
+        let Some(cmd) = super::KittyCmd::decode([trailer[18], trailer[19], trailer[20], trailer[21]]) else {
             return (snapshot, Self::default());
         };
         let count = |b: &[u8]| u64::from_le_bytes(b.try_into().expect("8 bytes"));
@@ -185,7 +185,7 @@ impl GhosttyEngine {
                     sys::ghostty_tracked_grid_ref_free(old_mark);
                     sys::ghostty_terminal_free(old_handle);
                 }
-                alloc.uncap();
+                alloc.set_live_caps();
                 self.alloc = alloc;
 
                 self.size = new_size;
@@ -213,7 +213,7 @@ impl GhosttyEngine {
                 self.gens.images = self.gens.images.saturating_add(1);
                 self.raw_images_gen = super::ffi_queries::query_images_generation(self.handle);
                 self.kitty = super::KittyTransfers {
-                    apc: trailer.apc,
+                    apc: if handle_at_ground(self.handle) { ApcState::Outside } else { trailer.apc },
                     cmd: trailer.cmd,
                     bytes: trailer.bytes,
                     generation: self.raw_images_gen,
@@ -336,6 +336,7 @@ impl GhosttyEngine {
             }
             return Err(e);
         }
+        let prev_sync = crate::input::query_mode(new_handle, super::SYNC_OUTPUT_MODE);
         // SAFETY: `new_handle` is live; restores pixel cell geometry without changing grid cols/rows.
         let _ = unsafe {
             sys::ghostty_terminal_resize(
@@ -346,6 +347,9 @@ impl GhosttyEngine {
                 u32::from(self.cell_px.height),
             )
         };
+        if prev_sync {
+            crate::input::set_mode(new_handle, super::SYNC_OUTPUT_MODE, true);
+        }
 
         Ok((new_handle, new_mark, new_size, trailer))
     }
@@ -470,17 +474,8 @@ impl GhosttyEngine {
         if let Some((shape, blinking)) = self.cursor_defaults {
             if preserve_blink {
                 let prev_blink = query_mode(handle, CURSOR_BLINK_MODE);
-                if !handle_at_ground(handle) {
-                    // Never inject raw escape bytes into a mid-sequence continuation; preserve the
-                    // restored blink state via cursor defaults directly when not at ground.
-                    apply_cursor_defaults(handle, shape, prev_blink);
-                } else {
-                    apply_cursor_defaults(handle, shape, blinking);
-                    // Restore DEC mode 12 cleanly now that we know `handle` is at ground.
-                    let seq: &[u8] = if prev_blink { b"\x1b[?12h" } else { b"\x1b[?12l" };
-                    // SAFETY: `handle` is live and at ground; `seq` is a valid static slice.
-                    unsafe { sys::ghostty_terminal_vt_write(handle, seq.as_ptr(), seq.len()) };
-                }
+                apply_cursor_defaults(handle, shape, blinking);
+                crate::input::set_mode(handle, CURSOR_BLINK_MODE, prev_blink);
             } else {
                 apply_cursor_defaults(handle, shape, blinking);
             }

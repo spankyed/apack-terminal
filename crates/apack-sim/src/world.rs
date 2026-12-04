@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use apack_core::auth::AuthConfig;
+use apack_core::auth::{AuthConfig, AuthSecret, compute_client_proof};
 use apack_core::broker::{BrokerAction, BrokerCore, CloseReason};
 use apack_core::lease::ConnId;
 use apack_core::marks::MarksMode;
@@ -195,6 +195,12 @@ pub struct SimReport {
     pub keyed_commands_finished: u64,
     /// Total reactive `Wait` calls completed.
     pub waits_completed: u64,
+    /// Total `RowsReply` responses verified against `MockVt` ground truth.
+    pub rows_replies_verified: u64,
+    /// Total OSC 7501 `ProgramStatus` / `ProgramStatusCleared` events observed.
+    pub program_statuses_seen: u64,
+    /// Total `BACKPRESSURE_PTY` pause/resume transitions observed.
+    pub pty_pause_toggles: u64,
     /// Deterministic FNV-1a digest of observed broker messages for exact-reproducibility checks.
     pub trace_hash: u64,
 }
@@ -205,6 +211,8 @@ pub struct SimWorld {
     now: TimestampMs,
     rng: Rng64,
     broker: BrokerCore,
+    auth_secret: Option<AuthSecret>,
+    client_nonces: BTreeMap<ConnId, [u8; 32]>,
     sessions: BTreeMap<SessionId, SessionMachine<MockVt>>,
     stream_sessions: BTreeMap<StreamKey, SessionId>,
     keyed_sessions: BTreeMap<SessionId, MarksKey>,
@@ -213,21 +221,37 @@ pub struct SimWorld {
     searches: BTreeMap<StreamKey, ClientSearchModel>,
     pending_acks: BTreeMap<StreamKey, u64>,
     auto_ack: bool,
+    auto_output_credit: bool,
+    pending_output_credits: BTreeMap<StreamKey, u32>,
     client_decoders: BTreeMap<ConnId, FrameDecoder>,
     wire_frames_decoded: u64,
     frames_verified: u64,
     keyed_commands_finished: u64,
     waits_completed: u64,
+    rows_replies_verified: u64,
+    program_statuses_seen: u64,
+    pty_pause_toggles: u64,
     trace_hash: u64,
 }
 
 impl SimWorld {
-    /// Creates a new simulation world with deterministic `seed`.
+    /// Creates a new simulation world with deterministic `seed` and `AuthConfig::None`.
     pub fn new(seed: u64) -> Self {
+        Self::with_auth(seed, AuthConfig::None)
+    }
+
+    /// Creates a new simulation world with deterministic `seed` and explicit [`AuthConfig`].
+    pub fn with_auth(seed: u64, auth: AuthConfig) -> Self {
+        let auth_secret = match &auth {
+            AuthConfig::Required(s) => Some(s.clone()),
+            AuthConfig::None => None,
+        };
         Self {
             now: TimestampMs::ZERO,
             rng: Rng64::new(seed),
-            broker: BrokerCore::new(AuthConfig::None),
+            broker: BrokerCore::new(auth),
+            auth_secret,
+            client_nonces: BTreeMap::new(),
             sessions: BTreeMap::new(),
             stream_sessions: BTreeMap::new(),
             keyed_sessions: BTreeMap::new(),
@@ -236,11 +260,16 @@ impl SimWorld {
             searches: BTreeMap::new(),
             pending_acks: BTreeMap::new(),
             auto_ack: true,
+            auto_output_credit: true,
+            pending_output_credits: BTreeMap::new(),
             client_decoders: BTreeMap::new(),
             wire_frames_decoded: 0,
             frames_verified: 0,
             keyed_commands_finished: 0,
             waits_completed: 0,
+            rows_replies_verified: 0,
+            program_statuses_seen: 0,
+            pty_pause_toggles: 0,
             trace_hash: 0xcbf2_9ce4_8422_2325,
         }
     }
@@ -293,10 +322,13 @@ impl SimWorld {
         self.sessions.insert(id, sess);
     }
 
-    /// Opens a client connection and completes the v2 `Hello` handshake via random-chunk framing.
+    /// Opens a client connection and completes the v2 `Hello` (and `Auth` if required) handshake
+    /// via random-chunk framing.
     pub fn connect_client(&mut self, conn: ConnId) {
-        let nonce = [0x42; 32];
-        self.broker.open_connection(conn, nonce, self.now).unwrap();
+        let server_nonce = [(conn.get() as u8).wrapping_add(0x42); 32];
+        let client_nonce = [(conn.get() as u8).wrapping_add(0x11); 32];
+        self.client_nonces.insert(conn, client_nonce);
+        self.broker.open_connection(conn, server_nonce, self.now).unwrap();
         self.client_decoders.insert(conn, FrameDecoder::new());
         self.send_client_msg(
             conn,
@@ -304,7 +336,7 @@ impl SimWorld {
             RequestId::from_raw(1),
             &ClientMsg::Hello {
                 protocol_version: PROTOCOL_VERSION,
-                client_nonce: [0x11; 32],
+                client_nonce,
                 client_name: format!("sim-{}", conn.get()),
             },
         );
@@ -472,15 +504,36 @@ impl SimWorld {
         }
     }
 
-    /// Runs a deterministic seeded chaos workload exercising frames, delayed acks, opposing-sign scrolls,
-    /// scrollback eviction, alt-screen, DEC 2026 holds, hostile forged/replayed marks, keyed vouched marks,
-    /// OSC 7501 status, incremental search, reactive waits, resizes, and raw output.
+    /// Flushes any delayed client `OutputCredit`s accumulated while `auto_output_credit == false`.
+    pub fn flush_pending_output_credits(&mut self) {
+        let pending = core::mem::take(&mut self.pending_output_credits);
+        for ((cid, nz), bytes) in pending {
+            if bytes == 0 {
+                continue;
+            }
+            let mut cr_wire = Vec::new();
+            ClientMsg::OutputCredit { bytes }
+                .encode_to_frame(nz.as_stream_id(), RequestId::PUSH, &mut cr_wire)
+                .unwrap();
+            let mut b_actions = Vec::new();
+            self.broker.feed_bytes(cid, &cr_wire, self.now, &mut b_actions);
+            self.process_broker_actions(b_actions);
+        }
+        self.pump_all_outbound();
+    }
+
+    /// Runs a deterministic seeded chaos workload exercising mutual HMAC auth, multi-client views,
+    /// soft-wrapped lines, delayed acks, `BACKPRESSURE_PTY`, `FetchRows` clamping, opposing-sign
+    /// scrolls, scrollback eviction, alt-screen, DEC 2026 holds, hostile forged/replayed marks,
+    /// keyed vouched marks, OSC 7501 status, incremental search, reactive waits, and resizes.
     pub fn run_chaos(seed: u64, steps: usize) -> SimReport {
-        let mut world = Self::new(seed);
+        let mut world = Self::with_auth(seed, AuthConfig::Required(AuthSecret::new([0x5A; 32])));
         let key = MarksKey::parse(b"0123456789abcdef0123456789abcdef").unwrap();
         let s1 = SessionId::new(1).unwrap();
         let c1 = ConnId::new(1).unwrap();
+        let c2 = ConnId::new(2).unwrap();
         let st1 = NonZeroStreamId::new(1).unwrap();
+        let st2 = NonZeroStreamId::new(1).unwrap();
 
         // Small scrollback limit (32) guarantees scrollback eviction occurs heavily under chaos!
         world.add_session_with_scrollback(
@@ -491,6 +544,7 @@ impl SimWorld {
             MarksMode::Keyed(key),
         );
         world.connect_client(c1);
+        world.connect_client(c2);
         world.send_client_msg(
             c1,
             StreamId::CONTROL,
@@ -510,6 +564,24 @@ impl SimWorld {
             },
         );
         world.send_client_msg(
+            c2,
+            StreamId::CONTROL,
+            RequestId::from_raw(2),
+            &ClientMsg::Attach {
+                session: s1,
+                stream_id: st2,
+                flags: SubFlags::from_bits(SubFlags::VIEW | SubFlags::RAW_OUTPUT | SubFlags::BACKPRESSURE_PTY).unwrap(),
+                initial_viewport: Some(ViewportHint {
+                    size: GridSize::new(40, 8).unwrap(),
+                    cell_px: CellPx { width: 8, height: 16 },
+                    visible: true,
+                    focused: false,
+                }),
+                initial_output_credit: 256,
+                initial_frame_credit: FrameCredit { max_frames: 2, max_bytes: 262_144 },
+            },
+        );
+        world.send_client_msg(
             c1,
             st1.as_stream_id(),
             RequestId::from_raw(3),
@@ -520,9 +592,14 @@ impl SimWorld {
         let mut mark_seq = 0u64;
         let mut in_alt = false;
         for step in 0..steps {
-            match world.rng.gen_range(12) {
+            match world.rng.gen_range(14) {
                 0 | 1 => {
-                    let line = format!("step-{step} needle-{}\r\n", world.rng.gen_range(100));
+                    // Mix short lines and soft-wrapped lines (> 40 cols) with `needle` crossing the wrap!
+                    let line = if step % 3 == 0 {
+                        format!("{:0>37}needle-wrap-{step}\r\n", step)
+                    } else {
+                        format!("step-{step} needle-{}\r\n", world.rng.gen_range(100))
+                    };
                     world.feed_pty(s1, line.as_bytes());
                 }
                 2 => {
@@ -610,12 +687,31 @@ impl SimWorld {
                     world.flush_pending_acks();
                 }
                 9 => {
-                    // OSC 7501 program status burst
+                    // Valid OSC 7501 program status burst (semicolon-separated for MockVt::parse_osc7501).
                     world.feed_pty(s1, b"\x1b]7501;state=working;app=build\x07\x1b]7501;state=done;app=build\x07");
                 }
                 10 => {
                     // Scroll down + needle
                     world.feed_pty(s1, b"\x1b[Ttop-needle\r\n");
+                }
+                11 => {
+                    // FetchRows including below-oldest clamping (H8) when scrollback has evicted.
+                    let epoch = world.sessions[&s1].vt().meta().epoch;
+                    req_seq += 1;
+                    world.send_client_msg(
+                        c1,
+                        st1.as_stream_id(),
+                        RequestId::from_raw(req_seq),
+                        &ClientMsg::FetchRows { epoch, from_line: 0, count: 16 },
+                    );
+                }
+                12 => {
+                    // Exercise BACKPRESSURE_PTY: withhold OutputCredit across a burst, then replenish.
+                    world.auto_output_credit = false;
+                    let burst = "bp-needle-".repeat(40) + "\r\n";
+                    world.feed_pty(s1, burst.as_bytes());
+                    world.auto_output_credit = true;
+                    world.flush_pending_output_credits();
                 }
                 _ => {
                     world.advance(150);
@@ -626,7 +722,9 @@ impl SimWorld {
 
         // Release any active DEC 2026 hold, flush acks & SearchFlush timers, and verify ALL oracles!
         world.auto_ack = true;
+        world.auto_output_credit = true;
         world.flush_pending_acks();
+        world.flush_pending_output_credits();
         world.advance(1_100);
         world.assert_views_match_ground_truth();
         world.assert_searches_match_ground_truth();
@@ -638,6 +736,9 @@ impl SimWorld {
             frames_verified: world.frames_verified,
             keyed_commands_finished: world.keyed_commands_finished,
             waits_completed: world.waits_completed,
+            rows_replies_verified: world.rows_replies_verified,
+            program_statuses_seen: world.program_statuses_seen,
+            pty_pause_toggles: world.pty_pause_toggles,
             trace_hash: world.trace_hash,
         }
     }
@@ -702,9 +803,13 @@ impl SimWorld {
                     self.broker.close_connection(conn, CloseReason::ClientFin, self.now, &mut extra);
                     self.process_broker_actions(extra);
                 }
+                BrokerAction::SetPtyPaused { .. } => {
+                    self.pty_pause_toggles += 1;
+                }
                 BrokerAction::CloseConn { conn, reason, .. } => {
                     let _ = reason;
                     self.client_decoders.remove(&conn);
+                    self.client_nonces.remove(&conn);
                     for sess in self.sessions.values_mut() {
                         sess.cancel_waiters_for_conn(conn);
                     }
@@ -747,6 +852,7 @@ impl SimWorld {
 
     fn process_session_effects(&mut self, sid: SessionId, effects: Vec<SessionEffect>) {
         let mut views_dirty = false;
+        let mut fg_verifies = Vec::new();
         for ef in effects {
             match ef {
                 SessionEffect::Send { conn, stream_id, attachment, req_id, priority, msg } => {
@@ -767,8 +873,24 @@ impl SimWorld {
                     self.process_broker_actions(b_actions);
                 }
                 SessionEffect::ViewsDirty => views_dirty = true,
+                SessionEffect::VerifyForeground { id, changed, .. } => fg_verifies.push((id, changed)),
                 _ => {}
             }
+        }
+        if !fg_verifies.is_empty() {
+            let mut follow = Vec::new();
+            if let Some(sess) = self.sessions.get_mut(&sid) {
+                for (id, changed) in fg_verifies {
+                    sess.apply_status_confirmation(
+                        &id,
+                        changed,
+                        apack_proto::types::Confirmed::Matched,
+                        self.now,
+                        &mut follow,
+                    );
+                }
+            }
+            self.process_session_effects(sid, follow);
         }
         if views_dirty {
             if self.sessions.get(&sid).is_some_and(|s| !s.is_alive()) {
@@ -823,8 +945,22 @@ impl SimWorld {
                     self.wire_frames_decoded += 1;
                     self.record_trace_hash(hdr.msg_type);
 
-                    // Inspect invariants and send FrameAck / OutputCredit from the simulated client.
+                    // Inspect invariants and send AuthProof / FrameAck / OutputCredit from the simulated client.
                     match &msg {
+                        BrokerMsg::HelloOk { auth_required: true, server_nonce, .. } => {
+                            if let (Some(secret), Some(c_nonce)) =
+                                (self.auth_secret.as_ref(), self.client_nonces.get(&cid))
+                            {
+                                let hmac = compute_client_proof(secret, c_nonce, server_nonce);
+                                let mut auth_wire = Vec::new();
+                                ClientMsg::AuthProof { hmac }
+                                    .encode_to_frame(StreamId::CONTROL, RequestId::from_raw(1), &mut auth_wire)
+                                    .unwrap();
+                                let mut b_actions = Vec::new();
+                                self.broker.feed_bytes(cid, &auth_wire, self.now, &mut b_actions);
+                                self.process_broker_actions(b_actions);
+                            }
+                        }
                         BrokerMsg::Frame(frame) => {
                             let nz = NonZeroStreamId::new(hdr.stream_id.raw()).unwrap();
                             if let Some(view) = self.views.get_mut(&(cid, nz)) {
@@ -880,13 +1016,39 @@ impl SimWorld {
                             }
                         }
                         BrokerMsg::Output { text } => {
-                            let mut cr_wire = Vec::new();
-                            ClientMsg::OutputCredit { bytes: text.len() as u32 }
-                                .encode_to_frame(hdr.stream_id, RequestId::PUSH, &mut cr_wire)
-                                .unwrap();
-                            let mut b_actions = Vec::new();
-                            self.broker.feed_bytes(cid, &cr_wire, self.now, &mut b_actions);
-                            self.process_broker_actions(b_actions);
+                            if self.auto_output_credit {
+                                let mut cr_wire = Vec::new();
+                                ClientMsg::OutputCredit { bytes: text.len() as u32 }
+                                    .encode_to_frame(hdr.stream_id, RequestId::PUSH, &mut cr_wire)
+                                    .unwrap();
+                                let mut b_actions = Vec::new();
+                                self.broker.feed_bytes(cid, &cr_wire, self.now, &mut b_actions);
+                                self.process_broker_actions(b_actions);
+                            } else if let Some(nz) = NonZeroStreamId::new(hdr.stream_id.raw()) {
+                                *self.pending_output_credits.entry((cid, nz)).or_insert(0) += text.len() as u32;
+                            }
+                        }
+                        BrokerMsg::Rows { epoch, rows, .. } => {
+                            if let Some(nz) = NonZeroStreamId::new(hdr.stream_id.raw())
+                                && let Some(&sid) = self.stream_sessions.get(&(cid, nz))
+                                && let Some(sess) = self.sessions.get(&sid)
+                                && sess.vt().meta().epoch == *epoch
+                            {
+                                let oldest = sess.vt().meta().oldest_line();
+                                for row in rows {
+                                    assert!(
+                                        row.line >= oldest,
+                                        "RowsReply returned evicted line {} < {oldest}",
+                                        row.line
+                                    );
+                                    let expected = sess.vt().line_text(row.line).unwrap_or("").trim_end_matches(' ');
+                                    assert_eq!(row.text, expected, "RowsReply row {} diverged from MockVt", row.line);
+                                }
+                                self.rows_replies_verified += 1;
+                            }
+                        }
+                        BrokerMsg::ProgramStatus(_) | BrokerMsg::ProgramStatusCleared { .. } => {
+                            self.program_statuses_seen += 1;
                         }
                         BrokerMsg::Waited { outcome } => {
                             assert!(matches!(outcome, WaitOutcome::Met | WaitOutcome::Timeout | WaitOutcome::Exited));

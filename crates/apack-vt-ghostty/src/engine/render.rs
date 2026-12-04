@@ -10,7 +10,7 @@ use ghostty_vt_rs_sys as sys;
 use crate::image_store::encode_png_pixels;
 use crate::input::query_mode;
 use crate::rows::VirtualImageInfo;
-use crate::{KITTY_TRANSFER_MAX_BYTES, MAX_FEED_SLICE_BYTES, MAX_IMAGE_PLACEMENTS, escape_capped_len};
+use crate::{KITTY_TRANSFER_MAX_BYTES, MAX_FEED_SLICE_BYTES, MAX_IMAGE_PLACEMENTS, feed_slice_len};
 
 use super::ffi_queries::{
     copy_kitty_pixels, handle_at_ground, hash_viewport_row, placement_counts, placement_total, query_alt_screen,
@@ -686,10 +686,13 @@ impl GhosttyEngine {
             return;
         };
         let mut total: usize = counts.values().sum();
+        // Evict with hysteresis down to 3/4 of the cap so 1-placement-per-image floods amortize
+        // scans across >= 1,024 placements rather than rescanning every command.
+        let target = MAX_IMAGE_PLACEMENTS * 3 / 4;
         let mut by_count: Vec<(u32, usize)> = counts.into_iter().collect();
         by_count.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         for (image_id, placements) in by_count {
-            if total <= MAX_IMAGE_PLACEMENTS {
+            if total <= target {
                 break;
             }
             let delete = format!("\x1b_Ga=d,d=i,i={image_id},q=2\x1b\\");
@@ -762,16 +765,20 @@ impl GhosttyEngine {
             if rest.is_empty() || entered_apc || allowed == 0 {
                 break;
             }
+            let at_ground = handle_at_ground(self.handle);
             let window = &rest[..rest.len().min(allowed).min(MAX_FEED_SLICE_BYTES)];
-            let window = &window[..escape_capped_len(window)];
+            let window = &window[..feed_slice_len(window, at_ground)];
             let screen = usize::from(self.alt_screen);
-            // An APC just opened is classified by its first byte, before it is written.
+            // An APC just opened is classified by its first non-passed-over byte (`0x98 | 0x9e..=0xff`
+            // are silently discarded by `libghostty-vt` inside `apc_string`), before it is written.
             let mut cmd_offset = 0usize;
-            if self.kitty.apc == ApcState::Opened {
-                if window[0] == b'G' {
+            if self.kitty.apc == ApcState::Opened
+                && let Some(pos) = window.iter().position(|&b| !super::is_apc_passed_over(b))
+            {
+                if window[pos] == b'G' {
                     self.kitty.apc = ApcState::Kitty;
                     self.kitty.cmd.reset();
-                    cmd_offset = 1;
+                    cmd_offset = pos + 1;
                 } else {
                     self.kitty.apc = ApcState::Other;
                 }
@@ -780,7 +787,7 @@ impl GhosttyEngine {
             // Placements over the cap, or a transfer to end on either screen, wait for ground.
             let wait_ground =
                 self.placement_cap_pending.iter().any(|&p| p) || self.kitty.abort_pending.iter().any(|&p| p);
-            let boundaries = if wait_ground && !handle_at_ground(self.handle) {
+            let boundaries = if wait_ground && !at_ground {
                 base_boundaries | sys::TerminalBoundary::GROUND
             } else {
                 base_boundaries
@@ -810,7 +817,9 @@ impl GhosttyEngine {
             total_consumed = total_consumed.saturating_add(consumed);
             last_slice = consumed;
             if region == ApcState::Kitty {
-                self.kitty.cmd.feed(&window[cmd_offset..consumed]);
+                if let Some(hdr) = window.get(cmd_offset..consumed) {
+                    self.kitty.cmd.feed(hdr);
+                }
                 let bytes = &mut self.kitty.bytes[screen];
                 *bytes = bytes.saturating_add(consumed as u64);
                 if *bytes > KITTY_TRANSFER_MAX_BYTES && self.allow_images {
@@ -818,6 +827,8 @@ impl GhosttyEngine {
                 }
             }
             let hit_apc_start = res == sys::Result::SUCCESS && (stop.reached & sys::TerminalBoundary::APC_START) != 0;
+            // `libghostty-vt` maps `_`/`0x9f` (APC), `X`/`0x98` (SOS), and `^`/`0x9e` (PM) all to
+            // the same `apc_string` handler and executes Kitty commands inside all three.
             let completed_transmit = if hit_apc_start {
                 self.kitty.apc = ApcState::Opened;
                 None

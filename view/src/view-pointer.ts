@@ -160,6 +160,9 @@ export class PointerController {
 
   releaseOnUnmount(): void {
     this.cachedBox = null
+    this.painted = null
+    for (const cancel of this.dwelling.values()) cancel()
+    this.dwelling.clear()
     this.resetHover()
     this.thumbRelease?.()
     const pressed = this.pressed
@@ -474,7 +477,9 @@ export class PointerController {
     drag.at = time
     const top = this.host.viewport.top
     this.host.scrollBy((this.beyond(drag.point) * elapsed * DRAG_LINES_PER_SECOND) / 1000)
+    if (this.dragScroll !== drag) return
     this.host.selection.extendTo(this.positionOf(drag.point))
+    if (this.dragScroll !== drag) return
     if (elapsed > 0 && this.host.viewport.top === top) {
       this.dragScroll = null
       return
@@ -491,17 +496,20 @@ export class PointerController {
     if (this.host.frame()?.modes.mouse && !event.shiftKey && this.host.viewport.following) event.preventDefault()
   }
 
-  /** The cell under `point` in the last painted frame, or `null` before anything was painted. */
+  /** The cell under `point` in the last painted frame, or `null` when out of bounds or before paint. */
   private paintedPositionOf(point: Point): CellPos | null {
     const painted = this.painted
-    if (!painted || painted.lines.length === 0) return null
+    const cols = this.host.columns()
+    const rows = this.host.rows()
+    if (!painted || painted.lines.length === 0 || cols <= 0 || rows <= 0) return null
     const { cellWidth, cellHeight } = this.host.painter.metrics
+    if (!(cellWidth > 0) || !(cellHeight > 0)) return null
     const { x, y } = this.pointIn(point)
+    if (!(x >= 0) || !(y >= 0) || y >= rows * cellHeight) return null
+    const col = Math.floor(x / cellWidth)
     const row = Math.floor(y / cellHeight + painted.offset)
-    return {
-      line: painted.lines[Math.max(0, Math.min(row, painted.lines.length - 1))]!,
-      col: Math.max(0, Math.min(Math.floor(x / cellWidth), Math.max(0, this.host.columns() - 1))),
-    }
+    if (!(col >= 0 && col < cols && row >= 0 && row < painted.lines.length)) return null
+    return { line: painted.lines[row]!, col }
   }
 
   /** The link drawn under `point` in the last painted frame, resolved from painted rows alone. */

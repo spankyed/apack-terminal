@@ -19,6 +19,7 @@ export class SearchController {
   private matchCase = false
   private matches: CellSpan[] = []
   private moreMatches = false
+  private clientTruncated = false
   private currentMatch = -1
   private finding = 0
   private matchVersion = 0
@@ -92,6 +93,7 @@ export class SearchController {
     this.sinkSnapshots.clear()
     this.matches = []
     this.moreMatches = false
+    this.clientTruncated = false
     this.currentMatch = -1
     this.matchVersion += 1
     this.host.onFound(this.found)
@@ -125,18 +127,25 @@ export class SearchController {
     const epoch = this.host.epoch()
     if (epoch >= 0 && snapshot.epoch !== epoch) return
     const sorted = sortMatchesNewestFirst(snapshot.matches)
-    this.replace(sorted.slice(0, MATCH_HIGHLIGHTS), snapshot.truncated || sorted.length > MATCH_HIGHLIGHTS)
+    this.clientTruncated = sorted.length > MATCH_HIGHLIGHTS
+    this.replace(sorted.slice(0, MATCH_HIGHLIGHTS), snapshot.truncated || this.clientTruncated)
   }
 
   applyDelta(patch: SearchPatch): void {
     if (this.needle === '') return
     const epoch = this.host.epoch()
     if (epoch >= 0 && patch.epoch !== epoch) return
-    const kept = this.matches.filter(
-      (m) => m.end.line < patch.fromLine || m.start.line >= patch.toLine,
-    )
+    if (patch.fromLine >= patch.toLine && patch.added.length === 0) {
+      const more = patch.truncated || this.clientTruncated
+      if (more !== this.moreMatches) this.replace(this.matches, more)
+      return
+    }
+    const kept = patch.fromLine >= patch.toLine
+      ? this.matches
+      : this.matches.filter((m) => m.end.line < patch.fromLine || m.start.line >= patch.toLine)
     const merged = sortMatchesNewestFirst([...kept, ...patch.added])
-    this.replace(merged.slice(0, MATCH_HIGHLIGHTS), patch.truncated || merged.length > MATCH_HIGHLIGHTS)
+    this.clientTruncated = merged.length > MATCH_HIGHLIGHTS
+    this.replace(merged.slice(0, MATCH_HIGHLIGHTS), patch.truncated || this.clientTruncated)
   }
 
   /** Replaces the held matches, keeping the current one current when it is still there. */
@@ -170,6 +179,7 @@ export class SearchController {
     // immediately pushes a fresh `SearchMatches` for the new epoch.
     this.matches = []
     this.moreMatches = false
+    this.clientTruncated = false
     this.currentMatch = -1
     this.matchVersion += 1
     return hadMatches

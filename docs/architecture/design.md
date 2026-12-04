@@ -83,14 +83,16 @@ Repeatable throughput, frame-budget, scrollback, WAL, and proxy-RTT benchmarks l
     is not read again that turn, and the backlog is fed first next turn. A slice costing more than
     `500 µs` shrinks the session's next slices to fit that at the rate it showed (down to one byte),
     and cheap slices double them back, so a turn overruns the budget by at most one slice. A slice
-    also ends before its fifth `ESC` (`MAX_FEED_SLICE_ESCAPES`): every sequence leaves ground with
-    an `ESC`, so a slice runs at most four sequences, each bounded by its own cap, however cheap the
-    output before it was (sizing alone let 64 bytes of text grow the slice back for 4 KiB of
-    `DECCOLM`, hundreds of reflows in one slice). Where a slice is cut never changes the terminal:
-    `libghostty-vt` parses every byte as it would in one write. A session
-    that exits ends once its backlog is fed, and its PTY's tail is read only behind it. No option in
-    the shipped `libghostty-vt` headers pins mode 40 off (`MODE_DEFAULT` sets a reset default the
-    program can still change); pinning it would need an upstream option.
+    also ends before its third `ESC` (`MAX_FEED_SLICE_ESCAPES = 2`), and stops before the second
+    `ESC` when the first escape sequence is a DEC private CSI (`?`) (or before the first `ESC` at
+    index > 0 when off ground), so no slice can chain costly control sequences however cheap the
+    output before it was. After each slice, `reconcile_pty_size_divergence`
+    (`crates/apack-vt-ghostty/src/engine/mod.rs`) disarms DEC mode 40 (`ALLOW_80_132_MODE`) and
+    restores broker-authoritative geometry via `ghostty_terminal_resize` (emitting
+    `VtEvent::EpochChanged`), so untrusted PTY output cannot lock the grid into `DECCOLM`
+    80/132-column reflow storms. Where a slice is cut never changes the terminal: `libghostty-vt`
+    parses every byte as it would in one write. A session that exits ends once its backlog is fed,
+    and its PTY's tail is read only behind it.
   - **Replays keep to the same budget:** a recording can hold output just as costly, and a client
     chooses which recording a `Rewind`, `Seek` or `Spawn { restore_from }` replays, so only the
     keyframe is restored in the command's turn. The records after it are fed by the shard at the start
@@ -254,31 +256,29 @@ Everything written into a PTY is treated as **hostile untrusted bytes**:
   memory figures count pixels only, and the only deletion that reaches them without an id is an id
   range (`a=d,d=R`) that deletes every image. Bounding them needs an image-count limit, or overhead
   charged to the storage limit, in `libghostty-vt`.
-- **Chunked Kitty transfers:** `libghostty-vt` buffers a chunked transfer (`m=1`) without charging it
-  to the storage limit and exposes neither its size nor a limit for it (it keeps about 400 MB per
-  screen). The engine always stops its writes at APC starts and ends, reads each APC's first byte
-  (`G` for a Kitty command; no keys are read), and counts the Kitty APC bytes each screen is written
-  until its stored image bytes change (an image stored or deleted ends a load), a full reset (RIS),
-  or the engine ends the transfer. Past `KITTY_TRANSFER_MAX_BYTES` (about `90.7 MiB`: the base64
-  size of the `64 MiB` storage limit plus a sixteenth for the chunks' keys), which no image that fits
-  the storage limit can reach, it writes an empty final chunk (`m=0`) at ground, which makes the
-  library release the buffer. A screen switch does not end the other screen's load in the library,
-  so each screen keeps its own count. The count can only overstate a transfer (a same-size image
-  replaced keeps it), so a program sending that much Kitty data with no change in what is stored
-  could lose one transfer each time it passes the limit. Each terminal allocates through its own
-  allocator backed by Rust's (`engine/alloc.rs`, no `remap`): with the library's default allocator,
-  the buffers of ended transfers kept adding to resident memory (+443 MB after 587 MB of transfer),
-  where now they are reused (+228 MB, flat).
+- **Chunked Kitty transfers & zlib/allocation caps:** `libghostty-vt` buffers a chunked transfer (`m=1`)
+  without charging it to the storage limit and exposes neither its size nor a limit for it (it keeps about
+  400 MB per screen). The engine always stops its writes at APC starts and ends, streams each Kitty APC's
+  `a=` and `m=` control keys through `KittyCmd`, tracks per-screen Kitty transfer bytes, and aborts
+  transfers that exceed `KITTY_TRANSFER_MAX_BYTES` (about `90.7 MiB`: the base64 size of the `64 MiB`
+  storage limit plus a sixteenth for keys) by writing an empty final chunk (`m=0`) at ground so the library
+  releases its buffer. A screen switch does not end the other screen's load in the library, so each screen
+  keeps its own count. Each live terminal allocates through its own `CappedAllocator` (`engine/alloc.rs`,
+  no `remap`) bounded by `LIVE_TERMINAL_MAX_BYTES` (`512 MiB`) total and `LIVE_ALLOC_MAX_BYTES` (`112 MiB`)
+  per allocation, so `o=z` zlib bombs or large allocations fail cleanly instead of spiking RSS and ended
+  transfer buffers are reused, while `decode_png_into` (`image_store.rs`) enforces PNG pixel and byte
+  limits before decoding.
 - **The engine's own Kitty commands replay as they were written:** a recording holds what the engine was
   fed, not the deletes and endings it writes itself; replaying recomputes them, and lands them at the same
   place in the output however it is cut into feeds and slices (a recording joins and cuts output its own
   way): every Kitty command ends a slice (APC starts and ends are always stops), so each check runs right
   after the command that can pass a limit, and what waits for ground is written at the first ground after
   it. What the engine counts of a transfer in flight is engine state the library's snapshot does not
-  hold, so `export_snapshot` appends it as a trailer (each screen's count, the screen whose transfer is
-  to be ended, and where the parser is relative to APC strings), and `restore_snapshot` counts on from it:
-  a terminal restored from a keyframe ends a transfer where the live one did. A snapshot without the
-  trailer restores with nothing counted.
+  hold, so `export_snapshot` appends a fixed `KITTY_TRAILER_LEN = 30`-byte `KittyTrailer` (both screens'
+  transfer byte counts, a per-screen `abort_pending` mask, `ApcState`, the in-flight `KittyCmd`
+  header-parser state, and magic `APKKTX2\0`), and `restore_snapshot` counts on from it: a terminal
+  restored from a keyframe ends a transfer where the live one did. A snapshot without the trailer restores
+  with nothing counted.
 - **Lazily synced image cache & content-addressed `ImageStore` (`256 MiB` LRU cap):** `GhosttyEngine` syncs
   decoded Kitty image metadata into its bounded local cache when images, rows or blobs are next read after
   an image changed (once per frame or `images()` call, not per feed), reading placements through the

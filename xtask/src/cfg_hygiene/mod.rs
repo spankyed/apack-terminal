@@ -20,7 +20,7 @@ mod tests;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use inspect::{inspect_windows_construct, skip_attached_construct};
+use inspect::{external_mod_name, inspect_windows_construct, skip_attached_construct};
 use lexer::{Tok, TokKind, tokenize};
 
 /// Production source trees scanned relative to the repository root.
@@ -37,6 +37,20 @@ pub struct Violation {
     pub reason: String,
 }
 
+/// An external (non-inline) `#[cfg(windows)] mod <name>;` declaration whose target file must be
+/// listed in `.cargo/windows-only` so Windows mutation CI covers it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalWindowsMod {
+    /// 1-based line number of the `#[cfg(...)]` / `#[cfg_attr(...)]` attribute or `mod` declaration.
+    pub line: usize,
+    /// Module identifier name.
+    pub name: String,
+    /// Optional `#[path = "..."]` or `#[cfg_attr(..., path = "...")]` override attached to the `mod`.
+    pub explicit_path: Option<String>,
+    /// Enclosing inline `mod <outer> { ... }` scope names.
+    pub mod_scope: Vec<String>,
+}
+
 /// Summary of scanning one Rust source file.
 #[derive(Debug, Default)]
 pub struct ScanResult {
@@ -44,6 +58,8 @@ pub struct ScanResult {
     pub cfg_attrs_seen: usize,
     /// Violations discovered in this file.
     pub violations: Vec<Violation>,
+    /// External Windows-only `mod <name>;` declarations to validate against `.cargo/windows-only`.
+    pub external_windows_mods: Vec<ExternalWindowsMod>,
 }
 
 /// Checks every production `.rs` file outside `.cargo/windows-only` for mutable Windows-only logic.
@@ -64,14 +80,23 @@ pub fn check(root: &Path) -> Result<(), String> {
 
     for file in &files {
         let rel = normalize_rel_path(file.strip_prefix(root).unwrap_or(file));
+        let source = std::fs::read_to_string(file).map_err(|e| format!("{rel}: {e}"))?;
         if windows_only.contains(&rel) {
+            // Even inside an allowlisted `.cargo/windows-only` file, any non-test external
+            // `mod <child>;` inherits Windows-only compilation and must also be allowlisted.
+            let res = scan_source_inner(&rel, &source, true);
+            for ext_mod in res.external_windows_mods {
+                validate_external_windows_mod(root, &rel, &ext_mod, &windows_only, &mut violations);
+            }
             continue;
         }
-        let source = std::fs::read_to_string(file).map_err(|e| format!("{rel}: {e}"))?;
         let res = scan_source(&rel, &source);
         scanned_files += 1;
         cfg_attrs_seen += res.cfg_attrs_seen;
         violations.extend(res.violations);
+        for ext_mod in res.external_windows_mods {
+            validate_external_windows_mod(root, &rel, &ext_mod, &windows_only, &mut violations);
+        }
     }
 
     if scanned_files == 0 || cfg_attrs_seen == 0 {
@@ -99,7 +124,89 @@ pub fn check(root: &Path) -> Result<(), String> {
 }
 
 fn normalize_rel_path(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
+    let mut parts: Vec<String> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                parts.pop();
+            }
+            std::path::Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
+            _ => {}
+        }
+    }
+    if parts.is_empty() { path.to_string_lossy().replace('\\', "/") } else { parts.join("/") }
+}
+
+fn resolve_external_mod_candidates(
+    parent_rel: &str,
+    mod_scope: &[String],
+    name: &str,
+    explicit_path: Option<&str>,
+) -> Vec<String> {
+    let parent_path = Path::new(parent_rel);
+    let parent_dir = parent_path.parent().unwrap_or_else(|| Path::new(""));
+    let file_name = parent_path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let base_dir = if matches!(file_name, "lib.rs" | "main.rs" | "mod.rs") {
+        parent_dir.to_path_buf()
+    } else {
+        let stem = parent_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        parent_dir.join(stem)
+    };
+    if let Some(p) = explicit_path {
+        let mut dir = if mod_scope.is_empty() { parent_dir.to_path_buf() } else { base_dir };
+        for s in mod_scope {
+            dir.push(s);
+        }
+        return vec![normalize_rel_path(&dir.join(p))];
+    }
+    let mut dir = base_dir;
+    for s in mod_scope {
+        dir.push(s);
+    }
+    vec![normalize_rel_path(&dir.join(format!("{name}.rs"))), normalize_rel_path(&dir.join(name).join("mod.rs"))]
+}
+
+fn validate_external_windows_mod(
+    root: &Path,
+    parent_rel: &str,
+    ext_mod: &ExternalWindowsMod,
+    windows_only: &HashSet<String>,
+    violations: &mut Vec<Violation>,
+) {
+    let candidates = resolve_external_mod_candidates(
+        parent_rel,
+        &ext_mod.mod_scope,
+        &ext_mod.name,
+        ext_mod.explicit_path.as_deref(),
+    );
+    let existing: Vec<&String> = candidates.iter().filter(|rel| root.join(rel).is_file()).collect();
+    if existing.is_empty() {
+        if !candidates.iter().any(|c| windows_only.contains(c)) {
+            violations.push(Violation {
+                path: parent_rel.to_owned(),
+                line: ext_mod.line,
+                reason: format!(
+                    "external Windows-only module `mod {};` target ({}) is not listed in .cargo/windows-only",
+                    ext_mod.name,
+                    candidates.join(" or ")
+                ),
+            });
+        }
+        return;
+    }
+    for rel in existing {
+        if !windows_only.contains(rel) {
+            violations.push(Violation {
+                path: parent_rel.to_owned(),
+                line: ext_mod.line,
+                reason: format!(
+                    "external Windows-only module `mod {};` resolves to `{rel}`, which is not listed in .cargo/windows-only",
+                    ext_mod.name
+                ),
+            });
+        }
+    }
 }
 
 fn is_skipped_path(rel: &str) -> bool {
@@ -171,32 +278,69 @@ fn find_matching_delim(tokens: &[Tok], open_idx: usize, open: &str, close: &str)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CfgKind {
-    NotCfg,
-    Test,
-    WindowsOnly,
-    Other,
+enum Tri {
+    True,
+    False,
+    Unknown,
 }
 
-fn classify_attr(inner: &[Tok]) -> CfgKind {
-    if inner.len() == 1 && inner[0].is_ident("test") {
-        return CfgKind::Test;
+impl Tri {
+    fn from_bool(b: bool) -> Self {
+        if b { Self::True } else { Self::False }
     }
+
+    fn not(self) -> Self {
+        match self {
+            Self::True => Self::False,
+            Self::False => Self::True,
+            Self::Unknown => Self::Unknown,
+        }
+    }
+
+    fn and(self, rhs: Self) -> Self {
+        match (self, rhs) {
+            (Self::False, _) | (_, Self::False) => Self::False,
+            (Self::True, Self::True) => Self::True,
+            _ => Self::Unknown,
+        }
+    }
+
+    fn or(self, rhs: Self) -> Self {
+        match (self, rhs) {
+            (Self::True, _) | (_, Self::True) => Self::True,
+            (Self::False, Self::False) => Self::False,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TargetEnv {
+    windows: bool,
+    unix: bool,
+    linux: bool,
+    test: bool,
+}
+
+const WIN_PROD: TargetEnv = TargetEnv { windows: true, unix: false, linux: false, test: false };
+const WIN_TEST: TargetEnv = TargetEnv { windows: true, unix: false, linux: false, test: true };
+const LINUX_PROD: TargetEnv = TargetEnv { windows: false, unix: true, linux: true, test: false };
+const LINUX_TEST: TargetEnv = TargetEnv { windows: false, unix: true, linux: true, test: true };
+
+fn extract_cfg_pred(inner: &[Tok]) -> Option<&[Tok]> {
     if inner.len() >= 3
         && inner[0].is_ident("cfg")
         && inner[1].is_punct("(")
         && let Some(close) = find_matching_delim(inner, 1, "(", ")")
     {
-        let pred = &inner[2..close];
-        if pred_mentions_active_test(pred) {
-            return CfgKind::Test;
-        }
-        if pred_is_windows_only(pred) {
-            return CfgKind::WindowsOnly;
-        }
-        return CfgKind::Other;
+        Some(&inner[2..close])
+    } else {
+        None
     }
-    CfgKind::NotCfg
+}
+
+fn is_test_attr(inner: &[Tok]) -> bool {
+    inner.len() == 1 && inner[0].is_ident("test")
 }
 
 fn split_top_level_commas(tokens: &[Tok]) -> Vec<&[Tok]> {
@@ -231,59 +375,100 @@ fn unwrap_call<'a>(tokens: &'a [Tok], name: &str) -> Option<&'a [Tok]> {
     }
 }
 
-fn pred_mentions_active_test(pred: &[Tok]) -> bool {
-    if pred.len() == 1 && pred[0].is_ident("test") {
-        return true;
-    }
-    if unwrap_call(pred, "not").is_some() {
-        return false;
-    }
-    if let Some(args) = unwrap_call(pred, "all").or_else(|| unwrap_call(pred, "any")) {
-        return split_top_level_commas(args).into_iter().any(pred_mentions_active_test);
-    }
-    false
-}
-
-/// Returns true when `pred` always evaluates to true on Unix/Linux (so `not(pred)` never compiles on Unix).
-fn pred_holds_on_unix(pred: &[Tok]) -> bool {
-    if pred.len() == 1 && pred[0].is_ident("unix") {
-        return true;
+fn eval_pred(pred: &[Tok], env: TargetEnv) -> Tri {
+    if pred.len() == 1 {
+        if pred[0].is_ident("windows") {
+            return Tri::from_bool(env.windows);
+        }
+        if pred[0].is_ident("unix") {
+            return Tri::from_bool(env.unix);
+        }
+        if pred[0].is_ident("test") {
+            return Tri::from_bool(env.test);
+        }
+        return Tri::Unknown;
     }
     if pred.len() == 3
-        && pred[0].is_ident("target_family")
         && pred[1].is_punct("=")
-        && matches!(&pred[2].kind, TokKind::StringLit(s) if s == "unix")
+        && let TokKind::StringLit(val) = &pred[2].kind
     {
-        return true;
-    }
-    if let Some(args) = unwrap_call(pred, "any") {
-        return split_top_level_commas(args).into_iter().any(pred_holds_on_unix);
-    }
-    false
-}
-
-fn pred_is_windows_only(pred: &[Tok]) -> bool {
-    if pred.len() == 1 && pred[0].is_ident("windows") {
-        return true;
-    }
-    if pred.len() == 3
-        && (pred[0].is_ident("target_os") || pred[0].is_ident("target_family"))
-        && pred[1].is_punct("=")
-        && matches!(&pred[2].kind, TokKind::StringLit(s) if s == "windows")
-    {
-        return true;
+        if pred[0].is_ident("target_os") {
+            return Tri::from_bool(match val.as_str() {
+                "windows" => env.windows,
+                "linux" => env.linux,
+                _ => false,
+            });
+        }
+        if pred[0].is_ident("target_family") {
+            return Tri::from_bool(match val.as_str() {
+                "windows" => env.windows,
+                "unix" => env.unix,
+                _ => false,
+            });
+        }
+        if pred[0].is_ident("target_env") {
+            return Tri::from_bool(match val.as_str() {
+                "msvc" => env.windows,
+                "gnu" => env.linux,
+                _ => false,
+            });
+        }
+        if pred[0].is_ident("target_arch") {
+            return Tri::from_bool(val == "x86_64");
+        }
+        if pred[0].is_ident("target_pointer_width") {
+            return Tri::from_bool(val == "64");
+        }
+        if pred[0].is_ident("target_endian") {
+            return Tri::from_bool(val == "little");
+        }
+        return Tri::Unknown;
     }
     if let Some(inner) = unwrap_call(pred, "not") {
-        return pred_holds_on_unix(inner);
+        return eval_pred(inner, env).not();
     }
     if let Some(args) = unwrap_call(pred, "all") {
-        return split_top_level_commas(args).into_iter().any(pred_is_windows_only);
+        return split_top_level_commas(args).into_iter().fold(Tri::True, |acc, p| acc.and(eval_pred(p, env)));
     }
     if let Some(args) = unwrap_call(pred, "any") {
-        let parts = split_top_level_commas(args);
-        return !parts.is_empty() && parts.into_iter().all(pred_is_windows_only);
+        return split_top_level_commas(args).into_iter().fold(Tri::False, |acc, p| acc.or(eval_pred(p, env)));
     }
-    false
+    Tri::Unknown
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CfgKind {
+    NotCfg,
+    Test,
+    WindowsOnly,
+    Other,
+}
+
+/// Classifies the conjunction of all `#[cfg(...)]` predicates (and optional `#[test]`) on a single
+/// item, block, or module using 3-valued logic across Windows/Linux production & test targets.
+fn classify_cfg_group(preds: &[&[Tok]], has_test_attr: bool) -> CfgKind {
+    if has_test_attr {
+        return CfgKind::Test;
+    }
+    if preds.is_empty() {
+        return CfgKind::NotCfg;
+    }
+    let eval_all = |env: TargetEnv| preds.iter().fold(Tri::True, |acc, p| acc.and(eval_pred(p, env)));
+    let win_prod = eval_all(WIN_PROD);
+    let linux_prod = eval_all(LINUX_PROD);
+    let win_test = eval_all(WIN_TEST);
+    let linux_test = eval_all(LINUX_TEST);
+
+    // Compiles ONLY when `cfg(test)` is active (never in Windows or Linux production).
+    if win_prod == Tri::False && linux_prod == Tri::False && (win_test != Tri::False || linux_test != Tri::False) {
+        return CfgKind::Test;
+    }
+    // Can compile in Windows production, while NEVER compiling in Linux production or Linux tests
+    // (so Linux mutation testing never mutates it).
+    if win_prod != Tri::False && linux_prod == Tri::False && linux_test == Tri::False {
+        return CfgKind::WindowsOnly;
+    }
+    CfgKind::Other
 }
 
 /// Advances from inside an enclosing `{ ... }` block to just past its closing `}`.
@@ -306,10 +491,16 @@ fn skip_to_enclosing_brace_end(tokens: &[Tok], start: usize) -> usize {
 
 /// Scans a single Rust source file for mutable `#[cfg(windows)]` / `#[cfg(not(unix))]` sites.
 pub fn scan_source(rel_path: &str, source: &str) -> ScanResult {
+    scan_source_inner(rel_path, source, false)
+}
+
+fn scan_source_inner(rel_path: &str, source: &str, file_is_windows_only: bool) -> ScanResult {
     let tokens = tokenize(source);
     let mut result = ScanResult::default();
     let mut i = 0usize;
     let mut brace_depth = 0usize;
+    let mut mod_scope: Vec<(String, usize)> = Vec::new();
+    let scope_names = |scope: &[(String, usize)]| -> Vec<String> { scope.iter().map(|(n, _)| n.clone()).collect() };
 
     while i < tokens.len() {
         if tokens[i].is_punct("{") {
@@ -319,8 +510,33 @@ pub fn scan_source(rel_path: &str, source: &str) -> ScanResult {
         }
         if tokens[i].is_punct("}") {
             brace_depth = brace_depth.saturating_sub(1);
+            while mod_scope.last().is_some_and(|(_, d)| *d > brace_depth) {
+                mod_scope.pop();
+            }
             i += 1;
             continue;
+        }
+
+        // Track inline `mod <name> { ... }` scopes for resolving nested external `mod` targets.
+        if tokens[i].is_ident("mod")
+            && let Some(TokKind::Ident(mod_name)) = tokens.get(i + 1).map(|t| &t.kind)
+        {
+            if tokens.get(i + 2).is_some_and(|t| t.is_punct("{")) {
+                mod_scope.push((mod_name.clone(), brace_depth + 1));
+                brace_depth += 1;
+                i += 3;
+                continue;
+            }
+            if file_is_windows_only && tokens.get(i + 2).is_some_and(|t| t.is_punct(";")) {
+                result.external_windows_mods.push(ExternalWindowsMod {
+                    line: tokens[i].line,
+                    name: mod_name.clone(),
+                    explicit_path: None,
+                    mod_scope: scope_names(&mod_scope),
+                });
+                i += 3;
+                continue;
+            }
         }
 
         let Some(attr) = parse_attr(&tokens, i) else {
@@ -328,78 +544,188 @@ pub fn scan_source(rel_path: &str, source: &str) -> ScanResult {
             continue;
         };
 
-        let kind = classify_attr(attr.inner);
-        if kind != CfgKind::NotCfg && !matches!(attr.inner, [t] if t.is_ident("test")) {
-            result.cfg_attrs_seen += 1;
-        }
-
         if attr.is_inner {
-            match kind {
+            // Collect consecutive stacked inner `#![...]` attributes so conjunctions like
+            // `#![cfg(not(test))] #![cfg(any(test, windows))]` are evaluated together.
+            let mut inner_preds = Vec::new();
+            let mut first_cfg_line = None;
+            let mut has_test = is_test_attr(attr.inner);
+            if let Some(pred) = extract_cfg_pred(attr.inner) {
+                result.cfg_attrs_seen += 1;
+                inner_preds.push(pred);
+                first_cfg_line = Some(attr.line);
+            }
+            let mut cursor = attr.next_idx;
+            while let Some(next_attr) = parse_attr(&tokens, cursor) {
+                if !next_attr.is_inner {
+                    break;
+                }
+                if is_test_attr(next_attr.inner) {
+                    has_test = true;
+                }
+                if let Some(pred) = extract_cfg_pred(next_attr.inner) {
+                    result.cfg_attrs_seen += 1;
+                    inner_preds.push(pred);
+                    first_cfg_line.get_or_insert(next_attr.line);
+                }
+                cursor = next_attr.next_idx;
+            }
+            match classify_cfg_group(&inner_preds, has_test) {
                 CfgKind::Test => {
                     if brace_depth == 0 {
                         return result;
                     }
-                    i = skip_to_enclosing_brace_end(&tokens, attr.next_idx);
+                    i = skip_to_enclosing_brace_end(&tokens, cursor);
                     brace_depth -= 1;
+                    while mod_scope.last().is_some_and(|(_, d)| *d > brace_depth) {
+                        mod_scope.pop();
+                    }
                     continue;
                 }
-                CfgKind::WindowsOnly => {
+                CfgKind::WindowsOnly if !file_is_windows_only => {
                     result.violations.push(Violation {
                         path: rel_path.to_owned(),
-                        line: attr.line,
+                        line: first_cfg_line.unwrap_or(attr.line),
                         reason: "Windows-only inner attribute `#![cfg(...)]` outside .cargo/windows-only".to_owned(),
                     });
                     if brace_depth == 0 {
                         return result;
                     }
-                    i = skip_to_enclosing_brace_end(&tokens, attr.next_idx);
+                    i = skip_to_enclosing_brace_end(&tokens, cursor);
                     brace_depth -= 1;
+                    while mod_scope.last().is_some_and(|(_, d)| *d > brace_depth) {
+                        mod_scope.pop();
+                    }
                     continue;
                 }
-                CfgKind::NotCfg | CfgKind::Other => {
-                    i = attr.next_idx;
+                CfgKind::WindowsOnly | CfgKind::NotCfg | CfgKind::Other => {
+                    i = cursor;
                     continue;
                 }
             }
         }
 
-        // Collect consecutive stacked outer attributes starting at `i`.
-        let mut is_test_group = kind == CfgKind::Test;
-        let mut win_cfg_line = if kind == CfgKind::WindowsOnly { Some(attr.line) } else { None };
+        // Collect consecutive stacked outer attributes starting at `i` and evaluate their
+        // `#[cfg(...)]` conjunction together so split predicates cannot evade detection.
+        let mut outer_preds = Vec::new();
+        let mut first_cfg_line = None;
+        let mut has_test = is_test_attr(attr.inner);
+        let mut cfg_attr_paths: Vec<(usize, &[Tok], String)> = Vec::new();
+        if let Some(pred) = extract_cfg_pred(attr.inner) {
+            result.cfg_attrs_seen += 1;
+            outer_preds.push(pred);
+            first_cfg_line = Some(attr.line);
+        }
+        if let Some((pred, p)) = extract_cfg_attr_path(attr.inner) {
+            result.cfg_attrs_seen += 1;
+            cfg_attr_paths.push((attr.line, pred, p));
+        }
+        let mut explicit_path = parse_path_attr(attr.inner);
         let mut cursor = attr.next_idx;
 
         while let Some(next_attr) = parse_attr(&tokens, cursor) {
             if next_attr.is_inner {
                 break;
             }
-            let next_kind = classify_attr(next_attr.inner);
-            if next_kind != CfgKind::NotCfg && !matches!(next_attr.inner, [t] if t.is_ident("test")) {
-                result.cfg_attrs_seen += 1;
+            if is_test_attr(next_attr.inner) {
+                has_test = true;
             }
-            if next_kind == CfgKind::Test {
-                is_test_group = true;
-            } else if next_kind == CfgKind::WindowsOnly && win_cfg_line.is_none() {
-                win_cfg_line = Some(next_attr.line);
+            if let Some(pred) = extract_cfg_pred(next_attr.inner) {
+                result.cfg_attrs_seen += 1;
+                outer_preds.push(pred);
+                first_cfg_line.get_or_insert(next_attr.line);
+            }
+            if let Some((pred, p)) = extract_cfg_attr_path(next_attr.inner) {
+                result.cfg_attrs_seen += 1;
+                cfg_attr_paths.push((next_attr.line, pred, p));
+            }
+            if let Some(p) = parse_path_attr(next_attr.inner) {
+                explicit_path = Some(p);
             }
             cursor = next_attr.next_idx;
         }
 
-        if is_test_group {
-            i = skip_attached_construct(&tokens, cursor);
-            continue;
+        let group_kind = classify_cfg_group(&outer_preds, has_test);
+        match group_kind {
+            CfgKind::Test => {
+                i = skip_attached_construct(&tokens, cursor);
+                continue;
+            }
+            CfgKind::WindowsOnly => {
+                let cfg_line = first_cfg_line.unwrap_or(attr.line);
+                let end = skip_attached_construct(&tokens, cursor);
+                let slice = &tokens[cursor..end];
+                if let Some(mod_name) = external_mod_name(slice) {
+                    result.external_windows_mods.push(ExternalWindowsMod {
+                        line: cfg_line,
+                        name: mod_name.to_owned(),
+                        explicit_path,
+                        mod_scope: scope_names(&mod_scope),
+                    });
+                } else if !file_is_windows_only && let Some(reason) = inspect_windows_construct(slice) {
+                    result.violations.push(Violation { path: rel_path.to_owned(), line: cfg_line, reason });
+                }
+                i = end;
+            }
+            CfgKind::NotCfg | CfgKind::Other => {
+                let end = skip_attached_construct(&tokens, cursor);
+                let slice = &tokens[cursor..end];
+                if let Some(mod_name) = external_mod_name(slice) {
+                    let mut recorded_cfg_attr = false;
+                    for (line, pred, p) in cfg_attr_paths {
+                        let mut combined = outer_preds.clone();
+                        combined.push(pred);
+                        if file_is_windows_only || classify_cfg_group(&combined, false) == CfgKind::WindowsOnly {
+                            result.external_windows_mods.push(ExternalWindowsMod {
+                                line,
+                                name: mod_name.to_owned(),
+                                explicit_path: Some(p),
+                                mod_scope: scope_names(&mod_scope),
+                            });
+                            recorded_cfg_attr = true;
+                        }
+                    }
+                    if file_is_windows_only && !recorded_cfg_attr {
+                        result.external_windows_mods.push(ExternalWindowsMod {
+                            line: first_cfg_line.unwrap_or(attr.line),
+                            name: mod_name.to_owned(),
+                            explicit_path,
+                            mod_scope: scope_names(&mod_scope),
+                        });
+                    }
+                    i = end;
+                } else {
+                    i = cursor;
+                }
+            }
         }
-
-        let Some(cfg_line) = win_cfg_line else {
-            i = cursor;
-            continue;
-        };
-
-        let end = skip_attached_construct(&tokens, cursor);
-        if let Some(reason) = inspect_windows_construct(&tokens[cursor..end]) {
-            result.violations.push(Violation { path: rel_path.to_owned(), line: cfg_line, reason });
-        }
-        i = end;
     }
 
     result
+}
+
+fn extract_cfg_attr_path(inner: &[Tok]) -> Option<(&[Tok], String)> {
+    let args = unwrap_call(inner, "cfg_attr")?;
+    let parts = split_top_level_commas(args);
+    if parts.len() < 2 {
+        return None;
+    }
+    let pred = parts[0];
+    for nested in &parts[1..] {
+        if let Some(path) = parse_path_attr(nested) {
+            return Some((pred, path));
+        }
+    }
+    None
+}
+
+fn parse_path_attr(inner: &[Tok]) -> Option<String> {
+    if inner.len() == 3
+        && inner[0].is_ident("path")
+        && inner[1].is_punct("=")
+        && let TokKind::StringLit(s) = &inner[2].kind
+    {
+        return Some(s.clone());
+    }
+    None
 }

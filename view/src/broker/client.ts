@@ -438,7 +438,12 @@ export class TerminalClient {
    * @internal Like `request`, and calls `onReply` with the reply when it is dispatched: synchronously, in
    * wire order, before any frame that followed it. The promise settles a microtask later, after such frames.
    */
-  requestOrdered(streamId: number, msg: ClientMsg, onReply?: (msg: BrokerMsg) => void): Promise<BrokerMsg> {
+  requestOrdered(
+    streamId: number,
+    msg: ClientMsg,
+    onReply?: (msg: BrokerMsg) => void,
+    hooks?: { readonly onRegister?: () => void; readonly onWriteError?: () => void },
+  ): Promise<BrokerMsg> {
     if (this.closed) return Promise.reject(new DisconnectedError())
     let reqId: number
     let bytes: Uint8Array
@@ -450,10 +455,11 @@ export class TerminalClient {
     }
     return new Promise<BrokerMsg>((resolve, reject) => {
       this.pending.set(reqId, { streamId, resolve, reject, onReply })
+      hooks?.onRegister?.()
       try {
         this.stream.write(bytes)
       } catch (err) {
-        this.pending.delete(reqId)
+        if (this.pending.delete(reqId)) hooks?.onWriteError?.()
         const error = err instanceof Error ? err : new Error(String(err))
         this.handleClosed(error.message)
         this.safeCloseStream()
@@ -1383,21 +1389,35 @@ export class BrokerSessionSource implements TerminalSource {
   async setSearch(query: string, caseSensitive: boolean): Promise<SearchSnapshot> {
     this.ensureActive()
     let installed: SearchSnapshot | null = null
-    let answered = false
-    this.searchesInFlight += 1
+    let tracked = false
+    const release = () => {
+      if (!tracked) return
+      tracked = false
+      this.searchesInFlight -= 1
+    }
     try {
-      const reply = await this.client.requestOrdered(this.streamId, { kind: 'setSearch', query, caseSensitive }, (msg) => {
-        answered = true
-        this.searchesInFlight -= 1
-        if (msg.kind !== 'searchMatches') return
-        installed = { epoch: msg.epoch, matches: msg.matches, truncated: msg.truncated }
-        if (this.searchesInFlight === 0) this.deliverSearch({ kind: 'searchMatches', snapshot: installed })
-      })
+      const reply = await this.client.requestOrdered(
+        this.streamId,
+        { kind: 'setSearch', query, caseSensitive },
+        (msg) => {
+          release()
+          if (msg.kind !== 'searchMatches') return
+          installed = { epoch: msg.epoch, matches: msg.matches, truncated: msg.truncated }
+          if (this.searchesInFlight === 0) this.deliverSearch({ kind: 'searchMatches', snapshot: installed })
+        },
+        {
+          onRegister: () => {
+            tracked = true
+            this.searchesInFlight += 1
+          },
+          onWriteError: release,
+        },
+      )
       if (reply.kind !== 'searchMatches') throw new WireError('InvalidTag', `expected searchMatches, got ${reply.kind}`)
       // `onReply` ran before the promise settled, so `installed` is the snapshot subscribers were given.
       return installed as unknown as SearchSnapshot
     } finally {
-      if (!answered) this.searchesInFlight -= 1
+      release()
     }
   }
 

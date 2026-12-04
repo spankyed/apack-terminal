@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use crate::pty_poller::{
     Interest, PollEvent, PollToken, WakeErrAction, classify_wake_error, duration_to_poll_timeout_ms, is_interrupted,
+    timeout_deadline,
 };
 
 /// Reserved `epoll_event.u64` value identifying the internal `eventfd` waker.
@@ -192,7 +193,7 @@ impl EpollPoller {
     /// descriptors to `out`. Returns `true` if woken by [`EpollWaker::wake`].
     pub fn poll(&mut self, out: &mut Vec<PollEvent>, timeout: Option<Duration>) -> io::Result<bool> {
         out.clear();
-        let deadline = timeout.map(|d| std::time::Instant::now() + d);
+        let deadline = timeout_deadline(std::time::Instant::now(), timeout);
         let ready = loop {
             let remaining = deadline.map(|dl| dl.saturating_duration_since(std::time::Instant::now()));
             let timeout_ms = duration_to_poll_timeout_ms(remaining);
@@ -376,10 +377,11 @@ mod tests {
         poller.deregister(tw).expect("dereg w1");
 
         // Synchronous double-wake coalesces to one wake and leaves subsequent poll clean.
+        // Also verifies `Some(Duration::MAX)` does not panic on `Instant` overflow (Audit-8 L7).
         let waker = poller.waker();
         waker.wake().expect("coalesced wake 1");
         waker.wake().expect("coalesced wake 2");
-        assert!(poller.poll(&mut events, Some(Duration::from_secs(2))).expect("coalesced woken"));
+        assert!(poller.poll(&mut events, Some(Duration::MAX)).expect("Duration::MAX woken"));
         assert!(!poller.poll(&mut events, Some(Duration::from_millis(10))).expect("clean after coalesced"));
 
         let wake_th = std::thread::spawn(move || {

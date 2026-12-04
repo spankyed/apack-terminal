@@ -402,12 +402,8 @@ pub fn tree_members(leader: u32, reach: Reach) -> Vec<Member> {
             .filter(|(_, proc)| proc.status() != sysinfo::ProcessStatus::Zombie)
             .filter_map(|(pid, proc)| {
                 let (_, depth) = find_descendant_leader(lookup, &[leader], pid.as_u32(), reach)?;
-                Some(Member {
-                    pid: pid.as_u32(),
-                    started: proc.start_time(),
-                    sid: proc.session_id().map(|s| s.as_u32()),
-                    depth,
-                })
+                let started = process_start_time(pid.as_u32(), proc)?;
+                Some(Member { pid: pid.as_u32(), started, sid: proc.session_id().map(|s| s.as_u32()), depth })
             })
             .collect();
         // Deepest first, so signalling an intermediate `setsid()` parent cannot reparent its children
@@ -445,15 +441,67 @@ pub fn retain_running(members: &mut Vec<Member>) {
         };
         let pids: Vec<Pid> = members.iter().map(|m| Pid::from_u32(m.pid)).collect();
         system.refresh_processes_specifics(ProcessesToUpdate::Some(&pids), true, ProcessRefreshKind::nothing());
-        members.retain(|m| still_running(m, system.process(Pid::from_u32(m.pid)).map(found_as)).is_some());
+        members.retain(|m| still_running(m, system.process(Pid::from_u32(m.pid)).and_then(found_as)).is_some());
+    }
+}
+
+/// Parses field 22 (`starttime`, monotonic clock ticks since boot) from raw Linux `/proc/<pid>/stat`
+/// bytes, locating the last `b')'` so process names containing spaces, parentheses, or arbitrary
+/// non-UTF-8 bytes (set via `prctl(PR_SET_NAME)`) cannot break parsing or shift fields.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn parse_linux_proc_stat_starttime(stat: &[u8]) -> Option<u64> {
+    let close = stat.iter().rposition(|&b| b == b')')?;
+    let after_comm = std::str::from_utf8(&stat[close + 1..]).ok()?;
+    let ticks = after_comm.split_ascii_whitespace().nth(19)?.parse::<u64>().ok()?;
+    (ticks != 0).then_some(ticks)
+}
+
+/// Decodes a macOS `proc_pidinfo(PROC_PIDTBSDINFO)` return count and `(sec, usec)` into a non-zero
+/// microsecond start stamp (returning `None` on short/failed calls or zero timestamp).
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn decode_macos_start_micros(rc: libc::c_int, expected: libc::c_int, sec: u64, usec: u64) -> Option<u64> {
+    if rc != expected {
+        return None;
+    }
+    let micros = sec.saturating_mul(1_000_000).saturating_add(usec);
+    (micros != 0).then_some(micros)
+}
+
+/// Reads a non-zero sub-second start timestamp for `pid` to distinguish rapid same-second PID reuse.
+#[cfg(unix)]
+fn process_start_time(pid: u32, proc: &sysinfo::Process) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = proc;
+        let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+        parse_linux_proc_stat_starttime(&stat)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = proc;
+        let pid = i32::try_from(pid).ok()?;
+        // SAFETY: zero-initialized `libc::proc_bsdinfo` is valid writable storage for `proc_pidinfo`.
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let expected = size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        // SAFETY: `info` points to `expected` writable bytes matching `PROC_PIDTBSDINFO`.
+        let rc = unsafe {
+            libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast::<libc::c_void>(), expected)
+        };
+        decode_macos_start_micros(rc, expected, info.pbi_start_tvsec, info.pbi_start_tvusec)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        std::num::NonZeroU64::new(proc.start_time()).map(std::num::NonZeroU64::get)
     }
 }
 
 /// What [`still_running`] is told of the process at a member's PID: whether it is a zombie, and
-/// when it started.
+/// when it started (sub-second, non-zero).
 #[cfg(unix)]
-fn found_as(proc: &sysinfo::Process) -> (bool, u64) {
-    (proc.status() == sysinfo::ProcessStatus::Zombie, proc.start_time())
+fn found_as(proc: &sysinfo::Process) -> Option<(bool, u64)> {
+    let started = process_start_time(proc.pid().as_u32(), proc)?;
+    Some((proc.status() == sysinfo::ProcessStatus::Zombie, started))
 }
 
 /// `Some(())` when the process `found` at `member`'s PID (see [`found_as`]) is still `member` and
@@ -466,7 +514,7 @@ fn found_as(proc: &sysinfo::Process) -> (bool, u64) {
 #[cfg(unix)]
 fn still_running(member: &Member, found: Option<(bool, u64)>) -> Option<()> {
     let (zombie, started) = found?;
-    (!zombie && started == member.started).then_some(())
+    (!zombie && member.started != 0 && started == member.started).then_some(())
 }
 
 /// Sends `kind` to `member` if it is still the same process, returning whether it was sent
@@ -501,7 +549,7 @@ pub fn signal_member(member: &Member, kind: SignalKind) -> Result<bool, OsError>
         };
         let pid = Pid::from_u32(member.pid);
         system.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, ProcessRefreshKind::nothing());
-        let Some(()) = still_running(member, system.process(pid).map(found_as)) else {
+        let Some(()) = still_running(member, system.process(pid).and_then(found_as)) else {
             return Ok(false);
         };
         #[cfg(target_os = "linux")]
@@ -645,6 +693,10 @@ mod selection_tests {
         assert_eq!(still_running(&member, Some((false, 1_001))), None, "a process that took the PID later");
         assert_eq!(still_running(&member, Some((false, 999))), None);
         assert_eq!(still_running(&member, Some((true, 1_001))), None);
+        assert_eq!(still_running(&member, Some((false, 0))), None, "unknown start time never matches");
+        let unknown = Member { pid: 4242, started: 0, sid: Some(4242), depth: 0 };
+        assert_eq!(still_running(&unknown, Some((false, 0))), None, "zero start times must never match each other");
+        assert_eq!(still_running(&unknown, Some((false, 1_000))), None);
     }
 }
 
@@ -1048,6 +1100,54 @@ mod tests {
         let fd = try_open_pidfd(std::process::id() as i32).expect("pidfd_open on self");
         pidfd_send_signal_raw(&fd, 0).expect("pidfd_send_signal(0) liveness probe");
         assert!(pidfd_send_signal_raw(&fd, -1).is_err(), "invalid signal must return Err");
+    }
+
+    /// Audit-8 M10: sub-second start-time parsing & querying distinguish rapid same-second PID reuse
+    /// and refuse unknown (`0`) start times.
+    #[cfg(unix)]
+    #[test]
+    fn audit8_m10_subsecond_start_times_and_stat_parser() {
+        // Linux /proc/<pid>/stat field 22 (`starttime`) parser, including comm with spaces, ')',
+        // and non-UTF-8 bytes (e.g. `prctl(PR_SET_NAME, b"\xff\xfe\0")`).
+        let normal = b"1234 (bash) S 1 1234 1234 0 -1 4194304 100 0 0 0 1 2 0 0 20 0 1 0 987654321 10000 50";
+        assert_eq!(parse_linux_proc_stat_starttime(normal), Some(987_654_321));
+        let tricky = b"42 (my ) weird (proc)) R 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 5551234 99";
+        assert_eq!(parse_linux_proc_stat_starttime(tricky), Some(5_551_234));
+        let non_utf8 = b"42 (\xff\xfe ) bad\x80) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 777888 99";
+        assert_eq!(parse_linux_proc_stat_starttime(non_utf8), Some(777_888));
+        let zero = b"42 (proc) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 0 99";
+        assert_eq!(parse_linux_proc_stat_starttime(zero), None);
+        assert_eq!(parse_linux_proc_stat_starttime(b"no parens here"), None);
+        assert_eq!(parse_linux_proc_stat_starttime(b"42 (short) S 1 2 3"), None);
+        assert_eq!(
+            parse_linux_proc_stat_starttime(b"42 (bad) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 nan"),
+            None
+        );
+
+        // macOS `proc_pidinfo(PROC_PIDTBSDINFO)` microsecond decoder.
+        assert_eq!(decode_macos_start_micros(0, 136, 2, 345), None);
+        assert_eq!(decode_macos_start_micros(136, 136, 0, 0), None);
+        assert_eq!(decode_macos_start_micros(136, 136, 0, 7), Some(7));
+        assert_eq!(decode_macos_start_micros(136, 136, 2, 345), Some(2_000_345));
+
+        // Live OS query: current process returns non-zero start time, nonexistent PID returns None.
+        let me = std::process::id();
+        let mut system = sysinfo::System::new().expect("sysinfo");
+        let me_pid = sysinfo::Pid::from_u32(me);
+        system.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::Some(&[me_pid]),
+            true,
+            sysinfo::ProcessRefreshKind::nothing(),
+        );
+        let me_proc = system.process(me_pid).expect("self process");
+        let started = process_start_time(me, me_proc).expect("self start time");
+        assert!(started > 0);
+        #[cfg(target_os = "macos")]
+        assert!(started > 1_000_000_000_000_000, "macOS start time must be in microseconds: {started}");
+        assert_eq!(process_start_time(i32::MAX as u32, me_proc), None);
+        assert_eq!(process_start_time(u32::MAX, me_proc), None);
+        let found = found_as(me_proc).expect("found_as self");
+        assert_eq!(found, (false, started));
     }
 
     #[cfg(not(unix))]

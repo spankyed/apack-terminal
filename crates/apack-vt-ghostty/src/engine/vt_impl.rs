@@ -166,8 +166,12 @@ impl VtEngine for GhosttyEngine {
         let mut links = LinkReader::default();
         let (mut scratch, mut used_bytes, initial_len) = (apack_proto::codec::Writer::new(), 32usize, out.len());
         let mut cut_short = false;
-        for offset in 0..u64::from(count) {
-            let abs = from_line.saturating_add(offset);
+        let oldest = self.first_active_line.saturating_sub(self.scrollback_lines);
+        let req_end = from_line.saturating_add(u64::from(count));
+        let start = from_line.max(oldest);
+        let effective = req_end.saturating_sub(start);
+        for offset in 0..effective {
+            let abs = start.saturating_add(offset);
             let Some(screen_y) = self.epoch_to_screen_row(abs) else {
                 break;
             };
@@ -552,9 +556,10 @@ impl GhosttyEngine {
     pub fn active_image_blobs(&self) -> Vec<apack_proto::types::BlobHash> {
         self.ensure_images_synced();
         let cache = self.image_cache.borrow();
+        let mut seen = std::collections::HashSet::with_capacity(cache.blobs.len());
         let mut out = Vec::with_capacity(cache.blobs.len());
         for &(blob, _, _) in cache.blobs.values() {
-            if !out.contains(&blob) {
+            if seen.insert(blob) {
                 out.push(blob);
             }
         }

@@ -220,7 +220,7 @@ impl PollPoller {
             self.scratch_tokens.push(token);
         }
 
-        let deadline = timeout.map(|d| std::time::Instant::now() + d);
+        let deadline = timeout_deadline(std::time::Instant::now(), timeout);
         loop {
             let remaining = deadline.map(|dl| dl.saturating_duration_since(std::time::Instant::now()));
             let timeout_ms = duration_to_poll_timeout_ms(remaining);
@@ -271,6 +271,11 @@ fn decode_poll_revents(token: PollToken, rev: libc::c_short) -> Option<PollEvent
     let readable = (rev & libc::POLLIN) != 0 || hangup;
     let writable = (rev & libc::POLLOUT) != 0;
     Some(PollEvent { token, readable, writable, hangup })
+}
+
+/// Computes a poll deadline without panicking when `timeout` overflows `Instant`.
+pub(crate) fn timeout_deadline(now: std::time::Instant, timeout: Option<Duration>) -> Option<std::time::Instant> {
+    timeout.and_then(|d| now.checked_add(d))
 }
 
 /// Converts an optional [`Duration`] into a `poll(2)` / `epoll_wait(2)` millisecond timeout.
@@ -347,6 +352,10 @@ pub(crate) mod test_helpers {
         assert_eq!(duration_to_poll_timeout_ms(Some(Duration::from_micros(50))), 1);
         assert_eq!(duration_to_poll_timeout_ms(Some(Duration::from_millis(42))), 42);
         assert_eq!(duration_to_poll_timeout_ms(Some(Duration::MAX)), libc::c_int::MAX);
+        let now = std::time::Instant::now();
+        assert_eq!(timeout_deadline(now, None), None);
+        assert_eq!(timeout_deadline(now, Some(Duration::MAX)), None);
+        assert_eq!(timeout_deadline(now, Some(Duration::from_millis(50))), Some(now + Duration::from_millis(50)));
     }
 }
 
@@ -470,10 +479,11 @@ mod tests {
         poller.deregister(tw).expect("dereg w1");
 
         // Synchronous double-wake coalesces to one wake and leaves subsequent poll clean.
+        // Also verifies `Some(Duration::MAX)` does not panic on `Instant` overflow (Audit-8 L7).
         let waker = poller.waker();
         waker.wake().expect("coalesced wake 1");
         waker.wake().expect("coalesced wake 2");
-        assert!(poller.poll(&mut events, Some(Duration::from_secs(2))).expect("coalesced woken poll"));
+        assert!(poller.poll(&mut events, Some(Duration::MAX)).expect("Duration::MAX woken poll"));
         assert!(!poller.poll(&mut events, Some(Duration::from_millis(10))).expect("clean after coalesced wake"));
 
         // Cross-thread single wake unblocks a blocking poll cleanly.

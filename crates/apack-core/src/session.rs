@@ -211,6 +211,9 @@ struct SearchWatch {
     /// Per-line match counts keyed by `span.start.line` while `!was_truncated` (at most
     /// `MAX_SEARCH_MATCHES` entries). Cleared whenever `was_truncated == true`.
     line_counts: BTreeMap<u64, u32>,
+    /// Start line -> greatest end line for known multi-line matches (`span.end.line > span.start.line`).
+    /// Used to widen delta ranges if a dirty edit breaks a soft-wrap link that a previous match crossed.
+    spanning_matches: BTreeMap<u64, u64>,
     total_matches: usize,
 }
 
@@ -232,6 +235,7 @@ impl SearchWatch {
             was_truncated: false,
             dirty_range: None,
             line_counts: BTreeMap::new(),
+            spanning_matches: BTreeMap::new(),
             total_matches: 0,
         };
         watch.reset_counts_from(matches, truncated);
@@ -241,7 +245,14 @@ impl SearchWatch {
     fn reset_counts_from(&mut self, matches: &[CellSpan], truncated: bool) {
         self.was_truncated = truncated;
         self.line_counts.clear();
+        self.spanning_matches.clear();
         self.total_matches = 0;
+        for span in matches {
+            self.spanning_matches
+                .entry(span.start.line)
+                .and_modify(|end| *end = (*end).max(span.end.line))
+                .or_insert(span.end.line);
+        }
         if truncated {
             return;
         }
@@ -252,6 +263,7 @@ impl SearchWatch {
     }
 
     fn evict_before(&mut self, oldest: u64) {
+        self.spanning_matches = self.spanning_matches.split_off(&oldest);
         if self.was_truncated {
             return;
         }
@@ -261,6 +273,17 @@ impl SearchWatch {
         self.total_matches = self.total_matches.saturating_sub(evicted);
     }
 
+    /// Returns the earliest start line `< lo` that currently holds a recorded match spanning onto
+    /// or past `lo`, or `lo` if no recorded match crosses `lo`.
+    fn earliest_spanning_into(&self, lo: u64) -> u64 {
+        for (&start, &max_end) in self.spanning_matches.range(..lo) {
+            if max_end >= lo {
+                return start;
+            }
+        }
+        lo
+    }
+
     /// Applies a logical-line-aligned `[from, to)` delta to cumulative counts.
     /// Returns `true` if total matches remain `<= MAX_SEARCH_MATCHES`; returns `false` if the
     /// cap is exceeded and the caller must promote to an authoritative full `SearchMatches`.
@@ -268,6 +291,7 @@ impl SearchWatch {
         if delta_truncated {
             self.was_truncated = true;
             self.line_counts.clear();
+            self.spanning_matches.clear();
             self.total_matches = 0;
             return false;
         }
@@ -284,14 +308,23 @@ impl SearchWatch {
         if next_total > MAX_SEARCH_MATCHES {
             self.was_truncated = true;
             self.line_counts.clear();
+            self.spanning_matches.clear();
             self.total_matches = 0;
             return false;
         }
         for key in old_keys {
             self.line_counts.remove(&key);
         }
+        let old_span_keys: Vec<u64> = self.spanning_matches.range(from..to).map(|(&line, _)| line).collect();
+        for key in old_span_keys {
+            self.spanning_matches.remove(&key);
+        }
         for span in added {
             *self.line_counts.entry(span.start.line).or_insert(0) += 1;
+            self.spanning_matches
+                .entry(span.start.line)
+                .and_modify(|end| *end = (*end).max(span.end.line))
+                .or_insert(span.end.line);
         }
         self.total_matches = next_total;
         true
@@ -397,16 +430,25 @@ pub struct SessionMachine<V: VtEngine> {
 /// State-replacing push events raised during one VT feed, of which only the latest of each is sent
 /// when the feed ends: a title, progress, working directory or program status that is replaced in the
 /// same turn was never on screen, so sending it is cost with nothing to show for it.
+///
+/// Status IDs that did not exist before the turn (`!pre_existing.contains(id)`) and are cleared or
+/// evicted within the same turn are dropped completely rather than emitting spurious
+/// `ProgramStatusCleared` messages, bounding `statuses.len()` to `<= 2 * MAX_STATUSES`.
 #[derive(Debug, Default)]
 struct TurnEvents {
     title: Option<BrokerMsg>,
     cwd: Option<BrokerMsg>,
     progress: Option<BrokerMsg>,
+    pre_existing_statuses: BTreeSet<String>,
     /// Latest `ProgramStatus` / `ProgramStatusCleared` per status id.
     statuses: BTreeMap<String, BrokerMsg>,
 }
 
 impl TurnEvents {
+    fn with_existing_statuses<'a>(existing: impl Iterator<Item = &'a str>) -> Self {
+        Self { pre_existing_statuses: existing.map(String::from).collect(), ..Self::default() }
+    }
+
     /// Holds `msg` if it replaces state, returning it back otherwise.
     fn hold(&mut self, msg: BrokerMsg) -> Option<BrokerMsg> {
         match msg {
@@ -418,8 +460,12 @@ impl TurnEvents {
                 self.statuses.insert(id, msg);
             }
             BrokerMsg::ProgramStatusCleared { ref id } => {
-                let id = id.clone();
-                self.statuses.insert(id, msg);
+                if self.pre_existing_statuses.contains(id) {
+                    let id = id.clone();
+                    self.statuses.insert(id, msg);
+                } else {
+                    self.statuses.remove(id);
+                }
             }
             other => return Some(other),
         }
@@ -431,6 +477,15 @@ impl TurnEvents {
     }
 }
 
+/// Maximum combined estimated wire bytes of PTY-driven push events admitted per session per
+/// [`BURST_EVENT_WINDOW_MS`] (`2 MiB`, strictly below `MAX_CONTROL_QUEUE_BYTES = 16 MiB` so
+/// hostile PTY output cannot disconnect healthy `SUB_EVENTS` clients with `SlowReader`).
+pub const MAX_EVENT_BYTES_PER_WINDOW: usize = 2 << 20;
+
+/// Maximum unvouched (`MarksMode::Claimed`) command-lifecycle push events broadcast per
+/// [`BURST_EVENT_WINDOW_MS`].
+pub const MAX_UNVOUCHED_CMD_EVENTS_PER_WINDOW: u32 = 64;
+
 /// Bursty push event kinds rate-limited per session.
 #[derive(Debug, Clone, Copy)]
 enum BurstKind {
@@ -439,24 +494,57 @@ enum BurstKind {
     Clipboard = 2,
 }
 
-/// Fixed-window rate limit admitting at most [`MAX_BURST_EVENTS_PER_WINDOW`] events of each
-/// [`BurstKind`] per [`BURST_EVENT_WINDOW_MS`].
+/// Fixed-window rate & byte limiter admitting at most [`MAX_BURST_EVENTS_PER_WINDOW`] events of
+/// each [`BurstKind`], at most [`MAX_UNVOUCHED_CMD_EVENTS_PER_WINDOW`] unvouched command events,
+/// and at most [`MAX_EVENT_BYTES_PER_WINDOW`] combined push-event bytes per [`BURST_EVENT_WINDOW_MS`].
 #[derive(Debug, Default)]
 struct BurstLimiter {
     window_start: Option<TimestampMs>,
     admitted: [u32; 3],
+    unvouched_cmds: u32,
+    event_bytes: usize,
 }
 
 impl BurstLimiter {
-    fn admit(&mut self, kind: BurstKind, now: TimestampMs) -> bool {
+    fn reset_if_expired(&mut self, now: TimestampMs) {
         let window_over = self.window_start.is_none_or(|start| now >= start.saturating_add(BURST_EVENT_WINDOW_MS));
         if window_over {
             self.window_start = Some(now);
             self.admitted = [0; 3];
+            self.unvouched_cmds = 0;
+            self.event_bytes = 0;
         }
-        let admitted = &mut self.admitted[kind as usize];
-        if *admitted < MAX_BURST_EVENTS_PER_WINDOW {
-            *admitted += 1;
+    }
+
+    fn admit(&mut self, kind: BurstKind, bytes: usize, now: TimestampMs) -> bool {
+        self.reset_if_expired(now);
+        let next_bytes = self.event_bytes.saturating_add(bytes);
+        if self.admitted[kind as usize] < MAX_BURST_EVENTS_PER_WINDOW && next_bytes <= MAX_EVENT_BYTES_PER_WINDOW {
+            self.admitted[kind as usize] += 1;
+            self.event_bytes = next_bytes;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn admit_unvouched_cmd(&mut self, bytes: usize, now: TimestampMs) -> bool {
+        self.reset_if_expired(now);
+        let next_bytes = self.event_bytes.saturating_add(bytes);
+        if self.unvouched_cmds < MAX_UNVOUCHED_CMD_EVENTS_PER_WINDOW && next_bytes <= MAX_EVENT_BYTES_PER_WINDOW {
+            self.unvouched_cmds += 1;
+            self.event_bytes = next_bytes;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn admit_event_bytes(&mut self, bytes: usize, now: TimestampMs) -> bool {
+        self.reset_if_expired(now);
+        let next_bytes = self.event_bytes.saturating_add(bytes);
+        if next_bytes <= MAX_EVENT_BYTES_PER_WINDOW {
+            self.event_bytes = next_bytes;
             true
         } else {
             false
@@ -702,7 +790,7 @@ impl<V: VtEngine> SessionMachine<V> {
         let mut cleared_statuses = Vec::new();
         self.statuses.clear_all(&mut cleared_statuses);
         if emit_status_events {
-            self.apply_status_effects(cleared_statuses, None, effects);
+            self.apply_status_effects(cleared_statuses, None, None, effects);
         }
         Replay { prev_title, min_epoch, emit_status_events }
     }
@@ -1018,8 +1106,8 @@ impl<V: VtEngine> SessionMachine<V> {
         let mut saw_epoch_event = false;
         let mut pending_verify: BTreeMap<String, (u64, String)> = BTreeMap::new();
         // State-replacing events are held for the length of this feed and only the latest of each
-        // is sent (`TurnEvents`); bursty ones are rate-limited (`BurstLimiter`).
-        self.turn_events = Some(TurnEvents::default());
+        // is sent (`TurnEvents`); bursty ones are rate- and byte-limited (`BurstLimiter`).
+        self.turn_events = Some(TurnEvents::with_existing_statuses(self.statuses.ids()));
         for ev in vt_events {
             match ev {
                 VtEvent::Title(raw) => {
@@ -1028,22 +1116,24 @@ impl<V: VtEngine> SessionMachine<V> {
                     self.broadcast_event(BrokerMsg::Title { title }, effects);
                 }
                 VtEvent::Bell => {
-                    if self.admit_burst(BurstKind::Bell, now) {
+                    if self.admit_burst(BurstKind::Bell, 32, now) {
                         self.broadcast_event(BrokerMsg::Bell, effects);
                     }
                 }
                 VtEvent::Clipboard { selection, data } => {
-                    if self.admit_burst(BurstKind::Clipboard, now) {
-                        let selection = truncate_utf8(&selection, MAX_EVENT_STRING_BYTES);
-                        let data = truncate_utf8(&data, MAX_STRING_BYTES);
-                        self.broadcast_event(BrokerMsg::Clipboard { selection, data }, effects);
+                    let selection = truncate_utf8(&selection, MAX_EVENT_STRING_BYTES);
+                    let data = truncate_utf8(&data, MAX_STRING_BYTES);
+                    let msg = BrokerMsg::Clipboard { selection, data };
+                    if self.admit_burst(BurstKind::Clipboard, crate::broker::estimate_encoded_bytes(&msg), now) {
+                        self.broadcast_event(msg, effects);
                     }
                 }
                 VtEvent::Notification { title, body } => {
-                    if self.admit_burst(BurstKind::Notification, now) {
-                        let title = truncate_utf8(&title, MAX_EVENT_STRING_BYTES);
-                        let body = truncate_utf8(&body, MAX_EVENT_STRING_BYTES);
-                        self.broadcast_event(BrokerMsg::Notification { title, body }, effects);
+                    let title = truncate_utf8(&title, MAX_EVENT_STRING_BYTES);
+                    let body = truncate_utf8(&body, MAX_EVENT_STRING_BYTES);
+                    let msg = BrokerMsg::Notification { title, body };
+                    if self.admit_burst(BurstKind::Notification, crate::broker::estimate_encoded_bytes(&msg), now) {
+                        self.broadcast_event(msg, effects);
                     }
                 }
                 VtEvent::Progress { state, percent } => {
@@ -1077,17 +1167,17 @@ impl<V: VtEngine> SessionMachine<V> {
                 VtEvent::Osc133 { payload, cursor_line } => {
                     let mut mark_effects = Vec::new();
                     self.marks.on_osc133(&payload, cursor_line, wall, &mut mark_effects);
-                    self.apply_mark_effects(mark_effects, Some(&mut pending_verify), effects);
+                    self.apply_mark_effects(mark_effects, Some(&mut pending_verify), Some(now), effects);
                 }
                 VtEvent::Osc633 { payload, cursor_line } => {
                     let mut mark_effects = Vec::new();
                     self.marks.on_osc633(&payload, cursor_line, wall, &mut mark_effects);
-                    self.apply_mark_effects(mark_effects, Some(&mut pending_verify), effects);
+                    self.apply_mark_effects(mark_effects, Some(&mut pending_verify), Some(now), effects);
                 }
                 VtEvent::ProgramStatus(update) => {
                     let mut status_effects = Vec::new();
                     self.statuses.ingest_update(update, wall, &mut status_effects);
-                    self.apply_status_effects(status_effects, Some(&mut pending_verify), effects);
+                    self.apply_status_effects(status_effects, Some(&mut pending_verify), None, effects);
                 }
                 VtEvent::DeviceResponse(reply) => {
                     let _ = self.enqueue_device_response(&reply, effects);
@@ -1096,7 +1186,9 @@ impl<V: VtEngine> SessionMachine<V> {
         }
         if let Some(turn) = self.turn_events.take() {
             for msg in turn.into_messages() {
-                self.broadcast_event(msg, effects);
+                if self.admit_event_bytes(crate::broker::estimate_encoded_bytes(&msg), now) {
+                    self.broadcast_event(msg, effects);
+                }
             }
         }
         if epoch_changed && !saw_epoch_event {
@@ -1165,16 +1257,20 @@ impl<V: VtEngine> SessionMachine<V> {
     }
 
     /// Applies an asynchronous OSC 7501 foreground-process verification result.
+    ///
+    /// Broadcasts are charged against [`MAX_EVENT_BYTES_PER_WINDOW`] via `now` so cross-turn root
+    /// `app=` toggles cannot bypass the event byte budget through `fg_worker` replies (`H6`/`H7`).
     pub fn apply_status_confirmation(
         &mut self,
         id: &str,
         changed: u64,
         confirmed: apack_proto::types::Confirmed,
+        now: TimestampMs,
         effects: &mut Vec<SessionEffect>,
     ) {
         let mut status_effects = Vec::new();
         let root_completed = self.statuses.apply_confirmation(id, changed, confirmed, &mut status_effects);
-        self.apply_status_effects(status_effects, None, effects);
+        self.apply_status_effects(status_effects, None, Some(now), effects);
         if root_completed && let Some(state) = self.statuses.root_ready_for_wait() {
             self.wake_waiters(|c| matches!(c, WaitCondition::Status(states) if states.contains(&state)), effects);
         }
@@ -1204,11 +1300,11 @@ impl<V: VtEngine> SessionMachine<V> {
 
         let mut mark_effects = Vec::new();
         self.marks.on_session_exit(wall, &mut mark_effects);
-        self.apply_mark_effects(mark_effects, None, effects);
+        self.apply_mark_effects(mark_effects, None, None, effects);
 
         let mut status_effects = Vec::new();
         self.statuses.on_session_exit(&mut status_effects);
-        self.apply_status_effects(status_effects, None, effects);
+        self.apply_status_effects(status_effects, None, None, effects);
 
         self.notify_views_dirty(effects);
         let mut survivors = survivors;
@@ -1461,15 +1557,23 @@ impl<V: VtEngine> SessionMachine<V> {
                 });
             }
             ClientMsg::FetchRows { epoch, from_line, count } => {
-                let cur_epoch = self.vt.meta().epoch;
+                let meta = self.vt.meta();
+                let cur_epoch = meta.epoch;
                 if epoch != cur_epoch {
                     send_stream_error(conn, wire_stream, att, req_id, ErrorCode::StaleEpoch, "stale epoch", effects);
                     return;
                 }
+                let req_count = count.min(MAX_ROWS_PER_FETCH);
+                let req_end = from_line.saturating_add(u64::from(req_count));
+                let start = from_line.max(meta.oldest_line());
+                let effective_count = req_end.saturating_sub(start).min(u64::from(MAX_ROWS_PER_FETCH)) as u32;
                 let max_rows_bytes = apack_proto::MAX_FRAME_PAYLOAD.saturating_sub(4_096);
                 let mut rows = Vec::new();
-                let stopped =
-                    self.vt.extract_history_rows(from_line, count.min(MAX_ROWS_PER_FETCH), max_rows_bytes, &mut rows);
+                let stopped = if effective_count > 0 {
+                    self.vt.extract_history_rows(start, effective_count, max_rows_bytes, &mut rows)
+                } else {
+                    false
+                };
                 // Enforce the wire frame payload cap as defense-in-depth for custom `VtEngine` impls.
                 let cut = truncate_rows_to_budget(&mut rows, max_rows_bytes);
                 // A view marks lines it was not sent as absent unless the reply says it stopped short.
@@ -1862,18 +1966,30 @@ impl<V: VtEngine> SessionMachine<V> {
         &mut self,
         mark_effects: Vec<MarkEffect>,
         coalesce_verify: Option<&mut BTreeMap<String, (u64, String)>>,
+        now: Option<TimestampMs>,
         effects: &mut Vec<SessionEffect>,
     ) {
         let mut idle_triggered = false;
         let mut command_finished = false;
+        let is_claimed = matches!(self.marks.mode(), MarksMode::Claimed);
         for me in mark_effects {
             match me {
                 MarkEffect::CommandStarted(rec) => {
-                    self.broadcast_event(BrokerMsg::CommandStarted(Box::new(rec)), effects);
+                    let msg = BrokerMsg::CommandStarted(Box::new(rec));
+                    if !is_claimed
+                        || now.is_none_or(|t| self.admit_unvouched_cmd(crate::broker::estimate_encoded_bytes(&msg), t))
+                    {
+                        self.broadcast_event(msg, effects);
+                    }
                 }
                 MarkEffect::CommandFinished(rec) => {
                     command_finished = true;
-                    self.broadcast_event(BrokerMsg::CommandFinished(Box::new(rec)), effects);
+                    let msg = BrokerMsg::CommandFinished(Box::new(rec));
+                    if !is_claimed
+                        || now.is_none_or(|t| self.admit_unvouched_cmd(crate::broker::estimate_encoded_bytes(&msg), t))
+                    {
+                        self.broadcast_event(msg, effects);
+                    }
                 }
                 MarkEffect::PromptArrived => {
                     idle_triggered = true;
@@ -1886,7 +2002,7 @@ impl<V: VtEngine> SessionMachine<V> {
         if command_finished {
             let mut st_fx = Vec::new();
             self.statuses.clear_active_on_command_finished(&mut st_fx);
-            self.apply_status_effects(st_fx, coalesce_verify, effects);
+            self.apply_status_effects(st_fx, coalesce_verify, None, effects);
         }
         if idle_triggered {
             self.wake_waiters(|c| matches!(c, WaitCondition::Idle), effects);
@@ -1897,6 +2013,7 @@ impl<V: VtEngine> SessionMachine<V> {
         &mut self,
         status_effects: Vec<StatusEffect>,
         mut coalesce_verify: Option<&mut BTreeMap<String, (u64, String)>>,
+        rate_limit_now: Option<TimestampMs>,
         effects: &mut Vec<SessionEffect>,
     ) {
         let mut root_updated = false;
@@ -1911,13 +2028,23 @@ impl<V: VtEngine> SessionMachine<V> {
                     {
                         map.remove(&rec.id);
                     }
-                    self.broadcast_event(BrokerMsg::ProgramStatus(Box::new(rec)), effects);
+                    let msg = BrokerMsg::ProgramStatus(Box::new(rec));
+                    if rate_limit_now
+                        .is_none_or(|t| self.admit_event_bytes(crate::broker::estimate_encoded_bytes(&msg), t))
+                    {
+                        self.broadcast_event(msg, effects);
+                    }
                 }
                 StatusEffect::Cleared { id } => {
                     if let Some(map) = coalesce_verify.as_mut() {
                         map.remove(&id);
                     }
-                    self.broadcast_event(BrokerMsg::ProgramStatusCleared { id }, effects);
+                    let msg = BrokerMsg::ProgramStatusCleared { id };
+                    if rate_limit_now
+                        .is_none_or(|t| self.admit_event_bytes(crate::broker::estimate_encoded_bytes(&msg), t))
+                    {
+                        self.broadcast_event(msg, effects);
+                    }
                 }
                 StatusEffect::VerifyForeground { id, changed, app } => {
                     if let Some(map) = coalesce_verify.as_mut() {
@@ -1958,7 +2085,14 @@ impl<V: VtEngine> SessionMachine<V> {
                 && watch.epoch == meta.epoch
                 && let Some((from, to)) = watch.dirty_range
             {
-                let (lo, hi) = self.expand_to_logical_lines(from, to, oldest, total_lines);
+                let (mut lo, mut hi) = self.expand_to_logical_lines(from, to, oldest, total_lines);
+                loop {
+                    let span_lo = watch.earliest_spanning_into(lo).max(oldest);
+                    if span_lo >= lo {
+                        break;
+                    }
+                    (lo, hi) = self.expand_to_logical_lines(span_lo, hi, oldest, total_lines);
+                }
                 expanded_ranges.push((key, lo, hi));
             }
         }
@@ -2014,29 +2148,46 @@ impl<V: VtEngine> SessionMachine<V> {
                 if overlapping || hi >= total_lines { (lo, hi) } else { (lo, line_end(hi).min(total_lines)) }
             });
             let head = eviction.filter(|_| !overlapping).map(|_| (oldest, line_end(oldest).min(total_lines)));
-            let range = match (dirty, head) {
-                (Some((lo, hi)), Some((head_lo, head_hi))) => Some((lo.min(head_lo), hi.max(head_hi))),
-                (dirty, head) => dirty.or(head),
-            };
-            if let Some((clamped_from, clamped_to)) = range {
-                let mut added = Vec::new();
-                let mut truncated = self.vt.search_lines(
-                    clamped_from,
-                    clamped_to,
-                    &watch.query,
-                    watch.case_sensitive,
-                    MAX_SEARCH_MATCHES,
-                    &mut added,
-                );
-                // Enforce apack-proto SearchDelta wire invariant strictly.
-                added.retain(|s| s.start.line >= clamped_from && s.end.line < clamped_to);
-                if added.len() > MAX_SEARCH_MATCHES {
-                    added.truncate(MAX_SEARCH_MATCHES);
-                    truncated = true;
+            let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(2);
+            match (head, dirty) {
+                (Some((head_lo, head_hi)), Some((lo, hi))) if head_hi >= lo => {
+                    ranges.push((head_lo.min(lo), head_hi.max(hi)));
                 }
-                if !watch.try_apply_delta(clamped_from, clamped_to, &added, truncated) {
+                (Some(h), Some(d)) => {
+                    ranges.push(h);
+                    ranges.push(d);
+                }
+                (Some(r), None) | (None, Some(r)) => ranges.push(r),
+                (None, None) => {}
+            }
+            if !ranges.is_empty() {
+                let mut deltas: Vec<(u64, u64, Vec<CellSpan>)> = Vec::with_capacity(ranges.len());
+                let mut overflowed = false;
+                for (clamped_from, clamped_to) in ranges {
+                    let mut added = Vec::new();
+                    let mut truncated = self.vt.search_lines(
+                        clamped_from,
+                        clamped_to,
+                        &watch.query,
+                        watch.case_sensitive,
+                        MAX_SEARCH_MATCHES,
+                        &mut added,
+                    );
+                    // Enforce apack-proto SearchDelta wire invariant strictly.
+                    added.retain(|s| s.start.line >= clamped_from && s.end.line < clamped_to);
+                    if added.len() > MAX_SEARCH_MATCHES {
+                        added.truncate(MAX_SEARCH_MATCHES);
+                        truncated = true;
+                    }
+                    if !watch.try_apply_delta(clamped_from, clamped_to, &added, truncated) {
+                        overflowed = true;
+                        break;
+                    }
+                    deltas.push((clamped_from, clamped_to, added));
+                }
+                if overflowed {
                     let mut matches = Vec::new();
-                    let _ = self.vt.search_lines(
+                    let mut full_truncated = self.vt.search_lines(
                         oldest,
                         total_lines,
                         &watch.query,
@@ -2044,15 +2195,18 @@ impl<V: VtEngine> SessionMachine<V> {
                         MAX_SEARCH_MATCHES,
                         &mut matches,
                     );
-                    matches.truncate(MAX_SEARCH_MATCHES);
-                    watch.reset_counts_from(&matches, true);
+                    if matches.len() > MAX_SEARCH_MATCHES {
+                        matches.truncate(MAX_SEARCH_MATCHES);
+                        full_truncated = true;
+                    }
+                    watch.reset_counts_from(&matches, full_truncated);
                     effects.push(SessionEffect::Send {
                         conn,
                         stream_id: stream_id.as_stream_id(),
                         attachment: att,
                         req_id: RequestId::PUSH,
                         priority: OutboundPriority::Bulk,
-                        msg: BrokerMsg::SearchMatches { epoch: meta.epoch, matches, truncated: true },
+                        msg: BrokerMsg::SearchMatches { epoch: meta.epoch, matches, truncated: full_truncated },
                     });
                     continue;
                 }
@@ -2072,20 +2226,22 @@ impl<V: VtEngine> SessionMachine<V> {
                         },
                     });
                 }
-                effects.push(SessionEffect::Send {
-                    conn,
-                    stream_id: stream_id.as_stream_id(),
-                    attachment: att,
-                    req_id: RequestId::PUSH,
-                    priority: OutboundPriority::Bulk,
-                    msg: BrokerMsg::SearchDelta {
-                        epoch: meta.epoch,
-                        from_line: clamped_from,
-                        to_line: clamped_to,
-                        added,
-                        truncated: false,
-                    },
-                });
+                for (clamped_from, clamped_to, added) in deltas {
+                    effects.push(SessionEffect::Send {
+                        conn,
+                        stream_id: stream_id.as_stream_id(),
+                        attachment: att,
+                        req_id: RequestId::PUSH,
+                        priority: OutboundPriority::Bulk,
+                        msg: BrokerMsg::SearchDelta {
+                            epoch: meta.epoch,
+                            from_line: clamped_from,
+                            to_line: clamped_to,
+                            added,
+                            truncated: false,
+                        },
+                    });
+                }
             } else if let Some(evicted_from) = eviction {
                 effects.push(SessionEffect::Send {
                     conn,
@@ -2195,9 +2351,32 @@ impl<V: VtEngine> SessionMachine<V> {
         Some(truncate_utf8(&self.vt.text_of(span, MAX_STRING_BYTES), MAX_STRING_BYTES))
     }
 
-    /// Admits one bursty event of `kind` at `now`, counting it in [`Self::dropped_events`] if refused.
-    fn admit_burst(&mut self, kind: BurstKind, now: TimestampMs) -> bool {
-        let admitted = self.bursts.admit(kind, now);
+    /// Returns all currently live OSC 7501 status entries awaiting foreground confirmation
+    /// (`<= MAX_STATUSES`).
+    pub fn pending_fg_verifications(&self) -> Vec<(String, u64, String)> {
+        self.statuses.pending_fg_verifications()
+    }
+
+    /// Admits one bursty event of `kind` and estimated wire `bytes` at `now`, counting it in
+    /// [`Self::dropped_events`] if refused.
+    fn admit_burst(&mut self, kind: BurstKind, bytes: usize, now: TimestampMs) -> bool {
+        let admitted = self.bursts.admit(kind, bytes, now);
+        if !admitted {
+            self.dropped_events = self.dropped_events.saturating_add(1);
+        }
+        admitted
+    }
+
+    fn admit_unvouched_cmd(&mut self, bytes: usize, now: TimestampMs) -> bool {
+        let admitted = self.bursts.admit_unvouched_cmd(bytes, now);
+        if !admitted {
+            self.dropped_events = self.dropped_events.saturating_add(1);
+        }
+        admitted
+    }
+
+    fn admit_event_bytes(&mut self, bytes: usize, now: TimestampMs) -> bool {
+        let admitted = self.bursts.admit_event_bytes(bytes, now);
         if !admitted {
             self.dropped_events = self.dropped_events.saturating_add(1);
         }

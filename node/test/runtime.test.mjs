@@ -66,6 +66,15 @@ test('answers no binary when the platform package does not list one', (t) => {
   assert.equal(module.brokerBinary(), undefined);
 });
 
+test('falls back to platform default required files when the platform manifest omits files', (t) => {
+  const fallback = process.platform === 'win32' ? [BINARY, 'conpty.dll', 'OpenConsole.exe'] : [BINARY];
+  const presentAll = install(t, { platform: { listed: undefined, present: fallback } });
+  assert.equal(presentAll.module.brokerBinary(), path.join(presentAll.module.brokerDirectory(), BINARY));
+
+  const missingOne = install(t, { platform: { listed: undefined, present: fallback.slice(0, -1) } });
+  assert.equal(missingOne.module.brokerBinary(), undefined);
+});
+
 test('answers absence, not a throw, when no platform package is installed', (t) => {
   const { module } = install(t, { platform: null });
   assert.equal(module.brokerBinary(), undefined);

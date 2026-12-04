@@ -129,9 +129,10 @@ fn fuzz_grid_at(index: usize) -> GridSize {
     GridSize { cols: NonZeroU16::new(cols).unwrap(), rows: NonZeroU16::new(rows).unwrap() }
 }
 
-/// Fuzzes the `libghostty-vt` FFI wrapper and OSC 7501 parser against hostile byte streams,
-/// checking totality, mid-sequence chunk splits, bounded row/text extraction, and resizes.
+/// Fuzzes the `libghostty-vt` FFI wrapper, PNG decoder, and OSC 7501 parser against hostile byte
+/// streams, checking totality, mid-sequence chunk splits, bounded row/text extraction, and resizes.
 pub fn fuzz_v2_vt(data: &[u8]) {
+    let _ = apack_vt_ghostty::decode_png_rgba(data);
     if let Ok(text) = std::str::from_utf8(data) {
         let _ = parse_osc7501(text);
     }

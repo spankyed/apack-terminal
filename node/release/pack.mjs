@@ -96,9 +96,9 @@ export function releasedMainManifest(main, repo, commit) {
 
 export function quoteCmdArg(value) {
   const text = String(value);
-  // Reject characters that are illegal in Windows paths and cannot safely round-trip through
-  // `cmd.exe /c` + `.cmd` `%*` forwarding (CVE-2024-24576 class).
-  if (/["\r\n\0]/.test(text)) {
+  // Reject characters that are illegal in Windows paths or trigger unsafe `cmd.exe` parsing
+  // (`"` / CR / LF / NUL for CVE-2024-24576 class, and `!` for `!VAR!` delayed expansion).
+  if (/["!\r\n\0]/.test(text)) {
     throw new Error(`unsafe Windows cmd.exe argument: ${JSON.stringify(text)}`);
   }
   // Double backslashes immediately preceding `%` or end-of-argument so Windows CRT
@@ -190,7 +190,7 @@ export function packAll({ commit, files, out, repo, viewDir }) {
       .readdirSync(files)
       .filter((file) => file.startsWith(prefix))
       .map((file) => file.slice(prefix.length));
-    for (const required of [target.binary, ...target.beside]) {
+    for (const required of [target.binary, ...target.beside, 'LICENSE-MIT', 'LICENSE-APACHE']) {
       if (!names.includes(required)) throw new Error(`${files} has no ${prefix}${required}`);
     }
     const ordered = [target.binary, ...names.filter((name) => name !== target.binary).sort()];

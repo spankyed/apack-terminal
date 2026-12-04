@@ -66,7 +66,7 @@ mod win_shard_tests {
             fg_tx: None,
             fg_worker: None,
             fg_inflight: HashSet::new(),
-            fg_pending: HashMap::new(),
+            fg_pending: HashSet::new(),
             pty_inflight: Arc::new(AtomicUsize::new(0)),
             inflight_drained: Arc::new(|| {}),
             sessions: HashMap::new(),
@@ -77,6 +77,7 @@ mod win_shard_tests {
             tearing_down_all: false,
             detached_before_attach: HashSet::new(),
             in_flight_spawn: None,
+            in_flight_list: None,
         };
         assert!(!runner.drain_windows_ptys(1));
 
@@ -129,6 +130,7 @@ mod win_shard_tests {
                 image_worker: None,
                 image_ticket: 0,
                 pending_image: None,
+                pending_image_feed: None,
                 pending_image_tail: Vec::new(),
                 reaped_exit: None,
                 exit_drain: None,
@@ -323,7 +325,7 @@ mod image_source_shard_tests {
             fg_tx: None,
             fg_worker: None,
             fg_inflight: HashSet::new(),
-            fg_pending: HashMap::new(),
+            fg_pending: HashSet::new(),
             pty_inflight: Arc::new(AtomicUsize::new(0)),
             inflight_drained: Arc::new(|| {}),
             sessions: HashMap::new(),
@@ -343,6 +345,7 @@ mod image_source_shard_tests {
             tearing_down_all: false,
             detached_before_attach: HashSet::new(),
             in_flight_spawn: None,
+            in_flight_list: None,
         };
         (runner, rrx)
     }
@@ -398,6 +401,7 @@ mod image_source_shard_tests {
                 image_worker,
                 image_ticket: 0,
                 pending_image: None,
+                pending_image_feed: None,
                 pending_image_tail: Vec::new(),
                 reaped_exit: None,
                 exit_drain: None,
@@ -423,8 +427,11 @@ mod image_source_shard_tests {
     fn wait_and_drain_image(runner: &mut ShardRunner, sid: SessionId) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
+            runner.turn += 1;
             runner.drain_mailbox();
-            if runner.sessions.get(&sid).is_none_or(|s| s.pending_image.is_none()) {
+            runner.feed_pending_images();
+            runner.feed_vt_backlogs();
+            if runner.sessions.get(&sid).is_none_or(|s| s.pending_image.is_none() && s.pending_image_feed.is_none()) {
                 return;
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -686,49 +693,54 @@ mod image_source_shard_tests {
         let sid = SessionId::new(10).unwrap();
         insert_image_session(&mut runner, sid, false);
 
-        // 1. Batched per-session fg_inflight gating + multi-slot preservation (`B1`) + Full backpressure retry (`M2`):
+        // 1. Batched per-session fg_inflight gating + multi-slot preservation (`B1`) + Full backpressure retry (`M2`)
+        //    + H5 live-table bounding (cleared/evicted IDs never accumulate in `fg_pending`):
         let (fg_tx, fg_rx) = mpsc::sync_channel::<FgVerifyReq>(1);
         runner.fg_tx = Some(fg_tx);
-        // Dispatch slot-a immediately -> enters fg_tx (capacity 1, now FULL!).
-        runner.fg_pending.entry(sid).or_default().insert(String::from("slot-a"), (1, String::from("app-a")));
-        runner.flush_pending_fg_verify(sid);
+        // Dispatch slot-a immediately via OSC 7501 -> enters fg_tx (capacity 1, now FULL!).
+        runner.ingest_pty_bytes(sid, b"\x1b]7501;id=slot-a:state=working:app=app-a\x07");
         assert!(runner.fg_inflight.contains(&sid));
 
-        // While sid is in flight, enqueue root "" + "slot-b" (updated twice) + "slot-c":
-        // NONE of the distinct slots may overwrite each other!
-        runner.fg_pending.entry(sid).or_default().insert(String::new(), (2, String::from("claude")));
-        runner.fg_pending.entry(sid).or_default().insert(String::from("slot-b"), (3, String::from("old")));
-        runner.fg_pending.entry(sid).or_default().insert(String::from("slot-b"), (4, String::from("new")));
-        runner.fg_pending.entry(sid).or_default().insert(String::from("slot-c"), (5, String::from("cargo")));
-        runner.flush_pending_fg_verify(sid);
+        // While sid is in flight, emit root "" + "slot-b" (updated twice) + "slot-c" + an ephemeral
+        // "slot-gone" that is immediately cleared: NONE of the live slots overwrite each other, and
+        // "slot-gone" must NOT be dispatched!
+        runner.ingest_pty_bytes(
+            sid,
+            b"\x1b]7501;state=working:app=claude\x07\
+              \x1b]7501;id=slot-b:state=working:app=old\x07\
+              \x1b]7501;id=slot-b:state=working:app=new\x07\
+              \x1b]7501;id=slot-c:state=working:app=cargo\x07\
+              \x1b]7501;id=slot-gone:state=working:app=ephemeral\x07\
+              \x1b]7501;id=slot-gone:state=clear\x07",
+        );
 
         // Second session while fg_tx is FULL must stay in fg_pending (NEVER degrade to Confirmed::Unknown)!
         let sid2 = SessionId::new(11).unwrap();
         insert_image_session(&mut runner, sid2, false);
-        runner.fg_pending.entry(sid2).or_default().insert(String::new(), (1, String::from("codex")));
-        runner.flush_pending_fg_verify(sid2);
-        assert!(
-            runner.fg_pending.contains_key(&sid2),
-            "Full fg_tx must retain pending items instead of faking Unknown"
-        );
+        runner.ingest_pty_bytes(sid2, b"\x1b]7501;state=working:app=codex\x07");
+        assert!(runner.fg_pending.contains(&sid2), "Full fg_tx must retain pending session instead of faking Unknown");
         assert!(runner.mailbox.lock().unwrap().is_empty(), "Full fg_tx must NOT queue fallback Unknown");
 
         // Drain slot-a from fg_rx:
         let first = fg_rx.try_recv().expect("first fg verify queued");
         assert_eq!(first.session_id, sid);
-        assert_eq!(first.items, vec![(String::from("slot-a"), 1, String::from("app-a"))]);
+        assert_eq!(first.items.len(), 1);
+        assert_eq!(first.items[0].0, "slot-a");
+        assert_eq!(first.items[0].2, "app-a");
+        let slot_a_changed = first.items[0].1;
 
         // Local fallback completion (from_worker: false) must NOT clear fg_inflight!
         runner.handle_cmd(ShardCmd::ForegroundVerified { session_id: sid, results: vec![], from_worker: false }, None);
         assert!(runner.fg_inflight.contains(&sid));
 
-        // Worker completion (from_worker: true) frees sid's slot AND flushes BOTH sid's batched items AND sid2!
+        // Worker completion (from_worker: true) frees sid's slot AND flushes BOTH sid's live pending
+        // items AND sid2!
         let (fg_tx2, fg_rx2) = mpsc::sync_channel::<FgVerifyReq>(4);
         runner.fg_tx = Some(fg_tx2);
         runner.handle_cmd(
             ShardCmd::ForegroundVerified {
                 session_id: sid,
-                results: vec![(String::from("slot-a"), 1, Confirmed::Unknown)],
+                results: vec![(String::from("slot-a"), slot_a_changed, Confirmed::Unknown)],
                 from_worker: true,
             },
             None,
@@ -738,33 +750,42 @@ mod image_source_shard_tests {
             dispatched.push(req);
         }
         let sid_batch = dispatched.iter().find(|r| r.session_id == sid).expect("sid batch flushed");
+        let sid_pairs: Vec<(&str, &str)> =
+            sid_batch.items.iter().map(|(id, _, app)| (id.as_str(), app.as_str())).collect();
         assert_eq!(
-            sid_batch.items,
-            vec![
-                (String::new(), 2, String::from("claude")),
-                (String::from("slot-b"), 4, String::from("new")),
-                (String::from("slot-c"), 5, String::from("cargo")),
-            ],
-            "all distinct status slots (including root) must be verified in one batch without overwriting"
+            sid_pairs,
+            vec![("", "claude"), ("slot-b", "new"), ("slot-c", "cargo")],
+            "all distinct live status slots (including root) must be verified in one batch, excluding cleared slot-gone"
         );
         let sid2_batch = dispatched.iter().find(|r| r.session_id == sid2).expect("backlogged sid2 flushed");
-        assert_eq!(sid2_batch.items, vec![(String::new(), 1, String::from("codex"))]);
+        let sid2_pairs: Vec<(&str, &str)> =
+            sid2_batch.items.iter().map(|(id, _, app)| (id.as_str(), app.as_str())).collect();
+        assert_eq!(sid2_pairs, vec![("", "codex")]);
 
         // Complete both batches cleanly.
-        runner.handle_cmd(ShardCmd::ForegroundVerified { session_id: sid, results: vec![], from_worker: true }, None);
-        runner.handle_cmd(ShardCmd::ForegroundVerified { session_id: sid2, results: vec![], from_worker: true }, None);
+        let sid_results: Vec<_> =
+            sid_batch.items.iter().map(|(id, ch, _)| (id.clone(), *ch, Confirmed::Unknown)).collect();
+        let sid2_results: Vec<_> =
+            sid2_batch.items.iter().map(|(id, ch, _)| (id.clone(), *ch, Confirmed::Unknown)).collect();
+        runner.handle_cmd(
+            ShardCmd::ForegroundVerified { session_id: sid, results: sid_results, from_worker: true },
+            None,
+        );
+        runner.handle_cmd(
+            ShardCmd::ForegroundVerified { session_id: sid2, results: sid2_results, from_worker: true },
+            None,
+        );
         assert!(!runner.fg_inflight.contains(&sid));
         assert!(!runner.fg_inflight.contains(&sid2));
 
         // Disconnected / absent fg_tx resolves via mailbox fallback (from_worker: false) so waits never deadlock!
         drop(fg_rx2);
-        runner.fg_pending.entry(sid).or_default().insert(String::new(), (9, String::from("sh")));
-        runner.flush_pending_fg_verify(sid);
+        runner.ingest_pty_bytes(sid, b"\x1b]7501;state=working:app=sh\x07");
         let fb = runner.mailbox.lock().unwrap().pop_front().expect("disconnected fg_tx queues fallback").0;
         assert!(matches!(
             fb,
             ShardCmd::ForegroundVerified { session_id, ref results, from_worker: false }
-            if session_id == sid && results == &vec![(String::new(), 9, Confirmed::Unknown)]
+            if session_id == sid && results.len() == 1 && results[0].0.is_empty() && results[0].2 == Confirmed::Unknown
         ));
         runner.fg_tx = None;
         runner.sessions.remove(&sid2);
@@ -1442,15 +1463,9 @@ mod image_source_shard_tests {
             String::from_utf8(apack_os::image_sources::encoded(secret_file.as_os_str().as_encoded_bytes())).unwrap();
         let tf_apc = format!("\x1b_Ga=T,f=32,s=800,v=512,i=30,t=f,q=2;{secret_b64}\x1b\\AFTER_TF");
         runner.ingest_pty_bytes(sid_tf, tf_apc.as_bytes());
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            runner.drain_mailbox();
-            if runner.sessions[&sid_tf].pending_image.is_none() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        wait_and_drain_image(&mut runner, sid_tf);
         assert!(runner.sessions[&sid_tf].pending_image.is_none());
+        assert!(runner.sessions[&sid_tf].pending_image_feed.is_none());
         assert_eq!(runner.sessions[&sid_tf].machine.vt().images().len(), 1);
         if let Some(wal) = runner.sessions.get_mut(&sid_tf).unwrap().wal.take() {
             let _ = wal.seal();
@@ -2458,7 +2473,86 @@ mod image_source_shard_tests {
         assert!(handle.join_until(Instant::now() + Duration::from_secs(5)), "an exiting shard is joined");
     }
 
-    /// What a `DECCOLM` toggle costs grows with the scrollback: one unit reflows it twice.
+    /// Builds a valid RFC 1950/1951 dynamic-Huffman zlib stream of `uncompressed_len` zero bytes
+    /// (~1,032x compression: 2 bits per 258 zero bytes, so 2.5 MiB fits in ~3.4 KiB base64).
+    fn zlib_zeros(uncompressed_len: usize) -> Vec<u8> {
+        fn put_bits(out: &mut Vec<u8>, acc: &mut u32, nbits: &mut u32, val: u32, count: u32) {
+            *acc |= val << *nbits;
+            *nbits += count;
+            while *nbits >= 8 {
+                out.push((*acc & 0xff) as u8);
+                *acc >>= 8;
+                *nbits -= 8;
+            }
+        }
+        let mut out = vec![0x78u8, 0x01];
+        let (mut acc, mut nbits) = (0u32, 0u32);
+        put_bits(&mut out, &mut acc, &mut nbits, 1, 1); // BFINAL = 1
+        put_bits(&mut out, &mut acc, &mut nbits, 2, 2); // BTYPE = 10 (dynamic Huffman)
+        put_bits(&mut out, &mut acc, &mut nbits, 29, 5); // HLIT = 286 - 257
+        put_bits(&mut out, &mut acc, &mut nbits, 0, 5); // HDIST = 1 - 1
+        put_bits(&mut out, &mut acc, &mut nbits, 14, 4); // HCLEN = 18 - 4
+        // Code-length alphabet order: 16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1.
+        // Assign length 2 to symbols {0, 1, 2, 18} -> canonical reversed codes: 0->00, 1->10, 2->01, 18->11.
+        for idx in 0..18usize {
+            let clen = if matches!(idx, 2 | 3 | 15 | 17) { 2 } else { 0 };
+            put_bits(&mut out, &mut acc, &mut nbits, clen, 3);
+        }
+        put_bits(&mut out, &mut acc, &mut nbits, 0b01, 2); // lit 0 -> len 2
+        put_bits(&mut out, &mut acc, &mut nbits, 0b11, 2); // sym 18: 138 zeros
+        put_bits(&mut out, &mut acc, &mut nbits, 138 - 11, 7);
+        put_bits(&mut out, &mut acc, &mut nbits, 0b11, 2); // sym 18: 117 zeros (1..=255)
+        put_bits(&mut out, &mut acc, &mut nbits, 117 - 11, 7);
+        put_bits(&mut out, &mut acc, &mut nbits, 0b01, 2); // lit 256 (EOB) -> len 2
+        put_bits(&mut out, &mut acc, &mut nbits, 0b11, 2); // sym 18: 28 zeros (257..=284)
+        put_bits(&mut out, &mut acc, &mut nbits, 28 - 11, 7);
+        put_bits(&mut out, &mut acc, &mut nbits, 0b10, 2); // lit 285 (len=258) -> len 1
+        put_bits(&mut out, &mut acc, &mut nbits, 0b10, 2); // dist 0 (dist=1) -> len 1
+        if uncompressed_len > 0 {
+            put_bits(&mut out, &mut acc, &mut nbits, 0b01, 2); // literal 0 (code 10 reversed)
+            let mut rem = uncompressed_len - 1;
+            while rem >= 258 {
+                put_bits(&mut out, &mut acc, &mut nbits, 0, 2); // len 258 (0) + dist 1 (0)
+                rem -= 258;
+            }
+            while rem > 0 {
+                put_bits(&mut out, &mut acc, &mut nbits, 0b01, 2); // literal 0
+                rem -= 1;
+            }
+        }
+        put_bits(&mut out, &mut acc, &mut nbits, 0b11, 2); // EOB 256 (code 11)
+        if nbits > 0 {
+            out.push((acc & 0xff) as u8);
+        }
+        let s1: u32 = 1;
+        let s2: u32 = (1u64 + uncompressed_len as u64).rem_euclid(65521) as u32;
+        let adler = (s2 << 16) | s1;
+        out.extend_from_slice(&adler.to_be_bytes());
+        out
+    }
+
+    /// A valid Kitty `o=z` zlib-compressed inline upload (`1024x2048` RGBA = 8 MiB uncompressed,
+    /// ~10.8 KiB base64) whose zlib inflate on the closing ST slice costs `> VT_SLICE_TARGET`
+    /// (500 µs) without relying on DECCOLM (which is stripped at the engine layer, Audit-8 M2).
+    fn costly_vt_unit() -> Vec<u8> {
+        let compressed = zlib_zeros(1024 * 2048 * 4);
+        let b64 = encoded(&compressed);
+        let mut out = b"\x1b_Ga=t,f=32,o=z,s=1024,v=2048,i=1,q=2;".to_vec();
+        out.extend_from_slice(&b64);
+        out.extend_from_slice(b"\x1b\\");
+        out
+    }
+
+    fn costly_vt_storm(units: usize) -> Vec<u8> {
+        let unit = costly_vt_unit();
+        let mut out = Vec::with_capacity(unit.len() * units);
+        for _ in 0..units {
+            out.extend_from_slice(&unit);
+        }
+        out
+    }
+
+    /// What a `DECCOLM` sequence looks like (kept for slice escape-cap accounting tests).
     const DECCOLM_UNIT: &[u8] = b"\x1b[?40h\x1b[?3h\x1b[?3l";
 
     /// A session whose scrollback holds `lines` numbered lines, fed outside any turn's budget.
@@ -2543,9 +2637,9 @@ mod image_source_shard_tests {
         insert_filled_session(&mut runner, hostile, false, 10_000);
         insert_filled_session(&mut runner, reference, false, 10_000);
 
-        // 2 KiB of DECCOLM toggles over a 10,000-line scrollback: hundreds of milliseconds of reflow,
-        // far past a turn's 4 ms, and cheap enough for a slow CI runner.
-        let mut storm: Vec<u8> = DECCOLM_UNIT.iter().copied().cycle().take(DECCOLM_UNIT.len() * 128).collect();
+        // Repeated valid 24x24 Kitty uploads (~3.1 KiB each): tens of milliseconds of PNG encoding,
+        // far past a turn's 4 ms, and each slice costs > 500 µs so slice size shrinks below 4 KiB.
+        let mut storm = costly_vt_storm(32);
         storm.extend_from_slice(b"STORM_DONE");
 
         runner.turn = 1;
@@ -2632,9 +2726,10 @@ mod image_source_shard_tests {
         let (mut runner, _rx) = make_test_runner();
         let sid = SessionId::new(3).unwrap();
         insert_filled_session(&mut runner, sid, true, 10_000);
+        let unit = costly_vt_unit();
         let mut storm: Vec<u8> = Vec::new();
-        for _ in 0..128 {
-            storm.extend_from_slice(DECCOLM_UNIT);
+        for _ in 0..32 {
+            storm.extend_from_slice(&unit);
             storm.extend_from_slice(b"\x1b_Gi=1,a=q,s=1,v=1,f=24,t=d;AAAA\x1b\\");
         }
         storm.extend_from_slice(b"SCANNED_DONE");
@@ -2659,7 +2754,7 @@ mod image_source_shard_tests {
         let (mut runner, rx) = make_test_runner();
         let sid = SessionId::new(4).unwrap();
         insert_filled_session(&mut runner, sid, false, 10_000);
-        let mut storm: Vec<u8> = DECCOLM_UNIT.iter().copied().cycle().take(DECCOLM_UNIT.len() * 128).collect();
+        let mut storm = costly_vt_storm(32);
         storm.extend_from_slice(b"LAST_WORDS");
         runner.turn = 1;
         runner.ingest_pty_bytes(sid, &storm);
@@ -2752,7 +2847,7 @@ mod image_source_shard_tests {
         let a = SessionId::new(6).unwrap();
         insert_filled_session(&mut runner, a, false, 10_000);
         runner.turn = 2;
-        let storm: Vec<u8> = DECCOLM_UNIT.iter().copied().cycle().take(DECCOLM_UNIT.len() * 128).collect();
+        let storm = costly_vt_storm(32);
         runner.ingest_pty_bytes(a, &storm);
         let waiting = runner.sessions[&a].vt_backlog.len();
         assert!(waiting != 0);
@@ -3264,9 +3359,9 @@ mod image_source_shard_tests {
         writer.start_segment_with_keyframe(1_000, &kf).unwrap();
         let fill: Vec<u8> = (0..3_000).flat_map(|i| format!("{i}\r\n").into_bytes()).collect();
         writer.record_output(1_001, &fill, true).unwrap();
-        // Over a 3,000-line scrollback each toggle costs more than a slice's target, so after the
-        // first slice (which may take a whole 4 KiB) the rest is fed a few bytes at a time.
-        let mut storm: Vec<u8> = DECCOLM_UNIT.iter().copied().cycle().take(DECCOLM_UNIT.len() * 512).collect();
+        // Each 24x24 Kitty upload costs > VT_SLICE_TARGET, so this single record is fed over
+        // multiple turns a slice at a time.
+        let mut storm = costly_vt_storm(48);
         storm.extend_from_slice(b"STORM_DONE\r\n");
         writer.record_output(1_002, &storm, true).unwrap();
         let resizes = 2..202usize;
@@ -3659,5 +3754,340 @@ mod image_source_shard_tests {
             }
         }
         assert!(saw_spawn_failed && saw_err, "fail() must unblock in-flight Spawn/Rewind");
+    }
+
+    #[test]
+    fn audit8_slice2_reaped_exit_unpause_draining_shed_fg_cap_paced_image_fail_and_l4() {
+        // 1. H3: `reaped_exit` overrides flow-control pauses so `vt_backlog` always drains!
+        let (mut runner, rrx) = make_test_runner();
+        let sid_h3 = SessionId::new(101).unwrap();
+        insert_image_session(&mut runner, sid_h3, false);
+        {
+            let sess = runner.sessions.get_mut(&sid_h3).unwrap();
+            sess.paused_by_stream = true;
+            sess.paused_by_raw_flow = true;
+            sess.vt_backlog = b"FINAL_BACKLOG".to_vec();
+            sess.reaped_exit = Some((Some(0), None));
+            assert!(!sess.is_pty_paused(), "H3: reaped_exit must override flow-control pauses");
+        }
+        runner.try_reap_session(sid_h3);
+        assert!(runner.sessions.contains_key(&sid_h3), "must wait until vt_backlog drains");
+        assert!(!runner.sessions[&sid_h3].paused_by_stream);
+        assert!(!runner.sessions[&sid_h3].paused_by_raw_flow);
+        runner.turn += 1;
+        runner.feed_vt_backlogs();
+        assert!(runner.sessions[&sid_h3].vt_backlog.is_empty());
+        assert!(cursor_text(&runner, sid_h3).contains("FINAL_BACKLOG"));
+        runner.try_reap_session(sid_h3);
+        assert!(!runner.sessions.contains_key(&sid_h3), "H3: session must finish once backlog drained");
+
+        // 2. H4: Draining-exit session sheds excess raw output & non-terminal push events once
+        //    watermark would be exceeded, never pausing healthy siblings, while delivering Exited!
+        let sid_drain = SessionId::new(102).unwrap();
+        let sid_sib = SessionId::new(103).unwrap();
+        insert_image_session(&mut runner, sid_drain, false);
+        insert_image_session(&mut runner, sid_sib, false);
+        let conn = ConnId::new(1).unwrap();
+        let st1 = NonZeroStreamId::new(1).unwrap();
+        let att1 = StreamAttachmentId::new(1).unwrap();
+        runner.handle_attach(
+            sid_drain,
+            conn,
+            RequestId::from_raw(1),
+            st1,
+            att1,
+            apack_proto::types::SubFlags::from_bits(
+                apack_proto::types::SubFlags::RAW_OUTPUT | apack_proto::types::SubFlags::EVENTS,
+            )
+            .unwrap(),
+            None,
+            None,
+        );
+        while rrx.try_recv().is_ok() {}
+        runner.sessions.get_mut(&sid_drain).unwrap().ending = Some(Ending::new(End::HangUp, Instant::now()));
+        let chunk = vec![b'X'; 512 * 1024];
+        for _ in 0..32 {
+            runner.publish_pty_output(sid_drain, &chunk);
+        }
+        // Hold credits from reactor_rx so in-flight counter stays loaded.
+        let mut raw_events = Vec::new();
+        while let Ok(ev) = rrx.try_recv() {
+            raw_events.push(ev);
+        }
+        assert!(
+            runner.pty_inflight.load(Ordering::Acquire) <= super::super::protocol::PTY_INFLIGHT_SESSION_HIGH_WATER,
+            "H4: draining session must shed excess raw output before blowing inflight high-water"
+        );
+        assert!(raw_events.len() < 32, "H4: excess raw chunks must have been shed");
+        assert!(!runner.sessions[&sid_sib].paused_by_pty_inflight, "H4: sibling must not be paused");
+        // Terminal `Exited` must STILL be delivered even when inflight is at high water!
+        runner.finish_and_remove_session(sid_drain, Some(0), None);
+        let mut saw_exited = false;
+        while let Ok(ev) = rrx.try_recv() {
+            if matches!(ev, ReactorEvent::PushEvent { msg: BrokerMsg::Exited { .. }, .. }) {
+                saw_exited = true;
+            }
+        }
+        assert!(saw_exited, "H4: terminal BrokerMsg::Exited must never be shed");
+        drop(raw_events);
+
+        // 3. H5: Spamming 600 unique OSC 7501 IDs while fg_inflight holds `sid_sib` keeps
+        //    `fg_pending` O(sessions) and dispatches <= MAX_STATUSES live entries!
+        let (fg_tx, fg_rx) = mpsc::sync_channel::<FgVerifyReq>(4);
+        runner.fg_tx = Some(fg_tx);
+        runner.fg_inflight.insert(sid_sib);
+        for i in 0..600 {
+            let seq = format!("\x1b]7501;id=spam-{i}:state=working:app=tool\x07");
+            runner.ingest_pty_bytes(sid_sib, seq.as_bytes());
+        }
+        assert_eq!(runner.fg_pending.len(), 1, "H5: fg_pending stores only SessionId");
+        runner
+            .handle_cmd(ShardCmd::ForegroundVerified { session_id: sid_sib, results: vec![], from_worker: true }, None);
+        let req = fg_rx.try_recv().expect("H5: batched live statuses dispatched");
+        assert!(
+            req.items.len() <= apack_proto::MAX_STATUSES,
+            "H5: dispatched batch must be bounded by MAX_STATUSES, got {}",
+            req.items.len()
+        );
+        runner.fg_tx = None;
+
+        // 4. M4: Named-source `t=f` load installs `pending_image_feed` in Tier 0 and feeds
+        //    incrementally in Tier 1 under `VtBudget`; `end_session` mid-feed cancels cleanly!
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("m4.rgba");
+        // 8 MiB raw RGBA (~10.7 MiB base64) -> spans multiple 4 ms VT-budget turns!
+        std::fs::write(&img, vec![0x33u8; 1024 * 2048 * 4]).unwrap();
+        let b64 = String::from_utf8(encoded(img.to_string_lossy().as_bytes())).unwrap();
+        let sid_m4 = SessionId::new(104).unwrap();
+        insert_image_session(&mut runner, sid_m4, true);
+        let apc = format!("\x1b_Ga=T,f=32,s=1024,v=2048,i=9,t=f,q=2;{b64}\x1b\\M4_TAIL");
+        runner.ingest_pty_bytes(sid_m4, apc.as_bytes());
+        let dl = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < dl {
+            runner.drain_mailbox();
+            if runner.sessions[&sid_m4].pending_image.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            runner.sessions[&sid_m4].pending_image_feed.is_some(),
+            "M4: Tier 0 ImageSourceLoaded must queue pending_image_feed instead of blocking synchronously"
+        );
+        assert!(runner.sessions[&sid_m4].is_pty_paused(), "M4: PTY stays paused while pending_image_feed is active");
+        assert_eq!(runner.compute_wait_timeout(crate::now_monotonic_ms()), Duration::ZERO);
+        // Natural exit while `pending_image_feed.is_some()` (and `pending_image.is_none()`) must defer!
+        runner.sessions.get_mut(&sid_m4).unwrap().reaped_exit = Some((Some(0), None));
+        runner.try_reap_session(sid_m4);
+        assert!(
+            runner.sessions.contains_key(&sid_m4),
+            "M4: try_reap_session must defer while pending_image_feed is active"
+        );
+        runner.sessions.get_mut(&sid_m4).unwrap().reaped_exit = None;
+        // Feed one Tier-1 turn: must spend the 4 ms VT budget and pause mid-image (never feeding all 10.7 MiB at once)!
+        runner.turn += 1;
+        runner.feed_pending_images();
+        assert!(
+            runner.sessions[&sid_m4].vt_budget.exhausted(runner.turn),
+            "M4: 8 MiB image must exhaust one 4 ms VT-budget turn"
+        );
+        assert!(
+            runner.sessions[&sid_m4].pending_image_feed.is_some(),
+            "M4: large image must pause mid-feed after exhausting VT budget"
+        );
+        runner.end_session(sid_m4, End::HangUp);
+        assert!(runner.sessions[&sid_m4].pending_image_feed.is_none());
+        assert!(
+            !runner.sessions[&sid_m4].pending_wal_rollover,
+            "M4: WAL-less end_session must not set pending_wal_rollover"
+        );
+        assert!(runner.sessions[&sid_m4].machine.vt().at_ground(), "M4: end_session mid-feed must send CAN");
+
+        // Single-chunk 100 KiB `t=f` (~133 KiB base64 = 33 x 4 KiB slices): verify `pace_with`
+        // charges every non-zero slice (`slices() >= 10`, vs `1` if `fed != 0` were inverted).
+        let img_small = dir.path().join("m4-small.rgba");
+        std::fs::write(&img_small, vec![0x44u8; 256 * 100 * 4]).unwrap();
+        let b64_small = String::from_utf8(encoded(img_small.to_string_lossy().as_bytes())).unwrap();
+        let sid_m4s = SessionId::new(107).unwrap();
+        insert_image_session(&mut runner, sid_m4s, true);
+        let apc_small = format!("\x1b_Ga=T,f=32,s=256,v=100,i=10,t=f,q=2;{b64_small}\x1b\\");
+        runner.ingest_pty_bytes(sid_m4s, apc_small.as_bytes());
+        let dl_s = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < dl_s {
+            runner.drain_mailbox();
+            if runner.sessions[&sid_m4s].pending_image.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        runner.turn += 1;
+        runner.feed_pending_images();
+        assert!(
+            runner.sessions[&sid_m4s].vt_budget.slices() >= 10,
+            "M4: single-chunk 133 KiB base64 body must charge >= 10 slices, got {}",
+            runner.sessions[&sid_m4s].vt_budget.slices()
+        );
+
+        // 5. L4: Held connections waiting on a replaying session must NOT consume MAX_CLIENT_CMDS_PER_TURN!
+        let sid_rep = SessionId::new(105).unwrap();
+        insert_image_session(&mut runner, sid_rep, false);
+        let kf =
+            super::super::replay::capture_keyframe(&runner.sessions[&sid_rep].machine, &runner.shared.engine_abi_hash);
+        let fresh_engine = GhosttyEngine::new(GhosttyConfig::new(GridSize::new(20, 4).unwrap())).unwrap();
+        let slice = apack_wal::SeekSlice {
+            segment_id: 1,
+            keyframe_at_ms: 1,
+            keyframe: kf,
+            tail_records: vec![apack_wal::TimedRecord {
+                at_ms: 2,
+                record: apack_wal::WalRecord::Output(b"REPLAY".to_vec()),
+            }],
+        };
+        runner.sessions.get_mut(&sid_rep).unwrap().install_restored_engine(
+            fresh_engine,
+            slice,
+            None,
+            false,
+            &mut Vec::new(),
+        );
+        {
+            let mut mb = runner.mailbox.lock().unwrap();
+            for i in 1..=(super::super::MAX_CLIENT_CMDS_PER_TURN as u64 + 4) {
+                let c = ConnId::new(100 + i).unwrap();
+                mb.push_back(
+                    ShardCmd::StreamMsg {
+                        session_id: sid_rep,
+                        conn: c,
+                        stream_id: NonZeroStreamId::new(1).unwrap(),
+                        attachment_id: StreamAttachmentId::new(1).unwrap(),
+                        req_id: RequestId::from_raw(1),
+                        msg: apack_proto::messages::ClientMsg::Commands,
+                    },
+                    None,
+                );
+            }
+            let free_conn = ConnId::new(999).unwrap();
+            mb.push_back(
+                ShardCmd::SetKept { session_id: sid_sib, conn: free_conn, req_id: RequestId::from_raw(77), kept: true },
+                None,
+            );
+        }
+        while rrx.try_recv().is_ok() {}
+        runner.drain_mailbox();
+        let mut ran_free = false;
+        while let Ok(ev) = rrx.try_recv() {
+            if matches!(ev, ReactorEvent::SendMsg { req_id, msg: BrokerMsg::Ok, .. } if req_id == RequestId::from_raw(77))
+            {
+                ran_free = true;
+            }
+        }
+        assert!(ran_free, "L4: held connections must not starve an unheld client command");
+
+        // 6. M5: `fail()` with `in_flight_list` emits an empty `SessionListPart` and cleans up rewound sessions!
+        let sid_rew = SessionId::new(106).unwrap();
+        insert_image_session(&mut runner, sid_rew, false);
+        runner.sessions.get_mut(&sid_rew).unwrap().rewound = true;
+        runner.in_flight_list = Some((555, None));
+        runner.mailbox.lock().unwrap().push_back(ShardCmd::Shutdown, None);
+        while rrx.try_recv().is_ok() {}
+        runner.fail();
+        let mut saw_list_part = false;
+        while let Ok(ev) = rrx.try_recv() {
+            if matches!(ev, ReactorEvent::SessionListPart { list_id: 555, ref sessions, .. } if sessions.is_empty()) {
+                saw_list_part = true;
+            }
+        }
+        assert!(saw_list_part, "M5: fail() must flush in_flight_list so PendingList never hangs");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pr143_force_drop_session_sighups_background_session_pgrp_but_not_setsid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bg_marker = tmp.path().join("bg_hup");
+        let bg_ready = tmp.path().join("bg_ready");
+        let sid_marker = tmp.path().join("sid_hup");
+        let sid_pid_file = tmp.path().join("sid_pid");
+
+        let (mut runner, _rrx) = make_test_runner();
+        let sid = SessionId::new(143).unwrap();
+        let script = format!(
+            "use POSIX; \
+             my $bg = fork(); \
+             if ($bg == 0) {{ \
+               POSIX::setpgid(0, 0); \
+               $SIG{{HUP}} = sub {{ open my $f, '>', '{}'; print $f 'HUP'; close $f; exit 0; }}; \
+               open my $r, '>', '{}'; print $r $$; close $r; \
+               sleep 30; exit 0; \
+             }} \
+             my $sd = fork(); \
+             if ($sd == 0) {{ \
+               POSIX::setsid(); \
+               $SIG{{HUP}} = sub {{ open my $f, '>', '{}'; print $f 'HUP'; close $f; exit 0; }}; \
+               open my $p, '>', '{}'; print $p $$; close $p; \
+               sleep 30; exit 0; \
+             }} \
+             sleep 30;",
+            bg_marker.display(),
+            bg_ready.display(),
+            sid_marker.display(),
+            sid_pid_file.display()
+        );
+        runner.handle_cmd(
+            ShardCmd::Spawn {
+                session_id: sid,
+                conn: ConnId::new(1).unwrap(),
+                req_id: RequestId::from_raw(1),
+                spec: Box::new(apack_proto::messages::SpawnSpec {
+                    argv: vec!["perl".into(), "-e".into(), script],
+                    cwd: None,
+                    env: Vec::new(),
+                    size: GridSize::new(80, 24).unwrap(),
+                    cell_px: CellPx::default(),
+                    scrollback_limit: 10,
+                    marks_key: None,
+                    resize_policy: ResizePolicy::LatestActive,
+                    record_dir: None,
+                    restore_from: None,
+                    image_files: false,
+                    kept: false,
+                }),
+            },
+            None,
+        );
+        assert!(runner.sessions.contains_key(&sid));
+
+        let wait_dl = Instant::now() + Duration::from_secs(5);
+        while (!bg_ready.exists() || !sid_pid_file.exists()) && Instant::now() < wait_dl {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(bg_ready.exists() && sid_pid_file.exists(), "helper children must start before force_drop_session");
+
+        let bg_pid: u32 = std::fs::read_to_string(&bg_ready).unwrap().trim().parse().unwrap();
+        let sid_pid: u32 = std::fs::read_to_string(&sid_pid_file).unwrap().trim().parse().unwrap();
+
+        runner.force_drop_session(sid);
+
+        let hup_dl = Instant::now() + Duration::from_secs(3);
+        while !bg_marker.exists() && Instant::now() < hup_dl {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let bg_got_hup = bg_marker.exists();
+        let sid_got_hup = sid_marker.exists();
+
+        // Clean up both helper processes unconditionally so zero processes leak.
+        let _ = apack_os::signal::deliver_signal(
+            bg_pid,
+            apack_proto::types::SignalKind::Kill,
+            apack_proto::types::SignalScope::Leader,
+        );
+        let _ = apack_os::signal::deliver_signal(
+            sid_pid,
+            apack_proto::types::SignalKind::Kill,
+            apack_proto::types::SignalScope::Leader,
+        );
+
+        assert!(bg_got_hup, "force_drop_session must SIGHUP background process group in the same PTY session");
+        assert!(!sid_got_hup, "force_drop_session HangUp must NOT SIGHUP setsid() descendants outside the PTY session");
     }
 }
