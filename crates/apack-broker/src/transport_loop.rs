@@ -48,8 +48,8 @@ use crate::fill_random;
 use crate::shard::{ReactorEvent, SHARD_JOIN_TIMEOUT, ShardCmd, ShardCmdPermit, ShardHandle, ShardShared, spawn_shard};
 #[cfg(windows)]
 use crate::transport_windows::{
-    DrainingWinConn, MAX_WIN_EVENTS_PER_TURN, WIN_EVENT_CHANNEL_CAP, WinConnHandle, WinTransportEvent, clamp_win_wait,
-    drain_win_events_bounded, spawn_win_accept_thread, wait_for_win_wake,
+    DrainingWinConn, MAX_WIN_EVENTS_PER_TURN, WIN_EVENT_CHANNEL_CAP, WinConnHandle, WinTransportEvent,
+    abort_draining_win_conns, clamp_win_wait, drain_win_events_bounded, spawn_win_accept_thread, wait_for_win_wake,
 };
 use crate::{engine_abi_hash, now_monotonic_ms};
 
@@ -828,11 +828,7 @@ impl ReactorState {
             }
         }
         #[cfg(windows)]
-        {
-            for (_, d) in self.draining_win.drain() {
-                (d.win.close_abrupt)();
-            }
-        }
+        abort_draining_win_conns(&mut self.draining_win);
         // Terminate ALL sessions (kept and non-kept alike) so explicit shutdown never deadlocks.
         for shard in &self.shards {
             shard.send(ShardCmd::TeardownAll);

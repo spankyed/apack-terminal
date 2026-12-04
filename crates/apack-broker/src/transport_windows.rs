@@ -116,6 +116,13 @@ pub(crate) fn drain_win_events_bounded<T>(rx: &mpsc::Receiver<T>, limit: usize, 
     }
 }
 
+/// Abruptly closes every draining Windows connection during broker shutdown.
+pub(crate) fn abort_draining_win_conns(draining: &mut HashMap<ConnId, DrainingWinConn>) {
+    for (_, d) in draining.drain() {
+        (d.win.close_abrupt)();
+    }
+}
+
 /// Clamps the reactor wait duration to zero when a turn hit the Windows transport event cap.
 pub(crate) fn clamp_win_wait(wait_for: Duration, hit_cap: bool) -> Duration {
     if hit_cap { Duration::ZERO } else { wait_for }
@@ -521,5 +528,43 @@ mod tests {
             "the close handler returned while the broker still served its pipe: {after:?}"
         );
         run.join().expect("join run thread").expect("run");
+    }
+
+    #[test]
+    fn abort_draining_win_conns_closes_and_clears_every_entry() {
+        use std::collections::{HashMap, VecDeque};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, mpsc};
+
+        use apack_core::lease::ConnId;
+
+        use super::{DrainingWinConn, WinConnHandle, WinWriteMsg, abort_draining_win_conns};
+
+        let closed = Arc::new(AtomicUsize::new(0));
+        let mut draining = HashMap::new();
+        for id in [1u64, 2] {
+            let (tx, _rx) = mpsc::sync_channel::<WinWriteMsg>(1);
+            let closed_ref = Arc::clone(&closed);
+            draining.insert(
+                ConnId::new(id).expect("non-zero"),
+                DrainingWinConn {
+                    win: WinConnHandle {
+                        tx,
+                        pending_chunk: None,
+                        writer_done: Arc::new(AtomicBool::new(false)),
+                        close_abrupt: Arc::new(move || {
+                            closed_ref.fetch_add(1, Ordering::AcqRel);
+                        }),
+                    },
+                    tail_chunks: VecDeque::new(),
+                    close_sent: false,
+                    deadline: Instant::now() + Duration::from_secs(10),
+                },
+            );
+        }
+
+        abort_draining_win_conns(&mut draining);
+        assert!(draining.is_empty());
+        assert_eq!(closed.load(Ordering::Acquire), 2);
     }
 }

@@ -92,7 +92,7 @@ function mktemp(t, prefix) {
 function assets(t, except) {
   const files = mktemp(t, 'apack-terminal-assets-');
   for (const { platform, binary, beside } of PLATFORMS) {
-    for (const file of [binary, ...beside, 'LICENSE-MIT', 'THIRD-PARTY-NOTICES']) {
+    for (const file of [binary, ...beside, 'LICENSE-MIT', 'LICENSE-APACHE', 'THIRD-PARTY-NOTICES']) {
       if (`${platform}__${file}` !== except) fs.writeFileSync(path.join(files, `${platform}__${file}`), file, { mode: 0o644 });
     }
   }
@@ -149,7 +149,7 @@ test('packs every platform package and the main package, read back out of their 
     const manifest = JSON.parse(fs.readFileSync(path.join(unpacked, 'package.json'), 'utf8'));
     assert.equal(manifest.name, `@apackdev/terminal-${platform}`);
     assert.equal(manifest.files[0], binary);
-    for (const file of [binary, ...beside, 'LICENSE-MIT', 'THIRD-PARTY-NOTICES']) {
+    for (const file of [binary, ...beside, 'LICENSE-MIT', 'LICENSE-APACHE', 'THIRD-PARTY-NOTICES']) {
       assert.ok(fs.existsSync(path.join(unpacked, file)), `${platform} holds ${file}`);
     }
     if (process.platform !== 'win32') {
@@ -171,6 +171,8 @@ test('refuses to pack a platform missing a file it must hold', (t) => {
   const out = mktemp(t, 'apack-terminal-packed-');
   assert.throws(() => packAll({ commit: COMMIT, files: assets(t, 'win32-x64__conpty.dll'), out, repo: REPO }), /win32-x64__conpty\.dll/);
   assert.throws(() => packAll({ commit: COMMIT, files: assets(t, 'linux-x64__apack-terminal'), out, repo: REPO }), /linux-x64__apack-terminal/);
+  assert.throws(() => packAll({ commit: COMMIT, files: assets(t, 'darwin-arm64__LICENSE-MIT'), out, repo: REPO }), /darwin-arm64__LICENSE-MIT/);
+  assert.throws(() => packAll({ commit: COMMIT, files: assets(t, 'linux-x64__LICENSE-APACHE'), out, repo: REPO }), /linux-x64__LICENSE-APACHE/);
 });
 
 test('packs @apackdev/terminal-view with gitHead stamped and refuses missing built assets or version drift', (t) => {
@@ -228,7 +230,7 @@ test('quoteCmdArg safely escapes Windows trailing backslashes and %VAR% and reje
   assert.equal(quoteCmdArg('C:\\'), '"C:\\\\"');
   assert.equal(quoteCmdArg('C:\\tmp\\%TEMP%\\out'), '"C:\\tmp\\\\"^%"TEMP"^%"\\out"');
   assert.equal(quoteCmdArg('C:\\work\\%20 dir\\out\\'), '"C:\\work\\\\"^%"20 dir\\out\\\\"');
-  for (const bad of ['foo"bar&calc', 'line1\nline2', 'line1\rline2', 'nul\0byte']) {
+  for (const bad of ['foo"bar&calc', 'C:\\dir\\!PATH!\\out', 'line1\nline2', 'line1\rline2', 'nul\0byte']) {
     assert.throws(() => quoteCmdArg(bad), /unsafe Windows cmd\.exe argument/);
   }
 });

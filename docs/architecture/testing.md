@@ -78,8 +78,9 @@ deadlines so a lost wake or signal fails fast instead of hanging):
 - **Node (`node/`):** `brokerBinary()` resolution, version-locked `packAll`/`packView` (`gitHead`-stamped
   `@apackdev/terminal-view` tarball), and release smoke verification (`smoke.mjs --require-view`).
 
-CI (`.github/workflows/ci.yml`) runs the full suite on **Linux x64**, **macOS arm64**, and **Windows x64**
-(with `cargo clippy` also run on Windows to catch `cfg(windows)` lint issues).
+CI (`.github/workflows/ci.yml`) runs the full suite (including `cargo clippy` and `node/` tests) on
+**Linux x64**, **macOS arm64**, and **Windows x64** (`push` to `master` always runs the full suite without
+docs-only skipping).
 
 ## 4. Mutation Testing, Windows Cross-Check & `#[cfg]` Hygiene
 
@@ -105,15 +106,16 @@ Windows runner for `.cargo/windows-only` files (`.github/workflows/mutants.yml`)
 
 - **ASAN (`.github/workflows/ci.yml`, `AddressSanitizer (Linux x64)` gated by `ci-pass`):** Every code PR runs the workspace suite under
   `RUSTFLAGS=-Zsanitizer=address` on x86_64 Linux to verify the `libghostty-vt` FFI and OS boundaries.
-- **Committed Fuzz Seed Corpora (`fuzz/seeds/`):** Compact seed corpora committed for all four fuzz targets:
-  `v2_wire`, `v2_wal`, `v2_vt`, and `v2_kitty_apc`. Every seed is deterministically replayed on stable Rust
-  across Linux, macOS, and Windows via `tests/fuzz_corpus.rs` (part of `cargo nextest run --workspace`).
+- **Committed Fuzz Seed Corpora (`fuzz/seeds/`):** Compact seed corpora committed for all six fuzz targets:
+  `v2_wire`, `v2_wal`, `v2_vt`, `v2_kitty_apc`, `v2_marks`, and `v2_snapshot`. Every seed is deterministically
+  replayed on stable Rust across Linux, macOS, and Windows via `tests/fuzz_corpus.rs` (part of
+  `cargo nextest run --workspace`).
 - **PR Fuzz Smoke Check (`cargo xtask fuzz-smoke` / CI `fuzz-smoke (Linux x64)`):** Replays all committed
   seed corpora and runs a bounded nightly ASAN libFuzzer smoke pass across every target on every PR, failing
   on any crash, panic, sanitizer violation, or OOM.
 - **Nightly Fuzzing (`.github/workflows/fuzz.yml`):** Automatically discovers every `[[bin]]` target in
-  `fuzz/Cargo.toml` (`v2_wire`, `v2_wal`, `v2_vt`, `v2_kitty_apc`) and fuzzes each with libFuzzer + persisted
-  corpora.
+  `fuzz/Cargo.toml` (`v2_wire`, `v2_wal`, `v2_vt`, `v2_kitty_apc`, `v2_marks`, `v2_snapshot`) and fuzzes each
+  with libFuzzer + persisted corpora.
 
 ## 6. Repeatable Performance & Flood Benchmarks (`cargo xtask bench`)
 
@@ -133,6 +135,7 @@ cargo xtask check-generated
 cargo xtask check-safety
 cargo xtask check-cfg-hygiene
 cargo xtask check-versions
+cargo xtask check-workflows
 cargo xtask check-windows                             # local Windows clippy cross-check
 cargo xtask check-notices
 cargo xtask check-exclusions

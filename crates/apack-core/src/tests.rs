@@ -859,6 +859,38 @@ fn broker_handshake_mutual_auth_timeout_duplicate_conn_and_framing_errors() {
     broker.feed_bytes(conn(52), &coalesced, ts(5_001), &mut actions);
     assert!(matches!(actions.last(), Some(BrokerAction::CloseConn { reason: CloseReason::ProtocolError, .. })));
 
+    // One duplicate FIN_FRAME (`[0, 0, 0, 0]`) — coalesced or split across reads — is tolerated so
+    // a zero-sniff stdio proxy appending FIN_FRAME on stdin EOF after an explicit client `send_fin`
+    // closes cleanly, while any non-zero trailing byte or a 5th trailing zero byte fails closed.
+    actions.clear();
+    broker.open_connection(conn(53), s_nonce, ts(5_000)).unwrap();
+    let mut double_fin = fin.clone();
+    double_fin.extend_from_slice(&fin);
+    broker.feed_bytes(conn(53), &double_fin, ts(5_001), &mut actions);
+    assert_eq!(actions, alloc::vec![BrokerAction::ClientFin(conn(53))]);
+    actions.clear();
+    broker.feed_bytes(conn(53), &[0], ts(5_002), &mut actions);
+    assert!(matches!(actions.last(), Some(BrokerAction::CloseConn { reason: CloseReason::ProtocolError, .. })));
+
+    actions.clear();
+    broker.open_connection(conn(54), s_nonce, ts(5_000)).unwrap();
+    broker.feed_bytes(conn(54), &fin, ts(5_001), &mut actions);
+    assert_eq!(actions, alloc::vec![BrokerAction::ClientFin(conn(54))]);
+    actions.clear();
+    broker.feed_bytes(conn(54), &[0, 0, 0], ts(5_002), &mut actions);
+    assert!(actions.is_empty());
+    broker.feed_bytes(conn(54), &[0], ts(5_003), &mut actions);
+    assert!(actions.is_empty());
+    broker.feed_bytes(conn(54), &[0], ts(5_004), &mut actions);
+    assert!(matches!(actions.last(), Some(BrokerAction::CloseConn { reason: CloseReason::ProtocolError, .. })));
+
+    actions.clear();
+    broker.open_connection(conn(55), s_nonce, ts(5_000)).unwrap();
+    broker.feed_bytes(conn(55), &fin, ts(5_001), &mut actions);
+    actions.clear();
+    broker.feed_bytes(conn(55), &[1], ts(5_002), &mut actions);
+    assert!(matches!(actions.last(), Some(BrokerAction::CloseConn { reason: CloseReason::ProtocolError, .. })));
+
     actions.clear();
     broker.open_connection(conn(6), s_nonce, ts(6_000)).unwrap();
     broker.feed_bytes(conn(6), &5u32.to_le_bytes(), ts(6_001), &mut actions);

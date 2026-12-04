@@ -231,6 +231,20 @@ fn skip_qualifiers(tokens: &[Tok], mut i: usize) -> usize {
     }
 }
 
+pub(super) fn external_mod_name(slice: &[Tok]) -> Option<&str> {
+    if slice.is_empty() {
+        return None;
+    }
+    let kw_idx = skip_qualifiers(slice, 0);
+    if !slice.get(kw_idx).is_some_and(|t| t.is_ident("mod")) {
+        return None;
+    }
+    let Some(TokKind::Ident(name)) = slice.get(kw_idx + 1).map(|t| &t.kind) else {
+        return None;
+    };
+    if slice.get(kw_idx + 2).is_some_and(|t| t.is_punct(";")) { Some(name.as_str()) } else { None }
+}
+
 pub(super) fn inspect_windows_construct(slice: &[Tok]) -> Option<String> {
     if slice.is_empty() {
         return None;
@@ -450,6 +464,12 @@ fn find_mutable_logic_reason(tokens: &[Tok]) -> Option<&'static str> {
         }
         if tok.is_ident("if") && !tokens.get(i + 1).is_some_and(|t| t.is_ident("let")) {
             return Some("conditional `if` branch");
+        }
+        if tok.is_ident("else") {
+            return Some("`else` branch");
+        }
+        if tok.is_ident("for") {
+            return Some("`for` loop");
         }
         if tok.is_ident("while") {
             return Some("`while` loop");

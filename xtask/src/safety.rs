@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 
 /// The trees and files scanned, relative to the repository root.
-pub const ROOTS: [&str; 6] = ["src", "crates", "tests", "xtask", "fuzz/src", "fuzz/fuzz_targets"];
+pub const ROOTS: [&str; 7] = ["src", "crates", "tests", "benches", "xtask", "fuzz/src", "fuzz/fuzz_targets"];
 
 /// Checks every `unsafe` under [`ROOTS`]: a failure names each site without a justification.
 pub fn check(root: &Path) -> Result<(), String> {
@@ -34,7 +34,7 @@ pub fn check(root: &Path) -> Result<(), String> {
                 continue;
             }
             sites += 1;
-            if !justified(&lines, &stripped, index) {
+            if !justified(&stripped, index) {
                 let shown = file.strip_prefix(root).unwrap_or(file).display();
                 missing.push(format!("{shown}:{}: {}", index + 1, line.trim()));
             }
@@ -75,11 +75,16 @@ pub fn is_unsafe_site(line: &str) -> bool {
 
 struct StrippedLine<'a> {
     code: String,
+    /// Real `//` comment on this line (starting in `State::Code`, never inside a string or `/* ... */`).
     trailing_comment: Option<&'a str>,
+    /// `true` iff the line began in `State::Code` and held only whitespace + a real `//` comment.
+    is_comment_only: bool,
+    /// `true` iff the line began in `State::Code` (not continuing a multiline string or block comment).
+    starts_in_code: bool,
 }
 
 /// Code portions of each line with string/raw-string/char literals and `//` or `/* ... */` comments stripped,
-/// preserving a space separator for omitted tokens and capturing any real trailing `//` comment.
+/// preserving a space separator for omitted tokens and capturing any real top-level `//` comment.
 fn strip_comments_and_literals<'a>(lines: &[&'a str]) -> Vec<StrippedLine<'a>> {
     #[derive(Clone, Copy)]
     enum State {
@@ -92,6 +97,7 @@ fn strip_comments_and_literals<'a>(lines: &[&'a str]) -> Vec<StrippedLine<'a>> {
     let mut state = State::Code;
     let mut result = Vec::with_capacity(lines.len());
     for line in lines {
+        let starts_in_code = matches!(state, State::Code);
         let bytes = line.as_bytes();
         let mut out = String::new();
         let mut trailing_comment = None;
@@ -179,7 +185,8 @@ fn strip_comments_and_literals<'a>(lines: &[&'a str]) -> Vec<StrippedLine<'a>> {
                 }
             }
         }
-        result.push(StrippedLine { code: out, trailing_comment });
+        let is_comment_only = starts_in_code && trailing_comment.is_some() && out.trim().is_empty();
+        result.push(StrippedLine { code: out, trailing_comment, is_comment_only, starts_in_code });
     }
     result
 }
@@ -211,17 +218,27 @@ fn char_literal_end(bytes: &[u8], start: usize) -> Option<usize> {
     }
 }
 
-fn contains_word(text: &str, word: &str) -> bool {
+fn count_word(text: &str, word: &str) -> usize {
     let is_word = |character: char| character.is_alphanumeric() || character == '_';
-    text.match_indices(word).any(|(at, _)| {
-        let before = text[..at].chars().next_back();
-        let after = text[at + word.len()..].chars().next();
-        !before.is_some_and(is_word) && !after.is_some_and(is_word)
-    })
+    text.match_indices(word)
+        .filter(|&(at, _)| {
+            let before = text[..at].chars().next_back();
+            let after = text[at + word.len()..].chars().next();
+            !before.is_some_and(is_word) && !after.is_some_and(is_word)
+        })
+        .count()
 }
 
-/// Whether `code` declares an `unsafe fn` (including `unsafe extern "C" fn`), which `# Safety` docs may justify.
-fn is_unsafe_fn_decl(code: &str) -> bool {
+fn contains_word(text: &str, word: &str) -> bool {
+    count_word(text, word) > 0
+}
+
+/// Whether `code` declares an `unsafe fn` (including `unsafe extern "C" fn`) AND contains no
+/// additional `unsafe` block/item on the same line, so `# Safety` docs alone may justify it.
+fn is_only_unsafe_fn_decl(code: &str) -> bool {
+    if count_word(code, "unsafe") != 1 {
+        return false;
+    }
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
     code.match_indices("unsafe").any(|(at, _)| {
         let before_ok = !code[..at].chars().next_back().is_some_and(is_word);
@@ -251,32 +268,117 @@ fn is_safety_comment(comment: &str) -> bool {
         .is_some_and(|reason| !reason.trim().is_empty())
 }
 
+/// A markdown `# Safety` (or `## Safety`) doc heading.
+fn is_safety_heading(doc_text: &str) -> bool {
+    let stripped = doc_text.trim_start_matches('#');
+    stripped.len() < doc_text.len()
+        && stripped
+            .trim_start()
+            .strip_prefix("Safety")
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+}
+
+/// Peels zero or more leading balanced `#[...]` / `#![...]` attributes from a stripped code line.
+/// Returns `None` if an attribute opens on the line and continues onto a later line without closing
+/// (in which case callers treat it as an attribute line unless code/unsafe appears on it).
+fn strip_leading_attrs(mut s: &str) -> Option<&str> {
+    loop {
+        s = s.trim_start();
+        let rest = if let Some(after) = s.strip_prefix("#![") {
+            after
+        } else if let Some(after) = s.strip_prefix("#[") {
+            after
+        } else {
+            return Some(s);
+        };
+        let mut depth = 1usize;
+        let mut closed_at = None;
+        for (idx, ch) in rest.char_indices() {
+            match ch {
+                '[' => depth += 1,
+                ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        closed_at = Some(idx + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let end = closed_at?;
+        s = &rest[end..];
+    }
+}
+
 /// Whether the site at `index` has a justification: a trailing `// SAFETY: <reason>` on its own line, or one in
 /// the comment block directly above it (attributes such as `#[allow(unsafe_code)]` may sit between). An
-/// `unsafe fn` declaration may instead have a `# Safety` section in that block's doc comment. A comment that
-/// only mentions `SAFETY:`, one with nothing after the marker, and one separated from the site by code do
-/// not count.
-fn justified(lines: &[&str], stripped: &[StrippedLine<'_>], index: usize) -> bool {
+/// `unsafe fn` declaration (with no inner `unsafe` on the same line) may instead have a non-empty `# Safety`
+/// section in that block's doc comment. A comment inside a multiline string or block comment, one that only
+/// mentions `SAFETY:`, one with nothing after the marker, and one separated from the site by code or an earlier
+/// `unsafe` do not count.
+fn justified(stripped: &[StrippedLine<'_>], index: usize) -> bool {
     if stripped[index].trailing_comment.is_some_and(is_safety_comment) {
         return true;
     }
-    let fn_decl = is_unsafe_fn_decl(&stripped[index].code);
+    let fn_decl = is_only_unsafe_fn_decl(&stripped[index].code);
+    let mut saw_doc_body = false;
     for at in (0..index).rev() {
-        let trimmed = lines[at].trim_start();
-        if trimmed.starts_with("#[") || trimmed.starts_with("#![") {
-            continue;
+        let entry = &stripped[at];
+        if !entry.starts_in_code {
+            return false;
         }
-        if !trimmed.starts_with("//") {
-            // A line of the same statement (`let rc =` above a wrapped `unsafe { ... }`) is passed over;
-            // a statement or block that ends there is code between the comment and the site.
-            let code = stripped[at].code.trim_end();
-            if code.is_empty() || code.ends_with(';') || code.ends_with('{') || code.ends_with('}') {
-                return false;
+        if entry.is_comment_only {
+            let comment = entry.trailing_comment.expect("comment-only line carries trailing_comment");
+            if is_safety_comment(comment) {
+                return true;
+            }
+            if fn_decl && let Some(doc) = comment.strip_prefix("///").filter(|rest| !rest.starts_with('/')) {
+                let doc_text = doc.trim();
+                if is_safety_heading(doc_text) {
+                    if saw_doc_body {
+                        return true;
+                    }
+                    saw_doc_body = false;
+                } else if doc_text.starts_with('#') {
+                    saw_doc_body = false;
+                } else if !doc_text.is_empty() {
+                    saw_doc_body = true;
+                }
             }
             continue;
         }
-        if is_safety_comment(trimmed) || (fn_decl && trimmed.starts_with("///") && trimmed.contains("# Safety")) {
-            return true;
+        // Blank lines (and `/* ... */`-only lines, which are not `is_comment_only`) break the
+        // adjacency between a `// SAFETY:` / `/// # Safety` comment and the `unsafe` site.
+        if entry.code.trim().is_empty() {
+            return false;
+        }
+        let remainder = match strip_leading_attrs(&entry.code) {
+            Some("") => continue,
+            Some(rest) => rest,
+            None => {
+                // Multi-line attribute opening (`#[cfg(\n`): skip only if no code terminator or `unsafe` appears.
+                let trimmed = entry.code.trim_end();
+                if !contains_word(trimmed, "unsafe")
+                    && !trimmed.ends_with(';')
+                    && !trimmed.ends_with('{')
+                    && !trimmed.ends_with('}')
+                {
+                    continue;
+                }
+                return false;
+            }
+        };
+        // Stop immediately at any earlier `unsafe` line so one `// SAFETY:` cannot cover two sites
+        // in a multi-line expression (`let x = unsafe { a() }\n + unsafe { b() };`).
+        if contains_word(remainder, "unsafe") {
+            return false;
+        }
+        // A line of the same statement (`let rc =` above a wrapped `unsafe { ... }`) is passed over;
+        // a statement or block that ends there is code between the comment and the site.
+        let code = remainder.trim_end();
+        if code.ends_with(';') || code.ends_with('{') || code.ends_with('}') {
+            return false;
         }
     }
     false
@@ -288,7 +390,7 @@ mod tests {
 
     fn is_justified(lines: &[&str], index: usize) -> bool {
         let stripped = strip_comments_and_literals(lines);
-        justified(lines, &stripped, index)
+        justified(&stripped, index)
     }
 
     #[test]
@@ -351,19 +453,67 @@ mod tests {
         let past_loop = ["// SAFETY: the handle is live", "for _ in 0..n {", "    let r = unsafe { f() };"];
         assert!(!is_justified(&past_loop, 2));
 
-        // `# Safety` justifies an `unsafe fn` declaration, not an `unsafe {}` block inside a safe fn
+        // `# Safety` with non-empty body justifies an `unsafe fn` declaration, not an `unsafe {}` block
+        // inside a safe fn, not an empty `# Safety` heading, and not an inner `unsafe {}` on the same line.
         let doc = ["/// # Safety", "/// The caller holds the lock.", "pub unsafe fn f() {}"];
         assert!(is_justified(&doc, 2));
-        let doc_extern = ["/// # Safety", "pub unsafe extern \"C\" fn f() {}"];
-        assert!(is_justified(&doc_extern, 1));
-        let doc_block = ["/// # Safety", "fn f() {", "    unsafe { g() }", "}"];
-        assert!(!is_justified(&doc_block, 2));
-        let single_line_safe_fn = ["/// # Safety", "fn f() { unsafe { g() } }"];
-        assert!(!is_justified(&single_line_safe_fn, 1));
-        let fn_ptr = ["/// # Safety", "let f: fn() = unsafe { g() };"];
-        assert!(!is_justified(&fn_ptr, 1));
-        let unsafe_fn_ptr = ["/// # Safety", "let f: unsafe fn() = h;"];
-        assert!(!is_justified(&unsafe_fn_ptr, 1));
+        let doc_blank_line = ["/// # Safety", "///", "/// Pointer must be valid.", "pub unsafe fn f() {}"];
+        assert!(is_justified(&doc_blank_line, 3));
+        let doc_extern = ["/// # Safety", "/// FFI pointer must be non-null.", "pub unsafe extern \"C\" fn f() {}"];
+        assert!(is_justified(&doc_extern, 2));
+        let empty_doc = ["/// # Safety", "pub unsafe fn f() {}"];
+        assert!(!is_justified(&empty_doc, 1));
+        let empty_before_other_heading =
+            ["/// # Safety", "/// # Panics", "/// Panics on overflow.", "pub unsafe fn f() {}"];
+        assert!(!is_justified(&empty_before_other_heading, 3));
+        let inner_unsafe_on_unsafe_fn =
+            ["/// # Safety", "/// Caller guarantees invariants.", "pub unsafe fn f() { unsafe { g() } }"];
+        assert!(!is_justified(&inner_unsafe_on_unsafe_fn, 2));
+        let doc_block = ["/// # Safety", "/// Valid.", "fn f() {", "    unsafe { g() }", "}"];
+        assert!(!is_justified(&doc_block, 3));
+        let single_line_safe_fn = ["/// # Safety", "/// Valid.", "fn f() { unsafe { g() } }"];
+        assert!(!is_justified(&single_line_safe_fn, 2));
+        let fn_ptr = ["/// # Safety", "/// Valid.", "let f: fn() = unsafe { g() };"];
+        assert!(!is_justified(&fn_ptr, 2));
+        let unsafe_fn_ptr = ["/// # Safety", "/// Valid.", "let f: unsafe fn() = h;"];
+        assert!(!is_justified(&unsafe_fn_ptr, 2));
+
+        // Audit-8 M15 bypasses:
+        // 1. `// SAFETY:` inside a multiline raw string literal must NOT justify following `unsafe`.
+        let multiline_raw_string =
+            ["let _ = r#\"", "// SAFETY: fake inside raw string", "\"#;", "let x = unsafe { f() };"];
+        assert!(!is_justified(&multiline_raw_string, 3));
+        let multiline_raw_string_no_semi =
+            ["let _ = (r#\"", "// SAFETY: fake inside raw string", "\"#,", "unsafe { f() });"];
+        assert!(!is_justified(&multiline_raw_string_no_semi, 3));
+        // 2. `// SAFETY:` inside a multiline block comment must NOT justify following `unsafe`.
+        let multiline_block_comment = ["/*", "// SAFETY: fake inside block comment", "*/", "let x = unsafe { f() };"];
+        assert!(!is_justified(&multiline_block_comment, 3));
+        // 3. A multi-line expression with two `unsafe` blocks stops the backward walk at the first `unsafe`.
+        let chained_unsafe = ["// SAFETY: covers first only", "let x = unsafe { a() }", "    + unsafe { b() };"];
+        assert!(is_justified(&chained_unsafe, 1));
+        assert!(!is_justified(&chained_unsafe, 2));
+        // 4. Attribute-prefixed lines with trailing code must NOT skip `unsafe` or terminator checks.
+        let attr_prefixed_unsafe =
+            ["// SAFETY: covers first only", "#[allow(unused)] let a = unsafe { f() };", "let b = unsafe { g() };"];
+        assert!(is_justified(&attr_prefixed_unsafe, 1));
+        assert!(!is_justified(&attr_prefixed_unsafe, 2));
+        let attr_prefixed_safe_fn =
+            ["// SAFETY: unrelated comment", "#[inline] fn safe_fn() {", "    let x = unsafe { boom() };", "}"];
+        assert!(!is_justified(&attr_prefixed_safe_fn, 2));
+        // 5. `////` is a regular comment (not a `///` doc comment) and must not satisfy `# Safety`.
+        let four_slash_doc = ["/// # Safety", "//// not a doc comment", "pub unsafe fn f() {}"];
+        assert!(!is_justified(&four_slash_doc, 2));
+        // 6. Blank lines and `/* ... */`-only lines break adjacency for `// SAFETY:` and `/// # Safety`.
+        let blank_line_gap = ["// SAFETY: separated by blank line", "", "let x = unsafe { boom() };"];
+        assert!(!is_justified(&blank_line_gap, 2));
+        let block_comment_gap =
+            ["// SAFETY: separated by block comment", "/* unrelated */", "let x = unsafe { boom() };"];
+        assert!(!is_justified(&block_comment_gap, 2));
+        let doc_blank_gap = ["/// # Safety", "/// Valid.", "", "pub unsafe fn f() {}"];
+        assert!(!is_justified(&doc_blank_gap, 3));
+        // 7. `ROOTS` includes `benches`.
+        assert!(ROOTS.contains(&"benches"));
     }
 
     #[test]

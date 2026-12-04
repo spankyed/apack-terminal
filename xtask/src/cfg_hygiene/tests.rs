@@ -247,3 +247,69 @@ fn check_fails_on_synthetic_violation_and_passes_when_allowlisted() {
     assert!(err.contains("crates/demo/src/mixed.rs:1"), "got: {err}");
     assert!(err.contains("hidden_win_logic"), "got: {err}");
 }
+
+#[test]
+fn audit8_m16_external_mod_allowlist_any_test_and_for_else_blocks() {
+    // 1. `any(...)` is test-only ONLY when every branch is test-only:
+    //    `any(all(test, windows), windows)` compiles in Windows production and must be flagged.
+    let mixed_any = "#[cfg(any(all(test, windows), windows))]\npub fn sneaky(x: usize) -> usize { x + 1 }\n";
+    let res = scan_source("crates/demo/src/lib.rs", mixed_any);
+    assert_eq!(res.violations.len(), 1, "got: {:?}", res.violations);
+    assert!(res.violations[0].reason.contains("sneaky"));
+
+    let pure_test_any = "#[cfg(any(test, all(test, windows)))]\nfn ok_test(x: usize) -> usize { x + 1 }\n";
+    let res = scan_source("crates/demo/src/lib.rs", pure_test_any);
+    assert!(res.violations.is_empty(), "all-test any() must be allowed: {:?}", res.violations);
+
+    // Stacked `#[cfg(not(test))]` + `#[cfg(any(test, windows))]` and `any(windows, target_os = "freebsd")`
+    // compile in Windows production without compiling on Linux CI, so both must be flagged.
+    let stacked_bypass = "#[cfg(not(test))]\n#[cfg(any(test, windows))]\npub fn sneaky1(x: usize) -> usize { x + 1 }\n";
+    let res = scan_source("crates/demo/src/lib.rs", stacked_bypass);
+    assert_eq!(res.violations.len(), 1, "stacked bypass must be caught: {:?}", res.violations);
+    assert!(res.violations[0].reason.contains("sneaky1"));
+
+    let freebsd_any_bypass =
+        "#[cfg(any(windows, target_os = \"freebsd\"))]\npub fn sneaky2(x: usize) -> usize { x + 1 }\n";
+    let res = scan_source("crates/demo/src/lib.rs", freebsd_any_bypass);
+    assert_eq!(res.violations.len(), 1, "any(windows, freebsd) must be caught: {:?}", res.violations);
+    assert!(res.violations[0].reason.contains("sneaky2"));
+
+    let stacked_inner_bypass = "#![cfg(not(test))]\n#![cfg(any(test, windows))]\npub fn inner_sneaky() {}\n";
+    let res = scan_source("crates/demo/src/lib.rs", stacked_inner_bypass);
+    assert_eq!(res.violations.len(), 1, "stacked inner bypass must be caught: {:?}", res.violations);
+
+    // 2. `for` loops and `else` branches inside Windows-gated blocks must be flagged.
+    let for_src = "fn f(items: &[u32]) {\n    #[cfg(windows)]\n    for x in items { drop(x); }\n}\n";
+    let res = scan_source("crates/demo/src/lib.rs", for_src);
+    assert_eq!(res.violations.len(), 1);
+    assert!(res.violations[0].reason.contains("`for` loop"));
+
+    let else_src = "fn f(opt: Option<u32>) {\n    #[cfg(windows)]\n    if let Some(x) = opt { drop(x); } else { drop(0u32); }\n}\n";
+    let res = scan_source("crates/demo/src/lib.rs", else_src);
+    assert_eq!(res.violations.len(), 1);
+    assert!(res.violations[0].reason.contains("`else` branch"));
+
+    // 3. External `#[cfg(windows)] mod <name>;` whose target file is NOT in `.cargo/windows-only` must fail `check()`.
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join(".cargo")).unwrap();
+    std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+    std::fs::create_dir_all(tmp.path().join("crates/demo/src")).unwrap();
+
+    std::fs::write(tmp.path().join("src/main.rs"), "#[cfg(unix)]\nfn main() {}\n").unwrap();
+    std::fs::write(tmp.path().join("crates/demo/src/win.rs"), "#![cfg(windows)]\npub fn ok() {}\n").unwrap();
+    std::fs::write(tmp.path().join("crates/demo/src/lib.rs"), "#[cfg(windows)]\nmod unallowlisted_win;\n").unwrap();
+    std::fs::write(tmp.path().join("crates/demo/src/unallowlisted_win.rs"), "pub fn secret(x: u32) -> u32 { x + 1 }\n")
+        .unwrap();
+    std::fs::write(tmp.path().join(".cargo/windows-only"), "crates/demo/src/win.rs\n").unwrap();
+
+    let err = check(tmp.path()).unwrap_err();
+    assert!(err.contains("unallowlisted_win"), "must reject external mod not in .cargo/windows-only: {err}");
+
+    // Allowlisting the resolved module file makes `check()` pass.
+    std::fs::write(
+        tmp.path().join(".cargo/windows-only"),
+        "crates/demo/src/win.rs\ncrates/demo/src/unallowlisted_win.rs\n",
+    )
+    .unwrap();
+    check(tmp.path()).expect("allowlisted external Windows mod must pass");
+}
