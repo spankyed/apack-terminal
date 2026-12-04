@@ -226,6 +226,15 @@ function runsContiguous(row: PackedRow, leftIdx: number, rightIdx: number): bool
   return (leftCol & 0xffff) + (leftCol >>> 16) === (rightCol & 0xffff)
 }
 
+function hasPieceAt(row: PackedRow, col: number): boolean {
+  const pieces = row.pieces
+  if (!pieces || pieces.length === 0) return false
+  for (const piece of pieces) {
+    if (col >= piece.colStart && col < piece.colStart + piece.colLen) return true
+  }
+  return false
+}
+
 function firstCellWidthAtZero(row: PackedRow | undefined): number {
   if (!row || row.runs.length < 4) return 0
   if ((row.runs[0]! & 0xffff) !== 0) return 0
@@ -320,7 +329,8 @@ export function linkAt(
     // rows up to `columns` so plain-text URLs cannot be spliced across invisible gaps (`B4`),
     // while preserving 1-column `SPACER_HEAD` gaps before a wrapped 2-cell wide character.
     if (columns !== undefined && pIdx + 1 < joined.length && isWrapped(part) && col < columns) {
-      const wideWrapSpacer = columns - col === 1 && firstCellWidthAtZero(joined[pIdx + 1]) === 2
+      const wideWrapSpacer =
+        columns - col === 1 && !hasPieceAt(part, columns - 1) && firstCellWidthAtZero(joined[pIdx + 1]) === 2
       if (!wideWrapSpacer) text += ' '.repeat(columns - col)
     }
     parts.push({ row: part, cells, starts })
@@ -404,7 +414,10 @@ export function linkRuns(
     if (columns === undefined) return true
     const word = r.runs[runIdx]!
     const endCol = (word & 0xffff) + (word >>> 16)
-    return endCol >= columns || (endCol === columns - 1 && firstCellWidthAtZero(nextRow) === 2)
+    return (
+      endCol >= columns
+      || (endCol === columns - 1 && !hasPieceAt(r, columns - 1) && firstCellWidthAtZero(nextRow) === 2)
+    )
   }
 
   const above: LinkRun[] = []

@@ -568,7 +568,6 @@ pub(crate) fn run_control_reactor(
         #[cfg(unix)]
         listener: Some(listener),
         hold: Some(hold),
-        #[cfg(unix)]
         socket_path: config.socket_path.clone(),
         #[cfg(unix)]
         poller,
@@ -580,6 +579,10 @@ pub(crate) fn run_control_reactor(
         read_buf: vec![0u8; CONN_READ_BUF_BYTES],
         #[cfg(unix)]
         accept_backoff_until: None,
+        #[cfg(windows)]
+        win_listener: Some(listener),
+        #[cfg(windows)]
+        win_accept_thread: Some(accept_thread),
         #[cfg(windows)]
         win_ev_tx,
         #[cfg(windows)]
@@ -690,14 +693,13 @@ pub(crate) fn run_control_reactor(
     let _ = wal_reaper.drain_bounded(Duration::from_secs(2));
     #[cfg(windows)]
     {
-        // Drop our Arc<Listener> FIRST so if `accept_thread` already exited the pipe disappears
-        // immediately (never spinning in `ERROR_PIPE_BUSY`); if `accept_thread` is still parked in
-        // `accept()`, the probe connect wakes it so it observes `shutdown_flag`, drops the last
-        // `Arc<Listener>`, and exits cleanly before `run_control_reactor` returns!
+        // Idempotent fallback if the loop exited without running `begin_shutdown()`.
         state.shutdown_flag.store(true, Ordering::Release);
-        drop(listener);
-        let _ = apack_os::transport::connect_local_stream(&config.socket_path);
-        let _ = accept_thread.join();
+        crate::transport_windows::release_win_listener(
+            &mut state.win_listener,
+            &mut state.win_accept_thread,
+            &state.socket_path,
+        );
     }
 
     Ok(())
@@ -729,7 +731,6 @@ pub(crate) struct ReactorState {
     listener: Option<Listener>,
     #[allow(dead_code)]
     hold: Option<SocketHold>,
-    #[cfg(unix)]
     socket_path: String,
     #[cfg(unix)]
     poller: PtyPoller,
@@ -741,6 +742,10 @@ pub(crate) struct ReactorState {
     read_buf: Vec<u8>,
     #[cfg(unix)]
     accept_backoff_until: Option<Instant>,
+    #[cfg(windows)]
+    win_listener: Option<Arc<Listener>>,
+    #[cfg(windows)]
+    win_accept_thread: Option<std::thread::JoinHandle<()>>,
     #[cfg(windows)]
     pub(crate) win_ev_tx: mpsc::SyncSender<WinTransportEvent>,
     #[cfg(windows)]
@@ -836,7 +841,17 @@ impl ReactorState {
             }
         }
         #[cfg(windows)]
-        abort_draining_win_conns(&mut self.draining_win);
+        {
+            abort_draining_win_conns(&mut self.draining_win);
+            // Release the named-pipe `FILE_FLAG_FIRST_PIPE_INSTANCE` listener immediately on
+            // shutdown so a replacement broker can bind without waiting for old sessions/WAL
+            // drains (preventing `HELD_EXIT` starvation on Windows, matching Unix `H4`).
+            crate::transport_windows::release_win_listener(
+                &mut self.win_listener,
+                &mut self.win_accept_thread,
+                &self.socket_path,
+            );
+        }
         // Terminate ALL sessions (kept and non-kept alike) so explicit shutdown never deadlocks.
         for shard in &self.shards {
             shard.send(ShardCmd::TeardownAll);

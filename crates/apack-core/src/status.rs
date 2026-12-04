@@ -56,6 +56,9 @@ struct StatusEntry {
     own_app: Option<String>,
     /// `true` while an async `VerifyForeground` check is in flight for the current `record.changed`.
     pending_verify: bool,
+    /// `true` once a terminal (`Done`/`Error`) record survived a command boundary and must no
+    /// longer inherit ancestor `app=` updates from subsequent commands (`B2`).
+    frozen: bool,
 }
 
 /// Bounded per-session OSC 7501 status registry (`<= MAX_STATUSES`).
@@ -458,8 +461,10 @@ impl StatusTable {
             since_ms,
             confirmed: Confirmed::Unknown,
         };
-        self.records
-            .insert(id.clone(), StatusEntry { record: record.clone(), own_app: own_app.clone(), pending_verify });
+        self.records.insert(
+            id.clone(),
+            StatusEntry { record: record.clone(), own_app: own_app.clone(), pending_verify, frozen: false },
+        );
         effects.push(StatusEffect::Updated(record));
 
         if let Some(app_name) = effective_app {
@@ -512,9 +517,18 @@ impl StatusTable {
     /// command finishes, retaining terminal `Done` and `Error` records AND preserving their
     /// `pending_verify` flags so in-flight foreground verification still gates/wakes waiters.
     pub fn clear_active_on_command_finished(&mut self, effects: &mut Vec<StatusEffect>) {
-        // Flush any deferred ancestor `own_app` change before freezing inherited apps on retained
-        // terminal records so their final `app` reflects the latest ancestor update in this turn.
-        self.flush_descendant_apps(effects);
+        // Resolve any deferred ancestor `own_app` change ONLY for unfrozen terminal (`Done`/`Error`)
+        // records that are being retained (active records are removed right below, and previously
+        // frozen terminal records never inherit from later commands).
+        if self.needs_descendant_refresh {
+            self.needs_descendant_refresh = false;
+            self.refresh_descendant_apps_where(
+                |e| {
+                    matches!(e.record.state, StatusState::Done | StatusState::Error) && !e.frozen && e.own_app.is_none()
+                },
+                effects,
+            );
+        }
         let to_clear: Vec<String> = self
             .records
             .iter()
@@ -525,9 +539,10 @@ impl StatusTable {
             self.records.remove(&id);
             effects.push(StatusEffect::Cleared { id });
         }
-        // Freeze inherited `app` onto retained terminal (`Done`/`Error`) records so removing their
-        // active ancestor never causes a subsequent `refresh_descendant_apps` pass to clear `app`.
+        // Freeze every retained terminal (`Done`/`Error`) record so neither removing its active
+        // ancestor nor later commands' root `app=` changes ever re-scan it (`B2`).
         for entry in self.records.values_mut() {
+            entry.frozen = true;
             if entry.own_app.is_none() {
                 entry.own_app = entry.record.app.clone();
             }
@@ -590,8 +605,11 @@ impl StatusTable {
     }
 
     fn refresh_descendant_apps(&mut self, effects: &mut Vec<StatusEffect>) {
-        let inheriting: Vec<String> =
-            self.records.iter().filter(|(_, e)| e.own_app.is_none()).map(|(k, _)| k.clone()).collect();
+        self.refresh_descendant_apps_where(|e| !e.frozen && e.own_app.is_none(), effects);
+    }
+
+    fn refresh_descendant_apps_where(&mut self, pred: impl Fn(&StatusEntry) -> bool, effects: &mut Vec<StatusEffect>) {
+        let inheriting: Vec<String> = self.records.iter().filter(|(_, e)| pred(e)).map(|(k, _)| k.clone()).collect();
         for key in inheriting {
             let next_app = self.ancestor_app_of(&key);
             let Some(entry) = self.records.get_mut(&key) else {
@@ -922,5 +940,85 @@ mod tests {
         );
         t2.clear_active_on_command_finished(&mut fx);
         assert_eq!(t2.get("done_child").unwrap().app.as_deref(), Some("new"));
+
+        // Review #1 (B2 bypass): retained `Done` records with `app == None` are frozen across
+        // command boundaries so repeated `idle;app=x / idle / clear_active_on_command_finished`
+        // cannot re-trigger O(N * depth) inheritance refreshes or mutate old terminal records.
+        let mut t3 = StatusTable::new();
+        fx.clear();
+        let slash_base = "a/".repeat(250);
+        for i in 0..255u16 {
+            t3.ingest_update_deferred(
+                ProgramStatusUpdate::Set {
+                    id: alloc::format!("{slash_base}{i}"),
+                    state: StatusState::Done,
+                    kind: None,
+                    progress: None,
+                    app: None,
+                    title: None,
+                    message: None,
+                },
+                WallMs::from_millis(1),
+                &mut fx,
+            );
+        }
+        t3.clear_active_on_command_finished(&mut fx);
+        fx.clear();
+        for n in 0..100u64 {
+            t3.ingest_update_deferred(
+                ProgramStatusUpdate::Set {
+                    id: String::new(),
+                    state: StatusState::Idle,
+                    kind: None,
+                    progress: None,
+                    app: Some(String::from("x")),
+                    title: None,
+                    message: None,
+                },
+                WallMs::from_millis(10 + n * 2),
+                &mut fx,
+            );
+            t3.clear_active_on_command_finished(&mut fx);
+        }
+        assert!(
+            t3.get(&alloc::format!("{slash_base}0")).unwrap().app.is_none(),
+            "frozen Done record from an earlier command must not inherit app from later commands"
+        );
+        // Active child record about to be deleted by `clear_active_on_command_finished` must NOT
+        // emit a wasted `Updated` refresh right before being `Cleared`.
+        let mut t4 = StatusTable::new();
+        fx.clear();
+        t4.ingest_update_deferred(
+            ProgramStatusUpdate::Set {
+                id: String::from("active_child"),
+                state: StatusState::Working,
+                kind: None,
+                progress: None,
+                app: None,
+                title: None,
+                message: None,
+            },
+            WallMs::from_millis(1),
+            &mut fx,
+        );
+        t4.ingest_update_deferred(
+            ProgramStatusUpdate::Set {
+                id: String::new(),
+                state: StatusState::Working,
+                kind: None,
+                progress: None,
+                app: Some(String::from("app_x")),
+                title: None,
+                message: None,
+            },
+            WallMs::from_millis(2),
+            &mut fx,
+        );
+        fx.clear();
+        t4.clear_active_on_command_finished(&mut fx);
+        assert!(
+            !fx.iter().any(|e| matches!(e, StatusEffect::Updated(r) if r.id == "active_child")),
+            "active child deleted on command finish must not emit spurious Updated refresh: {fx:?}"
+        );
     }
 }

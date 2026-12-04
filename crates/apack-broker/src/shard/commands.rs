@@ -192,12 +192,22 @@ impl ShardRunner {
                     self.shared.wal_reaper.close_async(w);
                 }
                 #[cfg(windows)]
-                drop(spawned.tree);
+                {
+                    // Close the `KILL_ON_JOB_CLOSE` job, terminate the child, and wait for exit
+                    // BEFORE dropping `master` (`ClosePseudoConsole`), since Windows has no BSD
+                    // `ttydrain()` and `MasterInner` closes pipe handles before `ClosePseudoConsole`.
+                    drop(spawned.tree);
+                    let _ = spawned.killer.kill();
+                    let _ = spawned.child.wait();
+                    drop(master);
+                }
                 #[cfg(unix)]
-                let _ = deliver_signal(spawned.pid, SignalKind::Kill, SignalScope::Group);
-                let _ = spawned.killer.kill();
-                drop(master);
-                let _ = spawned.child.wait();
+                {
+                    let _ = deliver_signal(spawned.pid, SignalKind::Kill, SignalScope::Group);
+                    let _ = spawned.killer.kill();
+                    drop(master);
+                    let _ = spawned.child.wait();
+                }
                 self.emit(ReactorEvent::SpawnOrRewindFailed);
                 self.send_error(conn, StreamId::CONTROL, req_id, code, &msg, permit);
                 return;

@@ -38,7 +38,8 @@ export class CommandFoldController {
           Number.isSafeInteger(fold.first)
           && Number.isSafeInteger(fold.last)
           && fold.first >= 0
-          && fold.last > fold.first,
+          && fold.last > fold.first
+          && fold.last < Number.MAX_SAFE_INTEGER,
       )
       .sort((a, b) => a.first - b.first)
     for (let index = 1; index < sorted.length; index += 1) {
@@ -86,10 +87,15 @@ export class CommandFoldController {
     let line = first
     while (lines.length < count) {
       const fold = this.hiddenIn(line)
-      if (fold) line = fold.last + 1
-      else {
+      if (fold) {
+        const next = fold.last + 1
+        if (!(next > line)) break
+        line = next
+      } else {
         lines.push(line)
-        line += 1
+        const next = line + 1
+        if (!(next > line)) break
+        line = next
       }
     }
     return { first, lines }

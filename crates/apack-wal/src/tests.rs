@@ -3018,14 +3018,43 @@ fn audit_h2_live_blob_sets_through_the_worker() {
     let first = numbered_blob(1, 20 * 1024);
     assert!(h.write_blob(ImageEncoding::Png, first.clone()));
     // Within the largest blob, but past half the budget with the first on screen: not kept.
-    assert!(!h.take_live_blob_refused(), "no refusal yet");
-    assert!(h.write_blob(ImageEncoding::Png, numbered_blob(2, 20 * 1024)));
+    assert!(h.take_refused_live_blobs().is_empty(), "no refusal yet");
+    let second = numbered_blob(2, 20 * 1024);
+    let second_hash = hash_blob(&second);
+    assert!(h.write_blob(ImageEncoding::Png, second));
     h.flush_barrier().unwrap();
     assert!(!h.is_failed(), "a refused blob does not fail the recording");
-    assert!(h.take_live_blob_refused(), "LIVE_BLOB_REFUSAL must set take_live_blob_refused()");
-    assert!(!h.take_live_blob_refused(), "take_live_blob_refused() must clear atomically");
+    assert_eq!(h.take_refused_live_blobs(), vec![second_hash], "LIVE_BLOB_REFUSAL must report exact refused hash");
+    assert!(h.take_refused_live_blobs().is_empty(), "take_refused_live_blobs() must drain atomically");
+    assert!(!h.take_live_blob_headroom_freed(), "no headroom freed yet");
+    // Retaining the currently live blob changes `unevictable_blob_bytes` by 0 (`== before`): must NOT set flag.
+    let first_hash = hash_blob(&first);
+    assert!(h.set_live_blobs([first_hash]));
+    h.flush_barrier().unwrap();
+    assert!(!h.take_live_blob_headroom_freed(), "no-op set_live_blobs must not signal headroom_freed");
     assert_eq!(blob_file_count(&dir), 1);
     assert!(h.set_live_blobs([]));
+    h.flush_barrier().unwrap();
+    assert!(h.take_live_blob_headroom_freed(), "evicting departing blob must set take_live_blob_headroom_freed()");
+    assert!(!h.take_live_blob_headroom_freed(), "take_live_blob_headroom_freed() must clear atomically");
+    // Starting a segment whose keyframe increases `unevictable_blob_bytes` (0 -> 20K) must NOT
+    // set `headroom_freed`, whereas a later segment dropping it (20K -> 0) MUST set `headroom_freed`.
+    assert!(h.write_blob(ImageEncoding::Png, first.clone()));
+    assert!(h.start_segment(2, sample_keyframe(None, None, None)));
+    h.flush_barrier().unwrap();
+    assert!(h.take_live_blob_headroom_freed(), "StartSegment dropping pending blob must signal headroom_freed");
+    assert!(h.start_segment(3, sample_keyframe(None, None, None)));
+    h.flush_barrier().unwrap();
+    assert!(!h.take_live_blob_headroom_freed(), "StartSegment with 0 -> 0 unevictable bytes must not set flag");
+    // Unit-test `record_refused_live_blob` exact cap and deduplication boundaries.
+    let mut rec = Vec::new();
+    crate::writer::record_refused_live_blob(&mut rec, second_hash, 2);
+    crate::writer::record_refused_live_blob(&mut rec, second_hash, 2);
+    assert_eq!(rec.len(), 1, "duplicate refused hash must not be recorded twice");
+    let other_hash = first_hash;
+    crate::writer::record_refused_live_blob(&mut rec, other_hash, 2);
+    crate::writer::record_refused_live_blob(&mut rec, hash_blob(b"third"), 2);
+    assert_eq!(rec.len(), 2, "refused blob list must stop strictly at cap");
     assert!(h.write_blob(ImageEncoding::Png, numbered_blob(3, 20 * 1024)));
     let third = hash_blob(&numbered_blob(3, 20 * 1024));
     assert!(h.set_live_blobs([third]));

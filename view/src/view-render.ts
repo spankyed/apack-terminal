@@ -136,7 +136,13 @@ export class ViewRenderer {
       const row = this.host.commands.foldStartingAt(line) ? undefined : this.host.store.row(line)
       if (row) drawn.set(line, row)
     }
-    this.host.pointer.commitPainted({ lines, offset: this.host.viewport.offset, rows: drawn })
+    this.host.pointer.commitPainted({
+      lines,
+      offset: this.host.viewport.offset,
+      rows: drawn,
+      columns: frame.size.cols,
+      rowCount: frame.size.rows,
+    })
 
     let blinking = false
     for (const line of lines) {

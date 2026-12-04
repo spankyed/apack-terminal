@@ -1,5 +1,15 @@
 import { describe, expect, it } from 'vitest'
-import { ImageCache, linkAt, linkRuns, localTextOf, RowStore, urls, type ImageBlobData, type PackedRow } from '../src/index.ts'
+import {
+  ImageCache,
+  linkAt,
+  linkRuns,
+  localTextOf,
+  localWordAt,
+  RowStore,
+  urls,
+  type ImageBlobData,
+  type PackedRow,
+} from '../src/index.ts'
 import { CommandFoldController } from '../src/view-commands.ts'
 import { Viewport } from '../src/viewport.ts'
 import { FakeSource } from './_source.ts'
@@ -70,6 +80,29 @@ describe('Audit-9 B4/H6/L6 view hardening', () => {
     const wStore = new RowStore()
     wStore.apply(frame({ size: { cols: 10, rows: 2 }, rows: [w0, w1], fullSync: true }))
     expect(localTextOf(wStore, { start: { line: 0, col: 0 }, end: { line: 1, col: 2 } })).toBe('https://a中b')
+    // Review #16: `localWordAt` must also skip `SPACER_HEAD` at `cols - 1` before a wrapped wide char.
+    expect(localWordAt(wStore, { line: 0, col: 4 }, ' ()[]{}')).toEqual({
+      start: { line: 0, col: 0 },
+      end: { line: 1, col: 2 },
+    })
+
+    // Review #16: Kitty placeholder `piece` at `columns - 1` is NOT an empty `SPACER_HEAD` and
+    // MUST still pad `' '` so fullwidth `．` (U+FF0E, width 2) on the next row cannot splice a URL!
+    const p0 = row(0, 'https://example.com', {
+      wrapped: true,
+      pieces: [{ colStart: 19, colLen: 1, blob: new Uint8Array(32), srcRect: [0, 0, 8, 16], dstPx: [8, 16] }],
+    })
+    const p1 = packedRow(1, '．evil.com', false)
+    const pMap = new Map<number, PackedRow>([
+      [0, p0],
+      [1, p1],
+    ])
+    expect(linkAt(p0, 4, [urls], (l) => pMap.get(l), 20)?.target).toBe('https://example.com')
+    const pStore = new RowStore()
+    pStore.apply(frame({ size: { cols: 20, rows: 2 }, rows: [p0, p1], fullSync: true }))
+    expect(localTextOf(pStore, { start: { line: 0, col: 0 }, end: { line: 1, col: 9 } })).toBe(
+      'https://example.com ．evil.com',
+    )
   })
 
   it('H6: ImageCache bounds concurrent getImageBlob RPCs, caps queue depth, and prioritizes visible over nearby', async () => {
@@ -126,8 +159,9 @@ describe('Audit-9 B4/H6/L6 view hardening', () => {
     // Excess blobs past active(8)+queue(64)=72 were shed without calling getImageBlob.
     expect(fetchOrder.length).toBe(72)
 
-    // Review #5: shared cache — View A queues 72 visible images; View B asks for 1 visible image
-    // with `viewBPaint`. Once View A's fetches finish (even if all fail), `viewBPaint` MUST fire!
+    // Review #5 & #9: shared cache — View A queues 72 visible images; View B asks for 1 visible
+    // image with `viewBPaint`. Even if 1 slow fetch on View A stays in-flight (7 of 8 slots open,
+    // waiter queue drained), `viewBPaint` MUST fire instead of starving until `activeFetches === 0`!
     const failReleases: Array<() => void> = []
     const sharedSrc = new FakeSource()
     sharedSrc.getImageBlob = async () => {
@@ -151,24 +185,107 @@ describe('Audit-9 B4/H6/L6 view hardening', () => {
       viewBRepaints += 1
     })
     expect(bResult).toBeNull()
-    for (let guard = 0; guard < 500 && failReleases.length > 0; guard += 1) {
-      failReleases.shift()!()
+    // Drain 71 of 72 fetches, leaving 1 slow fetch permanently in-flight (`activeFetches === 1`).
+    let releasedCount = 0
+    for (let guard = 0; guard < 500 && releasedCount < 71; guard += 1) {
+      if (failReleases.length > 1 || (releasedCount === 70 && failReleases.length > 0)) {
+        failReleases.shift()!()
+        releasedCount += 1
+      }
       await new Promise((r) => setTimeout(r, 0))
     }
-    await Promise.all(aPromises)
     expect(viewBRepaints).toBe(1)
+    // Now release the last stalled fetch so promises clean up cleanly.
+    while (failReleases.length > 0) failReleases.shift()!()
+    await Promise.all(aPromises)
+
+    // Review #10 & #15:
+    // (1) Synchronous `onReady` callback firing during slot release must NOT steal a slot ahead
+    //     of queued `visible` waiters or grow `fetchWaiters` past `MAX_PENDING_FETCHES` (64).
+    // (2) Preempting a `nearby` waiter clears its inflight entry immediately and preserves its
+    //     callback so a concurrent scroll-into-view does not attach to a doomed promise.
+    const cache2 = new ImageCache({
+      maxBytes: 1024 * 1024,
+      decode: async () => ({ source: { close() {} } as unknown as CanvasImageSource, width: 2, height: 2 }),
+    })
+    const rel2: Array<{ readonly id: number; readonly release: () => void }> = []
+    const order2: number[] = []
+    const src2 = new FakeSource()
+    src2.getImageBlob = async (blob: Uint8Array) => {
+      const id = blob[0]!
+      order2.push(id)
+      await new Promise<void>((resolve) => rel2.push({ id, release: resolve }))
+      return { blob, encoding: 'png', bytes: new Uint8Array([1, 2, 3, 4]) }
+    }
+    const mkBlob = (id: number) => {
+      const b = new Uint8Array(32)
+      b[0] = id
+      b[3] = 0xcc
+      return b
+    }
+    const visible72 = Array.from({ length: 72 }, (_, i) => mkBlob(i + 1))
+    const nearbyThief = mkBlob(200)
+    const nearbyVictim = mkBlob(201)
+    const visiblePreemptor = mkBlob(202)
+    cache2.retain(viewA, visible72.slice(0, 71), [nearbyVictim, nearbyThief])
+    let thiefTried = false
+    const p2 = visible72.slice(0, 71).map((b, idx) =>
+      cache2.ensure(src2, b, idx === 0
+        ? () => {
+          if (!thiefTried) {
+            thiefTried = true
+            void cache2.ensure(src2, nearbyThief)
+          }
+        }
+        : undefined),
+    )
+    // Slot 72 is `nearbyVictim`; then `visiblePreemptor` preempts `nearbyVictim` synchronously!
+    let victimRepaints = 0
+    void cache2.ensure(src2, nearbyVictim, () => {
+      victimRepaints += 1
+    })
+    cache2.retain(viewB, [visiblePreemptor], [])
+    const preemptorP = cache2.ensure(src2, visiblePreemptor)
+    // Immediately scroll `nearbyVictim` into view BEFORE the preemption microtask runs:
+    // its callback must NOT be dropped and its inflight slot was already cleared!
+    cache2.retain(viewB, [visiblePreemptor, nearbyVictim], [])
+    let victimPromotedRepaints = 0
+    const promotedRes = await cache2.ensure(src2, nearbyVictim, () => {
+      victimPromotedRepaints += 1
+    })
+    expect(promotedRes).toBeNull() // queue is full of 64 visible waiters, so it registers overflow callback
+    // Release active slot #1 (triggers `idx === 0` `onReady` synchronously -> calls `ensure(nearbyThief)`).
+    rel2.shift()!.release()
+    await new Promise((r) => setTimeout(r, 0))
+    // `nearbyThief` (id=200) MUST NOT steal slot #9 ahead of queued visible waiters!
+    expect(order2[8]).not.toBe(200)
+    // Drain all remaining fetches cleanly.
+    for (let guard = 0; guard < 500 && rel2.length > 0; guard += 1) {
+      rel2.shift()!.release()
+      await new Promise((r) => setTimeout(r, 0))
+    }
+    await Promise.all([...p2, preemptorP])
+    expect(victimRepaints).toBeGreaterThanOrEqual(1)
+    expect(victimPromotedRepaints).toBeGreaterThanOrEqual(1)
+    cache2.dispose()
     cache.dispose()
   })
 
-  it('L6: CommandFoldController filters non-finite/fractional/negative folds and binary-searches foldStartingAt', () => {
+  it('L6 & Review #18: CommandFoldController filters invalid/MAX_SAFE_INTEGER folds on non-empty viewport', () => {
     const store = new RowStore()
+    // Populate 80 real rows so `viewport.visible` is non-empty (`[0, 24]`) and `layout()` genuinely
+    // executes its `while (lines.length < count)` loop!
+    const rows = Array.from({ length: 80 }, (_, i) => packedRow(i, `line ${i}`))
+    store.apply(frame({ size: { cols: 80, rows: 24 }, firstActiveLine: 56, scrollbackLines: 56, rows, fullSync: true }))
     const viewport = new Viewport(store)
+    viewport.scrollTo(0)
     const ctrl = new CommandFoldController(viewport, 0)
 
-    // Non-finite (`Infinity`, `NaN`), negative, and fractional folds must be filtered cleanly
-    // so `layout()` can never hang in an infinite loop.
+    // Non-finite (`Infinity`, `NaN`), negative, fractional, and `MAX_SAFE_INTEGER` folds must be
+    // filtered cleanly so `layout()` never hangs or emits duplicate `2^53` lines.
     ctrl.setFolds([
       { first: 0, last: Number.POSITIVE_INFINITY },
+      { first: 0, last: Number.MAX_SAFE_INTEGER },
       { first: Number.NaN, last: 5 },
       { first: -2, last: 3 },
       { first: 1.5, last: 4.5 },
@@ -182,6 +299,10 @@ describe('Audit-9 B4/H6/L6 view hardening', () => {
     expect(ctrl.foldStartingAt(30)).toEqual({ first: 30, last: 40 })
     expect(ctrl.foldStartingAt(50)).toEqual({ first: 50, last: 60 })
     expect(ctrl.foldStartingAt(25)).toBeUndefined()
-    expect(ctrl.layout().lines.length).toBeLessThanOrEqual(100)
+    const layout = ctrl.layout()
+    expect(layout.lines.length).toBe(24)
+    expect(new Set(layout.lines).size).toBe(24)
+    expect(layout.lines[10]).toBe(10)
+    expect(layout.lines[11]).toBe(21)
   })
 })

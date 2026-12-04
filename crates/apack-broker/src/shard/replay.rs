@@ -100,6 +100,15 @@ fn persist_wal_blob_set(
     all_persisted
 }
 
+fn drain_refused_wal_blobs(sess: &mut LiveSession) {
+    let Some(wal) = &sess.wal else {
+        return;
+    };
+    for hash in wal.take_refused_live_blobs() {
+        sess.wal_written_blobs.remove(&hash);
+    }
+}
+
 pub(crate) fn sync_wal_image_blobs_with(
     sess: &mut LiveSession,
     image_store: &Arc<Mutex<ImageStore>>,
@@ -110,23 +119,23 @@ pub(crate) fn sync_wal_image_blobs_with(
     if detach_failed_wal(sess, wal_reaper) || sess.wal.is_none() {
         return;
     }
+    // Read `headroom_freed` BEFORE draining `refused_live_blobs` (matching the worker's
+    // release-acquire store order: refuse blob -> free headroom) so a race cannot consume
+    // `headroom_freed` while the refused hash is still absent from `wal_written_blobs` (`L4`).
+    let headroom_freed = sess.wal.as_ref().is_some_and(WalHandle::take_live_blob_headroom_freed);
+    drain_refused_wal_blobs(sess);
     let cur_gen = sess.machine.vt().generations().images;
-    if cur_gen == sess.wal_images_gen {
+    if cur_gen == sess.wal_images_gen && !headroom_freed {
         return;
     }
     let blobs = sess.machine.vt().active_image_blobs();
     // Notify the writer of the new live set BEFORE writing replacement blobs so departing blobs
     // are evicted from `pending_blobs` first and do not crowd out incoming blobs near `live_blob_cap`.
-    if let Some(wal) = &sess.wal
+    if cur_gen != sess.wal_images_gen
+        && let Some(wal) = &sess.wal
         && !wal.set_live_blobs(blobs.iter().copied())
     {
         return;
-    }
-    // Only consume `take_live_blob_refused()` after `cur_gen` changed AND `set_live_blobs`
-    // succeeded so ordinary PTY reads never spin-clone blobs while over-cap images remain on
-    // screen, and a full control queue never drops the retry flag (`L4`).
-    if sess.wal.as_ref().is_some_and(WalHandle::take_live_blob_refused) {
-        sess.wal_written_blobs.clear();
     }
     let all_persisted = persist_wal_blob_set(sess, &blobs, image_store, max_blob_bytes, &mut write_blob);
     let active: HashSet<_> = blobs.into_iter().collect();
@@ -213,6 +222,7 @@ fn maybe_rollover_wal_inner(
             return;
         }
     }
+    drain_refused_wal_blobs(sess);
     if !sess.wal.as_ref().is_some_and(&mut can_accept) {
         return;
     }
@@ -271,6 +281,7 @@ pub(crate) fn close_session_wal_with(
         sess.pending_wal_rollover = true;
     }
     if sess.pending_wal_rollover && blobs_synced && !detach_failed_wal(sess, wal_reaper) && sess.wal.is_some() {
+        drain_refused_wal_blobs(sess);
         let now_ms = now_unix_ms();
         let kf = capture_keyframe(&sess.machine, abi_hash);
         let kf_refs = kf.referenced_blobs();

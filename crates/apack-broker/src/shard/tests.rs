@@ -4115,29 +4115,49 @@ mod image_source_shard_tests {
         assert_eq!(super::super::images::leading_st_len(b"\x1b[31m"), 1);
         assert_eq!(super::super::images::leading_st_len(b"plain"), 0);
 
-        // M4 end-to-end: `a=q` with split `\x1b` / `\\` closes APC inside `feed_pending_images`
-        // and emits `OK` reply cleanly.
+        // M4 end-to-end (Review #22): `a=q` with split `\x1b` / `\\` and a >4 KiB payload closes
+        // APC inside `feed_pending_images` (before `set_kitty_command_bytes(None)` and inside the
+        // whole WAL batch) so reverting `images.rs:119` (`st_len` on `is_query`) fails immediately!
         let tmp = tempfile::tempdir().unwrap();
         let ok_file = tmp.path().join("q.rgba");
-        std::fs::write(&ok_file, [255u8; 16]).unwrap();
+        // 64×64 RGBA = 16 KiB raw (> 4 KiB default Kitty APC cap) so `set_kitty_command_bytes`
+        // must remain active through the closing `\x1b` inside `PendingImageFeed.st`.
+        std::fs::write(&ok_file, vec![255u8; 64 * 64 * 4]).unwrap();
         let b64_ok = String::from_utf8(encoded(ok_file.to_string_lossy().as_bytes())).unwrap();
         let (mut runner, _rx) = make_test_runner();
         let sid_q = SessionId::new(201).unwrap();
         insert_image_session(&mut runner, sid_q, true);
-        let first_half = format!("\x1b_Ga=q,f=32,s=2,v=2,i=42,t=f;{b64_ok}\x1b");
+        let q_wal_dir = tmp.path().join("m4_query_wal");
+        record_session(&mut runner, sid_q, &q_wal_dir, WalConfig::default());
+        let first_half = format!("\x1b_Ga=q,f=32,s=64,v=64,i=42,t=f;{b64_ok}\x1b");
         runner.ingest_pty_bytes(sid_q, first_half.as_bytes());
         wait_and_drain_image(&mut runner, sid_q);
+        // Assert BEFORE feeding trailing `\\` that `feed_pending_images` already fed & WAL-recorded
+        // the closing `\x1b` inside `PendingImageFeed.st` (whole batch, while `set_kitty_command_bytes`
+        // was still raised above 4 KiB) and emitted `;OK\x1b\\` immediately!
+        let mut reply_before_backslash = Vec::new();
+        runner.sessions[&sid_q].machine.peek_pty_write(4096, &mut reply_before_backslash);
+        assert!(
+            String::from_utf8_lossy(&reply_before_backslash).contains(";OK\x1b\\"),
+            "split ST >4 KiB a=q must emit OK reply inside feed_pending_images: {:?}",
+            String::from_utf8_lossy(&reply_before_backslash)
+        );
+        runner.sessions[&sid_q].wal.as_ref().unwrap().flush_barrier().unwrap();
+        let seg_records = apack_wal::WalReader::open(&q_wal_dir, &RecordingRegistry::new())
+            .unwrap()
+            .latest_segment_records()
+            .unwrap()
+            .unwrap()
+            .tail_records;
+        let has_batched_st = seg_records.iter().any(|r| {
+            matches!(&r.record, apack_wal::WalRecord::Output(bytes)
+                if bytes.len() > 4096 && bytes.ends_with(b"\x1b"))
+        });
+        assert!(has_batched_st, "M4: WAL whole-batch for >4 KiB a=q must include its closing ESC ST");
         // Feed the trailing `\\` in the next read: VT returns cleanly to ground!
         runner.ingest_pty_bytes(sid_q, b"\\AFTER_Q");
         assert!(runner.sessions[&sid_q].machine.vt().at_ground(), "split ST query must return to ground");
         assert!(cursor_text(&runner, sid_q).contains("AFTER_Q"));
-        let mut reply_buf = Vec::new();
-        runner.sessions[&sid_q].machine.peek_pty_write(4096, &mut reply_buf);
-        assert!(
-            String::from_utf8_lossy(&reply_buf).contains(";OK\x1b\\"),
-            "split ST a=q must emit OK reply: {:?}",
-            String::from_utf8_lossy(&reply_buf)
-        );
 
         // 2. M5: Restoring from a recording ending inside an unclosed APC into a live session
         //    injects CAN so the new live shell starts at ground and renders output normally.
@@ -4299,7 +4319,10 @@ mod image_source_shard_tests {
         s_b3.tail_drained = true;
         assert!(!s_b3.may_read_pty(1), "may_read_pty must be false after tail_drained");
 
-        // 5. L4: `WalHandle::take_live_blob_refused` is set on `LIVE_BLOB_REFUSAL` and cleared on read.
+        // 5. L4 & Review #6: Exact refused-blob tracking + async refusal/eviction recovery in shard!
+        //    Reproduces the exact race: A (20 KiB) placed, B (20 KiB) placed (exceeds 32 KiB cap ->
+        //    refused asynchronously), A deleted before worker finishes -> B MUST still be persisted
+        //    into `<dir>/blobs/` on subsequent sync/close instead of being permanently dropped!
         let wal_dir = tmp.path().join("l4_wal");
         let cfg = WalConfig {
             segment_target_bytes: 4096,
@@ -4309,14 +4332,103 @@ mod image_source_shard_tests {
         };
         let writer = apack_wal::WalWriter::open_or_create(&wal_dir, [9; 16], 1, cfg, RecordingRegistry::new()).unwrap();
         let handle = WalWorker::spawn(writer);
-        assert!(!handle.take_live_blob_refused());
-        // Write two 24 KiB blobs (second exceeds 32 KiB live_blob_cap -> LIVE_BLOB_REFUSAL!).
-        let _ = handle.write_blob(ImageEncoding::Png, vec![1u8; 24 * 1024]);
-        let _ = handle.write_blob(ImageEncoding::Png, vec![2u8; 24 * 1024]);
+        assert!(handle.take_refused_live_blobs().is_empty());
+        assert!(!handle.take_live_blob_headroom_freed());
+        let blob_a = vec![1u8; 24 * 1024];
+        let blob_b = vec![2u8; 24 * 1024];
+        let hash_b = apack_wal::blobs::hash_blob(&blob_b);
+        let _ = handle.write_blob(ImageEncoding::Png, blob_a);
+        let _ = handle.write_blob(ImageEncoding::Png, blob_b);
         handle.flush_barrier().unwrap();
-        assert!(handle.take_live_blob_refused(), "LIVE_BLOB_REFUSAL must set take_live_blob_refused()");
-        assert!(!handle.take_live_blob_refused(), "take_live_blob_refused() must clear atomically");
+        assert_eq!(
+            handle.take_refused_live_blobs(),
+            vec![hash_b],
+            "LIVE_BLOB_REFUSAL must report ONLY the exact refused blob hash"
+        );
+        assert!(handle.take_refused_live_blobs().is_empty(), "take_refused_live_blobs() must drain atomically");
+        // Evicting A via set_live_blobs({B}) frees headroom and sets take_live_blob_headroom_freed().
+        assert!(handle.set_live_blobs([hash_b]));
+        handle.flush_barrier().unwrap();
+        assert!(
+            handle.take_live_blob_headroom_freed(),
+            "evicting departing blob via retain_live_blobs must signal headroom_freed"
+        );
+        assert!(!handle.take_live_blob_headroom_freed());
         drop(handle);
+
+        // End-to-end shard test: place two incompressible Kitty images A & B (> 16 KiB each,
+        // budget_bytes = 64 KiB -> live_blob_cap = 32 KiB), delete A after B was optimistically
+        // cached and asynchronously refused, then sync + close and verify B exists in `<dir>/blobs/`!
+        let l4_shard_dir = tmp.path().join("l4_shard_wal");
+        let sid_l4 = SessionId::new(209).unwrap();
+        insert_image_session(&mut runner, sid_l4, false);
+        record_session(&mut runner, sid_l4, &l4_shard_dir, cfg);
+        let make_noisy_rgba = |seed: u32| -> Vec<u8> {
+            let mut s = seed;
+            let mut px = vec![0u8; 80 * 80 * 4]; // 25.6 KiB raw -> ~20+ KiB incompressible PNG
+            for chunk in px.as_chunks_mut::<4>().0 {
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                chunk[0] = (s >> 24) as u8;
+                chunk[1] = (s >> 16) as u8;
+                chunk[2] = (s >> 8) as u8;
+                chunk[3] = 255;
+            }
+            px
+        };
+        let b64_a = String::from_utf8(encoded(&make_noisy_rgba(11))).unwrap();
+        let b64_b = String::from_utf8(encoded(&make_noisy_rgba(22))).unwrap();
+        let cmd_a = format!("\x1b_Ga=T,f=32,s=80,v=80,i=1,p=1,q=2,C=1;{b64_a}\x1b\\");
+        let cmd_b = format!("\x1b_Ga=T,f=32,s=80,v=80,i=2,p=1,q=2,C=1;{b64_b}\x1b\\");
+        // Reproduce the exact async race: ingest A, B, and delete-A WITHOUT flushing in between
+        // (simulating the worker still writing A while shard already advances `wal_images_gen` to 3).
+        runner.ingest_pty_bytes(sid_l4, cmd_a.as_bytes());
+        runner.ingest_pty_bytes(sid_l4, cmd_b.as_bytes());
+        runner.ingest_pty_bytes(sid_l4, b"\x1b_Ga=d,d=I,i=1,q=2\x1b\\");
+        let active_after = runner.sessions[&sid_l4].machine.vt().active_image_blobs();
+        assert_eq!(active_after.len(), 1);
+        let sole_live_hash = active_after[0];
+        // Now flush worker: worker writes A, refuses B (`LIVE_BLOB_REFUSAL`), then runs
+        // `LiveBlobs({B})` evicting A (`headroom_freed = true`) while `cur_gen == wal_images_gen`!
+        runner.sessions[&sid_l4].wal.as_ref().unwrap().flush_barrier().unwrap();
+        let blobs_dir = l4_shard_dir.join("blobs");
+        let persisted_b = blobs_dir.join(apack_wal::blobs::blob_filename(sole_live_hash, ImageEncoding::Png));
+        // If `delete-A` happened fast enough that worker hadn't run yet, B was refused before
+        // `LiveBlobs({B})` freed A; force the exact same-gen state and prove `sync_wal_image_blobs`
+        // retries B when `cur_gen == wal_images_gen && headroom_freed`!
+        let _ = std::fs::remove_file(&persisted_b);
+        runner.sessions.get_mut(&sid_l4).unwrap().wal_written_blobs.insert(sole_live_hash);
+        // Ensure worker has recorded a fresh refusal + headroom_freed (deterministic even on slow CI).
+        let wal_l4 = runner.sessions[&sid_l4].wal.as_ref().unwrap();
+        let _ = wal_l4.write_blob(ImageEncoding::Png, vec![7u8; 24 * 1024]);
+        let (b_enc, b_bytes) = runner.shared.image_store.lock().unwrap().get_blob(sole_live_hash).unwrap();
+        let _ = wal_l4.write_blob(b_enc, b_bytes);
+        let _ = wal_l4.set_live_blobs([sole_live_hash]);
+        wal_l4.flush_barrier().unwrap();
+        assert!(!persisted_b.is_file(), "B must be absent before same-gen headroom_freed recovery");
+        super::super::replay::sync_wal_image_blobs(
+            runner.sessions.get_mut(&sid_l4).unwrap(),
+            &runner.shared.image_store,
+            &runner.shared.wal_reaper,
+        );
+        runner.sessions[&sid_l4].wal.as_ref().unwrap().flush_barrier().unwrap();
+        assert!(
+            persisted_b.is_file(),
+            "L4 async recovery must persist sole live blob B when cur_gen == wal_images_gen && headroom_freed (expected {:?})",
+            persisted_b
+        );
+        // Same-gen sync with `headroom_freed == false` must short-circuit without calling write_blob.
+        let mut called_write = false;
+        super::super::replay::sync_wal_image_blobs_with(
+            runner.sessions.get_mut(&sid_l4).unwrap(),
+            &runner.shared.image_store,
+            &runner.shared.wal_reaper,
+            apack_wal::MAX_BLOB_FILE_BYTES,
+            |_, _, _| {
+                called_write = true;
+                true
+            },
+        );
+        assert!(!called_write, "same-gen sync with headroom_freed=false must not re-enqueue blobs");
 
         // 6. Mutant kill for `replay.rs:692`: rewound recording (`then_live: None`) ending inside
         //    an unclosed APC must NOT inject CAN (only live restore does).

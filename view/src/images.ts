@@ -85,7 +85,11 @@ export class ImageCache {
   private activeDecodes = 0
   private readonly decodeWaiters: Array<() => void> = []
   private activeFetches = 0
-  private readonly fetchWaiters: Array<{ readonly key: string; readonly wake: (granted: boolean) => void }> = []
+  private readonly fetchWaiters: Array<{
+    readonly key: string
+    readonly source: TerminalSource
+    readonly wake: (granted: boolean) => void
+  }> = []
   private readonly overflowCallbacks = new Set<() => void>()
   private disposed = false
 
@@ -153,23 +157,41 @@ export class ImageCache {
     next.wake(true)
   }
 
-  private async acquireFetchSlot(key: string): Promise<boolean> {
-    while (!this.disposed && this.activeFetches >= MAX_CONCURRENT_FETCHES) {
-      const granted = await new Promise<boolean>((resolve) => {
-        this.fetchWaiters.push({ key, wake: resolve })
-      })
-      if (!granted) return false
-    }
+  private async acquireFetchSlot(source: TerminalSource, key: string): Promise<boolean> {
     if (this.disposed) return false
-    this.activeFetches += 1
+    if (this.activeFetches < MAX_CONCURRENT_FETCHES) {
+      this.activeFetches += 1
+      return true
+    }
+    // Slot ownership transfers atomically from `releaseFetchSlot()` when `granted === true`:
+    // never re-check `activeFetches` or re-push onto `fetchWaiters` (prevents synchronous slot
+    // stealing / priority inversion and unbounded `fetchWaiters` growth past `MAX_PENDING_FETCHES`).
+    const granted = await new Promise<boolean>((resolve) => {
+      this.fetchWaiters.push({ key, source, wake: resolve })
+    })
+    if (!granted) return false
+    if (this.disposed) {
+      this.activeFetches = Math.max(0, this.activeFetches - 1)
+      return false
+    }
     return true
   }
 
   private releaseFetchSlot(): void {
-    this.activeFetches -= 1
-    if (this.fetchWaiters.length > 0) {
+    if (this.fetchWaiters.length > 0 && !this.disposed) {
+      // Transfer the held slot atomically to the highest-priority waiter (activeFetches unchanged).
       this.wakeNextFetchWaiter()
-    } else if (this.activeFetches === 0 && !this.disposed && this.overflowCallbacks.size > 0) {
+      return
+    }
+    this.activeFetches = Math.max(0, this.activeFetches - 1)
+    // Flush shed overflow callbacks as soon as the waiter queue drains and ANY fetch slot opens
+    // (not only when `activeFetches === 0`, preventing starvation while a slow fetch stays active).
+    if (
+      this.fetchWaiters.length === 0
+      && this.activeFetches < MAX_CONCURRENT_FETCHES
+      && !this.disposed
+      && this.overflowCallbacks.size > 0
+    ) {
       const callbacks = [...this.overflowCallbacks]
       this.overflowCallbacks.clear()
       for (const cb of callbacks) {
@@ -298,6 +320,17 @@ export class ImageCache {
         for (let i = this.fetchWaiters.length - 1; i >= 0; i -= 1) {
           if (this.wantOf(this.fetchWaiters[i]!.key) !== 'visible') {
             const victim = this.fetchWaiters.splice(i, 1)[0]!
+            // Clear the preempted waiter from inflight maps synchronously and preserve its
+            // callbacks in `overflowCallbacks` so a concurrent scroll into view never attaches to
+            // a doomed promise or drops its repaint callback.
+            this.inflight.get(victim.source)?.delete(victim.key)
+            const victimCbs = this.inflightCallbacks.get(victim.source)?.get(victim.key)
+            this.inflightCallbacks.get(victim.source)?.delete(victim.key)
+            if (victimCbs) {
+              for (const cb of victimCbs) {
+                if (this.overflowCallbacks.size < MAX_PENDING_FETCHES) this.overflowCallbacks.add(cb)
+              }
+            }
             victim.wake(false)
             preempted = true
             break
@@ -317,12 +350,13 @@ export class ImageCache {
     sourceCallbacks.set(key, callbacks)
 
     let settled = false
+    let selfPromise: Promise<DecodedImage | null> | undefined
     const promise = (async (): Promise<DecodedImage | null> => {
       let entry: DecodedImage | null = null
       let waiting: Set<() => void> | undefined
       let slotHeld = false
       try {
-        slotHeld = await this.acquireFetchSlot(key)
+        slotHeld = await this.acquireFetchSlot(source, key)
         if (!slotHeld || this.disposed) return null
         const alreadyCached = this.entries.get(key)
         if (alreadyCached) {
@@ -377,10 +411,13 @@ export class ImageCache {
         this.recordFailed(source, key)
         return null
       } finally {
-        if (slotHeld) this.releaseFetchSlot()
         settled = true
-        sourceInflight.delete(key)
-        sourceCallbacks.delete(key)
+        // Only delete inflight entries that still belong to THIS promise (preemption may have
+        // already replaced them with a fresh visible retry), and clean up BEFORE releasing the
+        // fetch slot so overflow callbacks see clean inflight state.
+        if (sourceInflight.get(key) === selfPromise) sourceInflight.delete(key)
+        if (sourceCallbacks.get(key) === callbacks) sourceCallbacks.delete(key)
+        if (slotHeld) this.releaseFetchSlot()
       }
 
       if (this.disposed) return null
@@ -397,6 +434,7 @@ export class ImageCache {
       return this.disposed ? null : entry
     })()
 
+    selfPromise = promise
     if (!settled) sourceInflight.set(key, promise)
     return promise
   }

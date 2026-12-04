@@ -320,10 +320,11 @@ fn feed_probe(
     mut forward: impl FnMut(&str) -> bool,
 ) -> Option<String> {
     // Record the same in-flight `m=1` abandon prefix into the WAL that `feed_named_probe` feeds
-    // to the live VT so WAL replay/rewind/restore cannot diverge by absorbing `probe`'s `AA==`
-    // into an earlier incomplete `m=1` transfer (`L1`).
-    let mut recorded = Vec::with_capacity(apack_vt_ghostty::NAMED_PROBE_ABANDON.len() + probe.as_bytes().len());
-    recorded.extend_from_slice(apack_vt_ghostty::NAMED_PROBE_ABANDON);
+    // to the live VT (skipped on `a=q` queries, which must not abort unrelated `m=1` transfers)
+    // so WAL replay/rewind/restore cannot diverge (`L1`).
+    let abandon = if probe.is_query() { &[][..] } else { apack_vt_ghostty::NAMED_PROBE_ABANDON };
+    let mut recorded = Vec::with_capacity(abandon.len() + probe.as_bytes().len());
+    recorded.extend_from_slice(abandon);
     recorded.extend_from_slice(probe.as_bytes());
     let (_, events) = sess.feed_vt(&recorded, |machine, _, input| {
         let mut events = Vec::new();

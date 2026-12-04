@@ -941,18 +941,30 @@ impl WalWorker {
         let failed = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
         let rollover_needed = Arc::new(AtomicBool::new(false));
-        let live_blob_refused = Arc::new(AtomicBool::new(false));
+        let has_refused_live_blobs = Arc::new(AtomicBool::new(false));
+        let refused_live_blobs = Arc::new(Mutex::new(Vec::new()));
+        let live_blob_headroom_freed = Arc::new(AtomicBool::new(false));
 
         let worker_shared = Arc::clone(&shared);
         let worker_failed = Arc::clone(&failed);
         let worker_done = Arc::clone(&done);
         let worker_rollover = Arc::clone(&rollover_needed);
-        let worker_refused = Arc::clone(&live_blob_refused);
+        let worker_has_refused = Arc::clone(&has_refused_live_blobs);
+        let worker_refused = Arc::clone(&refused_live_blobs);
+        let worker_headroom = Arc::clone(&live_blob_headroom_freed);
         let thread = thread::spawn(move || {
             // RAII guard ensures `done` is set even if the worker panics, so `flush_barrier_timeout`
             // unblocks immediately with `WorkerClosed` instead of waiting for the full 30s deadline.
             let _done_guard = DoneGuard(worker_done);
-            run_worker_loop(writer, worker_shared, worker_failed, worker_rollover, worker_refused);
+            run_worker_loop(
+                writer,
+                worker_shared,
+                worker_failed,
+                worker_rollover,
+                worker_has_refused,
+                worker_refused,
+                worker_headroom,
+            );
         });
 
         WalHandle {
@@ -960,7 +972,9 @@ impl WalWorker {
             failed,
             done,
             rollover_needed,
-            live_blob_refused,
+            has_refused_live_blobs,
+            refused_live_blobs,
+            live_blob_headroom_freed,
             max_backlog,
             max_blob,
             writer_state,
@@ -1001,12 +1015,22 @@ fn note_rollover_hint(rollover_needed: &AtomicBool, hint: RolloverHint) {
     }
 }
 
+const MAX_REFUSED_LIVE_BLOBS: usize = 256;
+
+pub(crate) fn record_refused_live_blob(refused: &mut Vec<BlobHash>, hash: BlobHash, cap: usize) {
+    if refused.len() < cap && !refused.contains(&hash) {
+        refused.push(hash);
+    }
+}
+
 fn run_worker_loop(
     mut writer: WalWriter,
     shared: Arc<(Mutex<QueueState>, Condvar)>,
     failed: Arc<AtomicBool>,
     rollover_needed: Arc<AtomicBool>,
-    live_blob_refused: Arc<AtomicBool>,
+    has_refused_live_blobs: Arc<AtomicBool>,
+    refused_live_blobs: Arc<Mutex<Vec<BlobHash>>>,
+    live_blob_headroom_freed: Arc<AtomicBool>,
 ) {
     let mut sticky_error: Option<String> = None;
 
@@ -1049,7 +1073,12 @@ fn run_worker_loop(
                 let res = match other {
                     WorkerCmd::StartSegment { at_ms, keyframe } => {
                         rollover_needed.store(false, Ordering::Release);
-                        writer.start_segment_with_keyframe(at_ms, &keyframe).map(|_| ())
+                        let before = writer.unevictable_blob_bytes();
+                        let res = writer.start_segment_with_keyframe(at_ms, &keyframe).map(|_| ());
+                        if writer.unevictable_blob_bytes() < before {
+                            live_blob_headroom_freed.store(true, Ordering::Release);
+                        }
+                        res
                     }
                     WorkerCmd::Output { at_ms, bytes, vt_at_ground } => writer
                         .record_output(at_ms, &bytes, vt_at_ground)
@@ -1070,18 +1099,25 @@ fn run_worker_loop(
                         }
                     }
                     // A blob refused for taking the images on screen past their share of the budget
-                    // is not kept; signal the caller so it clears its persisted-blob cache and
-                    // retries once space frees up, while keeping the recording alive.
+                    // is not kept; record its exact hash so the caller invalidates ONLY that hash
+                    // from its local persisted-blob cache and retries once headroom frees up (`L4`).
                     WorkerCmd::Blob(blob) => match writer.write_blob(blob.encoding(), blob.bytes()) {
                         Ok(_) => Ok(()),
                         Err(WalError::LimitExceeded(LIVE_BLOB_REFUSAL)) => {
-                            live_blob_refused.store(true, Ordering::Release);
+                            let hash = crate::blobs::hash_blob(blob.bytes());
+                            let mut refused = refused_live_blobs.lock().unwrap_or_else(|e| e.into_inner());
+                            record_refused_live_blob(&mut refused, hash, MAX_REFUSED_LIVE_BLOBS);
+                            has_refused_live_blobs.store(true, Ordering::Release);
                             Ok(())
                         }
                         Err(err) => Err(err),
                     },
                     WorkerCmd::LiveBlobs(live) => {
-                        writer.retain_live_blobs(&live);
+                        let before = writer.unevictable_blob_bytes();
+                        let _ = writer.retain_live_blobs(&live);
+                        if writer.unevictable_blob_bytes() < before {
+                            live_blob_headroom_freed.store(true, Ordering::Release);
+                        }
                         Ok(())
                     }
                     WorkerCmd::Seal => writer.seal_active(),
@@ -1102,7 +1138,9 @@ pub struct WalHandle {
     failed: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
     rollover_needed: Arc<AtomicBool>,
-    live_blob_refused: Arc<AtomicBool>,
+    has_refused_live_blobs: Arc<AtomicBool>,
+    refused_live_blobs: Arc<Mutex<Vec<BlobHash>>>,
+    live_blob_headroom_freed: Arc<AtomicBool>,
     max_backlog: usize,
     max_blob: u64,
     writer_state: Option<Arc<WriterState>>,
@@ -1182,11 +1220,21 @@ impl WalHandle {
         self.rollover_needed.swap(false, Ordering::AcqRel)
     }
 
-    /// Returns `true` once if the background writer asynchronously refused a blob under
-    /// `LIVE_BLOB_REFUSAL`, atomically clearing the flag so the caller can invalidate its local
-    /// persisted-blob cache and retry once live-blob headroom frees up.
-    pub fn take_live_blob_refused(&self) -> bool {
-        self.live_blob_refused.swap(false, Ordering::AcqRel)
+    /// Drains and returns the exact hashes of any blobs asynchronously refused by the background
+    /// writer under `LIVE_BLOB_REFUSAL`, so the caller invalidates only those hashes without
+    /// re-enqueuing already-persisted blobs (`L4`).
+    pub fn take_refused_live_blobs(&self) -> Vec<BlobHash> {
+        if !self.has_refused_live_blobs.swap(false, Ordering::AcqRel) {
+            return Vec::new();
+        }
+        let mut refused = self.refused_live_blobs.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *refused)
+    }
+
+    /// Returns `true` once after the background writer's `retain_live_blobs` evicted >= 1 departing
+    /// live blob from disk, signaling that previously refused live blobs may now fit (`L4`).
+    pub fn take_live_blob_headroom_freed(&self) -> bool {
+        self.live_blob_headroom_freed.swap(false, Ordering::AcqRel)
     }
 
     /// Lightweight O(1) preflight matching [`Self::start_segment`] admission rules 1:1 so callers
@@ -1537,7 +1585,9 @@ impl WalHandle {
             failed,
             done,
             rollover_needed,
-            live_blob_refused: Arc::new(AtomicBool::new(false)),
+            has_refused_live_blobs: Arc::new(AtomicBool::new(false)),
+            refused_live_blobs: Arc::new(Mutex::new(Vec::new())),
+            live_blob_headroom_freed: Arc::new(AtomicBool::new(false)),
             max_backlog: 1024,
             max_blob: MAX_BLOB_FILE_BYTES,
             writer_state: None,
@@ -1564,7 +1614,9 @@ impl WalHandle {
             failed,
             done,
             rollover_needed,
-            live_blob_refused: Arc::new(AtomicBool::new(false)),
+            has_refused_live_blobs: Arc::new(AtomicBool::new(false)),
+            refused_live_blobs: Arc::new(Mutex::new(Vec::new())),
+            live_blob_headroom_freed: Arc::new(AtomicBool::new(false)),
             max_backlog: 1024,
             max_blob: MAX_BLOB_FILE_BYTES,
             writer_state: None,

@@ -4793,8 +4793,8 @@ fn audit9_b2_h3_l3_deferred_status_bounded_wait_scans_and_multiline_wait() {
     }
     let sync_spans = s_ep.vt().text_of_spans.borrow().clone();
     assert!(
-        sync_spans.iter().all(|&(a, _)| a >= 1_000),
-        "epoch changes with large scrollback must defer full scan to TextWaitFlush: {sync_spans:?}"
+        sync_spans.iter().all(|&(a, _)| a >= 990),
+        "epoch changes with large scrollback must defer full scan to TextWaitFlush (bounded margin near active): {sync_spans:?}"
     );
     // Advance clock past SEARCH_COALESCE_MS: ONE shared scan covers both waiters!
     s_ep.vt_mut().text_of_spans.borrow_mut().clear();
@@ -4892,4 +4892,70 @@ fn audit9_b2_h3_l3_deferred_status_bounded_wait_scans_and_multiline_wait() {
         )),
         "pending TextWaitFlush must resolve Met before Exited on process exit: {fx:?}"
     );
+
+    // 8. Review #7: WaitTimeout firing BEFORE (and at the same tick as) a pending TextWaitFlush
+    //    flushes the deferred scrollback scan first -> Met (never spurious Timeout)!
+    let mut vt_to = StubVt::new(80, 4);
+    vt_to.use_row_text_of = true;
+    vt_to.first_active_line = 1_000;
+    vt_to.scrollback = 1_000;
+    let mut s_to =
+        SessionMachine::new(sid(97), vt_to, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
+    s_to.register_wait(conn(1), RequestId::from_raw(24), WaitCondition::Text("TO_HIT".into()), 100, ts(1), &mut fx);
+    // Epoch change at t=50 arms TextWaitFlush for t=200 (after WaitTimeout at t=101!).
+    s_to.on_pty_output(b"ALT", ts(50), wall(50), &mut fx);
+    s_to.vt_mut().rows[0] = "TO_HIT".into();
+    fx.clear();
+    s_to.poll_timers(ts(101), &mut fx);
+    assert!(
+        fx.iter().any(|e| matches!(
+            e,
+            SessionEffect::Send { req_id, msg: BrokerMsg::Waited { outcome: WaitOutcome::Met }, .. }
+                if *req_id == RequestId::from_raw(24)
+        )),
+        "earlier WaitTimeout must flush pending TextWaitFlush and return Met: {fx:?}"
+    );
+    assert!(
+        !fx.iter()
+            .any(|e| matches!(e, SessionEffect::Send { msg: BrokerMsg::Waited { outcome: WaitOutcome::Timeout }, .. })),
+        "matched text must not also emit Timeout: {fx:?}"
+    );
+
+    // 9. Review #21: Cancelling or timing out the last Text waiter cancels orphaned TextWaitFlush!
+    let mut vt_can = StubVt::new(80, 4);
+    vt_can.use_row_text_of = true;
+    vt_can.first_active_line = 1_000;
+    vt_can.scrollback = 1_000;
+    let mut s_can =
+        SessionMachine::new(sid(98), vt_can, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
+    s_can.register_wait(conn(1), RequestId::from_raw(25), WaitCondition::Text("NEVER".into()), 5_000, ts(1), &mut fx);
+    s_can.on_pty_output(b"ALT", ts(10), wall(10), &mut fx);
+    assert_eq!(s_can.next_deadline(), Some(ts(160)));
+    s_can.cancel_waiters_for_conn(conn(1));
+    assert_eq!(s_can.next_deadline(), None, "cancelling last Text waiter must cancel orphaned TextWaitFlush");
+
+    s_can.register_wait(conn(1), RequestId::from_raw(26), WaitCondition::Text("NEVER".into()), 50, ts(200), &mut fx);
+    s_can.on_pty_output(b"ALT", ts(210), wall(210), &mut fx);
+    assert_eq!(s_can.next_deadline(), Some(ts(250)));
+    fx.clear();
+    s_can.poll_timers(ts(250), &mut fx);
+    assert_eq!(s_can.next_deadline(), None, "timing out last Text waiter must cancel orphaned TextWaitFlush");
+
+    // 10. Non-Text waiter timing out while TextWaitFlush is pending must NOT prematurely flush
+    //     TextWaitFlush or scan scrollback (`session.rs` poll_timers mutant kill).
+    let mut vt_idle = StubVt::new(80, 4);
+    vt_idle.use_row_text_of = true;
+    vt_idle.first_active_line = 1_000;
+    vt_idle.scrollback = 1_000;
+    let mut s_idle =
+        SessionMachine::new(sid(99), vt_idle, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
+    s_idle.register_wait(conn(1), RequestId::from_raw(27), WaitCondition::Text("NEVER".into()), 5_000, ts(1), &mut fx);
+    s_idle.register_wait(conn(1), RequestId::from_raw(28), WaitCondition::Idle, 50, ts(1), &mut fx);
+    s_idle.on_pty_output(b"ALT", ts(10), wall(10), &mut fx);
+    s_idle.vt_mut().text_of_spans.borrow_mut().clear();
+    fx.clear();
+    // At t=51, only Idle waiter times out; TextWaitFlush (t=160) must stay armed with 0 scans!
+    s_idle.poll_timers(ts(51), &mut fx);
+    assert!(s_idle.vt().text_of_spans.borrow().is_empty(), "Idle timeout must not scan scrollback");
+    assert_eq!(s_idle.next_deadline(), Some(ts(160)), "Idle timeout must keep pending TextWaitFlush armed");
 }

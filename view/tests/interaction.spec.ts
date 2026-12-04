@@ -589,4 +589,30 @@ describe('hovering a detected link', () => {
     point('pointerup', 2, 1, { button: 0, metaKey: true, at: 24 })
     expect(opened).toEqual(['https://apack.dev/docs/page'])
   })
+
+  it('Review #8: pre-paint resize cannot bypass B4 padding to open an unpainted spliced URL', () => {
+    const clock = new TestClock()
+    const opened: string[] = []
+    const { source, painted, point } = mountedView({ mac: true, clock, onLink: (l) => opened.push(l.target) })
+    // Frame 1 (80 cols): row 0 has `https://good.com` (cols 0..16, WRAPPED, 64 trailing blanks omitted),
+    // row 1 has `.evil.com`.
+    source.send(frame({
+      seq: 1,
+      size: { cols: 80, rows: 4 },
+      rows: [row(0, 'https://good.com', { wrapped: true }), row(1, '.evil.com')],
+    }))
+    painted()
+    point('pointermove', 4, 0, { at: 10 })
+
+    // Frame 2 arrives shrinking `cols` to 16 BEFORE paint() runs: PaintedView must keep Frame 1's
+    // 80-col snapshot so clicking before rAF still opens `https://good.com`, NEVER `https://good.com.evil.com`!
+    source.send(frame({
+      seq: 2,
+      size: { cols: 16, rows: 4 },
+      rows: [row(0, 'https://good.com', { wrapped: true }), row(1, '.evil.com')],
+    }))
+    point('pointerdown', 4, 0, { button: 0, metaKey: true, at: 12 })
+    point('pointerup', 4, 0, { button: 0, metaKey: true, at: 14 })
+    expect(opened).toEqual(['https://good.com'])
+  })
 })

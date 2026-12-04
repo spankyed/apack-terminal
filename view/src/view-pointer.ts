@@ -30,6 +30,10 @@ export interface PaintedView {
   readonly offset: number
   /** Each drawn line's row, by line; a fold header is not a row */
   readonly rows: ReadonlyMap<number, PackedRow>
+  /** Terminal column count when drawn (prevents pre-paint resize from bypassing B4 padding) */
+  readonly columns: number
+  /** Terminal row count when drawn */
+  readonly rowCount: number
 }
 
 interface Hover {
@@ -499,9 +503,9 @@ export class PointerController {
   /** The cell under `point` in the last painted frame, or `null` when out of bounds or before paint. */
   private paintedPositionOf(point: Point): CellPos | null {
     const painted = this.painted
-    const cols = this.host.columns()
-    const rows = this.host.rows()
-    if (!painted || painted.lines.length === 0 || cols <= 0 || rows <= 0) return null
+    if (!painted || painted.lines.length === 0 || painted.columns <= 0 || painted.rowCount <= 0) return null
+    const cols = painted.columns
+    const rows = painted.rowCount
     const { cellWidth, cellHeight } = this.host.painter.metrics
     if (!(cellWidth > 0) || !(cellHeight > 0)) return null
     const { x, y } = this.pointIn(point)
@@ -515,11 +519,12 @@ export class PointerController {
   /** The link drawn under `point` in the last painted frame, resolved from painted rows alone. */
   private paintedHoverAt(point: Point): Hover | null {
     const at = this.paintedPositionOf(point)
-    const rows = this.painted?.rows
+    const painted = this.painted
+    const rows = painted?.rows
     const row = at ? rows?.get(at.line) : undefined
-    if (!at || !rows || !row) return null
+    if (!at || !painted || !rows || !row) return null
     const rowAt = (line: number) => rows.get(line)
-    const cols = this.host.columns()
+    const cols = painted.columns
     const link = linkAt(row, at.col, this.host.detectors, rowAt, cols)
     if (!link) return null
     const runs = linkRuns(link, row, at.col, rowAt, cols)

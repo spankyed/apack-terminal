@@ -383,28 +383,51 @@ unsafe fn copy_ghostty_string(text: &sys::String) -> Option<String> {
     Some(String::from_utf8_lossy(bytes).into_owned())
 }
 
-/// Copies at most `max_bytes` from a `libghostty-vt` string into a UTF-8 `String` bounded to
-/// `max_bytes` bytes (preventing unbounded OSC 52 allocations and 3× U+FFFD expansion).
+/// Copies at most `max_bytes` from a `libghostty-vt` string into a UTF-8 `String` whose length and
+/// heap allocation are both strictly bounded to `max_bytes` bytes (preventing unbounded OSC 52
+/// allocations and 3×–4× U+FFFD expansion/retained capacity on invalid UTF-8 inputs).
 ///
 /// # Safety
 ///
 /// `text` must point to live memory owned by `libghostty-vt` for `text.len` bytes when non-null.
 pub(crate) unsafe fn copy_ghostty_string_capped(text: &sys::String, max_bytes: usize) -> Option<String> {
-    if text.ptr.is_null() || text.len == 0 {
+    if text.ptr.is_null() || text.len == 0 || max_bytes == 0 {
         return None;
     }
     let slice_len = text.len.min(max_bytes);
     // SAFETY: caller guarantees `ptr` is readable for `text.len >= slice_len` bytes.
     let bytes = unsafe { std::slice::from_raw_parts(text.ptr, slice_len) };
-    let mut s = String::from_utf8_lossy(bytes).into_owned();
-    if s.len() > max_bytes {
-        let mut cut = max_bytes;
-        while cut > 0 && !s.is_char_boundary(cut) {
-            cut -= 1;
+    let mut out = String::with_capacity(slice_len);
+    let push_capped = |out: &mut String, s: &str| {
+        if out.capacity().saturating_sub(out.len()) < s.len() {
+            out.reserve_exact(max_bytes.saturating_sub(out.len()));
         }
-        s.truncate(cut);
+        out.push_str(s);
+    };
+    for chunk in bytes.utf8_chunks() {
+        let valid = chunk.valid();
+        let rem = max_bytes.saturating_sub(out.len());
+        if rem == 0 {
+            break;
+        }
+        if valid.len() <= rem {
+            push_capped(&mut out, valid);
+        } else {
+            let mut cut = rem;
+            while cut > 0 && !valid.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            push_capped(&mut out, &valid[..cut]);
+            break;
+        }
+        if !chunk.invalid().is_empty() {
+            if out.len().saturating_add('\u{FFFD}'.len_utf8()) > max_bytes {
+                break;
+            }
+            push_capped(&mut out, "\u{FFFD}");
+        }
     }
-    Some(s)
+    Some(out)
 }
 
 pub(super) fn percent_decode(text: &str) -> String {

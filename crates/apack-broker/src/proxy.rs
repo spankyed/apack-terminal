@@ -32,11 +32,17 @@ const AUTOSTART_STDERR_CAP: usize = 4_096;
 const AUTOSTART_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Maximum autostart spawn attempts within [`AUTOSTART_TIMEOUT`] on `HELD_EXIT` or clean exit `0`.
-const MAX_AUTOSTART_SPAWNS: usize = 8;
+const MAX_AUTOSTART_SPAWNS: usize = 10;
 
-/// Number of quick `connect_verified` polls after `HELD_EXIT` before re-spawning (in case the
-/// concurrent winner exited cleanly before we connected).
+/// Base number of quick `connect_verified` polls after `HELD_EXIT` before re-spawning.
 const HELD_CONNECT_POLLS: usize = 4;
+
+/// Exponentially backed-off poll count (`4, 8, 16, 32, 64, 64, ...`) so `MAX_AUTOSTART_SPAWNS`
+/// spans the full `AUTOSTART_TIMEOUT` (5 s) without starving late replacement binds (`H4`).
+pub(crate) fn held_polls_for_spawn(spawns: usize) -> usize {
+    let shift = spawns.saturating_sub(1).min(4);
+    HELD_CONNECT_POLLS.saturating_mul(1usize << shift)
+}
 
 /// Bounded buffer capturing client bytes written before the broker sends its first response byte.
 #[derive(Debug, Default)]
@@ -213,10 +219,10 @@ where
                     child = None;
                     if status.code() == Some(HELD_EXIT) {
                         // Another concurrent proxy won the bind race (or an exiting broker is
-                        // finishing teardown); poll with linear backoff before re-spawning so
-                        // retries span seconds rather than exhausting the spawn cap immediately.
+                        // finishing teardown); poll with exponential backoff before re-spawning so
+                        // retries span the entire `AUTOSTART_TIMEOUT` without exhausting the cap.
                         needs_respawn = true;
-                        held_polls_left = HELD_CONNECT_POLLS.saturating_mul(spawns);
+                        held_polls_left = held_polls_for_spawn(spawns);
                         continue;
                     }
                     if status.success() {

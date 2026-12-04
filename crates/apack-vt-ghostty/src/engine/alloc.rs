@@ -43,9 +43,6 @@ pub(crate) const LIVE_ALLOC_MAX_BYTES: usize = 112 << 20;
 /// Minimum byte charge per allocation to account for allocator slab granularity (prevents millions
 /// of tiny 3–4 B 1×1 pixel slices from under-reporting real RSS by 4–8×).
 const MIN_ALLOC_CHARGE_BYTES: usize = 32;
-
-/// Most bytes held through this allocator before pruning stored Kitty images (`384 MiB`).
-pub(crate) const IMAGE_PRUNE_LIVE_BYTES: usize = LIVE_TERMINAL_MAX_BYTES * 3 / 4;
 #[cfg(test)]
 static LIVE_ALLOCATORS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -129,6 +126,7 @@ impl CappedAllocator {
     }
 
     /// Current live bytes held through this allocator.
+    #[cfg(test)]
     pub(crate) fn live_bytes(&self) -> usize {
         self.state().live.get()
     }

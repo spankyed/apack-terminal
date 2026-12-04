@@ -126,6 +126,12 @@ export function localWordAt(store: RowStore, pos: CellPos, wordDelimiters: strin
   for (let line = logical.start.line; line <= logical.end.line; line += 1) {
     const row = store.row(line)
     const cells = row ? cellsOfRow(row) : []
+    const nextRow = line < logical.end.line ? store.row(line + 1) : undefined
+    const hasTrailingWideSpacer =
+      row !== undefined
+      && nextRow !== undefined
+      && !hasPieceAt(row, cols - 1)
+      && firstCellWidthAtZero(nextRow) === 2
     let cursor = 0
     let cIdx = 0
     while (cursor < cols) {
@@ -138,6 +144,13 @@ export function localWordAt(store: RowStore, pos: CellPos, wordDelimiters: strin
         cursor += next.width
         cIdx += 1
       } else {
+        // Omit `SPACER_HEAD` at `cols - 1` before a wrapped 2-cell wide character so words
+        // wrapping onto a wide char stay contiguous (matching `localTextOf` and `linkAt`), unless
+        // the pointer literally targeted that trailing spacer cell itself.
+        if (hasTrailingWideSpacer && cursor === cols - 1 && !(line === pos.line && pos.col === cursor)) {
+          cursor += 1
+          continue
+        }
         if (line === pos.line && pos.col === cursor) {
           targetIdx = flat.length
         }
@@ -169,6 +182,15 @@ export function localWordAt(store: RowStore, pos: CellPos, wordDelimiters: strin
     start: { line: first.line, col: first.col },
     end: { line: last.line, col: last.col + last.width - 1 },
   }
+}
+
+function hasPieceAt(row: PackedRow, col: number): boolean {
+  const pieces = row.pieces
+  if (!pieces || pieces.length === 0) return false
+  for (const piece of pieces) {
+    if (col >= piece.colStart && col < piece.colStart + piece.colLen) return true
+  }
+  return false
 }
 
 function firstCellWidthAtZero(row: PackedRow | undefined): number {
@@ -223,7 +245,10 @@ export function localTextOf(store: RowStore, span: CellSpan): string | null {
     const toCol = line === span.end.line ? span.end.col : maxCol
     const wrapped = (row.flags & RowFlag.WRAPPED) !== 0 && line < span.end.line
     const wideWrapSpacer =
-      wrapped && toCol === maxCol && firstCellWidthAtZero(resolveLocalRow(store, line + 1)) === 2
+      wrapped
+      && toCol === maxCol
+      && !hasPieceAt(row, maxCol)
+      && firstCellWidthAtZero(resolveLocalRow(store, line + 1)) === 2
     parts.push(sliceRowText(row, fromCol, toCol, !wrapped, wideWrapSpacer))
     if (line < span.end.line && !wrapped) {
       parts.push('\n')

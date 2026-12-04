@@ -1026,6 +1026,15 @@ impl<V: VtEngine> SessionMachine<V> {
             }
         }
         self.waiters = kept;
+        self.cancel_orphaned_text_wait_flush();
+    }
+
+    fn cancel_orphaned_text_wait_flush(&mut self) {
+        if !self.waiters.iter().any(|w| matches!(w.condition, WaitCondition::Text(_)))
+            && let Some(tid) = self.text_wait_flush_timer.take()
+        {
+            self.timers.cancel(tid);
+        }
     }
 
     /// Registers a reactive, event-driven `Wait` request (zero polling).
@@ -1253,9 +1262,12 @@ impl<V: VtEngine> SessionMachine<V> {
         // giant soft-wrapped logical line or rapid epoch toggles cannot trigger O(scrollback) scans
         // on every PTY read.
         if let Some((max_needle_bytes, max_needle_newlines)) = self.text_waiter_bounds() {
+            let cols = u64::from(after_meta.size.cols.get()).max(1);
+            let wrap_margin = (max_needle_bytes as u64).saturating_mul(2).div_ceil(cols).saturating_add(1);
+            let total_margin = wrap_margin.saturating_add(max_needle_newlines);
             if epoch_changed {
                 if total_lines.saturating_sub(oldest_line) > TEXT_SCAN_CHUNK_LINES {
-                    let active_from = after_meta.first_active_line.max(oldest_line);
+                    let active_from = after_meta.first_active_line.saturating_sub(total_margin).max(oldest_line);
                     self.check_text_waiters(active_from, total_lines, false, effects);
                     if self.text_waiter_bounds().is_some() && self.text_wait_flush_timer.is_none() {
                         let tid =
@@ -1269,12 +1281,9 @@ impl<V: VtEngine> SessionMachine<V> {
                     self.check_text_waiters(oldest_line, total_lines, true, effects);
                 }
             } else if let Some((from, to)) = dirty_abs_range {
-                let cols = u64::from(after_meta.size.cols.get()).max(1);
-                let wrap_margin = (max_needle_bytes as u64).saturating_mul(2).div_ceil(cols).saturating_add(1);
                 let (scan_from, scan_to) = if max_needle_newlines > 0 {
                     // A multi-line needle can span soft-wrapped rows on BOTH sides of its hard
                     // newlines, so expand directly by `wrap_margin + max_needle_newlines` rows.
-                    let total_margin = wrap_margin.saturating_add(max_needle_newlines);
                     (
                         from.saturating_sub(total_margin).max(oldest_line),
                         to.saturating_add(total_margin).min(total_lines),
@@ -1423,6 +1432,16 @@ impl<V: VtEngine> SessionMachine<V> {
                     }
                 }
                 SessionTimer::WaitTimeout => {
+                    // Flush any deferred epoch-change Text waiter scan before declaring a Text
+                    // waiter timed out (handles both earlier WaitTimeout deadlines and same-tick
+                    // ties where WaitTimeout has a lower TimerId than TextWaitFlush).
+                    if self.waiters.iter().any(|w| w.timer == tid && matches!(w.condition, WaitCondition::Text(_)))
+                        && let Some(flush_tid) = self.text_wait_flush_timer.take()
+                    {
+                        self.timers.cancel(flush_tid);
+                        let meta = self.vt.meta();
+                        self.check_text_waiters(meta.oldest_line(), meta.total_lines(), true, effects);
+                    }
                     if let Some(pos) = self.waiters.iter().position(|w| w.timer == tid) {
                         let w = self.waiters.remove(pos);
                         effects.push(SessionEffect::Send {
@@ -1433,6 +1452,7 @@ impl<V: VtEngine> SessionMachine<V> {
                             priority: OutboundPriority::Control,
                             msg: BrokerMsg::Waited { outcome: WaitOutcome::Timeout },
                         });
+                        self.cancel_orphaned_text_wait_flush();
                     }
                 }
             }

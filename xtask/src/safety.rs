@@ -332,17 +332,21 @@ fn any_word_pos(text: &str, word: &str, mut pred: impl FnMut(usize) -> bool) -> 
 }
 
 fn justified(stripped: &[StrippedLine<'_>], index: usize) -> bool {
-    if stripped[index].trailing_comment.is_some_and(is_safety_comment) {
-        return true;
-    }
-    // If line `index` opened inside a multiline string/block comment, or another statement ended
-    // with `;` before ANY `unsafe` on the same line (e.g. `unsafe { a() }; unsafe { b() };`),
-    // a comment above line `index` cannot justify every `unsafe` on that line (`M8`).
+    // Reject lines that opened inside a multiline string/block comment, carry multiple `unsafe`
+    // sites on one line (e.g. `unsafe { f(unsafe { b() }) }` or `unsafe { a() }; unsafe { b() }`),
+    // or have a statement/block boundary (`;` or `}`) before an `unsafe` on line `index` — EVEN
+    // when a trailing `// SAFETY:` comment is present (`M8`).
     if !stripped[index].starts_in_code {
+        return false;
+    }
+    if count_word(&stripped[index].code, "unsafe") > 1 {
         return false;
     }
     if any_word_pos(&stripped[index].code, "unsafe", |pos| stripped[index].code[..pos].contains([';', '}'])) {
         return false;
+    }
+    if stripped[index].trailing_comment.is_some_and(is_safety_comment) {
+        return true;
     }
     let fn_decl = is_only_unsafe_fn_decl(&stripped[index].code);
     let mut saw_doc_body = false;
@@ -376,31 +380,28 @@ fn justified(stripped: &[StrippedLine<'_>], index: usize) -> bool {
         if entry.code.trim().is_empty() {
             return false;
         }
+        // Stop immediately at ANY earlier line mentioning `unsafe` (including Rust 2024
+        // `#[unsafe(no_mangle)]`) BEFORE stripping attributes so a later `unsafe` cannot steal
+        // the `// SAFETY:` comment justifying an `#[unsafe(...)]` attribute above it.
+        if contains_word(&entry.code, "unsafe") {
+            return false;
+        }
         let remainder = match strip_leading_attrs(&entry.code) {
             Some("") => continue,
             Some(rest) => rest,
             None => {
-                // Multi-line attribute opening (`#[cfg(\n`): skip only if no code terminator or `unsafe` appears.
+                // Multi-line attribute opening (`#[cfg(\n`): skip only if no statement/block delimiter appears.
                 let trimmed = entry.code.trim_end();
-                if !contains_word(trimmed, "unsafe")
-                    && !trimmed.ends_with(';')
-                    && !trimmed.ends_with('{')
-                    && !trimmed.ends_with('}')
-                {
+                if !trimmed.contains([';', '{', '}']) {
                     continue;
                 }
                 return false;
             }
         };
-        // Stop immediately at any earlier `unsafe` line so one `// SAFETY:` cannot cover two sites
-        // in a multi-line expression (`let x = unsafe { a() }\n + unsafe { b() };`).
-        if contains_word(remainder, "unsafe") {
-            return false;
-        }
         // A line of the same statement (`let rc =` above a wrapped `unsafe { ... }`) is passed over;
-        // a statement, block, or comma-separated match arm/element that ends there separates the comment.
+        // any statement/block delimiter (`;`, `{`, `}`) anywhere on the line or a trailing `,` separates it.
         let code = remainder.trim_end();
-        if code.ends_with(';') || code.ends_with('{') || code.ends_with('}') || code.ends_with(',') {
+        if code.contains([';', '{', '}']) || code.ends_with(',') {
             return false;
         }
     }
@@ -560,6 +561,25 @@ mod tests {
         assert!(!is_justified(&rust2024_unsafe_attr, 2));
         let attr_above_unsafe_fn = ["/// # Safety", "/// Valid.", "#[inline] pub unsafe fn ok_fn() {}"];
         assert!(is_justified(&attr_above_unsafe_fn, 2));
+        // Review #11: four additional bypasses must all be rejected:
+        // (4a) trailing `// SAFETY:` on a line with multiple `unsafe` or preceding `;`/`}` or non-code start
+        let trailing_double = ["unsafe { a() }; unsafe { b() } // SAFETY: covers b only"];
+        assert!(!is_justified(&trailing_double, 0));
+        let trailing_multiline_str = ["let _ = \"a", "b\"; unsafe { boom() } // SAFETY: hidden"];
+        assert!(!is_justified(&trailing_multiline_str, 1));
+        // (4b) nested/multiple `unsafe` on the same line without `;`/`}` between them
+        let nested_unsafe = ["// SAFETY: outer only", "let x = unsafe { f(unsafe { boom() }) };"];
+        assert!(!is_justified(&nested_unsafe, 1));
+        let unsafe_fn_and_block = ["// SAFETY: fn only", "pub unsafe fn f() { unsafe { boom() } }"];
+        assert!(!is_justified(&unsafe_fn_and_block, 1));
+        // (4c) single-line `#[unsafe(no_mangle)]` must NOT be skipped over to inherit `// SAFETY:` above it
+        let unsafe_attr_steal = ["// SAFETY: unique symbol", "#[unsafe(no_mangle)]", "pub unsafe fn boom() {}"];
+        assert!(!is_justified(&unsafe_attr_steal, 2));
+        // (4d) mid-line `;` or `{` on an intervening line must break adjacency
+        let midline_semi = ["// SAFETY: init only", "init(); let _ =", "    unsafe { boom() };"];
+        assert!(!is_justified(&midline_semi, 2));
+        let midline_brace = ["// SAFETY: unrelated", "if cond { let _ =", "    unsafe { boom() };", "}"];
+        assert!(!is_justified(&midline_brace, 2));
         // 8. `ROOTS` includes `benches`.
         assert!(ROOTS.contains(&"benches"));
     }
