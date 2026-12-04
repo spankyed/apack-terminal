@@ -4057,6 +4057,7 @@ fn audit9_r3_vt_kitty_anim_delete_frame_and_parser_fixes() {
     assert_eq!(parse(b"a=t,i=1_0;"), KittyCmdOutcome::FinalTransmit { id: 10, is_frame: false });
     assert_eq!(parse(b"a=t,i=1_;"), KittyCmdOutcome::Refused);
     assert_eq!(parse(b"a=t,i=1__0;"), KittyCmdOutcome::Refused);
+    assert_eq!(parse(b"a=t,i=1x0;"), KittyCmdOutcome::Refused);
     assert_eq!(parse(b"a=t,i=9999999999;"), KittyCmdOutcome::Refused);
     assert_eq!(parse(b"a=t,m=1_;"), KittyCmdOutcome::Refused);
     assert_eq!(parse(b"a=t,t=;"), KittyCmdOutcome::Refused);
