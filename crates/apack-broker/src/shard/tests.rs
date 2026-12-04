@@ -4364,14 +4364,17 @@ mod image_source_shard_tests {
         drop(handle);
 
         // End-to-end shard test: place two incompressible Kitty images A & B (> 16 KiB each,
-        // budget_bytes = 64 KiB -> live_blob_cap = 32 KiB).
+        // budget_bytes = 64 KiB -> live_blob_cap = 32 KiB). Use `segment_target_bytes: 256 KiB`
+        // so ingesting A + B does not trigger an asynchronous auto-rollover before our explicit
+        // rollover / close assertions.
         // Case A: A is pinned by Segment 1's active keyframe; B is refused against Segment 1;
         // A is deleted; rollover (via `run_tier2`) AND `close_session_wal` MUST persist B after
         // sealing Segment 1 so Segment 2 never references a missing blob (#7, #21)!
+        let shard_cfg = WalConfig { segment_target_bytes: 256 * 1024, ..cfg };
         let l4_shard_dir = tmp.path().join("l4_shard_wal");
         let sid_l4 = SessionId::new(209).unwrap();
         insert_image_session(&mut runner, sid_l4, false);
-        record_session(&mut runner, sid_l4, &l4_shard_dir, cfg);
+        record_session(&mut runner, sid_l4, &l4_shard_dir, shard_cfg);
         let make_noisy_rgba = |seed: u32| -> Vec<u8> {
             let mut s = seed;
             let mut px = vec![0u8; 80 * 80 * 4]; // 25.6 KiB raw -> ~20+ KiB incompressible PNG
@@ -4417,12 +4420,10 @@ mod image_source_shard_tests {
             persisted_b
         );
         // Case B (#7 on close): verify `close_session_wal` also persists B when Segment 1 pins A!
-        // Use `segment_target_bytes: 256 KiB` so ingesting A + B does not auto-rollover before close.
-        let close_cfg = WalConfig { segment_target_bytes: 256 * 1024, ..cfg };
         let l4_close_dir = tmp.path().join("l4_close_wal");
         let sid_l4_close = SessionId::new(210).unwrap();
         insert_image_session(&mut runner, sid_l4_close, false);
-        record_session(&mut runner, sid_l4_close, &l4_close_dir, close_cfg);
+        record_session(&mut runner, sid_l4_close, &l4_close_dir, shard_cfg);
         runner.ingest_pty_bytes(sid_l4_close, cmd_a.as_bytes());
         runner.sessions.get_mut(&sid_l4_close).unwrap().pending_wal_rollover = true;
         runner.run_tier2(crate::now_monotonic_ms());

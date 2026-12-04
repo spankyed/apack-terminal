@@ -44,12 +44,14 @@ pub(crate) const LIVE_ALLOC_MAX_BYTES: usize = 112 << 20;
 /// of tiny 3–4 B 1×1 pixel slices from under-reporting real RSS by 4–8×).
 const MIN_ALLOC_CHARGE_BYTES: usize = 32;
 #[cfg(test)]
-static LIVE_ALLOCATORS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    static THREAD_LIVE_ALLOCATORS: Cell<isize> = const { Cell::new(0) };
+}
 
-/// Allocators created and not yet dropped, in this process.
+/// Allocators created and not yet dropped on the current thread.
 #[cfg(test)]
-pub(crate) fn live_allocators() -> usize {
-    LIVE_ALLOCATORS.load(std::sync::atomic::Ordering::Relaxed)
+pub(crate) fn live_allocators() -> isize {
+    THREAD_LIVE_ALLOCATORS.with(Cell::get)
 }
 
 struct CappedState {
@@ -98,7 +100,7 @@ impl CappedAllocator {
             refused: Cell::new(0),
         })));
         #[cfg(test)]
-        LIVE_ALLOCATORS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        THREAD_LIVE_ALLOCATORS.with(|n| n.set(n.get() + 1));
         // SAFETY: `state` was just leaked and nothing else refers to it yet.
         unsafe {
             let raw = state.as_ptr();
@@ -143,7 +145,7 @@ impl Drop for CappedAllocator {
         // dropped (see `GhosttyEngine::drop` and `restore_snapshot`).
         drop(unsafe { Box::from_raw(self.0.as_ptr()) });
         #[cfg(test)]
-        LIVE_ALLOCATORS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        THREAD_LIVE_ALLOCATORS.with(|n| n.set(n.get() - 1));
     }
 }
 

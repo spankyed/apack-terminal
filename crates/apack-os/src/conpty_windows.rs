@@ -1491,7 +1491,8 @@ mod tests {
             anchor_to_cwd(Path::new("\\tool.exe"), Some(Path::new("\\\\?\\C:\\proj"))),
             Some(PathBuf::from("C:\\tool.exe"))
         );
-        for non_verbatim in ["\\\\?\\", "\\\\.\\C:\\proj", "\\?\\C:\\proj", "\\\\?aC:\\proj", "\\\\?"] {
+        for non_verbatim in ["\\\\?\\", "\\\\.\\C:\\proj", "\\?\\C:\\proj", "/\\?\\C:\\proj", "\\\\?aC:\\proj", "\\\\?"]
+        {
             let units: Vec<u16> = OsStr::new(non_verbatim).encode_wide().collect();
             if non_verbatim == "\\\\?\\" {
                 assert!(strip_verbatim_prefix(&units).is_empty());
@@ -1600,7 +1601,8 @@ mod tests {
         let line_s = String::from_utf16_lossy(&line_w[..line_w.len() - 1]);
         assert!(app_s.to_ascii_lowercase().ends_with("\\cmd.exe"), "batch must launch cmd.exe, got {app_s}");
         assert!(line_s.contains(" /d /v:off /c \""), "batch line must use /d /v:off /c: {line_s}");
-        assert!(line_s.contains(&format!("\"{payload}\"")), "batch arg must be quoted: {line_s}");
+        assert!(line_s.contains(&format!(" \"safe\" \"{payload}\"")), "batch args must be quoted: {line_s}");
+        assert!(line_s.ends_with('"') && line_w.last() == Some(&0), "batch line must close quote and NUL: {line_s}");
         let mut bad_bat_cmd = CommandBuilder::new(&bat_script);
         bad_bat_cmd.arg("a\"&whoami");
         assert_eq!(command_line(&bad_bat_cmd).unwrap_err().kind(), io::ErrorKind::InvalidInput);

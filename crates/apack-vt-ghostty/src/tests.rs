@@ -2561,6 +2561,7 @@ fn snapshot_decode_cap_is_a_sessions_terminal_and_64_mib() {
 /// an image larger than the cap was. Every engine frees its allocator when dropped.
 #[test]
 fn a_restored_terminal_allocates_past_the_decode_cap_and_frees_its_allocator() {
+    let base = crate::engine::live_allocators();
     let mut src = GhosttyEngine::new(GhosttyConfig::new(grid(20, 5))).unwrap();
     src.feed(b"restored", &mut Vec::new());
     let snap = src.export_snapshot(1 << 20).unwrap();
@@ -2577,9 +2578,9 @@ fn a_restored_terminal_allocates_past_the_decode_cap_and_frees_its_allocator() {
     dst.feed(&image, &mut Vec::new());
     assert_eq!(dst.placement_counts().get(&3), Some(&1), "the restored terminal must store the image");
 
-    let before = crate::engine::live_allocators();
+    assert_eq!(crate::engine::live_allocators(), base + 3, "three engines hold three allocators");
     drop((src, probe, dst));
-    assert_eq!(crate::engine::live_allocators(), before - 3, "each engine's allocator is freed with it");
+    assert_eq!(crate::engine::live_allocators(), base, "each engine's allocator is freed with it");
 }
 
 /// Audit H1: the count is reset by what the screen stores, against what was stored when the

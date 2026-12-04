@@ -302,13 +302,14 @@ impl ConPtyBridge {
     }
 }
 
-/// Pre-spawned background reaper thread that drops `PtyMaster` (`ClosePseudoConsole`) off-shard
-/// without risking per-close OS thread-creation failures falling back to synchronous shard-thread drops.
-fn conpty_reaper_tx() -> Option<&'static mpsc::Sender<PtyMaster>> {
-    static REAPER: OnceLock<Option<mpsc::Sender<PtyMaster>>> = OnceLock::new();
+/// Pre-spawned background reaper thread that drops ConPTY master handles (`ClosePseudoConsole`)
+/// off-shard without risking per-close OS thread-creation failures falling back to synchronous
+/// shard-thread drops.
+fn conpty_reaper_tx() -> Option<&'static mpsc::Sender<Box<dyn MasterPty + Send>>> {
+    static REAPER: OnceLock<Option<mpsc::Sender<Box<dyn MasterPty + Send>>>> = OnceLock::new();
     REAPER
         .get_or_init(|| {
-            let (tx, rx) = mpsc::channel::<PtyMaster>();
+            let (tx, rx) = mpsc::channel::<Box<dyn MasterPty + Send>>();
             std::thread::Builder::new()
                 .name(String::from("conpty-reaper"))
                 .spawn(move || {
