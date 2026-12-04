@@ -312,4 +312,51 @@ fn audit8_m16_external_mod_allowlist_any_test_and_for_else_blocks() {
     )
     .unwrap();
     check(tmp.path()).expect("allowlisted external Windows mod must pass");
+
+    // 4. PR #143 review #5, #6, #7:
+    // - `target_env = "msvc"` and `any(windows, target_arch = "wasm32")` must be flagged.
+    let msvc_bypass = "#[cfg(target_env = \"msvc\")]\npub fn msvc_only(x: usize) -> usize { x + 1 }\n";
+    assert_eq!(scan_source("crates/demo/src/lib.rs", msvc_bypass).violations.len(), 1);
+    let wasm_any_bypass =
+        "#[cfg(any(windows, target_arch = \"wasm32\"))]\npub fn win_or_wasm(x: usize) -> usize { x + 1 }\n";
+    assert_eq!(scan_source("crates/demo/src/lib.rs", wasm_any_bypass).violations.len(), 1);
+    // - `#[cfg(windows)] const` / `static` with mutable initializer logic must be flagged (plain constants allowed).
+    let const_fn_ptr =
+        "#[cfg(windows)]\npub const WIN_OP: fn(usize) -> usize = |x| if x > 10 { x + 1 } else { x * 2 };\n";
+    assert_eq!(scan_source("crates/demo/src/lib.rs", const_fn_ptr).violations.len(), 1);
+    let plain_const = "#[cfg(windows)]\npub const WIN_PLAIN: usize = 42;\n";
+    assert!(scan_source("crates/demo/src/lib.rs", plain_const).violations.is_empty());
+
+    // - `#[cfg_attr(windows, path = "win_secret.rs")] mod platform;` must require allowlisting `win_secret.rs`.
+    std::fs::write(
+        tmp.path().join("crates/demo/src/lib.rs"),
+        "#[cfg_attr(windows, path = \"win_secret.rs\")]\n#[cfg_attr(unix, path = \"unix_impl.rs\")]\nmod platform;\n",
+    )
+    .unwrap();
+    std::fs::write(tmp.path().join("crates/demo/src/win_secret.rs"), "pub fn s(x: u32) -> u32 { x + 1 }\n").unwrap();
+    std::fs::write(tmp.path().join("crates/demo/src/unix_impl.rs"), "pub fn s(x: u32) -> u32 { x }\n").unwrap();
+    let err = check(tmp.path()).unwrap_err();
+    assert!(err.contains("win_secret.rs"), "cfg_attr windows path must require allowlist: {err}");
+
+    // - Un-allowlisted submodule `mod child;` inside an allowlisted `.cargo/windows-only` file must fail `check()`.
+    std::fs::write(tmp.path().join("crates/demo/src/lib.rs"), "#[cfg(windows)]\nmod win;\n").unwrap();
+    std::fs::write(tmp.path().join("crates/demo/src/win.rs"), "#![cfg(windows)]\nmod child;\n").unwrap();
+    std::fs::create_dir_all(tmp.path().join("crates/demo/src/win")).unwrap();
+    std::fs::write(tmp.path().join("crates/demo/src/win/child.rs"), "pub fn c(x: u32) -> u32 { x + 1 }\n").unwrap();
+    std::fs::write(tmp.path().join(".cargo/windows-only"), "crates/demo/src/win.rs\n").unwrap();
+    let err = check(tmp.path()).unwrap_err();
+    assert!(err.contains("win/child.rs"), "submodule of allowlisted file must also be allowlisted: {err}");
+
+    // - Inline `mod sub { #[cfg(windows)] mod nested; }` must resolve to `crates/demo/src/sub/nested.rs`.
+    std::fs::write(tmp.path().join("crates/demo/src/win.rs"), "#![cfg(windows)]\npub fn ok() {}\n").unwrap();
+    std::fs::create_dir_all(tmp.path().join("crates/demo/src/sub")).unwrap();
+    std::fs::write(tmp.path().join("crates/demo/src/sub/nested.rs"), "pub fn n(x: u32) -> u32 { x + 1 }\n").unwrap();
+    std::fs::write(tmp.path().join("crates/demo/src/lib.rs"), "mod sub {\n    #[cfg(windows)]\n    mod nested;\n}\n")
+        .unwrap();
+    std::fs::write(tmp.path().join(".cargo/windows-only"), "crates/demo/src/win.rs\n").unwrap();
+    let err = check(tmp.path()).unwrap_err();
+    assert!(err.contains("sub/nested.rs"), "inline mod scope must resolve sub/nested.rs: {err}");
+    std::fs::write(tmp.path().join(".cargo/windows-only"), "crates/demo/src/win.rs\ncrates/demo/src/sub/nested.rs\n")
+        .unwrap();
+    check(tmp.path()).expect("allowlisted inline-scoped nested Windows mod must pass");
 }

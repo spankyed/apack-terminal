@@ -3999,4 +3999,95 @@ mod image_source_shard_tests {
         }
         assert!(saw_list_part, "M5: fail() must flush in_flight_list so PendingList never hangs");
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn pr143_force_drop_session_sighups_background_session_pgrp_but_not_setsid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bg_marker = tmp.path().join("bg_hup");
+        let bg_ready = tmp.path().join("bg_ready");
+        let sid_marker = tmp.path().join("sid_hup");
+        let sid_pid_file = tmp.path().join("sid_pid");
+
+        let (mut runner, _rrx) = make_test_runner();
+        let sid = SessionId::new(143).unwrap();
+        let script = format!(
+            "use POSIX; \
+             my $bg = fork(); \
+             if ($bg == 0) {{ \
+               POSIX::setpgid(0, 0); \
+               $SIG{{HUP}} = sub {{ open my $f, '>', '{}'; print $f 'HUP'; close $f; exit 0; }}; \
+               open my $r, '>', '{}'; print $r $$; close $r; \
+               sleep 30; exit 0; \
+             }} \
+             my $sd = fork(); \
+             if ($sd == 0) {{ \
+               POSIX::setsid(); \
+               $SIG{{HUP}} = sub {{ open my $f, '>', '{}'; print $f 'HUP'; close $f; exit 0; }}; \
+               open my $p, '>', '{}'; print $p $$; close $p; \
+               sleep 30; exit 0; \
+             }} \
+             sleep 30;",
+            bg_marker.display(),
+            bg_ready.display(),
+            sid_marker.display(),
+            sid_pid_file.display()
+        );
+        runner.handle_cmd(
+            ShardCmd::Spawn {
+                session_id: sid,
+                conn: ConnId::new(1).unwrap(),
+                req_id: RequestId::from_raw(1),
+                spec: Box::new(apack_proto::messages::SpawnSpec {
+                    argv: vec!["perl".into(), "-e".into(), script],
+                    cwd: None,
+                    env: Vec::new(),
+                    size: GridSize::new(80, 24).unwrap(),
+                    cell_px: CellPx::default(),
+                    scrollback_limit: 10,
+                    marks_key: None,
+                    resize_policy: ResizePolicy::LatestActive,
+                    record_dir: None,
+                    restore_from: None,
+                    image_files: false,
+                    kept: false,
+                }),
+            },
+            None,
+        );
+        assert!(runner.sessions.contains_key(&sid));
+
+        let wait_dl = Instant::now() + Duration::from_secs(5);
+        while (!bg_ready.exists() || !sid_pid_file.exists()) && Instant::now() < wait_dl {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(bg_ready.exists() && sid_pid_file.exists(), "helper children must start before force_drop_session");
+
+        let bg_pid: u32 = std::fs::read_to_string(&bg_ready).unwrap().trim().parse().unwrap();
+        let sid_pid: u32 = std::fs::read_to_string(&sid_pid_file).unwrap().trim().parse().unwrap();
+
+        runner.force_drop_session(sid);
+
+        let hup_dl = Instant::now() + Duration::from_secs(3);
+        while !bg_marker.exists() && Instant::now() < hup_dl {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let bg_got_hup = bg_marker.exists();
+        let sid_got_hup = sid_marker.exists();
+
+        // Clean up both helper processes unconditionally so zero processes leak.
+        let _ = apack_os::signal::deliver_signal(
+            bg_pid,
+            apack_proto::types::SignalKind::Kill,
+            apack_proto::types::SignalScope::Leader,
+        );
+        let _ = apack_os::signal::deliver_signal(
+            sid_pid,
+            apack_proto::types::SignalKind::Kill,
+            apack_proto::types::SignalScope::Leader,
+        );
+
+        assert!(bg_got_hup, "force_drop_session must SIGHUP background process group in the same PTY session");
+        assert!(!sid_got_hup, "force_drop_session HangUp must NOT SIGHUP setsid() descendants outside the PTY session");
+    }
 }

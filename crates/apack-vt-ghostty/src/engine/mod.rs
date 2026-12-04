@@ -305,32 +305,54 @@ impl KittyCmd {
                         self.refused = true;
                         self.hdr = KittyHdr::Payload;
                     }
-                    b'a' => self.hdr = KittyHdr::KeyA,
-                    b'm' => self.hdr = KittyHdr::KeyM,
-                    _ => self.hdr = KittyHdr::KeyOther,
+                    b'a' => {
+                        self.piece_len = 1;
+                        self.hdr = KittyHdr::KeyA;
+                    }
+                    b'm' => {
+                        self.piece_len = 1;
+                        self.hdr = KittyHdr::KeyM;
+                    }
+                    _ => {
+                        self.piece_len = 1;
+                        self.hdr = KittyHdr::KeyOther;
+                    }
                 },
                 KittyHdr::KeyA | KittyHdr::KeyM | KittyHdr::KeyOther => match b {
                     b'=' => {
+                        let key_len = self.piece_len;
                         self.piece_len = 0;
                         self.val_state = KittyValState::Empty;
                         self.val_acc = 0;
                         self.hdr = match self.hdr {
                             KittyHdr::KeyA => KittyHdr::ValA,
                             KittyHdr::KeyM => KittyHdr::ValM,
+                            _ if key_len > 1 => KittyHdr::ValIgnored,
                             _ => KittyHdr::ValOther,
                         };
                     }
-                    b';' | b',' => {
+                    b';' => {
+                        self.piece_len = 0;
+                        self.hdr = KittyHdr::Payload;
+                    }
+                    b',' => {
                         self.refused = true;
                         self.hdr = KittyHdr::Payload;
                     }
-                    _ => self.hdr = KittyHdr::KeyIgnored,
+                    _ if self.piece_len < KITTY_PIECE_MAX => {
+                        self.piece_len += 1;
+                        self.hdr = KittyHdr::KeyOther;
+                    }
+                    _ => {
+                        self.piece_len = 0;
+                        self.hdr = KittyHdr::KeyIgnored;
+                    }
                 },
-                KittyHdr::KeyIgnored => match b {
-                    b'=' => self.hdr = KittyHdr::ValIgnored,
-                    b';' => self.hdr = KittyHdr::Payload,
-                    _ => {}
-                },
+                KittyHdr::KeyIgnored => {
+                    if b == b'=' {
+                        self.hdr = KittyHdr::ValIgnored;
+                    }
+                }
                 KittyHdr::ValA | KittyHdr::ValM => match b {
                     b',' => {
                         self.finish_current_val();
@@ -387,9 +409,14 @@ impl KittyCmd {
                     self.val_acc = u16::from(b);
                 }
             }
+            KittyValState::Char if self.val_acc == u16::from(b'+') && b.is_ascii_digit() => {
+                self.val_state = KittyValState::Num;
+                self.val_acc = u16::from(b - b'0');
+            }
             KittyValState::Num if b.is_ascii_digit() => {
                 self.val_acc = self.val_acc.saturating_mul(10).saturating_add(u16::from(b - b'0')).min(1000);
             }
+            KittyValState::Num if b == b'_' => {}
             KittyValState::Char | KittyValState::Num | KittyValState::Bad => {
                 self.val_state = KittyValState::Bad;
             }

@@ -277,13 +277,16 @@ pub(super) fn inspect_windows_construct(slice: &[Tok]) -> Option<String> {
             }
             return None;
         }
+        if tok.is_ident("const") || tok.is_ident("static") {
+            let eq_pos = find_top_level_punct(&slice[kw_idx..], "=")?;
+            return find_mutable_logic_reason(&slice[kw_idx + eq_pos + 1..])
+                .map(|reason| format!("mutable Windows-only logic ({reason}) outside .cargo/windows-only"));
+        }
         if tok.is_ident("use")
             || tok.is_ident("type")
             || tok.is_ident("struct")
             || tok.is_ident("enum")
             || tok.is_ident("union")
-            || tok.is_ident("const")
-            || tok.is_ident("static")
             || tok.is_ident("extern")
             || tok.is_ident("macro_rules")
         {

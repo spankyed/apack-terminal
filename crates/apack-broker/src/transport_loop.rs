@@ -990,33 +990,6 @@ impl ReactorState {
         let mut closed = false;
 
         while budget != 0 {
-            let fin_pending = match self.conns.get(&conn) {
-                Some(c) => c.fin_pending.load(Ordering::Acquire),
-                None => return,
-            };
-            if fin_pending {
-                // Keep polling `Interest::READ` while `fin_pending` so peer disconnect/EOF or
-                // illegal post-FIN bytes close the half-closed connection immediately (`M3`).
-                let mut probe = [0u8; 64];
-                let read_res = match self.conns.get_mut(&conn) {
-                    Some(c) => c.stream.read(&mut probe),
-                    None => return,
-                };
-                match read_res {
-                    Ok(0) | Ok(_) => {
-                        closed = true;
-                        break;
-                    }
-                    Err(err) => match classify_nonblocking_err(&err) {
-                        NonBlockErr::WouldBlock => break,
-                        NonBlockErr::Interrupted => continue,
-                        NonBlockErr::Fatal => {
-                            closed = true;
-                            break;
-                        }
-                    },
-                }
-            }
             let cap = budget.min(self.read_buf.len());
             let read_res = match self.conns.get_mut(&conn) {
                 Some(c) => c.stream.read(&mut self.read_buf[..cap]),
@@ -1034,9 +1007,6 @@ impl ReactorState {
                     let read_buf = std::mem::take(&mut self.read_buf);
                     self.feed_conn_bytes(conn, &read_buf[..n], now);
                     self.read_buf = read_buf;
-                    if self.conns.get(&conn).is_none_or(|c| c.fin_pending.load(Ordering::Acquire)) {
-                        break;
-                    }
                 }
                 Err(err) => match classify_nonblocking_err(&err) {
                     NonBlockErr::WouldBlock => break,
@@ -3336,15 +3306,32 @@ mod reactor_unit_tests {
         state.handle_unix_events(&events);
         assert!(!state.conns.contains_key(&conn1), "EOF on fin_pending conn must close it immediately");
 
-        // Case 2: peer sends illegal bytes after ClientFin while a shard permit is still held.
+        // Case 2: peer sends a split duplicate FIN_FRAME (as zero-sniff `proxy` does on stdin EOF
+        // after an explicit client `send_fin()`) while `fin_pending` -> conn stays open for in-flight
+        // replies; a follow-up non-zero byte (or 5th zero byte) closes it immediately with ProtocolError.
         let mut peer2 = connect_local_stream(&sock).unwrap();
         state.accept_unix_connections();
         let (&conn2, _) = state.conns.iter().next().expect("accepted conn2");
         let _permit2 =
             state.try_acquire_shard_permit(conn2, StreamId::CONTROL, RequestId::from_raw(1), now).expect("permit2");
-        state.execute_actions(vec![BrokerAction::ClientFin(conn2)], now);
-        assert!(state.conns.contains_key(&conn2));
         use std::io::Write as _;
+        peer2.write_all(&apack_proto::FIN_FRAME).unwrap();
+        events.clear();
+        state.poller.poll(&mut events, Some(Duration::from_secs(2))).unwrap();
+        state.handle_unix_events(&events);
+        assert!(state.conns.contains_key(&conn2), "conn2 stays open while permit2 is held");
+        assert!(state.conns[&conn2].fin_pending.load(Ordering::Acquire));
+
+        peer2.write_all(&apack_proto::FIN_FRAME).unwrap();
+        events.clear();
+        state.poller.poll(&mut events, Some(Duration::from_secs(2))).unwrap();
+        assert!(!events.is_empty(), "poller must wake on duplicate FIN_FRAME while fin_pending");
+        state.handle_unix_events(&events);
+        assert!(
+            state.conns.contains_key(&conn2),
+            "split duplicate FIN_FRAME from zero-sniff proxy must NOT abort fin_pending conn"
+        );
+
         peer2.write_all(b"EXTRA").unwrap();
         events.clear();
         state.poller.poll(&mut events, Some(Duration::from_secs(2))).unwrap();

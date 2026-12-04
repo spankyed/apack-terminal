@@ -3101,31 +3101,58 @@ fn audit7_kitty_offground_chains_alt_toggle_bitmask_delete_and_deccolm_disarm() 
     assert!(cmd.is_final_transmit(), "empty key '=' enters ValIgnored (not KeyIgnored) and keeps default a=t");
     cmd.reset();
     cmd.feed(b"xx=1\x1b\\");
-    assert!(cmd.is_final_transmit(), "KeyIgnored '=' enters ValIgnored and keeps default a=t at ST");
+    assert!(cmd.is_final_transmit(), "multi-byte key '=' enters sticky ValIgnored and keeps default a=t at ST");
     cmd.reset();
-    cmd.feed(b"xx=1,yy\x1b\\");
+    cmd.feed(b"abcdefghijkl=1\x1b\\");
+    assert!(cmd.is_final_transmit(), "KeyIgnored (>11-byte key) '=' enters ValIgnored and keeps default a=t at ST");
+    cmd.reset();
+    cmd.feed(b"abcdefghijkl=1,yy\x1b\\");
     assert!(!cmd.is_final_transmit(), "ValIgnored ',' transitions to KeyIgnored, which fails closed at ST without '='");
     cmd.reset();
-    cmd.feed(b"xx=1;,yy\x1b\\");
+    cmd.feed(b"abcdefghijkl=1,yy;AAAA\x1b\\");
+    assert!(!cmd.is_final_transmit(), "KeyIgnored ignores ';' (matching libghostty-vt) and fails closed at ST");
+    cmd.reset();
+    cmd.feed(b"abcdefghijkl=1;,yy\x1b\\");
     assert!(cmd.is_final_transmit(), "ValIgnored ';' enters Payload so trailing ',yy' is payload not KeyIgnored");
     cmd.reset();
     cmd.feed(b"a=t,xx=1;AAAA");
     assert!(cmd.is_final_transmit(), "ValIgnored ending at ';' preserves previously committed a=t");
     cmd.reset();
     cmd.feed(b"a=t,xx;AAAA");
-    assert!(cmd.is_final_transmit(), "KeyIgnored ending at ';' preserves previously committed a=t");
+    assert!(cmd.is_final_transmit(), "short KeyOther (<=11 bytes) ending at ';' enters Payload like libghostty-vt");
+    cmd.reset();
+    cmd.feed(b"a=t,abcdefghijk;AAAA");
+    assert!(cmd.is_final_transmit(), "exact 11-byte key ending at ';' still enters Payload like libghostty-vt");
+    cmd.reset();
+    cmd.feed(b"a=t,x;AAAA");
+    assert!(cmd.is_final_transmit(), "1-byte stray key before ';' enters Payload like libghostty-vt");
+    cmd.reset();
+    cmd.feed(b"a;AAAA");
+    assert!(cmd.is_final_transmit(), "1-byte 'a' key before ';' enters Payload keeping default a=t");
+    cmd.reset();
+    cmd.feed(b"a=+116,m=+0;AAAA");
+    assert!(cmd.is_final_transmit(), "Zig parseInt leading '+' numeric syntax accepted");
+    cmd.reset();
+    cmd.feed(b"a=1_16,m=0_0;AAAA");
+    assert!(cmd.is_final_transmit(), "Zig parseInt '_' digit separator accepted");
     // Fail-closed on malformed headers.
     for bad in [
         &b"xx\x1b\\"[..],
+        b"abcdefghijkl;AAAA",
         b",a=t",
-        b"a;AAAA",
         b"a,m=0",
         b"a\x1b\\",
         b"a=;AAAA",
+        b"a=+;AAAA",
+        b"a=+x;AAAA",
+        b"a=x84;AAAA",
         b"a=tx;AAAA",
+        b"a=116@;AAAA",
         b"a=10@;AAAA",
+        b"m=0@;AAAA",
         b"m=2;AAAA",
         b"m=x;AAAA",
+        b"m=+;AAAA",
         b"m=;AAAA",
     ] {
         cmd.reset();

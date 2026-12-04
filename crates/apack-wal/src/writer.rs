@@ -782,7 +782,11 @@ impl WalWriter {
         }
         let at_ms = self.monotonic_ms(at_ms);
         let written = self.append_record_capped(at_ms, record, max_file_bytes)?;
-        Ok(if written { RolloverHint::Continue } else { RolloverHint::NeedKeyframe })
+        if !written {
+            return Ok(RolloverHint::NeedKeyframe);
+        }
+        self.evict_to_budget()?;
+        Ok(RolloverHint::Continue)
     }
 
     /// Seals the currently active segment by flushing pending gaps, syncing data,

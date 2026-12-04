@@ -276,7 +276,7 @@ Everything written into a PTY is treated as **hostile untrusted bytes**:
   it. What the engine counts of a transfer in flight is engine state the library's snapshot does not
   hold, so `export_snapshot` appends a fixed `KITTY_TRAILER_LEN = 30`-byte `KittyTrailer` (both screens'
   transfer byte counts, a per-screen `abort_pending` mask, `ApcState`, the in-flight `KittyCmd`
-  header-parser state, and magic `APKKTX1\0`), and `restore_snapshot` counts on from it: a terminal
+  header-parser state, and magic `APKKTX2\0`), and `restore_snapshot` counts on from it: a terminal
   restored from a keyframe ends a transfer where the live one did. A snapshot without the trailer restores
   with nothing counted.
 - **Lazily synced image cache & content-addressed `ImageStore` (`256 MiB` LRU cap):** `GhosttyEngine` syncs

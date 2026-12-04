@@ -20,7 +20,7 @@ use super::{ApcState, CURSOR_BLINK_MODE, CallbackState, GhosttyEngine};
 const CONTINUATION_MAX_BYTES: usize = 4096;
 
 /// Ends the engine's trailer on a snapshot ([`KittyTrailer`]).
-const KITTY_TRAILER_MAGIC: [u8; 8] = *b"APKKTX1\0";
+const KITTY_TRAILER_MAGIC: [u8; 8] = *b"APKKTX2\0";
 
 /// Bytes of the engine's trailer: each screen's transfer count (`u64` LE), a 2-bit mask of screens
 /// whose transfer is to be ended (`bit 0` primary, `bit 1` alternate, valid values `0..=3`), where

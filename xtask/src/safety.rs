@@ -235,7 +235,12 @@ fn contains_word(text: &str, word: &str) -> bool {
 
 /// Whether `code` declares an `unsafe fn` (including `unsafe extern "C" fn`) AND contains no
 /// additional `unsafe` block/item on the same line, so `# Safety` docs alone may justify it.
+/// Leading `#[...]` / `#![...]` attributes are stripped first so Rust 2024 `#[unsafe(no_mangle)] pub fn`
+/// is NOT misclassified as an `unsafe fn`.
 fn is_only_unsafe_fn_decl(code: &str) -> bool {
+    let Some(code) = strip_leading_attrs(code) else {
+        return false;
+    };
     if count_word(code, "unsafe") != 1 {
         return false;
     }
@@ -317,9 +322,28 @@ fn strip_leading_attrs(mut s: &str) -> Option<&str> {
 /// section in that block's doc comment. A comment inside a multiline string or block comment, one that only
 /// mentions `SAFETY:`, one with nothing after the marker, and one separated from the site by code or an earlier
 /// `unsafe` do not count.
+fn first_word_pos(text: &str, word: &str) -> Option<usize> {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices(word).find_map(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + word.len()..].chars().next();
+        (!before.is_some_and(is_word) && !after.is_some_and(is_word)).then_some(at)
+    })
+}
+
 fn justified(stripped: &[StrippedLine<'_>], index: usize) -> bool {
     if stripped[index].trailing_comment.is_some_and(is_safety_comment) {
         return true;
+    }
+    // If line `index` opened inside a multiline string/block comment, or another statement ended
+    // with `;` before `unsafe` on the same line, a comment above line `index` cannot justify it.
+    if !stripped[index].starts_in_code {
+        return false;
+    }
+    if let Some(pos) = first_word_pos(&stripped[index].code, "unsafe")
+        && stripped[index].code[..pos].contains(';')
+    {
+        return false;
     }
     let fn_decl = is_only_unsafe_fn_decl(&stripped[index].code);
     let mut saw_doc_body = false;
@@ -375,9 +399,9 @@ fn justified(stripped: &[StrippedLine<'_>], index: usize) -> bool {
             return false;
         }
         // A line of the same statement (`let rc =` above a wrapped `unsafe { ... }`) is passed over;
-        // a statement or block that ends there is code between the comment and the site.
+        // a statement, block, or comma-separated match arm/element that ends there separates the comment.
         let code = remainder.trim_end();
-        if code.ends_with(';') || code.ends_with('{') || code.ends_with('}') {
+        if code.ends_with(';') || code.ends_with('{') || code.ends_with('}') || code.ends_with(',') {
             return false;
         }
     }
@@ -512,7 +536,25 @@ mod tests {
         assert!(!is_justified(&block_comment_gap, 2));
         let doc_blank_gap = ["/// # Safety", "/// Valid.", "", "pub unsafe fn f() {}"];
         assert!(!is_justified(&doc_blank_gap, 3));
-        // 7. `ROOTS` includes `benches`.
+        // 7. PR #143 review #8: comma-separated arm, `;` / multiline string end before `unsafe` on
+        //    line `index`, and Rust 2024 `#[unsafe(no_mangle)] pub fn` must all be rejected.
+        let comma_arm = [
+            "match cond {",
+            "    // SAFETY: unrelated",
+            "    true => safe_call(),",
+            "    false => unsafe { boom() },",
+            "}",
+        ];
+        assert!(!is_justified(&comma_arm, 3));
+        let multiline_semi_same_line = ["// SAFETY: unrelated", "let _ = \"a", "b\"; unsafe { boom() }"];
+        assert!(!is_justified(&multiline_semi_same_line, 2));
+        let same_line_semi = ["// SAFETY: covers first only", "safe_stmt(); unsafe { boom() }"];
+        assert!(!is_justified(&same_line_semi, 1));
+        let rust2024_unsafe_attr = ["/// # Safety", "/// Valid.", "#[unsafe(no_mangle)] pub fn exported() {}"];
+        assert!(!is_justified(&rust2024_unsafe_attr, 2));
+        let attr_above_unsafe_fn = ["/// # Safety", "/// Valid.", "#[inline] pub unsafe fn ok_fn() {}"];
+        assert!(is_justified(&attr_above_unsafe_fn, 2));
+        // 8. `ROOTS` includes `benches`.
         assert!(ROOTS.contains(&"benches"));
     }
 

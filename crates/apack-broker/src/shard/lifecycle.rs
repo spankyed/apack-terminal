@@ -392,7 +392,12 @@ impl ShardRunner {
                 }
                 if let Some(raw) = sess.pid.map(|p| p.pid() as u32) {
                     let leader_running = probe_child_exit_unreaped(raw) == ChildExitProbe::StillRunning;
-                    let ending = sess.ending.get_or_insert_with(|| Ending::new(End::HangUp, Instant::now()));
+                    let ending = sess.ending.get_or_insert_with(|| {
+                        for member in tree_members(raw, Reach::Tree).iter().filter(|m| m.in_session_of(raw)) {
+                            let _ = signal_member(member, SignalKind::Hup);
+                        }
+                        Ending::new(End::HangUp, Instant::now())
+                    });
                     sweep(ending, raw, leader_running);
                 }
             }

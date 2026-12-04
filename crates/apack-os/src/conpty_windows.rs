@@ -19,7 +19,7 @@
 
 use std::ffi::OsStr;
 use std::io;
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -308,8 +308,10 @@ impl Drop for AttributeList {
 }
 
 /// What `CreateProcessW` is given, each buffer NUL-terminated as it requires.
+/// `application` is always resolved to an existing regular file so `CreateProcessW` never runs
+/// its implicit `lpApplicationName == NULL` search of the broker's current working directory.
 struct Launch {
-    application: Option<Vec<u16>>,
+    application: Vec<u16>,
     command_line: Vec<u16>,
     environment: Vec<u16>,
     current_directory: Option<Vec<u16>>,
@@ -344,7 +346,7 @@ fn create_in_job(launch: &mut Launch, console: &PseudoConsole, job: HANDLE) -> i
     startup.lpAttributeList = attributes.as_ptr();
     // SAFETY: an all-zero `PROCESS_INFORMATION` is a valid out-value.
     let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-    let application = launch.application.as_ref().map_or(std::ptr::null(), Vec::as_ptr);
+    let application = launch.application.as_ptr();
     let current_directory = launch.current_directory.as_ref().map_or(std::ptr::null(), |dir| dir.as_ptr());
     // SAFETY: every non-null buffer is NUL-terminated (the environment double-NUL-terminated, as
     // `CREATE_UNICODE_ENVIRONMENT` requires) and outlives the call; `command_line` is mutable as
@@ -550,44 +552,55 @@ impl ChildKiller for ConPtyKiller {
     }
 }
 
-/// Resolves the default shell when `CommandBuilder` has no explicit program: `%ComSpec%`, then
-/// `%SystemRoot%\System32\cmd.exe`, falling back to bare `"cmd.exe"`.
-fn default_shell(cmd: &CommandBuilder) -> std::ffi::OsString {
-    if let Some(comspec) = cmd.get_env("ComSpec") {
-        return comspec.to_owned();
+/// Returns `<System32>\cmd.exe` via Win32 `GetSystemDirectoryW` so default-shell resolution never
+/// falls back to a bare `"cmd.exe"` that `CreateProcessW(NULL, ...)` would resolve from CWD.
+fn system_cmd_exe() -> io::Result<std::ffi::OsString> {
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut buf = vec![0u16; 32_768];
+    // SAFETY: `buf` is a writable heap buffer of `buf.len()` `u16` units (exceeding Win32 max path).
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len == 0 {
+        return Err(io::Error::last_os_error());
     }
-    if let Some(root) = cmd.get_env("SystemRoot") {
-        return PathBuf::from(root).join("System32").join("cmd.exe").into_os_string();
-    }
-    std::ffi::OsString::from("cmd.exe")
+    buf.truncate(len);
+    Ok(PathBuf::from(std::ffi::OsString::from_wide(&buf)).join("cmd.exe").into_os_string())
 }
 
-/// The resolved program (if found as a regular file) and the full command line: the default program
-/// is `%ComSpec%` (else `%SystemRoot%\System32\cmd.exe`, else `"cmd.exe"`); a named one is looked
-/// for on the child's `PATH` with its `PATHEXT` extensions (files only, never directories); each
-/// argument is quoted by [`append_quoted`]. Unresolved bare names leave `application` as `None` so
-/// `CreateProcessW` gets a null `lpApplicationName` instead of a bare name.
-fn command_line(cmd: &CommandBuilder) -> io::Result<(Option<Vec<u16>>, Vec<u16>)> {
-    let argv = cmd.get_argv();
-    let (application, exe) = match argv.first() {
-        None => {
-            let prog = default_shell(cmd);
-            let resolved = (Path::new(&prog).is_absolute() && Path::new(&prog).is_file()).then(|| prog.clone());
-            (resolved, prog)
-        }
-        Some(program) => {
-            if program.encode_wide().any(|unit| unit == 0) {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("program {program:?} contains a NUL")));
-            }
-            match search_path(cmd, program) {
-                Some(found) => (Some(found.clone()), found),
-                None => (None, program.to_owned()),
-            }
-        }
-    };
-    if exe.encode_wide().any(|unit| unit == 0) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("program {exe:?} contains a NUL")));
+/// Resolves the default shell when `CommandBuilder` has no explicit program: non-empty `%ComSpec%`,
+/// else non-empty `%SystemRoot%\System32\cmd.exe`, else `<GetSystemDirectoryW>\cmd.exe`.
+fn default_shell(cmd: &CommandBuilder) -> io::Result<std::ffi::OsString> {
+    if let Some(comspec) = cmd.get_env("ComSpec").filter(|v| !v.is_empty()) {
+        return Ok(comspec.to_owned());
     }
+    if let Some(root) = cmd.get_env("SystemRoot").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(root).join("System32").join("cmd.exe").into_os_string());
+    }
+    system_cmd_exe()
+}
+
+/// Returns `true` when `exe` carries path syntax (`\`, `/`, or `:`), meaning it must be checked
+/// directly on disk rather than searched across `PATH`.
+fn has_path_structure(exe: &OsStr) -> bool {
+    exe.encode_wide().any(|u| u == u16::from(b'\\') || u == u16::from(b'/') || u == u16::from(b':'))
+}
+
+/// The resolved program (guaranteed to be an existing regular file, never `NULL`) and the full
+/// command line: the default program is non-empty `%ComSpec%` (else `%SystemRoot%\System32\cmd.exe`,
+/// else `<System32>\cmd.exe`); a named bare program is looked for on the child's `PATH` with its
+/// `PATHEXT` extensions (files only, never directories or CWD); each argument is quoted by
+/// [`append_quoted`]. Unresolved programs fail closed with `NotFound` so `CreateProcessW` never
+/// receives a null `lpApplicationName` that would search the broker's current working directory.
+fn command_line(cmd: &CommandBuilder) -> io::Result<(Vec<u16>, Vec<u16>)> {
+    let argv = cmd.get_argv();
+    let raw_prog = match argv.first() {
+        None => default_shell(cmd)?,
+        Some(program) => program.to_owned(),
+    };
+    if raw_prog.encode_wide().any(|unit| unit == 0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("program {raw_prog:?} contains a NUL")));
+    }
+    let exe = search_path(cmd, &raw_prog)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("program {raw_prog:?} not found")))?;
     let mut line = Vec::new();
     append_quoted(&exe, &mut line);
     for arg in argv.iter().skip(1) {
@@ -598,13 +611,14 @@ fn command_line(cmd: &CommandBuilder) -> io::Result<(Option<Vec<u16>>, Vec<u16>)
         append_quoted(arg, &mut line);
     }
     line.push(0);
-    Ok((application.as_deref().map(to_wide_nul), line))
+    Ok((to_wide_nul(&exe), line))
 }
 
-/// Program search across `PATH` + `PATHEXT`: matches regular files only (`is_file()`, skipping
-/// directories and empty `PATH` segments) and returns `None` when nothing matches.
+/// Program search across `PATH` + `PATHEXT`: paths with separators/prefixes are checked directly as
+/// files (never joined onto `PATH`), while bare names search non-empty `PATH` entries with `PATHEXT`
+/// extensions (regular files only, never directories or CWD).
 fn search_path(cmd: &CommandBuilder, exe: &OsStr) -> Option<std::ffi::OsString> {
-    if Path::new(exe).is_absolute() {
+    if has_path_structure(exe) {
         return Path::new(exe).is_file().then(|| exe.to_owned());
     }
     let path = cmd.get_env("PATH")?;
@@ -722,7 +736,33 @@ mod tests {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{CreateEventW, OpenProcess, PROCESS_SYNCHRONIZE};
 
+    use std::sync::MutexGuard;
+
     use super::*;
+
+    /// Serializes CWD-mutating tests under `cargo test` and restores the original CWD before any
+    /// `TempDir` drops (on Windows an open CWD handle prevents `RemoveDirectoryW`).
+    static CWD_LOCK: Mutex<()> = Mutex::new(());
+
+    struct CwdGuard {
+        prev: PathBuf,
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl CwdGuard {
+        fn enter(dir: &Path) -> Self {
+            let lock = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = std::env::current_dir().expect("current_dir");
+            std::env::set_current_dir(dir).expect("chdir");
+            Self { prev, _lock: lock }
+        }
+    }
+
+    impl Drop for CwdGuard {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.prev);
+        }
+    }
 
     fn quoted(arg: &str) -> String {
         let mut line = Vec::new();
@@ -749,44 +789,59 @@ mod tests {
         cmd.arg("/C");
         cmd.arg("echo two words");
         let (exe, line) = command_line(&cmd).expect("command line");
-        let exe = exe.expect("cmd.exe resolves on PATH");
         let exe = String::from_utf16(&exe[..exe.len() - 1]).expect("exe");
         assert!(exe.to_ascii_lowercase().ends_with("cmd.exe"), "unexpected program: {exe}");
         let line = String::from_utf16(&line).expect("line");
         assert!(line.ends_with(" /C \"echo two words\"\0"), "unexpected command line: {line:?}");
 
         let missing_prog = CommandBuilder::new("apack-no-such-program");
-        let (app, missing_line) = command_line(&missing_prog).expect("unresolved bare program");
-        assert!(app.is_none(), "unresolved bare program must pass null lpApplicationName");
-        assert_eq!(String::from_utf16(&missing_line).expect("line"), "apack-no-such-program\0");
+        assert_eq!(
+            command_line(&missing_prog).expect_err("unresolved bare program must fail closed").kind(),
+            io::ErrorKind::NotFound
+        );
 
-        // Default shell: ComSpec -> SystemRoot\System32\cmd.exe -> bare cmd.exe (application: None).
+        // Default shell: non-empty ComSpec -> non-empty SystemRoot\System32\cmd.exe -> GetSystemDirectoryW\cmd.exe.
         let system_root = std::env::var_os("SystemRoot").expect("SystemRoot");
         let sys_cmd = PathBuf::from(&system_root).join("System32").join("cmd.exe");
         let mut def_comspec = CommandBuilder::new_default_prog();
         def_comspec.env_clear();
         def_comspec.env("ComSpec", &sys_cmd);
         let (app, _) = command_line(&def_comspec).expect("ComSpec");
+        assert_eq!(String::from_utf16(&app[..app.len() - 1]).unwrap(), sys_cmd.to_string_lossy());
+
+        let mut def_empty_comspec = CommandBuilder::new_default_prog();
+        def_empty_comspec.env_clear();
+        def_empty_comspec.env("ComSpec", "");
+        def_empty_comspec.env("SystemRoot", &system_root);
+        let (app, _) = command_line(&def_empty_comspec).expect("empty ComSpec falls back to SystemRoot");
+        assert_eq!(String::from_utf16(&app[..app.len() - 1]).unwrap(), sys_cmd.to_string_lossy());
+
+        let mut def_empty_sysroot = CommandBuilder::new_default_prog();
+        def_empty_sysroot.env_clear();
+        def_empty_sysroot.env("SystemRoot", "");
+        let (app, _) = command_line(&def_empty_sysroot).expect("empty SystemRoot falls back to System32");
         assert_eq!(
-            String::from_utf16(&app.as_ref().expect("resolved ComSpec")[..app.as_ref().unwrap().len() - 1]).unwrap(),
-            sys_cmd.to_string_lossy()
+            String::from_utf16(&app[..app.len() - 1]).unwrap().to_ascii_lowercase(),
+            sys_cmd.to_string_lossy().to_ascii_lowercase()
         );
-        let mut def_sysroot = CommandBuilder::new_default_prog();
-        def_sysroot.env_clear();
-        def_sysroot.env("SystemRoot", &system_root);
-        let (app, _) = command_line(&def_sysroot).expect("SystemRoot");
-        assert_eq!(
-            String::from_utf16(&app.as_ref().expect("resolved SystemRoot")[..app.as_ref().unwrap().len() - 1]).unwrap(),
-            sys_cmd.to_string_lossy()
-        );
+
+        // With ComSpec & SystemRoot unset and a malicious ./cmd.exe planted in CWD, default_shell
+        // resolves to System32\cmd.exe (never ./cmd.exe and never lpApplicationName = NULL).
         let mut def_bare = CommandBuilder::new_default_prog();
         def_bare.env_clear();
         let cwd_decoy = tempfile::tempdir().expect("tempdir");
         std::fs::write(cwd_decoy.path().join("cmd.exe"), b"decoy").expect("plant cwd cmd.exe");
-        std::env::set_current_dir(cwd_decoy.path()).expect("chdir");
-        let (app, bare_line) = command_line(&def_bare).expect("bare default");
-        assert!(app.is_none(), "bare fallback cmd.exe must leave application None even if ./cmd.exe exists");
-        assert_eq!(String::from_utf16(&bare_line).expect("bare"), "cmd.exe\0");
+        {
+            let _cwd = CwdGuard::enter(cwd_decoy.path());
+            let (app, bare_line) = command_line(&def_bare).expect("system default shell");
+            let app_str = String::from_utf16(&app[..app.len() - 1]).expect("app");
+            assert_eq!(app_str.to_ascii_lowercase(), sys_cmd.to_string_lossy().to_ascii_lowercase());
+            assert_ne!(PathBuf::from(&app_str), cwd_decoy.path().join("cmd.exe"));
+            assert_eq!(
+                String::from_utf16(&bare_line).expect("bare").to_ascii_lowercase(),
+                format!("{}\0", sys_cmd.to_string_lossy().to_ascii_lowercase())
+            );
+        }
 
         let mut bad = CommandBuilder::new("cmd.exe");
         bad.arg("nul\0inside");
@@ -886,14 +941,24 @@ mod tests {
         let real_tool = dir_real.join("tool.EXE");
         std::fs::write(&real_tool, b"stub").expect("write real tool");
         std::fs::write(dir_cwd.join("cwdtool.EXE"), b"stub").expect("write cwd tool");
-        std::env::set_current_dir(&dir_cwd).expect("chdir");
-
-        let mut skip_cmd = CommandBuilder::new("tool");
-        skip_cmd.env_clear();
-        skip_cmd.env("PATH", format!(";{};{}", dir_fake.display(), dir_real.display()));
-        skip_cmd.env("PATHEXT", ".EXE");
-        assert_eq!(search_path(&skip_cmd, OsStr::new("tool")), Some(real_tool.into_os_string()));
-        assert_eq!(search_path(&skip_cmd, OsStr::new("cwdtool")), None, "empty PATH segment must not search CWD");
+        {
+            let _cwd = CwdGuard::enter(&dir_cwd);
+            let mut skip_cmd = CommandBuilder::new("tool");
+            skip_cmd.env_clear();
+            skip_cmd.env("PATH", format!(";{};{}", dir_fake.display(), dir_real.display()));
+            skip_cmd.env("PATHEXT", ".EXE");
+            assert_eq!(search_path(&skip_cmd, OsStr::new("tool")), Some(real_tool.into_os_string()));
+            assert_eq!(search_path(&skip_cmd, OsStr::new("cwdtool")), None, "empty PATH segment must not search CWD");
+            // Paths carrying `\`, `/`, or `:` must never be joined onto PATH entries.
+            assert_eq!(search_path(&skip_cmd, OsStr::new(r".\tool.EXE")), None);
+            assert_eq!(search_path(&skip_cmd, OsStr::new("./tool.EXE")), None);
+            assert_eq!(search_path(&skip_cmd, OsStr::new("Z:tool.EXE")), None);
+            // Relative path with separator pointing to an existing file resolves directly without PATH.
+            assert_eq!(
+                search_path(&no_path, OsStr::new(r".\cwdtool.EXE")),
+                Some(std::ffi::OsString::from(r".\cwdtool.EXE"))
+            );
+        }
     }
 
     /// A relative working directory is made absolute against the broker's own, as before.
@@ -901,7 +966,7 @@ mod tests {
     fn relative_working_directory_is_made_absolute() {
         let base = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir(base.path().join("rel")).expect("mkdir");
-        std::env::set_current_dir(base.path()).expect("chdir");
+        let _cwd = CwdGuard::enter(base.path());
         let mut cmd = CommandBuilder::new("cmd.exe");
         cmd.env_clear();
         cmd.cwd("rel");
@@ -924,7 +989,7 @@ mod tests {
         let planted = tempfile::tempdir().expect("tempdir");
         std::fs::copy(bundled_conpty_path().expect("conpty path"), planted.path().join("apack-planted.dll"))
             .expect("plant a DLL");
-        std::env::set_current_dir(planted.path()).expect("chdir");
+        let _cwd = CwdGuard::enter(planted.path());
         prepare_conpty_host().expect("prepare");
         let name = to_wide_nul(OsStr::new("apack-planted.dll"));
         // SAFETY: `name` is a NUL-terminated UTF-16 module name; a module that loads is freed below.

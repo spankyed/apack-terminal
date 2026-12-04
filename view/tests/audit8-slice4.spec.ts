@@ -17,6 +17,8 @@ import {
   MAX_SEARCH_NEEDLE_BYTES,
   MAX_WIRE_U64,
 } from '../src/wire/codec.ts'
+import { SearchController } from '../src/view-search.ts'
+import { MATCH_HIGHLIGHTS } from '../src/view-types.ts'
 import { framesWaiting, installFrames, runFrames } from './_frames.ts'
 import { connected, frame as wireFrame } from './_pipe.ts'
 import { FakeSource } from './_source.ts'
@@ -493,5 +495,33 @@ describe('L10: setVisible(false) cancels timers and flushes frame ack even if pu
     expect(framesWaiting()).toBeGreaterThan(0)
     source.sendViewportHint = () => {}
     view.dispose()
+  })
+
+  it('PR #143 #13: empty SearchPatch preserves client-side moreMatches when truncated past MATCH_HIGHLIGHTS', async () => {
+    const source = new FakeSource()
+    const overCapMatches = Array.from({ length: MATCH_HIGHLIGHTS + 2 }, (_, i) => ({
+      start: { line: i, col: 0 },
+      end: { line: i, col: 2 },
+    }))
+    source.setSearch = async () => ({ epoch: 1, matches: overCapMatches, truncated: false })
+
+    const foundEvents: Array<{ current: number; total: number; more: boolean }> = []
+    const ctrl = new SearchController({
+      source,
+      isDisposed: () => false,
+      epoch: () => 1,
+      columns: () => 80,
+      onFound: (f) => foundEvents.push(f),
+      showMatch: () => {},
+      schedule: () => {},
+    })
+
+    await ctrl.find('hit')
+    expect(ctrl.found.total).toBe(MATCH_HIGHLIGHTS)
+    expect(ctrl.found.more).toBe(true)
+
+    // An empty delta with `truncated: false` must NOT clear client-side truncation.
+    ctrl.applyDelta({ epoch: 1, fromLine: 0, toLine: 0, added: [], truncated: false })
+    expect(ctrl.found.more).toBe(true)
   })
 })

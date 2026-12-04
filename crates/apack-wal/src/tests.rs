@@ -3316,7 +3316,7 @@ fn audit8_m8_active_output_and_reopen_enforce_budget() {
 
     // Reopen with budget that fits only seg-2 (and orphan blob is unreferenced since pending_blobs is empty).
     let tight = WalConfig { budget_bytes: seg2_size + 512, ..roomy };
-    let w3 = WalWriter::open_or_create(&dir2, [13; 16], 1, tight, reg).unwrap();
+    let w3 = WalWriter::open_or_create(&dir2, [13; 16], 1, tight, reg.clone()).unwrap();
     assert_eq!(w3.segment_count(), 1, "open_or_create must evict over-budget closed segments immediately");
     assert!(!dir2.join(segment_filename(1)).exists());
     assert!(dir2.join(segment_filename(2)).exists());
@@ -3326,4 +3326,26 @@ fn audit8_m8_active_output_and_reopen_enforce_budget() {
         "orphan blob swept on reopen"
     );
     assert_eq!(w3.blob_bytes(), 0);
+
+    // PR #143 review #12: `record_control_capped` (e.g. `record_resize`) must also evict closed
+    // segments immediately once appending a control record pushes total size past `budget_bytes`.
+    let dir_ctrl = tmp.path().join("rec-m8-ctrl-evict");
+    let mut w_ctrl = WalWriter::open_or_create(&dir_ctrl, [16; 16], 1, hc_cfg, reg.clone()).unwrap();
+    w_ctrl.start_segment_with_keyframe(1, &sample_keyframe(None, None, None)).unwrap();
+    w_ctrl.record_output(2, &[b'a'; 6 * 1024], true).unwrap();
+    w_ctrl.start_segment_with_keyframe(3, &sample_keyframe(None, None, None)).unwrap();
+    let exact_before_resize = w_ctrl.total_segment_bytes();
+    drop(w_ctrl);
+    let mut w_ctrl = WalWriter::open_or_create(
+        &dir_ctrl,
+        [16; 16],
+        1,
+        WalConfig { budget_bytes: exact_before_resize, ..hc_cfg },
+        reg,
+    )
+    .unwrap();
+    assert_eq!(w_ctrl.segment_count(), 2);
+    let hint = w_ctrl.record_resize(4, GridSize::new(100, 40).unwrap(), CellPx { width: 8, height: 16 }).unwrap();
+    assert_eq!(hint, RolloverHint::Continue);
+    assert_eq!(w_ctrl.segment_count(), 1, "record_resize pushing past budget must evict closed segment immediately");
 }
