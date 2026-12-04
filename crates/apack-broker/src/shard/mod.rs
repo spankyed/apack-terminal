@@ -386,12 +386,15 @@ impl LiveSession {
     }
 
     /// Gives the WAL what [`Self::feed_vt`] staged, chunk by chunk (each shed with a gap if the WAL
-    /// is backlogged).
+    /// is backlogged). Any shed chunk re-arms `pending_wal_rollover` so a recovery keyframe
+    /// captures the lost output at the next ground boundary instead of silently losing it.
     pub(crate) fn flush_wal_output(&mut self, now_ms: u64) {
         let stage = self.wal_stage.take();
         if let Some(wal) = &self.wal {
             for (bytes, at_ground) in stage.chunks {
-                let _ = wal.write_output(now_ms, bytes, at_ground);
+                if !wal.write_output(now_ms, bytes, at_ground) {
+                    self.pending_wal_rollover = true;
+                }
             }
         }
     }

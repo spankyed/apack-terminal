@@ -38,7 +38,7 @@ pub(crate) use snapshot::KittyTrailer;
 #[cfg(test)]
 pub(crate) use snapshot::{
     KITTY_TRAILER_LEN, MAX_TRAILER_STORED_IDS, check_decode_loop_outcome, derive_continuation_kitty_state,
-    last_snapshot_record_end,
+    last_snapshot_record_end, read_decoder_u32,
 };
 #[cfg(test)]
 pub(crate) use vt_impl::coalesce_feed_events;
@@ -198,7 +198,9 @@ impl NamedImageProbe {
     }
 
     /// Returns `true` when this probe is a Kitty query (`a=q` or numeric `a=113`), which must
-    /// not abort an unrelated in-flight `m=1` direct transfer.
+    /// not abort an unrelated in-flight `m=1` direct transfer. Validates `a`/`m`/`i`/`t` and
+    /// `libghostty-vt`'s `PIECE_BYTES = 11` sticky-ignore transitions (invalid non-`a`/`m`/`i`/`t`
+    /// keys are discarded harmlessly by `libghostty-vt` without touching `storage.loading`).
     pub fn is_query(&self) -> bool {
         let Some(inner) = self.0.strip_prefix(b"G").and_then(|s| s.strip_suffix(Self::SUFFIX)) else {
             return false;
@@ -1029,8 +1031,8 @@ impl GhosttyEngine {
     }
 
     #[cfg(test)]
-    pub(crate) fn continuation_buf_for_test(&self) -> Option<Vec<u8>> {
-        ffi_queries::read_continuation_buf(self.handle, 4096)
+    pub(crate) fn continuation_buf_for_test(&self, max_bytes: usize) -> Option<Vec<u8>> {
+        ffi_queries::read_continuation_buf(self.handle, max_bytes)
     }
 
     #[cfg(test)]

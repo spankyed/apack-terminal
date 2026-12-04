@@ -160,6 +160,8 @@ mod win_shard_tests {
         let mut saw_exhausted = false;
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
+            runner.turn += 1;
+            runner.feed_vt_backlogs();
             if runner.drain_windows_ptys(1) {
                 saw_exhausted = true;
                 break;
@@ -176,6 +178,8 @@ mod win_shard_tests {
         let mut saw_paused_after = false;
         let deadline2 = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline2 {
+            runner.turn += 1;
+            runner.feed_vt_backlogs();
             let _ = runner.drain_windows_ptys(PTY_READ_QUANTUM_BYTES);
             if runner.sessions[&paused_id].machine.vt().text_of(full_span, 4096).contains("WIN_PAUSED_ONLY") {
                 saw_paused_after = true;
@@ -188,10 +192,16 @@ mod win_shard_tests {
         // Audit-10 #10: an unpaused Windows session (`eof == false`) skipped solely due to
         // `vt_budget.exhausted(turn)` must make `drain_windows_ptys` return `true` so the shard
         // spins immediately instead of sleeping 2-5s while ready output/EOF sits in `output_rx`.
+        for sess in runner.sessions.values_mut() {
+            sess.vt_backlog.clear();
+        }
         runner.turn = 99;
         for sess in runner.sessions.values_mut() {
             sess.vt_budget.enter(99);
             sess.vt_budget.charge(Duration::from_millis(20));
+        }
+        if let Some(LivePty::Windows { eof, .. }) = runner.sessions.get_mut(&paused_id).unwrap().pty.as_mut() {
+            *eof = true;
         }
         if let Some(LivePty::Windows { eof, .. }) = runner.sessions.get_mut(&live_id).unwrap().pty.as_mut() {
             *eof = false;
@@ -4700,6 +4710,7 @@ mod image_source_shard_tests {
         // rollover keyframe + tail fit cleanly in the new segment.
         let small_wal_cfg = WalConfig { max_backlog_bytes: 80 * 1024, ..WalConfig::default() };
         record_session(&mut runner, sid_shed, &shed_rec, small_wal_cfg);
+        runner.sessions[&sid_shed].wal.as_ref().unwrap().flush_barrier().unwrap();
         let big_file = tmp.path().join("big_rgba.bin");
         std::fs::write(&big_file, vec![0xffu8; 128 * 128 * 4]).unwrap();
         let big_b64 = String::from_utf8(encoded(big_file.to_string_lossy().as_bytes())).unwrap();
@@ -4709,6 +4720,15 @@ mod image_source_shard_tests {
         while !runner.sessions[&sid_shed].vt_backlog.is_empty() {
             runner.turn += 1;
             runner.feed_vt_backlogs();
+        }
+        // Also verify `flush_wal_output` re-arms `pending_wal_rollover` when an oversized write_output chunk is shed.
+        {
+            let sess = runner.sessions.get_mut(&sid_shed).unwrap();
+            sess.pending_wal_rollover = false;
+            sess.wal_stage.chunks.push((vec![b'Z'; 96 * 1024], true));
+            sess.flush_wal_output(999);
+            assert!(sess.pending_wal_rollover, "shed write_output chunk must re-arm pending_wal_rollover");
+            sess.pending_wal_rollover = false;
         }
         runner.finish_and_remove_session(sid_shed, Some(0), None);
         assert!(runner.shared.wal_reaper.drain_bounded(Duration::from_secs(5)));

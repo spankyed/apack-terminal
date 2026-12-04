@@ -170,8 +170,14 @@ describe('Input & keyboard handling', () => {
     expect(pasted).toEqual(['dropped\nrm -rf /'])
     expect(source.texts).toEqual([])
 
-    // 2. input event with insertFromDrop / insertFromPaste / insertFromPasteAsQuotation routes through paste
-    for (const inputType of ['insertFromDrop', 'insertFromPaste', 'insertFromPasteAsQuotation']) {
+    // 2. Non-typing inputTypes (drop, paste, yank, replacement, etc.) fail closed through paste()
+    for (const inputType of [
+      'insertFromDrop',
+      'insertFromPaste',
+      'insertFromPasteAsQuotation',
+      'insertFromYank',
+      'insertReplacementText',
+    ]) {
       field.value = `via-${inputType}`
       const ev = new Event('input', { bubbles: true })
       Object.defineProperty(ev, 'inputType', { value: inputType })
@@ -182,16 +188,18 @@ describe('Input & keyboard handling', () => {
       'via-insertFromDrop',
       'via-insertFromPaste',
       'via-insertFromPasteAsQuotation',
+      'via-insertFromYank',
+      'via-insertReplacementText',
     ])
     expect(source.texts).toEqual([])
 
-    // 3. Generic input carrying \n, \r (normalized to \n by <textarea>), or ESC (\x1b) routes
-    //    through paste instead of raw sendText
-    for (const dangerous of ['line1\nline2', 'cmd\r', '\x1b[201~evil']) {
+    // 3. Generic input carrying any C0/C1 control char (\n, \r -> \n, ESC, C1 CSI \u009b, \x03)
+    //    routes through paste instead of raw sendText
+    for (const dangerous of ['line1\nline2', 'cmd\r', '\x1b[201~evil', '\u009b201~evil', 'sig\x03']) {
       field.value = dangerous
       field.dispatchEvent(new Event('input', { bubbles: true }))
     }
-    expect(pasted.slice(-3)).toEqual(['line1\nline2', 'cmd\n', '\x1b[201~evil'])
+    expect(pasted.slice(-5)).toEqual(['line1\nline2', 'cmd\n', '\x1b[201~evil', '\u009b201~evil', 'sig\x03'])
     expect(source.texts).toEqual([])
 
     // 4. Composition committing text with newline routes through paste; plain text still uses sendText

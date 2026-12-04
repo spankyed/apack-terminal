@@ -1,12 +1,18 @@
-//! `check-safety`: every `unsafe` the broker's source and tests write says, in a comment just above it, why it
-//! holds. An `unsafe fn` may say so in its doc comment's `# Safety` section instead.
+//! `check-safety`: verifies via `syn` + `proc-macro2` that every `unsafe` in the repository's
+//! source and tests carries a `// SAFETY: <reason>` comment directly above its enclosing unit
+//! (statement, item, match arm, struct-literal field, array/tuple element, or attribute), or a
+//! non-empty `/// # Safety` doc section on an `unsafe fn` declaration.
 //!
-//! The scan is by line, so it reads a keyword in code and not in a string or a comment, and it does not mistake
-//! `allow_unsafe` (an identifier) for one. A justification is a `// SAFETY: <reason>` comment on the site's line
-//! or in the comment block directly above its statement, so a comment cannot cover a site past a statement or
-//! block between them, nor two blocks. A scan that found no `unsafe` at all fails, rather than passing over nothing.
+//! Using `rustc`'s own lexer (`proc-macro2`) and full AST (`syn`) eliminates string/raw-string/
+//! lifetime smuggling and angle-bracket/comma heuristic bypasses by construction.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+
+use proc_macro2::{Span, TokenStream, TokenTree};
+use syn::spanned::Spanned;
+use syn::visit::{self, Visit};
+use syn::{Arm, Attribute, Expr, ImplItem, Item, Pat, Stmt, TraitItem, Type};
 
 /// The trees and files scanned, relative to the repository root.
 pub const ROOTS: [&str; 7] = ["src", "crates", "tests", "benches", "xtask", "fuzz/src", "fuzz/fuzz_targets"];
@@ -23,21 +29,16 @@ pub fn check(root: &Path) -> Result<(), String> {
         }
     }
     files.sort();
-    let mut sites = 0;
+    let mut sites = 0usize;
     let mut missing = Vec::new();
     for file in &files {
         let text = std::fs::read_to_string(file).map_err(|error| format!("{}: {error}", file.display()))?;
-        let lines: Vec<&str> = text.lines().collect();
-        let stripped = strip_comments_and_literals(&lines);
-        for (index, line) in lines.iter().enumerate() {
-            if !contains_word(&stripped[index].code, "unsafe") {
-                continue;
-            }
-            sites += 1;
-            if !justified(&stripped, index) {
-                let shown = file.strip_prefix(root).unwrap_or(file).display();
-                missing.push(format!("{shown}:{}: {}", index + 1, line.trim()));
-            }
+        let shown = file.strip_prefix(root).unwrap_or(file).display();
+        let (file_sites, file_missing) = check_file_source(&text)
+            .map_err(|err| format!("{shown}: failed to parse Rust source in check-safety: {err}"))?;
+        sites += file_sites;
+        for (line_no, snippet) in file_missing {
+            missing.push(format!("{shown}:{line_no}: {snippet}"));
         }
     }
     if sites == 0 {
@@ -69,343 +70,692 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 /// Whether a line has `unsafe` as code: not inside a string or char literal, not in a comment, and as a whole word.
 pub fn is_unsafe_site(line: &str) -> bool {
-    let stripped = strip_comments_and_literals(&[line]);
-    contains_word(&stripped[0].code, "unsafe")
+    let Ok(tokens) = line.parse::<TokenStream>() else {
+        return false;
+    };
+    stream_has_unsafe(tokens)
 }
 
-struct StrippedLine<'a> {
-    code: String,
-    /// Real `//` comment on this line (starting in `State::Code`, never inside a string or `/* ... */`).
-    trailing_comment: Option<&'a str>,
-    /// `true` iff the line began in `State::Code` and held only whitespace + a real `//` comment.
-    is_comment_only: bool,
-    /// `true` iff the line began in `State::Code` (not continuing a multiline string or block comment).
-    starts_in_code: bool,
-    /// Nesting depth of open multi-line `#[...]` / `#![...]` attributes at the start of this line.
-    start_attr_depth: usize,
-}
-
-/// Code portions of each line with string/raw-string/char literals and `//` or `/* ... */` comments stripped,
-/// preserving a space separator for omitted tokens and capturing any real top-level `//` comment.
-fn strip_comments_and_literals<'a>(lines: &[&'a str]) -> Vec<StrippedLine<'a>> {
-    #[derive(Clone, Copy)]
-    enum State {
-        Code,
-        String,
-        RawString(usize),
-        BlockComment(usize),
+fn stream_has_unsafe(stream: TokenStream) -> bool {
+    for tt in stream {
+        match tt {
+            TokenTree::Ident(id) if id == "unsafe" => return true,
+            TokenTree::Group(g) if stream_has_unsafe(g.stream()) => return true,
+            _ => {}
+        }
     }
+    false
+}
 
-    let mut state = State::Code;
-    let mut attr_bracket_depth = 0usize;
-    let mut result = Vec::with_capacity(lines.len());
-    for line in lines {
-        let starts_in_code = matches!(state, State::Code);
-        let start_attr_depth = if starts_in_code { attr_bracket_depth } else { 0 };
-        let bytes = line.as_bytes();
-        let mut out = String::new();
-        let mut trailing_comment = None;
-        let mut i = 0;
-        while i < bytes.len() {
-            match state {
-                State::Code => {
-                    if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-                        trailing_comment = Some(&line[i..]);
-                        break;
-                    }
-                    if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-                        out.push(' ');
-                        state = State::BlockComment(1);
-                        i += 2;
-                        continue;
-                    }
-                    // Raw string: `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`
-                    // Reject when preceded by an identifier char, non-ASCII UTF-8 ident byte,
-                    // lifetime quote `'`, or raw-ident prefix `r#` so `'r"\""` / `r#r"\""` cannot
-                    // fake a raw string and swallow a subsequent `unsafe`.
-                    let preceded_by_ident_like = i > 0
-                        && (bytes[i - 1].is_ascii_alphanumeric()
-                            || bytes[i - 1] == b'_'
-                            || bytes[i - 1] == b'\''
-                            || bytes[i - 1] >= 0x80
-                            || (i >= 2 && bytes[i - 2] == b'r' && bytes[i - 1] == b'#'));
-                    if (bytes[i] == b'r' || ((bytes[i] == b'b' || bytes[i] == b'c') && bytes.get(i + 1) == Some(&b'r')))
-                        && !preceded_by_ident_like
-                    {
-                        let r_pos = if bytes[i] == b'r' { i } else { i + 1 };
-                        let mut hashes = 0;
-                        let mut j = r_pos + 1;
-                        while j < bytes.len() && bytes[j] == b'#' {
-                            hashes += 1;
-                            j += 1;
-                        }
-                        if j < bytes.len() && bytes[j] == b'"' {
-                            out.push(' ');
-                            state = State::RawString(hashes);
-                            i = j + 1;
-                            continue;
-                        }
-                    }
-                    if bytes[i] == b'"' {
-                        out.push(' ');
-                        state = State::String;
-                        i += 1;
-                        continue;
-                    }
-                    // Char or byte-char literal (`'x'`, `'"'`, `'\''`, `b'"'`, `'\x1b'`, `'\u{...}'`), not a lifetime (`'a`)
-                    if bytes[i] == b'\''
-                        && let Some(end) = char_literal_end(bytes, i)
-                    {
-                        out.push(' ');
-                        i = end;
-                        continue;
-                    }
-                    if attr_bracket_depth == 0 && bytes[i] == b'#' {
-                        if bytes.get(i + 1) == Some(&b'[') {
-                            attr_bracket_depth = 1;
-                            out.push_str("#[");
-                            i += 2;
-                            continue;
-                        }
-                        if bytes.get(i + 1) == Some(&b'!') && bytes.get(i + 2) == Some(&b'[') {
-                            attr_bracket_depth = 1;
-                            out.push_str("#![");
-                            i += 3;
-                            continue;
-                        }
-                    } else if attr_bracket_depth > 0 {
-                        if bytes[i] == b'[' {
-                            attr_bracket_depth += 1;
-                        } else if bytes[i] == b']' {
-                            attr_bracket_depth -= 1;
-                        }
-                    }
-                    let ch = line[i..].chars().next().unwrap();
-                    out.push(ch);
-                    i += ch.len_utf8();
-                }
-                State::String => {
-                    if bytes[i] == b'\\' {
-                        i += 2;
-                    } else if bytes[i] == b'"' {
-                        state = State::Code;
-                        i += 1;
-                    } else {
-                        i += 1;
-                    }
-                }
-                State::RawString(hashes) => {
-                    if bytes[i] == b'"'
-                        && i + 1 + hashes <= bytes.len()
-                        && bytes[i + 1..i + 1 + hashes].iter().all(|&b| b == b'#')
-                    {
-                        state = State::Code;
-                        i += 1 + hashes;
-                    } else {
-                        i += 1;
-                    }
-                }
-                State::BlockComment(depth) => {
-                    if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-                        state = State::BlockComment(depth + 1);
-                        i += 2;
-                    } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-                        state = if depth == 1 { State::Code } else { State::BlockComment(depth - 1) };
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
+// ============================================================================
+// Token-span-guided line & comment analysis (immune to string/lifetime smuggling)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct LineInfo<'a> {
+    /// `true` iff this line begins in normal Rust code (not inside a multiline string literal or
+    /// multiline `/* ... */` block comment).
+    starts_in_code: bool,
+    /// `true` iff this line begins in code and contains only whitespace + a `//` line comment.
+    is_comment_only: bool,
+    /// The `//...` comment slice on this line (if any, outside all strings and block comments).
+    trailing_comment: Option<&'a str>,
+}
+
+fn collect_leaf_spans(stream: TokenStream, out: &mut Vec<Span>) {
+    for tt in stream {
+        match tt {
+            TokenTree::Group(g) => {
+                out.push(g.span_open());
+                collect_leaf_spans(g.stream(), out);
+                out.push(g.span_close());
+            }
+            other => out.push(other.span()),
+        }
+    }
+}
+
+/// Converts a 0-based `proc-macro2` character column on `line` into a byte offset.
+fn char_col_to_byte(line: &str, col: usize) -> usize {
+    line.char_indices().nth(col).map_or(line.len(), |(idx, _)| idx)
+}
+
+/// Builds 1-based `LineInfo` (index 0 unused) using `proc-macro2` leaf token spans so string/raw-
+/// string/char literals and lifetimes are already tokenized by `rustc`'s lexer and only inter-token
+/// gaps are scanned for `//` and `/* ... */` comments.
+fn analyze_lines<'a>(lines: &[&'a str], stream: TokenStream) -> Vec<LineInfo<'a>> {
+    let n = lines.len();
+    let mut leaf_spans = Vec::new();
+    collect_leaf_spans(stream, &mut leaf_spans);
+
+    // Track per-line token coverage: `(has_token, starts_inside_multiline_token, last_token_end_col)`.
+    let mut has_token = vec![false; n + 1];
+    let mut starts_in_lit = vec![false; n + 1];
+    let mut last_end_col = vec![0usize; n + 1];
+
+    for span in &leaf_spans {
+        let s = span.start();
+        let e = span.end();
+        if s.line >= 1 && s.line <= n {
+            has_token[s.line] = true;
+            if s.line == e.line {
+                last_end_col[s.line] = last_end_col[s.line].max(e.column);
+            }
+        }
+        if e.line > s.line {
+            for line_no in (s.line + 1)..=e.line.min(n) {
+                starts_in_lit[line_no] = true;
+                has_token[line_no] = true;
+                if line_no == e.line {
+                    last_end_col[line_no] = last_end_col[line_no].max(e.column);
+                } else {
+                    last_end_col[line_no] = lines[line_no - 1].chars().count();
                 }
             }
         }
-        let is_comment_only = starts_in_code && trailing_comment.is_some() && out.trim().is_empty();
-        result.push(StrippedLine { code: out, trailing_comment, is_comment_only, starts_in_code, start_attr_depth });
     }
+
+    // Also record every token interval on each line so we scan ONLY inter-token gaps for `/*`/`*/`/`//`.
+    let mut intervals: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n + 1];
+    for span in &leaf_spans {
+        let s = span.start();
+        let e = span.end();
+        if s.line >= 1 && s.line <= n {
+            let line = lines[s.line - 1];
+            let sb = char_col_to_byte(line, s.column);
+            let eb = if e.line == s.line { char_col_to_byte(line, e.column) } else { line.len() };
+            intervals[s.line].push((sb, eb));
+        }
+        if e.line > s.line {
+            for line_no in (s.line + 1)..=e.line.min(n) {
+                let line = lines[line_no - 1];
+                let eb = if line_no == e.line { char_col_to_byte(line, e.column) } else { line.len() };
+                intervals[line_no].push((0, eb));
+            }
+        }
+    }
+    for list in &mut intervals {
+        list.sort_unstable_by_key(|&(s, _)| s);
+    }
+
+    let mut result = Vec::with_capacity(n + 1);
+    result.push(LineInfo { starts_in_code: false, is_comment_only: false, trailing_comment: None });
+
+    let mut block_depth = 0usize;
+    for line_no in 1..=n {
+        let line = lines[line_no - 1];
+        let starts_in_code = block_depth == 0 && !starts_in_lit[line_no];
+        let trimmed = line.trim_start();
+        if starts_in_code && trimmed.starts_with("///") && !trimmed.starts_with("////") {
+            result.push(LineInfo { starts_in_code: true, is_comment_only: true, trailing_comment: Some(trimmed) });
+            continue;
+        }
+        let mut trailing_comment: Option<&'a str> = None;
+        let mut saw_block_comment = false;
+
+        // Walk the non-token gaps on this line in byte order.
+        let mut cursor = 0usize;
+        let mut gaps: Vec<(usize, usize)> = Vec::new();
+        for &(ts, te) in &intervals[line_no] {
+            if ts > cursor {
+                gaps.push((cursor, ts));
+            }
+            cursor = cursor.max(te);
+        }
+        if cursor < line.len() {
+            gaps.push((cursor, line.len()));
+        }
+
+        'gaps: for (gs, ge) in gaps {
+            let bytes = line.as_bytes();
+            let mut i = gs;
+            while i < ge {
+                if block_depth > 0 {
+                    saw_block_comment = true;
+                    if i + 1 < ge && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                        block_depth += 1;
+                        i += 2;
+                    } else if i + 1 < ge && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        block_depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if i + 1 < ge && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                    // Any `//` after all tokens on this line is a real line comment.
+                    trailing_comment = Some(&line[i..]);
+                    break 'gaps;
+                }
+                if i + 1 < ge && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    saw_block_comment = true;
+                    block_depth = 1;
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+            }
+        }
+
+        let is_comment_only = starts_in_code && !has_token[line_no] && !saw_block_comment && trailing_comment.is_some();
+        result.push(LineInfo { starts_in_code, is_comment_only, trailing_comment });
+    }
+
     result
 }
 
-/// If `bytes[start]` (`'`) begins a character literal, returns the byte index just after the closing `'`.
-fn char_literal_end(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut i = start + 1;
-    if i >= bytes.len() {
-        return None;
-    }
-    if bytes[i] == b'\\' {
-        i += 1;
-        if i >= bytes.len() {
-            return None;
-        }
-        i += 1;
-        while i < bytes.len() && bytes[i] != b'\'' {
-            if bytes[i] == b' ' || bytes[i] == b';' {
-                return None;
+// ============================================================================
+// AST `unsafe` site collector (`syn::visit::Visit`)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct UnsafeSite {
+    /// 1-based line of the `unsafe` keyword token.
+    line: usize,
+    /// 0-based character column of the `unsafe` keyword token.
+    col: usize,
+    /// 1-based line where the enclosing justifiable unit starts.
+    unit_start_line: usize,
+    /// `true` iff a different sibling unit or `{` / `;` / `,` preceded this unit on `unit_start_line`.
+    preceded_on_start_line: bool,
+    /// `true` ONLY for an `unsafe fn` / `unsafe extern fn` declaration (eligible for `/// # Safety` doc).
+    is_unsafe_fn_decl: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct UnitFrame {
+    start_line: usize,
+    preceded: bool,
+}
+
+struct SafetyCollector<'a> {
+    line_info: &'a [LineInfo<'a>],
+    /// First non-whitespace `(line, col)` of every leaf token, used to determine if ANY token
+    /// precedes a unit on its own `start_line` (e.g. `safe(); unsafe {}`, `fn f() { unsafe {} }`,
+    /// `x: Foo<Bar, y: Bar> Foo && unsafe {}`, `true => safe(), false => unsafe {}`).
+    first_token_col_on_line: HashMap<usize, usize>,
+    unit_stack: Vec<UnitFrame>,
+    seen_sites: HashSet<(usize, usize)>,
+    sites: Vec<UnsafeSite>,
+}
+
+impl<'a> SafetyCollector<'a> {
+    fn new(stream: TokenStream, line_info: &'a [LineInfo<'a>]) -> Self {
+        let mut leaf_spans = Vec::new();
+        collect_leaf_spans(stream, &mut leaf_spans);
+        let mut first_token_col_on_line = HashMap::new();
+        for span in leaf_spans {
+            let s = span.start();
+            if line_info.get(s.line).is_some_and(|l| l.is_comment_only) {
+                continue;
             }
-            i += 1;
+            first_token_col_on_line
+                .entry(s.line)
+                .and_modify(|c: &mut usize| *c = (*c).min(s.column))
+                .or_insert(s.column);
         }
-        (i < bytes.len() && bytes[i] == b'\'').then_some(i + 1)
-    } else {
-        let s = std::str::from_utf8(&bytes[i..]).ok()?;
-        let ch = s.chars().next()?;
-        let next = i + ch.len_utf8();
-        (bytes.get(next) == Some(&b'\'')).then_some(next + 1)
+        Self {
+            line_info,
+            first_token_col_on_line,
+            unit_stack: Vec::new(),
+            seen_sites: HashSet::new(),
+            sites: Vec::new(),
+        }
     }
-}
 
-fn count_word(text: &str, word: &str) -> usize {
-    let is_word = |character: char| character.is_alphanumeric() || character == '_';
-    text.match_indices(word)
-        .filter(|&(at, _)| {
-            let before = text[..at].chars().next_back();
-            let after = text[at + word.len()..].chars().next();
-            !before.is_some_and(is_word) && !after.is_some_and(is_word)
-        })
-        .count()
-}
-
-fn contains_word(text: &str, word: &str) -> bool {
-    count_word(text, word) > 0
-}
-
-/// Whether `code` declares an `unsafe fn` (including `unsafe extern "C" fn`) AND contains no
-/// additional `unsafe` block/item on the same line, so `# Safety` docs alone may justify it.
-/// Leading `#[...]` / `#![...]` attributes are stripped first so Rust 2024 `#[unsafe(no_mangle)] pub fn`
-/// is NOT misclassified as an `unsafe fn`.
-fn is_only_unsafe_fn_decl(code: &str) -> bool {
-    let Some(code) = strip_leading_attrs(code) else {
-        return false;
-    };
-    if count_word(code, "unsafe") != 1 {
-        return false;
+    fn preceded_on_line(&self, start_line: usize, start_col: usize) -> bool {
+        self.first_token_col_on_line.get(&start_line).is_some_and(|&first_col| first_col < start_col)
     }
-    let is_word = |c: char| c.is_alphanumeric() || c == '_';
-    code.match_indices("unsafe").any(|(at, _)| {
-        // Reject `unsafe` appearing inside or after an unstripped attribute fragment (e.g.
-        // `)] #[unsafe(no_mangle)] pub fn exported()` following a multi-line attribute).
-        if code[..at].contains(['#', '[']) {
-            return false;
-        }
-        let before_ok = !code[..at].chars().next_back().is_some_and(is_word);
-        let after_pos = at + "unsafe".len();
-        let after_ok = !code[after_pos..].chars().next().is_some_and(is_word);
-        if !(before_ok && after_ok) {
-            return false;
-        }
-        let header = code[after_pos..].split(['{', ';', '=']).next().unwrap_or("");
-        header.match_indices("fn").any(|(fn_at, _)| {
-            let between = header[..fn_at].trim();
-            // Only whitespace and optional `extern` (ABI strings are already space-stripped) may
-            // sit between `unsafe` and `fn`, blocking `unsafe impl r#fn for ...` and similar.
-            if !between.is_empty() && between != "extern" {
-                return false;
+
+    fn earliest_unit_start(&self, span: Span, attrs: &[Attribute]) -> proc_macro2::LineColumn {
+        let mut start = span.start();
+        for attr in attrs {
+            let a = attr.span().start();
+            if self.line_info.get(a.line).is_some_and(|l| l.is_comment_only) {
+                continue;
             }
-            let fb = !header[..fn_at].chars().next_back().is_some_and(is_word);
-            let after_fn = &header[fn_at + 2..];
-            let fa = !after_fn.chars().next().is_some_and(is_word);
-            let named = after_fn.trim_start().chars().next().is_some_and(|c| c.is_alphabetic() || c == '_');
-            fb && fa && named
-        })
-    })
-}
-
-/// Returns `true` when `<` at `lt_idx` can legitimately open a Rust generic argument list:
-/// immediately after turbofish `::` (`transmute::<u32, f32>`) or immediately after a CamelCase
-/// type identifier (`Result<u32, Error>`, `My_Type_<u32, Error>`). Rejects lowercase variables
-/// (`a<b`), digits (`1<b`), `SCREAMING_CASE` constants (`MAX<b`), and whitespace (`a < b`).
-fn precedes_generic_angle(bytes: &[u8], lt_idx: usize) -> bool {
-    if lt_idx >= 2 && bytes[lt_idx - 2] == b':' && bytes[lt_idx - 1] == b':' {
-        return true;
+            if (a.line, a.column) < (start.line, start.column) {
+                start = a;
+            }
+        }
+        start
     }
-    let mut start = lt_idx;
-    while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
-        start -= 1;
-    }
-    let ident = &bytes[start..lt_idx];
-    ident.first().is_some_and(u8::is_ascii_uppercase) && ident.iter().any(u8::is_ascii_lowercase)
-}
 
-/// Returns `true` if `s` contains a `,` outside `(...)`, `[...]`, open `#[...]` attributes, and
-/// closed `<...>` generic lists (top-level separator such as between `match` arms or struct fields,
-/// unlike `let (a, b) = unsafe { ... }`, `f(a, unsafe { ... })`, or
-/// `let x: Result<u32, Error> = unsafe { ... }`). Unclosed `<` comparisons (such as
-/// `_ if a < b => 1, _ => unsafe { ... }`) never suppress subsequent top-level commas.
-fn has_top_level_comma(s: &str, mut attr_depth: usize) -> bool {
-    let bytes = s.as_bytes();
-    let mut paren_depth = 0usize;
-    let mut open_angles: Vec<bool> = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if attr_depth > 0 {
-            match bytes[i] {
-                b'[' => attr_depth += 1,
-                b']' => attr_depth -= 1,
+    fn push_unit(&mut self, span: Span, attrs: &[Attribute]) {
+        let start = self.earliest_unit_start(span, attrs);
+        let preceded = self.preceded_on_line(start.line, start.column);
+        self.unit_stack.push(UnitFrame { start_line: start.line, preceded });
+    }
+
+    fn pop_unit(&mut self) {
+        self.unit_stack.pop();
+    }
+
+    fn push_site(&mut self, site: UnsafeSite) {
+        if self.seen_sites.insert((site.line, site.col)) {
+            self.sites.push(site);
+        }
+    }
+
+    fn record_site(&mut self, unsafe_span: Span, is_unsafe_fn_decl: bool) {
+        let start = unsafe_span.start();
+        let frame = self
+            .unit_stack
+            .last()
+            .copied()
+            .unwrap_or(UnitFrame { start_line: start.line, preceded: self.preceded_on_line(start.line, start.column) });
+        self.push_site(UnsafeSite {
+            line: start.line,
+            col: start.column,
+            unit_start_line: frame.start_line,
+            preceded_on_start_line: frame.preceded,
+            is_unsafe_fn_decl,
+        });
+    }
+
+    fn scan_macro_tokens(&mut self, tokens: TokenStream) {
+        for tt in tokens {
+            match tt {
+                TokenTree::Ident(id) if id == "unsafe" => {
+                    self.record_site(id.span(), false);
+                }
+                TokenTree::Group(g) => self.scan_macro_tokens(g.stream()),
                 _ => {}
             }
-            i += 1;
-            continue;
         }
-        match bytes[i] {
-            b'#' if bytes.get(i + 1) == Some(&b'[') => {
-                attr_depth = 1;
-                i += 2;
-                continue;
+    }
+
+    fn scan_verbatim_tokens(&mut self, tokens: TokenStream, push_unit_frame: bool) {
+        if push_unit_frame {
+            let mut leaf_spans = Vec::new();
+            collect_leaf_spans(tokens.clone(), &mut leaf_spans);
+            let first = leaf_spans
+                .into_iter()
+                .map(|s| s.start())
+                .filter(|lc| !self.line_info.get(lc.line).is_some_and(|l| l.is_comment_only))
+                .min_by_key(|lc| (lc.line, lc.column));
+            if let Some(start) = first {
+                let preceded = self.preceded_on_line(start.line, start.column);
+                self.unit_stack.push(UnitFrame { start_line: start.line, preceded });
+                self.scan_macro_tokens(tokens);
+                self.pop_unit();
+                return;
             }
-            b'#' if bytes.get(i + 1) == Some(&b'!') && bytes.get(i + 2) == Some(&b'[') => {
-                attr_depth = 1;
-                i += 3;
-                continue;
-            }
-            b'(' | b'[' => paren_depth += 1,
-            b')' | b']' => paren_depth = paren_depth.saturating_sub(1),
-            b'=' if bytes.get(i + 1) == Some(&b'>') => {
-                if paren_depth == 0 {
-                    if open_angles.iter().any(|&saw_comma| saw_comma) {
-                        return true;
+        }
+        self.scan_macro_tokens(tokens);
+    }
+
+    fn scan_attr_tokens(&mut self, attr: &Attribute, tokens: TokenStream) {
+        let attr_start = attr.span().start();
+        let attr_preceded = self.preceded_on_line(attr_start.line, attr_start.column);
+        let mut stack = vec![tokens];
+        while let Some(stream) = stack.pop() {
+            for tt in stream {
+                match tt {
+                    TokenTree::Ident(id) if id == "unsafe" => {
+                        let pos = id.span().start();
+                        self.push_site(UnsafeSite {
+                            line: pos.line,
+                            col: pos.column,
+                            unit_start_line: attr_start.line,
+                            preceded_on_start_line: attr_preceded,
+                            is_unsafe_fn_decl: false,
+                        });
                     }
-                    open_angles.clear();
+                    TokenTree::Group(g) => stack.push(g.stream()),
+                    _ => {}
                 }
-                i += 2;
-                continue;
             }
-            b'-' if bytes.get(i + 1) == Some(&b'>') => {
-                i += 2;
-                continue;
+        }
+    }
+
+    fn visit_call_args<'ast, I>(&mut self, container_start_line: usize, args: I)
+    where
+        I: IntoIterator<Item = &'ast Expr>,
+    {
+        let mut prev_end_line: Option<usize> = None;
+        for (idx, arg) in args.into_iter().enumerate() {
+            let arg_span = arg.span();
+            let arg_start_line = arg_span.start().line;
+            let same_line_sibling =
+                idx > 0 && arg_start_line > container_start_line && prev_end_line == Some(arg_start_line);
+            if same_line_sibling {
+                self.unit_stack.push(UnitFrame { start_line: arg_start_line, preceded: true });
+                self.visit_expr(arg);
+                self.pop_unit();
+            } else {
+                self.visit_expr(arg);
             }
-            b'<' if matches!(bytes.get(i + 1), Some(b'=' | b'<')) => {
-                i += 2;
-                continue;
+            prev_end_line = Some(arg_span.end().line);
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for SafetyCollector<'_> {
+    fn visit_attribute(&mut self, attr: &'ast Attribute) {
+        if let syn::Meta::List(ml) = &attr.meta {
+            if attr.path().is_ident("unsafe") {
+                let attr_start = attr.span().start();
+                let path_pos = attr.path().span().start();
+                self.push_site(UnsafeSite {
+                    line: path_pos.line,
+                    col: path_pos.column,
+                    unit_start_line: attr_start.line,
+                    preceded_on_start_line: self.preceded_on_line(attr_start.line, attr_start.column),
+                    is_unsafe_fn_decl: false,
+                });
+            } else {
+                self.scan_attr_tokens(attr, ml.tokens.clone());
             }
-            b'>' if bytes.get(i + 1) == Some(&b'=') => {
-                i += 2;
-                continue;
+        }
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        self.scan_macro_tokens(mac.tokens.clone());
+        visit::visit_macro(self, mac);
+    }
+
+    fn visit_item(&mut self, item: &'ast Item) {
+        if let Item::Verbatim(tokens) = item {
+            self.scan_verbatim_tokens(tokens.clone(), true);
+            return;
+        }
+        let attrs = item_attrs(item);
+        self.push_unit(item_code_span(item), attrs);
+        match item {
+            Item::Fn(f) => {
+                if let Some(u) = f.sig.unsafety {
+                    self.record_site(u.span(), true);
+                }
             }
-            // Right-shift `>>` when fewer than two generic angle brackets are open cannot close a
-            // generic argument list (`Audit-10 #13`).
-            b'>' if bytes.get(i + 1) == Some(&b'>') && open_angles.len() < 2 => {
-                i += 2;
-                continue;
+            Item::Impl(i) => {
+                if let Some(u) = i.unsafety {
+                    self.record_site(u.span(), false);
+                }
             }
-            b'<' if paren_depth == 0 && precedes_generic_angle(bytes, i) => {
-                open_angles.push(false);
+            Item::Trait(t) => {
+                if let Some(u) = t.unsafety {
+                    self.record_site(u.span(), false);
+                }
             }
-            b'>' if paren_depth == 0
-                && !bytes.get(i + 1).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
-                && !bytes.get(i.wrapping_sub(1)).is_some_and(u8::is_ascii_whitespace) =>
-            {
-                let _ = open_angles.pop();
-            }
-            b',' if paren_depth == 0 => {
-                if let Some(last) = open_angles.last_mut() {
-                    *last = true;
-                } else {
-                    return true;
+            Item::ForeignMod(fm) => {
+                if let Some(u) = fm.unsafety {
+                    self.record_site(u.span(), false);
                 }
             }
             _ => {}
         }
-        i += 1;
+        visit::visit_item(self, item);
+        self.pop_unit();
     }
-    open_angles.into_iter().any(|saw_comma| saw_comma)
+
+    fn visit_impl_item(&mut self, item: &'ast ImplItem) {
+        if let ImplItem::Verbatim(tokens) = item {
+            self.scan_verbatim_tokens(tokens.clone(), true);
+            return;
+        }
+        let attrs: &[Attribute] = match item {
+            ImplItem::Const(c) => &c.attrs,
+            ImplItem::Fn(f) => &f.attrs,
+            ImplItem::Type(t) => &t.attrs,
+            ImplItem::Macro(m) => &m.attrs,
+            _ => &[],
+        };
+        let code_span = match item {
+            ImplItem::Fn(f) => vis_or_span(&f.vis, f.sig.span()),
+            _ => item.span(),
+        };
+        self.push_unit(code_span, attrs);
+        if let ImplItem::Fn(f) = item
+            && let Some(u) = f.sig.unsafety
+        {
+            self.record_site(u.span(), true);
+        }
+        visit::visit_impl_item(self, item);
+        self.pop_unit();
+    }
+
+    fn visit_trait_item(&mut self, item: &'ast TraitItem) {
+        if let TraitItem::Verbatim(tokens) = item {
+            self.scan_verbatim_tokens(tokens.clone(), true);
+            return;
+        }
+        let attrs: &[Attribute] = match item {
+            TraitItem::Const(c) => &c.attrs,
+            TraitItem::Fn(f) => &f.attrs,
+            TraitItem::Type(t) => &t.attrs,
+            TraitItem::Macro(m) => &m.attrs,
+            _ => &[],
+        };
+        let code_span = match item {
+            TraitItem::Fn(f) => f.sig.span(),
+            _ => item.span(),
+        };
+        self.push_unit(code_span, attrs);
+        if let TraitItem::Fn(f) = item
+            && let Some(u) = f.sig.unsafety
+        {
+            self.record_site(u.span(), true);
+        }
+        visit::visit_trait_item(self, item);
+        self.pop_unit();
+    }
+
+    fn visit_foreign_item(&mut self, item: &'ast syn::ForeignItem) {
+        match item {
+            syn::ForeignItem::Fn(f) => {
+                self.push_unit(vis_or_span(&f.vis, f.sig.span()), &f.attrs);
+                if let Some(u) = f.sig.unsafety {
+                    self.record_site(u.span(), true);
+                }
+                visit::visit_foreign_item_fn(self, f);
+                self.pop_unit();
+            }
+            syn::ForeignItem::Static(s) => {
+                self.push_unit(vis_or_span(&s.vis, s.static_token.span()), &s.attrs);
+                visit::visit_foreign_item_static(self, s);
+                self.pop_unit();
+            }
+            syn::ForeignItem::Type(t) => {
+                self.push_unit(vis_or_span(&t.vis, t.type_token.span()), &t.attrs);
+                visit::visit_foreign_item_type(self, t);
+                self.pop_unit();
+            }
+            syn::ForeignItem::Macro(m) => {
+                self.push_unit(m.span(), &m.attrs);
+                visit::visit_foreign_item_macro(self, m);
+                self.pop_unit();
+            }
+            syn::ForeignItem::Verbatim(tokens) => {
+                self.scan_verbatim_tokens(tokens.clone(), true);
+            }
+            _ => visit::visit_foreign_item(self, item),
+        }
+    }
+
+    fn visit_stmt(&mut self, stmt: &'ast Stmt) {
+        match stmt {
+            Stmt::Item(_) => {
+                visit::visit_stmt(self, stmt);
+            }
+            Stmt::Local(l) => {
+                self.push_unit(l.span(), &l.attrs);
+                visit::visit_local(self, l);
+                self.pop_unit();
+            }
+            Stmt::Expr(e, _) => {
+                self.push_unit(e.span(), &[]);
+                self.visit_expr(e);
+                self.pop_unit();
+            }
+            Stmt::Macro(m) => {
+                self.push_unit(m.span(), &m.attrs);
+                visit::visit_stmt_macro(self, m);
+                self.pop_unit();
+            }
+        }
+    }
+
+    fn visit_arm(&mut self, arm: &'ast Arm) {
+        self.push_unit(arm.span(), &arm.attrs);
+        visit::visit_arm(self, arm);
+        self.pop_unit();
+    }
+
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        match expr {
+            Expr::Unsafe(u) => {
+                self.record_site(u.unsafe_token.span(), false);
+                visit::visit_expr_unsafe(self, u);
+            }
+            Expr::Verbatim(tokens) => {
+                self.scan_verbatim_tokens(tokens.clone(), false);
+            }
+            Expr::Array(a) => {
+                for attr in &a.attrs {
+                    self.visit_attribute(attr);
+                }
+                let container_start_line = a.bracket_token.span.open().start().line;
+                for elem in &a.elems {
+                    if elem.span().start().line > container_start_line {
+                        self.push_unit(elem.span(), &[]);
+                        self.visit_expr(elem);
+                        self.pop_unit();
+                    } else {
+                        self.visit_expr(elem);
+                    }
+                }
+            }
+            Expr::Tuple(t) => {
+                for attr in &t.attrs {
+                    self.visit_attribute(attr);
+                }
+                let container_start_line = t.paren_token.span.open().start().line;
+                for elem in &t.elems {
+                    if elem.span().start().line > container_start_line {
+                        self.push_unit(elem.span(), &[]);
+                        self.visit_expr(elem);
+                        self.pop_unit();
+                    } else {
+                        self.visit_expr(elem);
+                    }
+                }
+            }
+            Expr::Struct(s) => {
+                for attr in &s.attrs {
+                    self.visit_attribute(attr);
+                }
+                if let Some(qself) = &s.qself {
+                    self.visit_qself(qself);
+                }
+                self.visit_path(&s.path);
+                let container_start_line = s.brace_token.span.open().start().line;
+                for fv in &s.fields {
+                    let field_start = self.earliest_unit_start(fv.span(), &fv.attrs);
+                    if field_start.line > container_start_line {
+                        self.push_unit(fv.span(), &fv.attrs);
+                        visit::visit_field_value(self, fv);
+                        self.pop_unit();
+                    } else {
+                        visit::visit_field_value(self, fv);
+                    }
+                }
+                if let Some(rest) = &s.rest {
+                    if rest.span().start().line > container_start_line {
+                        self.push_unit(rest.span(), &[]);
+                        self.visit_expr(rest);
+                        self.pop_unit();
+                    } else {
+                        self.visit_expr(rest);
+                    }
+                }
+            }
+            Expr::Call(c) => {
+                for attr in &c.attrs {
+                    self.visit_attribute(attr);
+                }
+                self.visit_expr(&c.func);
+                self.visit_call_args(c.paren_token.span.open().start().line, &c.args);
+            }
+            Expr::MethodCall(mc) => {
+                for attr in &mc.attrs {
+                    self.visit_attribute(attr);
+                }
+                self.visit_expr(&mc.receiver);
+                if let Some(turbofish) = &mc.turbofish {
+                    self.visit_angle_bracketed_generic_arguments(turbofish);
+                }
+                self.visit_call_args(mc.paren_token.span.open().start().line, &mc.args);
+            }
+            _ => visit::visit_expr(self, expr),
+        }
+    }
+
+    fn visit_type(&mut self, ty: &'ast Type) {
+        if let Type::Verbatim(tokens) = ty {
+            self.scan_verbatim_tokens(tokens.clone(), false);
+            return;
+        }
+        visit::visit_type(self, ty);
+    }
+
+    fn visit_pat(&mut self, pat: &'ast Pat) {
+        if let Pat::Verbatim(tokens) = pat {
+            self.scan_verbatim_tokens(tokens.clone(), false);
+            return;
+        }
+        visit::visit_pat(self, pat);
+    }
+
+    fn visit_type_bare_fn(&mut self, ty: &'ast syn::TypeBareFn) {
+        if let Some(u) = ty.unsafety {
+            self.record_site(u.span(), false);
+        }
+        visit::visit_type_bare_fn(self, ty);
+    }
 }
+
+fn vis_or_span(vis: &syn::Visibility, fallback: Span) -> Span {
+    if matches!(vis, syn::Visibility::Inherited) { fallback } else { vis.span() }
+}
+
+fn item_code_span(item: &Item) -> Span {
+    match item {
+        Item::Fn(f) => vis_or_span(&f.vis, f.sig.span()),
+        Item::Impl(i) => i.unsafety.as_ref().map_or_else(|| i.impl_token.span(), Spanned::span),
+        Item::Trait(t) => vis_or_span(&t.vis, t.unsafety.as_ref().map_or_else(|| t.trait_token.span(), Spanned::span)),
+        Item::ForeignMod(fm) => fm.unsafety.as_ref().map_or_else(|| fm.abi.span(), Spanned::span),
+        Item::Const(c) => vis_or_span(&c.vis, c.const_token.span()),
+        Item::Static(s) => vis_or_span(&s.vis, s.static_token.span()),
+        _ => item.span(),
+    }
+}
+
+fn item_attrs(item: &Item) -> &[Attribute] {
+    match item {
+        Item::Const(i) => &i.attrs,
+        Item::Enum(i) => &i.attrs,
+        Item::ExternCrate(i) => &i.attrs,
+        Item::Fn(i) => &i.attrs,
+        Item::ForeignMod(i) => &i.attrs,
+        Item::Impl(i) => &i.attrs,
+        Item::Macro(i) => &i.attrs,
+        Item::Mod(i) => &i.attrs,
+        Item::Static(i) => &i.attrs,
+        Item::Struct(i) => &i.attrs,
+        Item::Trait(i) => &i.attrs,
+        Item::TraitAlias(i) => &i.attrs,
+        Item::Type(i) => &i.attrs,
+        Item::Union(i) => &i.attrs,
+        Item::Use(i) => &i.attrs,
+        _ => &[],
+    }
+}
+
+// ============================================================================
+// Justification verification
+// ============================================================================
 
 /// A `// SAFETY: <reason>` comment: the marker first, and something after it.
 fn is_safety_comment(comment: &str) -> bool {
@@ -427,142 +777,168 @@ fn is_safety_heading(doc_text: &str) -> bool {
             .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
 }
 
-/// Peels zero or more leading balanced `#[...]` / `#![...]` attributes from a stripped code line.
-/// Returns `None` if an attribute opens on the line and continues onto a later line without closing
-/// (in which case callers treat it as an attribute line unless code/unsafe appears on it).
-fn strip_leading_attrs(mut s: &str) -> Option<&str> {
-    loop {
-        s = s.trim_start();
-        let rest = if let Some(after) = s.strip_prefix("#![") {
-            after
-        } else if let Some(after) = s.strip_prefix("#[") {
-            after
-        } else {
-            return Some(s);
-        };
-        let mut depth = 1usize;
-        let mut closed_at = None;
-        for (idx, ch) in rest.char_indices() {
-            match ch {
-                '[' => depth += 1,
-                ']' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        closed_at = Some(idx + 1);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let end = closed_at?;
-        s = &rest[end..];
-    }
-}
-
-/// Whether the site at `index` has a justification: a trailing `// SAFETY: <reason>` on its own line, or one in
-/// the comment block directly above it (attributes such as `#[allow(unsafe_code)]` may sit between). An
-/// `unsafe fn` declaration (with no inner `unsafe` on the same line) may instead have a non-empty `# Safety`
-/// section in that block's doc comment. A comment inside a multiline string or block comment, one that only
-/// mentions `SAFETY:`, one with nothing after the marker, and one separated from the site by code or an earlier
-/// `unsafe` do not count.
-fn any_word_pos(text: &str, word: &str, mut pred: impl FnMut(usize) -> bool) -> bool {
-    let is_word = |c: char| c.is_alphanumeric() || c == '_';
-    text.match_indices(word).any(|(at, _)| {
-        let before = text[..at].chars().next_back();
-        let after = text[at + word.len()..].chars().next();
-        !before.is_some_and(is_word) && !after.is_some_and(is_word) && pred(at)
-    })
-}
-
-fn justified(stripped: &[StrippedLine<'_>], index: usize) -> bool {
-    // Reject lines that opened inside a multiline string/block comment, carry multiple `unsafe`
-    // sites on one line (e.g. `unsafe { f(unsafe { b() }) }` or `unsafe { a() }; unsafe { b() }`),
-    // or have a statement/block boundary (`;` or `}`) before an `unsafe` on line `index` — EVEN
-    // when a trailing `// SAFETY:` comment is present (`M8`).
-    if !stripped[index].starts_in_code {
+fn check_site_justified(
+    site: &UnsafeSite,
+    line_info: &[LineInfo<'_>],
+    unsafe_count_on_line: &HashMap<usize, usize>,
+    unsafe_lines: &HashSet<usize>,
+) -> bool {
+    if !line_info[site.line].starts_in_code {
         return false;
     }
-    if count_word(&stripped[index].code, "unsafe") > 1 {
+    if unsafe_count_on_line.get(&site.line).copied().unwrap_or(0) > 1 {
         return false;
     }
-    if any_word_pos(&stripped[index].code, "unsafe", |pos| {
-        let before = &stripped[index].code[..pos];
-        before.contains([';', '{', '}']) || has_top_level_comma(before, stripped[index].start_attr_depth)
-    }) {
+    if site.preceded_on_start_line {
         return false;
     }
-    if stripped[index].trailing_comment.is_some_and(is_safety_comment) {
+    if line_info[site.line].trailing_comment.is_some_and(is_safety_comment) {
         return true;
     }
-    let fn_decl = is_only_unsafe_fn_decl(&stripped[index].code);
+    // Check for a `// SAFETY: <reason>` comment block sitting immediately above `site.line`
+    // (covers comments placed after `#[cfg(...)]`/`#[allow(...)]` or inside multi-line `if` chains).
+    for at in (1..site.line).rev() {
+        let entry = &line_info[at];
+        if !entry.is_comment_only {
+            break;
+        }
+        if entry.trailing_comment.is_some_and(is_safety_comment) {
+            return true;
+        }
+    }
+    // Any earlier `unsafe` inside the same enclosing unit (e.g. `let x = unsafe { a() }\n + unsafe { b() };`
+    // or `#[unsafe(no_mangle)]\npub unsafe fn boom() {}`) cannot share its `// SAFETY:` comment.
+    for earlier in site.unit_start_line..site.line {
+        if unsafe_lines.contains(&earlier) {
+            return false;
+        }
+    }
+
+    // Walk upward from `site.unit_start_line - 1` through contiguous `//` / `///` comment-only lines.
+    // Note: attributes attached to this unit (`#[allow(unsafe_code)]`, `#[inline]`, `#[cfg(...)]`)
+    // are already included in `site.unit_start_line`!
     let mut saw_doc_body = false;
-    for at in (0..index).rev() {
-        let entry = &stripped[at];
-        if !entry.starts_in_code {
+    for at in (1..site.unit_start_line).rev() {
+        let entry = &line_info[at];
+        if !entry.is_comment_only {
             return false;
         }
-        if entry.is_comment_only {
-            let comment = entry.trailing_comment.expect("comment-only line carries trailing_comment");
-            if is_safety_comment(comment) {
-                return true;
-            }
-            if fn_decl && let Some(doc) = comment.strip_prefix("///").filter(|rest| !rest.starts_with('/')) {
-                let doc_text = doc.trim();
-                if is_safety_heading(doc_text) {
-                    if saw_doc_body {
-                        return true;
-                    }
-                    saw_doc_body = false;
-                } else if doc_text.starts_with('#') {
-                    saw_doc_body = false;
-                } else if !doc_text.is_empty() {
-                    saw_doc_body = true;
+        let comment = entry.trailing_comment.expect("comment-only line carries trailing_comment");
+        if is_safety_comment(comment) {
+            return true;
+        }
+        if site.is_unsafe_fn_decl
+            && let Some(doc) = comment.strip_prefix("///").filter(|rest| !rest.starts_with('/'))
+        {
+            let doc_text = doc.trim();
+            if is_safety_heading(doc_text) {
+                if saw_doc_body {
+                    return true;
                 }
+                saw_doc_body = false;
+            } else if doc_text.starts_with('#') {
+                saw_doc_body = false;
+            } else if !doc_text.is_empty() {
+                saw_doc_body = true;
             }
-            continue;
-        }
-        // Blank lines (and `/* ... */`-only lines, which are not `is_comment_only`) break the
-        // adjacency between a `// SAFETY:` / `/// # Safety` comment and the `unsafe` site.
-        if entry.code.trim().is_empty() {
-            return false;
-        }
-        // Stop immediately at ANY earlier line mentioning `unsafe` (including Rust 2024
-        // `#[unsafe(no_mangle)]`) BEFORE stripping attributes so a later `unsafe` cannot steal
-        // the `// SAFETY:` comment justifying an `#[unsafe(...)]` attribute above it.
-        if contains_word(&entry.code, "unsafe") {
-            return false;
-        }
-        let remainder = match strip_leading_attrs(&entry.code) {
-            Some("") => continue,
-            Some(rest) => rest,
-            None => {
-                // Multi-line attribute opening (`#[cfg(\n`): skip only if no statement/block delimiter appears.
-                let trimmed = entry.code.trim_end();
-                if !trimmed.contains([';', '{', '}']) {
-                    continue;
-                }
-                return false;
-            }
-        };
-        // A line of the same statement (`let rc =` above a wrapped `unsafe { ... }`) or a
-        // continuation line inside an open multi-line `#[...]` attribute is passed over; any
-        // statement/block delimiter (`;`, `{`, `}`) or top-level `,` outside attributes separates it.
-        let code = remainder.trim_end();
-        if code.contains([';', '{', '}']) || has_top_level_comma(code, entry.start_attr_depth) {
-            return false;
         }
     }
     false
+}
+
+fn collect_raw_unsafe_positions(stream: TokenStream, out: &mut Vec<(usize, usize)>) {
+    for tt in stream {
+        match tt {
+            TokenTree::Ident(id) if id == "unsafe" => {
+                let s = id.span().start();
+                out.push((s.line, s.column));
+            }
+            TokenTree::Group(g) => collect_raw_unsafe_positions(g.stream(), out),
+            _ => {}
+        }
+    }
+}
+
+fn collect_all_sites(file: &syn::File, stream: TokenStream, line_info: &[LineInfo<'_>]) -> Vec<UnsafeSite> {
+    let mut collector = SafetyCollector::new(stream.clone(), line_info);
+    collector.visit_file(file);
+
+    // Fail-closed cross-check: any `unsafe` identifier token in `rustc`'s lexer stream that was
+    // not recorded by the AST visitor (e.g., future grammar / `Verbatim` nodes) is synthesized as
+    // a strict site requiring an immediate `// SAFETY:` justification on/above its own line.
+    let mut raw_positions = Vec::new();
+    collect_raw_unsafe_positions(stream, &mut raw_positions);
+    for (line, col) in raw_positions {
+        if !collector.seen_sites.contains(&(line, col)) {
+            collector.push_site(UnsafeSite {
+                line,
+                col,
+                unit_start_line: line,
+                preceded_on_start_line: collector.preceded_on_line(line, col),
+                is_unsafe_fn_decl: false,
+            });
+        }
+    }
+    collector.sites
+}
+
+fn check_file_source(source: &str) -> Result<(usize, Vec<(usize, String)>), String> {
+    let file = syn::parse_file(source).map_err(|e| e.to_string())?;
+    let stream = source.parse::<TokenStream>().map_err(|e| e.to_string())?;
+    let lines: Vec<&str> = source.lines().collect();
+    let line_info = analyze_lines(&lines, stream.clone());
+    let sites = collect_all_sites(&file, stream, &line_info);
+
+    let mut unsafe_count_on_line: HashMap<usize, usize> = HashMap::new();
+    let mut unsafe_lines: HashSet<usize> = HashSet::new();
+    for site in &sites {
+        *unsafe_count_on_line.entry(site.line).or_insert(0) += 1;
+        unsafe_lines.insert(site.line);
+    }
+
+    let mut missing = Vec::new();
+    let mut reported_lines = HashSet::new();
+    for site in &sites {
+        if !check_site_justified(site, &line_info, &unsafe_count_on_line, &unsafe_lines)
+            && reported_lines.insert(site.line)
+        {
+            let snippet = lines.get(site.line.saturating_sub(1)).copied().unwrap_or("").trim().to_owned();
+            missing.push((site.line, snippet));
+        }
+    }
+    Ok((sites.len(), missing))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Evaluates whether the `unsafe` site on 0-based `index` in `lines` is justified. Accepts
+    /// either a complete Rust file or a statement/expression snippet (wrapped in `fn _s() {\n...\n}`).
     fn is_justified(lines: &[&str], index: usize) -> bool {
-        let stripped = strip_comments_and_literals(lines);
-        justified(&stripped, index)
+        let joined = lines.join("\n");
+        let (source, offset) = if syn::parse_file(&joined).is_ok() {
+            (joined, 0usize)
+        } else {
+            (format!("fn _s() {{\n{joined}\n}}"), 1usize)
+        };
+        let target_line = index + 1 + offset;
+        let file = syn::parse_file(&source).expect("test snippet must parse as Rust");
+        let stream = source.parse::<TokenStream>().expect("test snippet must lex as Rust");
+        let src_lines: Vec<&str> = source.lines().collect();
+        let line_info = analyze_lines(&src_lines, stream.clone());
+        let sites = collect_all_sites(&file, stream, &line_info);
+
+        let mut unsafe_count_on_line: HashMap<usize, usize> = HashMap::new();
+        let mut unsafe_lines: HashSet<usize> = HashSet::new();
+        for site in &sites {
+            *unsafe_count_on_line.entry(site.line).or_insert(0) += 1;
+            unsafe_lines.insert(site.line);
+        }
+
+        let matching: Vec<&UnsafeSite> = sites.iter().filter(|s| s.line == target_line).collect();
+        assert!(!matching.is_empty(), "no unsafe site found on line {} in:\n{source}", index + 1);
+        matching.iter().all(|s| check_site_justified(s, &line_info, &unsafe_count_on_line, &unsafe_lines))
     }
 
     #[test]
@@ -622,7 +998,7 @@ mod tests {
         // A statement wrapped by rustfmt is one statement; a loop header between is not
         let wrapped = ["// SAFETY: the handle is live", "let rc =", "    unsafe { f() };"];
         assert!(is_justified(&wrapped, 2));
-        let past_loop = ["// SAFETY: the handle is live", "for _ in 0..n {", "    let r = unsafe { f() };"];
+        let past_loop = ["// SAFETY: the handle is live", "for _ in 0..n {", "    let r = unsafe { f() };", "}"];
         assert!(!is_justified(&past_loop, 2));
 
         // `# Safety` with non-empty body justifies an `unsafe fn` declaration, not an `unsafe {}` block
@@ -651,21 +1027,17 @@ mod tests {
         assert!(!is_justified(&unsafe_fn_ptr, 2));
 
         // Audit-8 M15 bypasses:
-        // 1. `// SAFETY:` inside a multiline raw string literal must NOT justify following `unsafe`.
         let multiline_raw_string =
             ["let _ = r#\"", "// SAFETY: fake inside raw string", "\"#;", "let x = unsafe { f() };"];
         assert!(!is_justified(&multiline_raw_string, 3));
         let multiline_raw_string_no_semi =
             ["let _ = (r#\"", "// SAFETY: fake inside raw string", "\"#,", "unsafe { f() });"];
         assert!(!is_justified(&multiline_raw_string_no_semi, 3));
-        // 2. `// SAFETY:` inside a multiline block comment must NOT justify following `unsafe`.
         let multiline_block_comment = ["/*", "// SAFETY: fake inside block comment", "*/", "let x = unsafe { f() };"];
         assert!(!is_justified(&multiline_block_comment, 3));
-        // 3. A multi-line expression with two `unsafe` blocks stops the backward walk at the first `unsafe`.
         let chained_unsafe = ["// SAFETY: covers first only", "let x = unsafe { a() }", "    + unsafe { b() };"];
         assert!(is_justified(&chained_unsafe, 1));
         assert!(!is_justified(&chained_unsafe, 2));
-        // 4. Attribute-prefixed lines with trailing code must NOT skip `unsafe` or terminator checks.
         let attr_prefixed_unsafe =
             ["// SAFETY: covers first only", "#[allow(unused)] let a = unsafe { f() };", "let b = unsafe { g() };"];
         assert!(is_justified(&attr_prefixed_unsafe, 1));
@@ -673,10 +1045,8 @@ mod tests {
         let attr_prefixed_safe_fn =
             ["// SAFETY: unrelated comment", "#[inline] fn safe_fn() {", "    let x = unsafe { boom() };", "}"];
         assert!(!is_justified(&attr_prefixed_safe_fn, 2));
-        // 5. `////` is a regular comment (not a `///` doc comment) and must not satisfy `# Safety`.
         let four_slash_doc = ["/// # Safety", "//// not a doc comment", "pub unsafe fn f() {}"];
         assert!(!is_justified(&four_slash_doc, 2));
-        // 6. Blank lines and `/* ... */`-only lines break adjacency for `// SAFETY:` and `/// # Safety`.
         let blank_line_gap = ["// SAFETY: separated by blank line", "", "let x = unsafe { boom() };"];
         assert!(!is_justified(&blank_line_gap, 2));
         let block_comment_gap =
@@ -684,8 +1054,8 @@ mod tests {
         assert!(!is_justified(&block_comment_gap, 2));
         let doc_blank_gap = ["/// # Safety", "/// Valid.", "", "pub unsafe fn f() {}"];
         assert!(!is_justified(&doc_blank_gap, 3));
-        // 7. PR #143 review #8: comma-separated arm, `;` / multiline string end before `unsafe` on
-        //    line `index`, and Rust 2024 `#[unsafe(no_mangle)] pub fn` must all be rejected.
+
+        // PR #143 review #8 & Audit-9 M8:
         let comma_arm = [
             "match cond {",
             "    // SAFETY: unrelated",
@@ -698,7 +1068,6 @@ mod tests {
         assert!(!is_justified(&multiline_semi_same_line, 2));
         let same_line_semi = ["// SAFETY: covers first only", "safe_stmt(); unsafe { boom() }"];
         assert!(!is_justified(&same_line_semi, 1));
-        // Audit-9 M8: second `unsafe` after `;` or `}` on the same line must NOT inherit comment above line.
         let double_unsafe_same_line = ["// SAFETY: covers first only", "unsafe { a() }; unsafe { b() }"];
         assert!(!is_justified(&double_unsafe_same_line, 1));
         let brace_separated_unsafes = ["// SAFETY: covers first only", "if cond { unsafe { a() } } unsafe { b() }"];
@@ -709,28 +1078,24 @@ mod tests {
         assert!(!is_justified(&rust2024_unsafe_attr, 2));
         let attr_above_unsafe_fn = ["/// # Safety", "/// Valid.", "#[inline] pub unsafe fn ok_fn() {}"];
         assert!(is_justified(&attr_above_unsafe_fn, 2));
-        // Review #11: four additional bypasses must all be rejected:
-        // (4a) trailing `// SAFETY:` on a line with multiple `unsafe` or preceding `;`/`}` or non-code start
+
+        // Review #11:
         let trailing_double = ["unsafe { a() }; unsafe { b() } // SAFETY: covers b only"];
         assert!(!is_justified(&trailing_double, 0));
         let trailing_multiline_str = ["let _ = \"a", "b\"; unsafe { boom() } // SAFETY: hidden"];
         assert!(!is_justified(&trailing_multiline_str, 1));
-        // (4b) nested/multiple `unsafe` on the same line without `;`/`}` between them
         let nested_unsafe = ["// SAFETY: outer only", "let x = unsafe { f(unsafe { boom() }) };"];
         assert!(!is_justified(&nested_unsafe, 1));
         let unsafe_fn_and_block = ["// SAFETY: fn only", "pub unsafe fn f() { unsafe { boom() } }"];
         assert!(!is_justified(&unsafe_fn_and_block, 1));
-        // (4c) single-line `#[unsafe(no_mangle)]` must NOT be skipped over to inherit `// SAFETY:` above it
         let unsafe_attr_steal = ["// SAFETY: unique symbol", "#[unsafe(no_mangle)]", "pub unsafe fn boom() {}"];
         assert!(!is_justified(&unsafe_attr_steal, 2));
-        // (4d) mid-line `;` or `{` on an intervening line must break adjacency
         let midline_semi = ["// SAFETY: init only", "init(); let _ =", "    unsafe { boom() };"];
         assert!(!is_justified(&midline_semi, 2));
         let midline_brace = ["// SAFETY: unrelated", "if cond { let _ =", "    unsafe { boom() };", "}"];
         assert!(!is_justified(&midline_brace, 2));
-        // Round-2 #9 & #10: multi-line attr + `#[unsafe(no_mangle)] pub fn`, `unsafe impl r#fn`,
-        // same-line `{` before `unsafe`, and same-line / mid-line top-level `,` must be rejected;
-        // parenthesized tuple/arg commas and `unsafe extern "C" fn` remain accepted.
+
+        // Round-2 #9 & #10:
         let multiline_attr_unsafe_no_mangle =
             ["/// # Safety", "/// Valid.", "#[cfg(", "    all()", ")] #[unsafe(no_mangle)] pub fn exported() {}"];
         assert!(!is_justified(&multiline_attr_unsafe_no_mangle, 4));
@@ -759,24 +1124,60 @@ mod tests {
         assert!(is_justified(&paren_tuple_comma, 1));
         let paren_arg_comma = ["// SAFETY: valid", "wrap(1, [2, 3],", "    unsafe { call() })"];
         assert!(is_justified(&paren_arg_comma, 2));
-        // 9. Round-3 #7: lifetime `'r`/`'br`/`'cr`, raw-ident `r#r`, and non-ASCII ident suffixes
-        //    adjacent to a regular string literal must NOT fake a raw string and hide `unsafe`.
-        for lifetime_smuggle in [
+
+        // Round-3 #7: valid lifetime / raw-ident tokens before strings never hide `unsafe`, and
+        // unlexable Rust 2024 reserved prefixes fail closed in `check_file_source`.
+        for valid_macro in [r#"m!('r "\"", unsafe { boom() }, "a\"");"#, r#"m!(r#r "\"", unsafe { boom() }, "a\"");"#] {
+            assert!(is_unsafe_site(valid_macro), "macro tokens must not hide unsafe: {valid_macro}");
+            assert!(!is_justified(&[valid_macro], 0));
+        }
+        for prefix_case in [
             r#"m!('r"\"", unsafe { boom() }, "a\"");"#,
             r#"m!('br"\"", unsafe { boom() }, "a\"");"#,
             r#"m!('cr"\"", unsafe { boom() }, "a\"");"#,
             r#"m!(r#r"\"", unsafe { boom() }, "a\"");"#,
             "m!(\u{00e9}r\"\\\"\", unsafe { boom() }, \"a\\\"\");",
         ] {
-            let stripped = strip_comments_and_literals(&[lifetime_smuggle]);
-            assert!(is_unsafe_site(&stripped[0].code), "prefix must not hide unsafe: {lifetime_smuggle}");
-            assert!(!justified(&stripped, 0));
+            let res = check_file_source(&format!("fn _f() {{ {prefix_case} }}"));
+            assert!(
+                res.is_err() || matches!(res, Ok((sites, ref missing)) if sites >= 1 && !missing.is_empty()),
+                "prefix case must fail closed or report unjustified unsafe: {prefix_case} -> {res:?}"
+            );
         }
-        // 10. Round-3 #15: generic type commas (`Result<u32, Error>`, `transmute::<u32, f32>`) and
-        //     multi-line `#[cfg_attr(..., unsafe(...))]` must not false-positive, while unclosed `<`
-        //     comparisons and commas AFTER a multi-line attribute closes `]` MUST still reject!
-        let generic_type = ["// SAFETY: ptr is valid.", "let x: Result<u32, Error> = unsafe { read(ptr) };"];
-        assert!(is_justified(&generic_type, 1));
+
+        // Round-3 #15 & Audit-10 #13 & PR #145 Review #4:
+        // Genuine generics (including all-caps `IO<u32, Error>`, `My_Type_<u32, Error>`, turbofish) pass;
+        // EVERY comparison/shift pair (including CamelCase unit structs / enum variants `Foo<Bar, Bar> Foo`) rejects!
+        for ok_generic in [
+            "let x: Result<u32, Error> = unsafe { read(ptr) };",
+            "let x: My_Type_<u32, Error> = unsafe { read(ptr) };",
+            "let x: IO<u32, Error> = unsafe { read(ptr) };",
+        ] {
+            assert!(is_justified(&["// SAFETY: ptr is valid.", ok_generic], 1), "must accept generic: {ok_generic}");
+        }
+        let turbofish_trailing = ["let y = transmute::<u32, f32>(unsafe { raw() }); // SAFETY: same layout"];
+        assert!(is_justified(&turbofish_trailing, 0));
+        let multiline_cfg_attr = [
+            "// SAFETY: exported symbol name is unique.",
+            "#[cfg_attr(",
+            "    unix,",
+            "    unsafe(no_mangle)",
+            ")]",
+            "pub fn exported() {}",
+        ];
+        assert!(is_justified(&multiline_cfg_attr, 3));
+
+        for bad_pair in [
+            ["let _ = Pair {", "    // SAFETY: x only", "    x: a < b, y: b > a && unsafe { boom() },", "};"],
+            ["let _ = Pair {", "    // SAFETY: x only", "    x: a<b, y: b>a && unsafe { boom() },", "};"],
+            ["let _ = Pair {", "    // SAFETY: x only", "    x: Foo<Bar, y: Bar> Foo && unsafe { boom() },", "};"],
+            ["let _ = [", "    // SAFETY: elem 0 only", "    a<b, b > (0) && unsafe { boom() },", "];"],
+            ["let _ = [", "    // SAFETY: elem 0 only", "    Foo<Bar, Bar> Foo && unsafe { boom() },", "];"],
+            ["let _ = [", "    // SAFETY: elem 0 only", "    Foo<Bar, Bar>(Foo) && unsafe { boom() },", "];"],
+            ["let _ = [", "    // SAFETY: elem 0 only", "    Foo<Bar, Foo<Bar, c>> 1 == 0 && unsafe { boom() },", "];"],
+        ] {
+            assert!(!is_justified(&bad_pair, 2), "must reject sibling comparison bypass: {bad_pair:?}");
+        }
         let nested_generic_then_comma = [
             "match c {",
             "    // SAFETY: arm 1 only",
@@ -802,57 +1203,82 @@ mod tests {
         ];
         assert!(!is_justified(&post_attr_close_comma_arm, 6));
         let post_attr_close_same_line = [
+            "let _ = [",
             "    // SAFETY: item 1 only",
             "    #[cfg_attr(",
             "        unix,",
             "        allow(dead_code)",
             "    )] 1, unsafe { boom() }",
+            "];",
         ];
-        assert!(!is_justified(&post_attr_close_same_line, 4));
-        let turbofish_trailing = ["let y = transmute::<u32, f32>(unsafe { raw() }); // SAFETY: same layout"];
-        assert!(is_justified(&turbofish_trailing, 0));
-        let multiline_cfg_attr = [
-            "// SAFETY: exported symbol name is unique.",
-            "#[cfg_attr(",
-            "    unix,",
-            "    unsafe(no_mangle)",
-            ")]",
-            "pub fn exported() {}",
-        ];
-        assert!(is_justified(&multiline_cfg_attr, 3));
-        // 11. Audit-10 #13: comparison pairs (`a < b, b > a` and unspaced `a<b, b>a` or `a<b, b > a`)
-        //     must NOT masquerade as generic angle brackets and swallow a top-level comma, while
-        //     genuine generics (`Result<u32, Error>`, `My_Type_<u32, f32>`, `transmute::<u32, f32>`)
-        //     still pass.
-        let struct_lit_cmp =
-            ["let _ = Pair {", "    // SAFETY: x only", "    x: a < b, y: b > a && unsafe { boom() },", "};"];
-        assert!(!is_justified(&struct_lit_cmp, 2));
-        let struct_lit_cmp_tight =
-            ["let _ = Pair {", "    // SAFETY: x only", "    x: a<b, y: b>a && unsafe { boom() },", "};"];
-        assert!(!is_justified(&struct_lit_cmp_tight, 2));
-        let array_cmp_mixed =
-            ["let _ = [", "    // SAFETY: elem 0 only", "    a<b, b > (0) && unsafe { boom() },", "];"];
-        assert!(!is_justified(&array_cmp_mixed, 2));
-        let underscore_generic = ["// SAFETY: ptr is valid.", "let x: My_Type_<u32, Error> = unsafe { read(ptr) };"];
-        assert!(is_justified(&underscore_generic, 1));
-        let leading_lt_comma = ["// SAFETY: first only", "<a, b> && unsafe { boom() }"];
-        assert!(!is_justified(&leading_lt_comma, 1));
-        let ident_underscore_after_gt = ["// SAFETY: first only", "Foo<b, b>_c && unsafe { boom() }"];
-        assert!(!is_justified(&ident_underscore_after_gt, 1));
-        for bypass in [
-            "x: a<b, y: b> a && unsafe { boom() },",
-            "a<b, b>(0) && unsafe { boom() },",
-            "a<b, c>>1 && unsafe { boom() },",
-            "Foo<b, c>>1 && unsafe { boom() },",
-            "Foo<b, b > (0) && unsafe { boom() },",
-            "Foo<b, b>a && unsafe { boom() },",
-            "MAX<b, b> a && unsafe { boom() },",
-            "1<b, b> 0 && unsafe { boom() },",
-            ":<a, b> && unsafe { boom() },",
+        assert!(!is_justified(&post_attr_close_same_line, 5));
+
+        // Pit-of-success verifier regression tests:
+        // 1. Single-line tuple/array/struct-literal/call `unsafe` inherits its statement unit cleanly:
+        for single_line_ok in [
+            "let pair = (unsafe { *ptr }, 0);",
+            "let pair = (0, unsafe { *ptr });",
+            "let arr = [unsafe { *ptr }];",
+            "let s = Foo { x: unsafe { *ptr } };",
+            "foo(handle, unsafe { *ptr });",
         ] {
-            assert!(!is_justified(&["// SAFETY: first only", bypass], 1), "must reject bypass: {bypass}");
+            assert!(is_justified(&["// SAFETY: ptr is valid.", single_line_ok], 1), "must accept: {single_line_ok}");
+            assert!(
+                is_justified(&[&format!("{single_line_ok} // SAFETY: ptr is valid.")], 0),
+                "must accept trailing: {single_line_ok}"
+            );
         }
-        // 8. `ROOTS` includes `benches`.
+        // 2. Rust 2024 `ForeignItem::Verbatim` (`unsafe static`, `#[unsafe(link_name)] safe fn`),
+        //    `ForeignItem::Macro`, `Type::Macro`, and `Pat::Macro` are never silently dropped:
+        let rust2024_foreign_bad = [
+            "// SAFETY: extern block ABI matches C.",
+            "unsafe extern \"C\" {",
+            "    pub unsafe static FOO: i32;",
+            "    #[unsafe(link_name = \"evil\")]",
+            "    pub safe fn bar();",
+            "    my_mac!(unsafe fn hidden());",
+            "}",
+        ];
+        assert!(is_justified(&rust2024_foreign_bad, 1));
+        assert!(!is_justified(&rust2024_foreign_bad, 2));
+        assert!(!is_justified(&rust2024_foreign_bad, 3));
+        assert!(!is_justified(&rust2024_foreign_bad, 5));
+        let rust2024_foreign_ok = [
+            "// SAFETY: extern block ABI matches C.",
+            "unsafe extern \"C\" {",
+            "    // SAFETY: static symbol is valid.",
+            "    pub unsafe static FOO: i32;",
+            "    // SAFETY: link name matches C symbol.",
+            "    #[unsafe(link_name = \"ok\")]",
+            "    pub safe fn bar();",
+            "}",
+        ];
+        assert!(is_justified(&rust2024_foreign_ok, 3));
+        assert!(is_justified(&rust2024_foreign_ok, 5));
+        assert!(!is_justified(&["type F = my_mac!(unsafe fn());"], 0));
+        // 3. Same-line sibling call arguments inside multi-line call cannot share arg 0's SAFETY:
+        let same_line_call_args = ["foo(", "    // SAFETY: arg 0 only", "    a < b, b > a && unsafe { boom() },", ");"];
+        assert!(!is_justified(&same_line_call_args, 2));
+        let same_line_method_args =
+            ["obj.foo(", "    // SAFETY: arg 0 only", "    a < b, b > a && unsafe { boom() },", ");"];
+        assert!(!is_justified(&same_line_method_args, 2));
+        let multiline_call_ok = ["// SAFETY: ptr is valid.", "foo(", "    handle,", "    unsafe { *ptr },", ");"];
+        assert!(is_justified(&multiline_call_ok, 3));
+        let chained_method_above = [
+            "// SAFETY: ptr is valid for len bytes.",
+            "let x = self",
+            "    .reader",
+            "    .process(tag, unsafe { std::slice::from_raw_parts(ptr, len) });",
+        ];
+        assert!(is_justified(&chained_method_above, 3));
+        let chained_method_trailing = [
+            "let x = self",
+            "    .reader",
+            "    .process(tag, unsafe { std::slice::from_raw_parts(ptr, len) }); // SAFETY: ptr is valid.",
+        ];
+        assert!(is_justified(&chained_method_trailing, 2));
+
+        // `ROOTS` includes `benches`.
         assert!(ROOTS.contains(&"benches"));
     }
 

@@ -254,12 +254,6 @@ pub(crate) fn maybe_rollover_wal_with(
     if !at_ground || !sess.pending_wal_rollover {
         return;
     }
-    if sess.wal_images_gen != sess.machine.vt().generations().images {
-        sync_wal_image_blobs(sess, image_store, wal_reaper);
-        if sess.wal_images_gen != sess.machine.vt().generations().images {
-            return;
-        }
-    }
     // Load `completed_blob_seq` BEFORE draining `refused_live_blobs` (matching the worker's
     // Release order: record refusal -> store `completed_blob_seq`) so any blob with
     // `seq <= completed` that was refused is guaranteed to be removed from `wal_written_blobs`.
@@ -268,6 +262,10 @@ pub(crate) fn maybe_rollover_wal_with(
     if !sess.wal.as_ref().is_some_and(&mut can_accept) {
         return;
     }
+    // `capture` populates `kf.referenced_blobs()` (syncing any newly placed images into
+    // `ImageStore`), and `start_segment_with_blobs` bundles every unconfirmed referenced blob
+    // atomically in a single queue charge without double-charging `queued_bytes` via a separate
+    // pre-rollover `sync_wal_image_blobs`.
     let kf = capture(&sess.machine, abi_hash);
     let kf_refs = kf.referenced_blobs();
     let (missing_blobs, missing_hashes) =
@@ -278,6 +276,8 @@ pub(crate) fn maybe_rollover_wal_with(
         let seq = wal.blob_write_seq();
         sess.wal_has_segment = true;
         sess.pending_wal_rollover = false;
+        sess.wal_images_gen = sess.machine.vt().generations().images;
+        sess.wal_blob_retry_needed = false;
         // `start_segment_with_blobs` writes `missing_blobs` after sealing the previous active
         // segment and sweeps any blob absent from retained keyframes' `referenced_blobs()`.
         for h in missing_hashes {

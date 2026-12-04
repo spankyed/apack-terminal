@@ -194,17 +194,17 @@ fn rejects_mutable_logic_inside_windows_blocks_bitwise_ops_and_match_guards() {
         ("fn f(x: i32, y: u32) -> u32 {\n    #[cfg(windows)]\n    let n = x as u32 + y;\n    n\n}\n", "arithmetic"),
         ("fn f(x: i32, m: u32) -> u32 {\n    #[cfg(windows)]\n    let n = x as u32 & m;\n    n\n}\n", "bitwise AND"),
         (
-            "fn f(x: i32, limit: usize) {\n    #[cfg(windows)]\n    { let _ = x as usize < limit; }\n}\n",
+            "fn f(x: i32, limit: usize) {\n    #[cfg(windows)]\n    { let _ = (x as usize) < limit; }\n}\n",
             "comparison operator `<`",
         ),
         ("fn f(n: usize) -> bool {\n    #[cfg(windows)]\n    { MAX_LEN < n }\n}\n", "comparison operator `<`"),
         ("fn f(n: usize) -> bool {\n    #[cfg(windows)]\n    { MAX_LEN > n }\n}\n", "comparison operator `>`"),
         (
-            "fn f(x: i32, a: usize) -> bool {\n    #[cfg(windows)]\n    { x as usize < a >> 1 }\n}\n",
+            "fn f(x: i32, a: usize) -> bool {\n    #[cfg(windows)]\n    { (x as usize) < (a >> 1) }\n}\n",
             "comparison operator `<`",
         ),
         (
-            "fn f(x: i32, a: usize, b: usize) -> (bool, bool) {\n    #[cfg(windows)]\n    { (x as usize < a, b > 0) }\n}\n",
+            "fn f(x: i32, a: usize, b: usize) -> (bool, bool) {\n    #[cfg(windows)]\n    { ((x as usize) < a, b > 0) }\n}\n",
             "comparison operator `<`",
         ),
         ("fn f() {\n    #[cfg(windows)]\n    foo(|Foo { x }| bar(x + 1), |y| y);\n}\n", "arithmetic/bitwise operator"),
@@ -540,4 +540,122 @@ fn audit10_cfg_attr_struct_lit_constructor_include_and_labeled_test_block() {
         "labeled #[cfg(test)] block must not mask next cfg(windows): {:?}",
         res.violations
     );
+
+    // 5. Pit-of-success `syn` AST regression suite (PR #145 Review #4):
+    // (a) Rust 1.88+ `cfg(false)` / `cfg(true)` boolean predicates:
+    for cfg_bool_bypass in [
+        "#[cfg_attr(not(windows), cfg(false))]\npub fn hidden_win_fn(x: usize) -> usize { x + 1 }\n",
+        "#![cfg_attr(not(windows), cfg(false))]\npub fn hidden_inner_win_fn(x: usize) -> usize { x + 1 }\n",
+        "#[cfg(any(windows, false))]\npub fn hidden_any_false(x: usize) -> usize { x + 1 }\n",
+        "#[cfg(not(all(unix, true)))]\npub fn hidden_not_all_true(x: usize) -> usize { x + 1 }\n",
+    ] {
+        let r = scan_source("crates/demo/src/lib.rs", cfg_bool_bypass);
+        assert_eq!(r.violations.len(), 1, "cfg(true/false) bypass must be rejected:\n{cfg_bool_bypass}");
+    }
+    // (b) Inline `const { ... }` blocks and nested `const` items:
+    for const_bypass in [
+        "fn f() -> u32 {\n    #[cfg(windows)]\n    const { if 1 > 0 { 1 + 2 } else { 3 } }\n}\n",
+        "fn g(a: u32, b: u32) -> u32 {\n    #[cfg(windows)]\n    {\n        const { () }\n        {\n            let mut x = a;\n            if x > b { x += 1; }\n            x\n        }\n    }\n}\n",
+        "fn h(x: usize) -> usize {\n    #[cfg(windows)]\n    {\n        const WIN_OP: fn(usize) -> usize = |n| if n > 0 { n + 1 } else { 0 };\n        WIN_OP(x)\n    }\n}\n",
+    ] {
+        let r = scan_source("crates/demo/src/lib.rs", const_bypass);
+        assert_eq!(r.violations.len(), 1, "const block/item bypass must be rejected:\n{const_bypass}");
+    }
+    // (c) `#[cfg(test)]` on `unsafe { ... }`, `async { ... }`, `const { ... }`, or braced macro
+    //     invocations (`thread_local! { ... }`) must NEVER swallow following `#[cfg(windows)]` code:
+    for test_skip_case in [
+        "#[cfg(test)]\nthread_local! {\n    static X: u32 = 0;\n}\n#[cfg(windows)]\npub fn hidden_win_logic(x: usize) -> usize { x + 1 }\n",
+        "fn f(x: u32) {\n    #[cfg(test)]\n    unsafe { let _ = x; }\n    #[cfg(windows)]\n    if x > 0 { drop(x); }\n}\n",
+        "fn f(x: u32) {\n    #[cfg(test)]\n    const { let _ = 1; }\n    #[cfg(windows)]\n    if x > 0 { drop(x); }\n}\n",
+        "fn f(x: u32) {\n    #[cfg(test)]\n    let _ = async move { let _ = x; };\n    #[cfg(windows)]\n    if x > 0 { drop(x); }\n}\n",
+    ] {
+        let r = scan_source("crates/demo/src/lib.rs", test_skip_case);
+        assert_eq!(
+            r.violations.len(),
+            1,
+            "#[cfg(test)] construct must not swallow next cfg(windows):\n{test_skip_case}"
+        );
+    }
+    // (d) Enum discriminant struct literal, const-generic default, and macro token poisoning:
+    for type_def_bypass in [
+        "#[repr(u32)]\nenum E {\n    A = S {\n        #[cfg(windows)]\n        val: if 1 > 0 { 1 + 2 } else { 3 },\n    }.val,\n}\n",
+        "struct S<const N: usize = S2 { #[cfg(windows)] val: if 1 > 0 { 1 + 2 } else { 3 } }.val>;\n",
+        "fn f(a: u32, b: u32) -> Pair {\n    let (_, p) = (stringify!(struct X), Pair {\n        #[cfg(windows)]\n        val: if a > b { a + 1 } else { b },\n    });\n    p\n}\n",
+        "fn g(a: u32, b: u32) -> Option<u32> {\n    let (_, r) = (stringify!(enum X), {\n        #[cfg(windows)]\n        Some(if a > b { a + 1 } else { b })\n    });\n    r\n}\n",
+    ] {
+        let r = scan_source("crates/demo/src/lib.rs", type_def_bypass);
+        assert_eq!(r.violations.len(), 1, "type-def confusion bypass must be rejected:\n{type_def_bypass}");
+    }
+    // (e) Lifetime-annotated return/cast types (`impl Send + 'static + Sync`, `&'static (dyn Send + Sync)`) must NOT false-positive:
+    let lifetime_types = concat!(
+        "fn f() {\n",
+        "    #[cfg(windows)]\n",
+        "    let _cb = || -> impl Send + 'static + Sync { win_fn() };\n",
+        "    #[cfg(windows)]\n",
+        "    let _cb2 = || -> &'static (dyn Send + Sync) { win_fn() };\n",
+        "}\n",
+    );
+    let r = scan_source("crates/demo/src/lib.rs", lifetime_types);
+    assert!(r.violations.is_empty(), "lifetime-annotated types must pass: {:?}", r.violations);
+
+    // 6. Pit-of-success verifier regression suite (Findings 4–7):
+    // (a) Inner `#![cfg(windows)]` inside `impl` methods and `trait` default methods:
+    for inner_method_bypass in [
+        "struct Foo;\nimpl Foo {\n    fn sneaky(x: usize) -> usize {\n        #![cfg(windows)]\n        x + 1\n    }\n}\n",
+        "trait Bar {\n    fn sneaky(x: usize) -> usize {\n        #![cfg(windows)]\n        x + 1\n    }\n}\n",
+    ] {
+        let r = scan_source("crates/demo/src/lib.rs", inner_method_bypass);
+        assert_eq!(r.violations.len(), 1, "inner #![cfg(windows)] in method must be rejected:\n{inner_method_bypass}");
+    }
+    // (b) `#[cfg(windows)]` on `Struct`/`Union`/`Enum`/`Trait`/`Type`/`Field` with const-generic
+    //     defaults, `Type::Array` lengths, or `TraitItem::Macro(include!)`:
+    for decl_logic_bypass in [
+        "#[cfg(windows)]\nstruct S<const N: usize = { if 1 > 0 { 1 + 2 } else { 3 } }>;\n",
+        "#[cfg(windows)]\nstruct Buf([u8; if 1 > 0 { 1 + 2 } else { 3 }]);\n",
+        "#[cfg(windows)]\ntype WinBuf = [u8; if 1 > 0 { 1 + 2 } else { 3 }];\n",
+        "#[cfg(windows)]\ntrait WinTrait {\n    include!(\"win_secret.rs\");\n}\n",
+        "#[cfg(windows)]\ntrait WinTrait2<const N: usize = { if 1 > 0 { 1 + 2 } else { 3 } }> {}\n",
+        "struct S {\n    #[cfg(windows)]\n    buf: [u8; if 1 > 0 { 1 + 2 } else { 3 }],\n}\n",
+    ] {
+        let r = scan_source("crates/demo/src/lib.rs", decl_logic_bypass);
+        assert_eq!(r.violations.len(), 1, "decl-level mutable logic must be rejected:\n{decl_logic_bypass}");
+    }
+    // (c) External `mod` inside `#[cfg(windows)] { ... }` block:
+    let block_ext_mod =
+        "fn f() {\n    #[cfg(windows)]\n    {\n        #[path = \"win_secret.rs\"]\n        mod secret;\n    }\n}\n";
+    let r = scan_source("crates/demo/src/lib.rs", block_ext_mod);
+    assert_eq!(r.violations.len(), 1, "external mod in cfg(windows) block must be rejected: {:?}", r.violations);
+
+    // (d) Inline `#[cfg(windows)] mod sub { mod unlisted; }` inside an allowlisted `.cargo/windows-only` file:
+    let tmp2 = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp2.path().join(".cargo")).unwrap();
+    std::fs::create_dir_all(tmp2.path().join("src")).unwrap();
+    std::fs::create_dir_all(tmp2.path().join("crates/demo/src/win/sub")).unwrap();
+    std::fs::write(tmp2.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(tmp2.path().join("crates/demo/src/lib.rs"), "#[cfg(windows)]\nmod win;\n").unwrap();
+    std::fs::write(
+        tmp2.path().join("crates/demo/src/win.rs"),
+        "#![cfg(windows)]\n#[cfg(windows)]\nmod sub {\n    mod unlisted;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(tmp2.path().join("crates/demo/src/win/sub/unlisted.rs"), "pub fn f(x: u32) -> u32 { x + 1 }\n")
+        .unwrap();
+    std::fs::write(tmp2.path().join(".cargo/windows-only"), "crates/demo/src/win.rs\n").unwrap();
+    let err = check(tmp2.path()).unwrap_err();
+    assert!(err.contains("win/sub/unlisted.rs"), "nested mod inside allowlisted file must fail: {err}");
+
+    // (e) Inherited enclosing `#[cfg(...)]` clauses into nested scopes:
+    for inherited_bypass in [
+        "#[cfg(not(test))]\nmod prod {\n    #[cfg(any(test, windows))]\n    pub fn sneaky(x: usize) -> usize { x + 1 }\n}\n",
+        "#![cfg(not(test))]\n#[cfg(any(test, windows))]\npub fn sneaky(x: usize) -> usize { x + 1 }\n",
+        "#[cfg(not(test))]\nimpl Foo {\n    #[cfg(any(test, windows))]\n    pub fn sneaky(x: usize) -> usize { x + 1 }\n}\n",
+        "#[cfg(any(test, windows))]\nmod m {\n    #![cfg(not(test))]\n    pub fn sneaky(x: usize) -> usize { x + 1 }\n}\n",
+    ] {
+        let r = scan_source("crates/demo/src/lib.rs", inherited_bypass);
+        assert_eq!(r.violations.len(), 1, "inherited cfg bypass must be rejected:\n{inherited_bypass}");
+    }
+    // Enclosing `#[cfg(unix)]` makes nested `#[cfg(windows)]` dead on all platforms (not Windows-only):
+    let unix_then_win =
+        "#[cfg(unix)]\nmod u {\n    #[cfg(windows)]\n    pub fn unreachable(x: usize) -> usize { x + 1 }\n}\n";
+    assert!(scan_source("crates/demo/src/lib.rs", unix_then_win).violations.is_empty());
 }

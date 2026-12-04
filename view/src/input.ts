@@ -58,6 +58,16 @@ export interface FieldAppearance {
   readonly background: string
 }
 
+/** Matches any C0 or C1 control character (same range as `isControl`). */
+const CONTROL_CHARS_RE = /[\x00-\x1f\x7f-\x9f]/
+
+/**
+ * `InputEvent.inputType` values permitted to send directly via `sendText` when free of control
+ * characters; all other insertion types (`insertFromDrop`, `insertFromPaste`, `insertFromYank`,
+ * `insertReplacementText`, etc.) fail closed through `options.paste`.
+ */
+const DIRECT_INPUT_TYPES = new Set(['', 'insertText', 'insertCompositionText'])
+
 /** Whether a string is a control character, which no key types */
 function isControl(character: string): boolean {
   const point = character.codePointAt(0) ?? 0
@@ -306,12 +316,12 @@ export class Input {
   }
 
   /**
-   * Routes drop/paste insertions and any text carrying newlines or ESC (`\r`, `\n`, `\x1b`)
-   * through `options.paste` so bracketed paste and `confirmPaste` can never be bypassed via raw
-   * `sendText` (`Audit-10 #12`).
+   * Routes non-typing insertions and any text carrying C0/C1 control characters (`\x00-\x1f`,
+   * `\x7f-\x9f`, including `\r`, `\n`, `\x1b`, C1 CSI `\u009b`, etc.) through `options.paste` so
+   * bracketed paste and `confirmPaste` can never be bypassed via raw `sendText` (`Audit-10 #12`).
    */
   private sendOrPaste(text: string, forcePaste = false): void {
-    if (forcePaste || /[\r\n\x1b]/.test(text)) {
+    if (forcePaste || CONTROL_CHARS_RE.test(text)) {
       this.options.paste(text)
       return
     }
@@ -348,9 +358,7 @@ export class Input {
     this.clearKeyText()
     if (sent === '') return
     const inputType = (event as InputEvent).inputType ?? ''
-    const forcePaste = inputType === 'insertFromDrop'
-      || inputType === 'insertFromPaste'
-      || inputType === 'insertFromPasteAsQuotation'
+    const forcePaste = !DIRECT_INPUT_TYPES.has(inputType)
     this.sendOrPaste(sent, forcePaste)
   }
 

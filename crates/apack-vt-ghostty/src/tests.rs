@@ -4188,6 +4188,7 @@ fn audit10_vt_snapshot_kitty_caps_continuations_cmd_differentials_and_probe_quer
         b"\x1b[1;2\x1b_Ga=t,f=32,s=1,v=1,q=2;".as_slice(),
         b"\x1b\x9fGa=t,f=32,s=1,v=1,q=2;".as_slice(),
         b"\x1b_Gfirst\x1b\x9fGa=t,f=32,s=1,v=1,q=2;".as_slice(),
+        b"\x1b\x7f_Ga=t,f=32,s=1,v=1,q=2;".as_slice(),
     ] {
         let mut mid = mk_vt();
         mid.feed(open, &mut ev);
@@ -4202,25 +4203,41 @@ fn audit10_vt_snapshot_kitty_caps_continuations_cmd_differentials_and_probe_quer
             "mid-Kitty snapshot with stripped trailer must still track committed image for {open:?}"
         );
     }
-    // Direct unit checks for `derive_continuation_kitty_state` (APC/SOS/PM 7-bit & 8-bit, double ESC,
-    // passed-over bytes, CAN/SUB/C1/trailing-ESC exits, non-ground prefixes).
+    // Direct oracle checks for `derive_continuation_kitty_state` (matches libghostty-vt VT500
+    // semantics: C1 at ground/OSC/DCS is UTF-8/content, C1 inside escape/CSI opens APC, DEL in
+    // escape preserves escape state, passed-over bytes, CAN/SUB/C1/ST exits).
     assert_eq!(derive_continuation_kitty_state(b"").0, ApcState::Outside);
     assert_eq!(derive_continuation_kitty_state(b"\x1b[1;2").0, ApcState::Outside);
+    assert_eq!(derive_continuation_kitty_state(b"\xf0\x9f").0, ApcState::Outside);
+    assert_eq!(derive_continuation_kitty_state(b"\x9f").0, ApcState::Outside);
+    assert_eq!(derive_continuation_kitty_state(b"\x98").0, ApcState::Outside);
+    assert_eq!(derive_continuation_kitty_state(b"\x9e").0, ApcState::Outside);
+    assert_eq!(derive_continuation_kitty_state(b"\x1b]0;\xc3\x9fGa=t,i=1,m=1;").0, ApcState::Outside);
+    assert_eq!(derive_continuation_kitty_state(b"\x1bPq\xc3\x9fGa=t,i=1;").0, ApcState::Outside);
+    assert_eq!(derive_continuation_kitty_state(b"\x1b_Ga=t;\x9d0;\xc3\x9fGa=t;").0, ApcState::Outside);
     assert_eq!(derive_continuation_kitty_state(b"\x1b_").0, ApcState::Opened);
-    assert_eq!(derive_continuation_kitty_state(b"\x9f").0, ApcState::Opened);
-    assert_eq!(derive_continuation_kitty_state(b"\x98").0, ApcState::Opened);
-    assert_eq!(derive_continuation_kitty_state(b"\x9e").0, ApcState::Opened);
+    assert_eq!(derive_continuation_kitty_state(b"\x1b[1;\x9f").0, ApcState::Opened);
+    assert_eq!(derive_continuation_kitty_state(b"\x1b[1;\x98").0, ApcState::Opened);
+    assert_eq!(derive_continuation_kitty_state(b"\x1b[1;\x9e").0, ApcState::Opened);
     assert_eq!(derive_continuation_kitty_state(b"\x1b_\x9fG").0, ApcState::Kitty);
     assert_eq!(derive_continuation_kitty_state(b"\x1b_XGa=t,i=7;").0, ApcState::Other);
     let (other_apc, other_cmd) = derive_continuation_kitty_state(b"\x1b_Xa=t,i=7;");
     assert_eq!(other_apc, ApcState::Other);
     assert_eq!(other_cmd.encode(), KittyCmd::default().encode());
-    assert_eq!(ok_dst.continuation_buf_for_test(), Some(Vec::new()));
+    assert_eq!(ok_dst.continuation_buf_for_test(4096), Some(Vec::new()));
     let mut mid_probe = mk_vt();
-    mid_probe.feed(b"\x1b_Ga=t;", &mut ev);
-    assert!(
-        mid_probe.continuation_buf_for_test().is_some_and(|b| !b.is_empty()),
-        "mid-APC terminal must return Some(non-empty) continuation bytes"
+    mid_probe.feed(b"\x1b_Ga=t,i=1;", &mut ev);
+    let cont_full = mid_probe.continuation_buf_for_test(4096).expect("full continuation fits");
+    assert_eq!(cont_full, b"\x1b_Ga=t,i=1;");
+    assert_eq!(
+        mid_probe.continuation_buf_for_test(cont_full.len()),
+        Some(cont_full.clone()),
+        "exact max_bytes == written must succeed"
+    );
+    assert_eq!(
+        mid_probe.continuation_buf_for_test(cont_full.len() - 1),
+        None,
+        "written > max_bytes must return None instead of zero-filled bytes"
     );
     assert_eq!(derive_continuation_kitty_state(b"\x1b_Ga=t,i=7;\x1b").0, ApcState::Outside);
     assert_eq!(derive_continuation_kitty_state(b"\x1b_Ga=t,i=7;\x18").0, ApcState::Outside);
@@ -4228,6 +4245,9 @@ fn audit10_vt_snapshot_kitty_caps_continuations_cmd_differentials_and_probe_quer
     assert_eq!(derive_continuation_kitty_state(b"\x1b_Ga=t,i=7;\x9c").0, ApcState::Outside);
     assert_eq!(derive_continuation_kitty_state(b"\x1b_Ga=t,i=7;\x9b1;2").0, ApcState::Outside);
     assert_eq!(derive_continuation_kitty_state(b"\x1b_Ga=t,i=7;\x9d0;title").0, ApcState::Outside);
+    let (apc_del, cmd_del) = derive_continuation_kitty_state(b"\x1b\x7f_Ga=t,i=7;");
+    assert_eq!(apc_del, ApcState::Kitty);
+    assert_eq!(cmd_del.outcome(), KittyCmdOutcome::FinalTransmit { id: 7, is_frame: false });
     let (apc_double_esc, cmd_double_esc) = derive_continuation_kitty_state(b"\x1b\x1b_Ga=t,i=7;");
     assert_eq!(apc_double_esc, ApcState::Kitty);
     assert_eq!(cmd_double_esc.outcome(), KittyCmdOutcome::FinalTransmit { id: 7, is_frame: false });
@@ -4273,6 +4293,17 @@ fn audit10_vt_snapshot_kitty_caps_continuations_cmd_differentials_and_probe_quer
     vt_ia.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=a,q=2;{px}\x1b\\").as_bytes(), &mut ev);
     assert_eq!(vt_ia.stored_images_tracked(), 1, "repeated i=a overwrites must deduplicate");
     assert_eq!(vt_ia.kitty_transfer_bytes(), 0, "i=a commit must reset kitty_transfer_bytes");
+    // 8-bit ST (`0x9c`) with `wait_ground && !at_ground` sets `APC_END | GROUND` in `stop.reached`
+    // and must still commit Kitty transfer tracking on the active screen.
+    let mut vt_c1 = mk_vt();
+    vt_c1.feed(b"\x1b[?1049h", &mut ev);
+    let mut c1_snap = vt_c1.export_snapshot(8 << 20).unwrap();
+    let c1_flags_idx = c1_snap.len() - crate::engine::KITTY_TRAILER_LEN + 16;
+    c1_snap[c1_flags_idx] |= 0b01; // abort_pending[0] = true -> wait_ground = true on alt screen
+    vt_c1.restore_snapshot(&c1_snap).unwrap();
+    vt_c1.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=7,q=2;{px}").as_bytes(), &mut ev);
+    vt_c1.feed(&[0x9c], &mut ev);
+    assert_eq!(vt_c1.stored_images_tracked(), 1, "8-bit ST (0x9c) with APC_END|GROUND must commit tracked Kitty image");
 
     // 3. Audit-10 #14: NamedImageProbe::is_query must follow libghostty-vt PIECE_BYTES=11 / multi-char key rules!
     assert!(NamedImageProbe::parse(b"Ga=q,t=f;AA==\x1b\\\x1b_".to_vec()).unwrap().is_query());
@@ -4289,4 +4320,24 @@ fn audit10_vt_snapshot_kitty_caps_continuations_cmd_differentials_and_probe_quer
         !NamedImageProbe::parse(b"Ga=q,i=9999999999;AA==\x1b\\\x1b_".to_vec()).unwrap().is_query(),
         "refused query header must not report is_query=true"
     );
+
+    // 4. `read_decoder_u32` returns Ok(0) on NO_VALUE ONLY when `allow_no_value == true`,
+    //    and propagates NO_VALUE as Err when `allow_no_value == false`.
+    let mut raw_dec = std::ptr::null_mut();
+    // SAFETY: `raw_dec` is a valid out-pointer and `ghostty_snapshot_decoder_new_buf` uses the default allocator with empty input.
+    let new_res = unsafe {
+        ghostty_vt_rs_sys::ghostty_snapshot_decoder_new_buf(std::ptr::null(), &raw mut raw_dec, std::ptr::null(), 0)
+    };
+    assert_eq!(new_res, ghostty_vt_rs_sys::Result::SUCCESS);
+    assert_eq!(
+        crate::engine::read_decoder_u32(raw_dec, ghostty_vt_rs_sys::SnapshotDecoderData::KITTY_IMAGES_ALTERNATE, true)
+            .expect("NO_VALUE is allowed when allow_no_value is true"),
+        0
+    );
+    let err =
+        crate::engine::read_decoder_u32(raw_dec, ghostty_vt_rs_sys::SnapshotDecoderData::KITTY_IMAGES_ALTERNATE, false)
+            .expect_err("NO_VALUE must fail when allow_no_value is false");
+    assert_eq!(err.code, ghostty_vt_rs_sys::Result::NO_VALUE);
+    // SAFETY: `raw_dec` was allocated by `ghostty_snapshot_decoder_new_buf` above and is freed once here.
+    unsafe { ghostty_vt_rs_sys::ghostty_snapshot_decoder_free(raw_dec) };
 }

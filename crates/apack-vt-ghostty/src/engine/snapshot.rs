@@ -22,62 +22,96 @@ use super::{ApcState, CURSOR_BLINK_MODE, CallbackState, GhosttyEngine, KittyCmd}
 const CONTINUATION_MAX_BYTES: usize = 4096;
 
 /// Derives authoritative `(ApcState, KittyCmd)` from a restored terminal's retained continuation
-/// bytes so a missing or forged [`KittyTrailer`] can never hide an open Kitty APC/SOS/PM
-/// continuation (`Audit-10 #1`).
+/// bytes by feeding `cont` through `libghostty-vt`'s own `ghostty_terminal_vt_write_until`
+/// boundary state machine on a tiny `1x1` scratch terminal (zero scrollback, images disabled).
+///
+/// Running `libghostty-vt` directly eliminates any shadow VT500 parser differential across C0/C1,
+/// UTF-8, OSC, DCS, ESC, and APC/SOS/PM transitions. Empty continuations (~99.9% of snapshots)
+/// return immediately without allocating a scratch terminal.
 pub(crate) fn derive_continuation_kitty_state(cont: &[u8]) -> (ApcState, KittyCmd) {
+    if cont.is_empty() {
+        return (ApcState::Outside, KittyCmd::default());
+    }
+    let mut scratch: sys::Terminal = std::ptr::null_mut();
+    // SAFETY: `scratch` is a valid out-pointer; freed unconditionally before returning.
+    let new_res = unsafe { sys::ghostty_terminal_new(std::ptr::null(), &raw mut scratch, 1, 1) };
+    if new_res != sys::Result::SUCCESS {
+        return (ApcState::Outside, KittyCmd::default());
+    }
+    let image_limit: u64 = 0;
+    // SAFETY: `scratch` is live and `KITTY_IMAGE_STORAGE_LIMIT` takes `const uint64_t *`.
+    unsafe {
+        let _ = sys::ghostty_terminal_set(
+            scratch,
+            sys::TerminalOption::KITTY_IMAGE_STORAGE_LIMIT,
+            (&raw const image_limit).cast(),
+        );
+    }
+
+    let boundaries = sys::TerminalBoundary::APC_START | sys::TerminalBoundary::APC_END;
     let mut apc = ApcState::Outside;
     let mut cmd = KittyCmd::default();
-    let mut esc = false;
-    for &b in cont {
-        if esc {
-            esc = b == 0x1b;
-            if matches!(b, b'_' | b'X' | b'^' | 0x98 | 0x9e | 0x9f) {
-                apc = ApcState::Opened;
+    let mut rest = cont;
+    while !rest.is_empty() {
+        let mut cmd_offset = 0usize;
+        if apc == ApcState::Opened
+            && let Some(pos) = rest.iter().position(|&b| !super::is_apc_passed_over(b))
+        {
+            if rest[pos] == b'G' {
+                apc = ApcState::Kitty;
                 cmd.reset();
+                cmd_offset = pos + 1;
+            } else {
+                apc = ApcState::Other;
             }
-            continue;
         }
-        match apc {
-            ApcState::Outside => match b {
-                0x1b => esc = true,
-                0x98 | 0x9e | 0x9f => {
-                    apc = ApcState::Opened;
-                    cmd.reset();
-                }
-                _ => {}
-            },
-            ApcState::Opened | ApcState::Kitty | ApcState::Other => match b {
-                0x1b => {
-                    apc = ApcState::Outside;
-                    cmd.reset();
-                    esc = true;
-                }
-                0x18 | 0x1a | 0x80..=0x97 | 0x99..=0x9d => {
-                    apc = ApcState::Outside;
-                    cmd.reset();
-                }
-                b if super::is_apc_passed_over(b) => {}
-                b'G' if apc == ApcState::Opened => {
-                    apc = ApcState::Kitty;
-                }
-                _ if apc == ApcState::Opened => {
-                    apc = ApcState::Other;
-                }
-                b if apc == ApcState::Kitty => {
-                    cmd.feed(&[b]);
-                }
-                _ => {}
-            },
+        let region = apc;
+        let mut stop =
+            sys::TerminalWriteStop { size: std::mem::size_of::<sys::TerminalWriteStop>(), ..Default::default() };
+        // SAFETY: `scratch` is live, `rest` outlives the call, and `stop` is sized.
+        let res = unsafe {
+            sys::ghostty_terminal_vt_write_until(scratch, rest.as_ptr(), rest.len(), boundaries, &raw mut stop)
+        };
+        let consumed = match res {
+            sys::Result::SUCCESS => stop.consumed.clamp(1, rest.len()),
+            sys::Result::NO_VALUE => rest.len(),
+            _ => break,
+        };
+        if region == ApcState::Kitty
+            && let Some(hdr) = rest.get(cmd_offset..consumed)
+        {
+            cmd.feed(hdr);
         }
+        if res == sys::Result::SUCCESS {
+            if (stop.reached & sys::TerminalBoundary::APC_START) != 0 {
+                apc = ApcState::Opened;
+            } else {
+                apc = ApcState::Outside;
+            }
+            cmd.reset();
+        }
+        rest = &rest[consumed..];
     }
+    // SAFETY: `scratch` was created by `ghostty_terminal_new` above and is freed once here.
+    unsafe { sys::ghostty_terminal_free(scratch) };
     (apc, cmd)
 }
 
-fn read_decoder_u32(decoder: sys::SnapshotDecoder, key: sys::SnapshotDecoderData::Type) -> u32 {
+pub(crate) fn read_decoder_u32(
+    decoder: sys::SnapshotDecoder,
+    key: sys::SnapshotDecoderData::Type,
+    allow_no_value: bool,
+) -> Result<u32, GhosttyError> {
     let mut val = 0u32;
-    // SAFETY: `decoder` is live after READY and `key` writes `uint32_t` (or returns `NO_VALUE`).
+    // SAFETY: `decoder` is live after READY and `key` writes `uint32_t` (or `NO_VALUE` when allowed).
     let res = unsafe { sys::ghostty_snapshot_decoder_get(decoder, key, (&raw mut val).cast()) };
-    if res == sys::Result::SUCCESS { val } else { 0 }
+    if res == sys::Result::SUCCESS {
+        Ok(val)
+    } else if allow_no_value && res == sys::Result::NO_VALUE {
+        Ok(0)
+    } else {
+        Err(GhosttyError { call: "ghostty_snapshot_decoder_get", code: res })
+    }
 }
 
 /// Ends the engine's trailer on a snapshot ([`KittyTrailer`]).
@@ -360,7 +394,13 @@ impl GhosttyEngine {
                 // Kitty APC/SOS/PM continuation (`Audit-10 #1`).
                 let (apc, cmd) = match read_continuation_buf(self.handle, CONTINUATION_MAX_BYTES) {
                     Some(cont) => derive_continuation_kitty_state(&cont),
-                    None => (if handle_at_ground(self.handle) { ApcState::Outside } else { trailer.apc }, trailer.cmd),
+                    None => {
+                        if handle_at_ground(self.handle) {
+                            (ApcState::Outside, KittyCmd::default())
+                        } else {
+                            (trailer.apc, trailer.cmd)
+                        }
+                    }
                 };
                 self.kitty = super::KittyTransfers {
                     apc,
@@ -473,8 +513,20 @@ impl GhosttyEngine {
             }
             return Err(GhosttyError { call: "restore_snapshot(grid_size)", code: sys::Result::INVALID_VALUE });
         };
-        let primary_imgs = read_decoder_u32(decoder, sys::SnapshotDecoderData::KITTY_IMAGES_PRIMARY);
-        let alt_imgs = read_decoder_u32(decoder, sys::SnapshotDecoderData::KITTY_IMAGES_ALTERNATE);
+        let (primary_imgs, alt_imgs) =
+            match read_decoder_u32(decoder, sys::SnapshotDecoderData::KITTY_IMAGES_PRIMARY, false).and_then(|p| {
+                read_decoder_u32(decoder, sys::SnapshotDecoderData::KITTY_IMAGES_ALTERNATE, true).map(|a| (p, a))
+            }) {
+                Ok(counts) => counts,
+                Err(err) => {
+                    // SAFETY: freeing both decoder and handle on decoder query failure.
+                    unsafe {
+                        sys::ghostty_snapshot_decoder_free(decoder);
+                        sys::ghostty_terminal_free(new_handle);
+                    }
+                    return Err(err);
+                }
+            };
         let max_restored = self.max_stored_images.saturating_add(16).min(MAX_TRAILER_STORED_IDS);
         if usize::try_from(primary_imgs).unwrap_or(usize::MAX) > max_restored
             || usize::try_from(alt_imgs).unwrap_or(usize::MAX) > max_restored

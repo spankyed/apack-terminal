@@ -993,8 +993,10 @@ impl GhosttyEngine {
                 // APC execution terminators (`0x1b` ESC or `0x9c` 8-bit ST) execute the command in
                 // `libghostty-vt`; `CAN (0x18)` / `SUB (0x1a)` / other C1 drops abort without executing.
                 self.kitty.apc = ApcState::Outside;
-                (region == ApcState::Kitty && matches!(stop.byte, 0x1b | 0x9c))
-                    .then(|| (screen, self.kitty.cmd.outcome()))
+                (region == ApcState::Kitty
+                    && (stop.reached & sys::TerminalBoundary::APC_END) == sys::TerminalBoundary::APC_END
+                    && matches!(stop.byte, 0x1b | 0x9c))
+                .then(|| (screen, self.kitty.cmd.outcome()))
             } else {
                 None
             };
