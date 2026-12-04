@@ -24,7 +24,7 @@ mod replay;
 mod tests;
 mod vt_budget;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 #[cfg(windows)]
 use std::sync::Condvar;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -76,7 +76,7 @@ pub(crate) use replay::restore_machine_from_slice;
 #[cfg(test)]
 pub(crate) use replay::{build_keyframe_engine, capture_keyframe, hydrate_slice_blobs};
 
-use images::PendingImageLoad;
+use images::{PendingImageFeed, PendingImageLoad};
 #[cfg(windows)]
 pub(crate) use lifecycle::EndingStep;
 pub(crate) use lifecycle::{End, Ending};
@@ -202,7 +202,7 @@ pub fn spawn_shard(
             fg_tx: Some(fg_tx),
             fg_worker: Some(fg_worker),
             fg_inflight: HashSet::new(),
-            fg_pending: HashMap::new(),
+            fg_pending: HashSet::new(),
             pty_inflight: Arc::new(AtomicUsize::new(0)),
             inflight_drained,
             sessions: HashMap::new(),
@@ -222,6 +222,7 @@ pub fn spawn_shard(
             tearing_down_all: false,
             detached_before_attach: HashSet::new(),
             in_flight_spawn: None,
+            in_flight_list: None,
         };
         // A panic is a bug in handling one input. It fails this shard alone (`ShardRunner::fail`):
         // aborting the process would also end every other shard's sessions, kept ones included.
@@ -292,7 +293,9 @@ pub(crate) struct LiveSession {
     image_ticket: u64,
     /// In-flight off-shard image read pausing PTY ingestion until completion or termination.
     pending_image: Option<PendingImageLoad>,
-    /// Unconsumed PTY bytes queued behind `pending_image` to preserve exact byte-stream ordering.
+    /// Loaded named-source inline image body being fed incrementally in Tier 1 under `vt_budget`.
+    pending_image_feed: Option<PendingImageFeed>,
+    /// Unconsumed PTY bytes queued behind `pending_image` / `pending_image_feed` to preserve order.
     pending_image_tail: Vec<u8>,
     /// Cached natural exit status deferred until any in-flight `pending_image` finishes.
     reaped_exit: Option<(Option<i32>, Option<String>)>,
@@ -417,10 +420,15 @@ impl LiveSession {
         !self.is_pty_paused() && self.vt_backlog.is_empty() && !self.vt_budget.exhausted(turn)
     }
 
+    /// `true` while the session is tearing down or draining final output after child exit.
+    pub(crate) fn is_draining_exit(&self) -> bool {
+        self.ending.is_some() || self.exit_drain.is_some() || self.reaped_exit.is_some()
+    }
+
     pub(crate) fn is_pty_paused(&self) -> bool {
         self.pending_image.is_some()
-            || (self.ending.is_none()
-                && self.exit_drain.is_none()
+            || self.pending_image_feed.is_some()
+            || (!self.is_draining_exit()
                 && (self.paused_by_stream || self.paused_by_raw_flow || self.paused_by_pty_inflight))
     }
 
@@ -482,7 +490,7 @@ pub(crate) struct ShardRunner {
     fg_tx: Option<mpsc::SyncSender<FgVerifyReq>>,
     fg_worker: Option<JoinHandle<()>>,
     fg_inflight: HashSet<SessionId>,
-    fg_pending: HashMap<SessionId, BTreeMap<String, (u64, String)>>,
+    fg_pending: HashSet<SessionId>,
     /// Shard-wide PTY-driven bytes in flight to the reactor ([`InflightCredit`]).
     pty_inflight: Arc<AtomicUsize>,
     /// Called by an [`InflightCredit`] released below a low-water mark: queues `PtyInflightDrained`.
@@ -509,6 +517,9 @@ pub(crate) struct ShardRunner {
     /// Tracks an in-flight `Spawn`/`Rewind` command so `fail()` can emit `SpawnOrRewindFailed`
     /// and an error reply if `handle_spawn`/`handle_rewind` panics before completing.
     in_flight_spawn: Option<(ConnId, RequestId, Option<Arc<ShardCmdPermit>>)>,
+    /// Tracks an in-flight `ListSessions` command so `fail()` can emit an empty `SessionListPart`
+    /// if building summaries panics before completing.
+    in_flight_list: Option<(u64, Option<Arc<ShardCmdPermit>>)>,
 }
 
 impl ShardRunner {
@@ -524,9 +535,10 @@ impl ShardRunner {
                 break;
             }
 
-            // Tier 1: recordings being replayed, then PTY output a session read but had no VT budget
-            // left to feed, before any new read.
+            // Tier 1: recordings being replayed, loaded named-source image bodies, then PTY output
+            // a session read but had no VT budget left to feed, before any new read.
             self.feed_replays();
+            self.feed_pending_images();
             self.feed_vt_backlogs();
 
             // Tier 1: Drain ready PTY output (round-robin, 256 KiB quantum per session) + PTY writes.
@@ -586,8 +598,11 @@ impl ShardRunner {
     pub(crate) fn compute_wait_timeout(&self, now_ms: TimestampMs) -> Duration {
         let mut timeout = Duration::from_secs(5);
         for sess in self.sessions.values() {
-            if (!sess.vt_backlog.is_empty() && !sess.is_pty_paused()) || sess.replay.is_some() {
-                // Output (or a recording) still waits to be fed: the next turn must come without waiting.
+            if (!sess.vt_backlog.is_empty() && !sess.is_pty_paused())
+                || sess.replay.is_some()
+                || sess.pending_image_feed.is_some()
+            {
+                // Output (or a recording / image body) still waits to be fed: the next turn must come without waiting.
                 return Duration::ZERO;
             }
             let pty_eof = match &sess.pty {
@@ -600,9 +615,9 @@ impl ShardRunner {
             timeout = timeout.min(shard_session_wait_timeout(
                 sess.machine.next_deadline(),
                 now_ms,
-                sess.ending.is_some()
-                    || sess.exit_drain.is_some()
-                    || (sess.machine.vt().at_ground()
+                sess.is_draining_exit()
+                    || (sess.pending_image_feed.is_none()
+                        && sess.machine.vt().at_ground()
                         && sess
                             .wal
                             .as_ref()
@@ -642,7 +657,8 @@ impl ShardRunner {
         // Connections whose next command reads a session still replaying a recording: it waits at
         // the head of their lane until the replay is over, so it never sees the screen part way.
         let mut held = HashSet::new();
-        for ran in 0..MAX_CLIENT_CMDS_PER_TURN {
+        let mut ran = 0usize;
+        while ran < MAX_CLIENT_CMDS_PER_TURN {
             if !self.running {
                 return;
             }
@@ -664,6 +680,7 @@ impl ShardRunner {
                 continue;
             }
             self.handle_cmd(cmd, permit);
+            ran += 1;
         }
     }
 
@@ -805,7 +822,9 @@ impl ShardRunner {
                 }
             }
             ShardCmd::ListSessions { list_id, conn: _ } => {
+                self.in_flight_list = Some((list_id, permit.clone()));
                 let sessions = self.sessions.values().map(LiveSession::summary).collect();
+                self.in_flight_list = None;
                 self.emit(ReactorEvent::SessionListPart { list_id, sessions, permit });
             }
             ShardCmd::TeardownNonKept { pinned } => {
@@ -845,9 +864,10 @@ impl ShardRunner {
                     self.fg_inflight.remove(&session_id);
                 }
                 let mut effects = Vec::new();
+                let now = now_monotonic_ms();
                 if let Some(sess) = self.sessions.get_mut(&session_id) {
                     for (id, changed, confirmed) in results {
-                        sess.machine.apply_status_confirmation(&id, changed, confirmed, &mut effects);
+                        sess.machine.apply_status_confirmation(&id, changed, confirmed, now, &mut effects);
                     }
                     self.apply_effects(session_id, effects);
                 }
@@ -875,6 +895,9 @@ impl ShardRunner {
         if let Some((conn, req_id, permit)) = self.in_flight_spawn.take() {
             self.emit(ReactorEvent::SpawnOrRewindFailed);
             self.send_error(conn, StreamId::CONTROL, req_id, ErrorCode::Busy, "shard failed", permit);
+        }
+        if let Some((list_id, permit)) = self.in_flight_list.take() {
+            self.emit(ReactorEvent::SessionListPart { list_id, sessions: Vec::new(), permit });
         }
         let ids: Vec<SessionId> = self.sessions.keys().copied().collect();
         for id in ids {

@@ -685,6 +685,16 @@ impl BrokerCore {
                     return;
                 };
                 if state.fin_received {
+                    self.fail_and_close(
+                        conn,
+                        StreamId::CONTROL,
+                        RequestId::PUSH,
+                        ErrorCode::Malformed,
+                        "unexpected bytes after FIN",
+                        CloseReason::ProtocolError,
+                        now,
+                        actions,
+                    );
                     return;
                 }
                 state.phase.decoder_mut().step(bytes)
@@ -693,7 +703,20 @@ impl BrokerCore {
                 Ok((consumed, None)) => {
                     bytes = &bytes[consumed..];
                 }
-                Ok((_, Some(DecodedFrame::Fin))) => {
+                Ok((consumed, Some(DecodedFrame::Fin))) => {
+                    if consumed < bytes.len() {
+                        self.fail_and_close(
+                            conn,
+                            StreamId::CONTROL,
+                            RequestId::PUSH,
+                            ErrorCode::Malformed,
+                            "unexpected bytes after FIN",
+                            CloseReason::ProtocolError,
+                            now,
+                            actions,
+                        );
+                        return;
+                    }
                     if let Some(state) = self.conns.get_mut(&conn) {
                         state.fin_received = true;
                     }

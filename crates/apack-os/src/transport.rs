@@ -732,12 +732,15 @@ pub fn prepare_detached_daemon(redirect_stderr: bool) {
 /// Reads and removes a secret environment variable from the process `environ` so spawned child
 /// shells cannot inherit the broker authentication secret.
 ///
+/// Returns `Option<std::ffi::OsString>` (via `std::env::var_os`) so even non-UTF-8 values are
+/// always stripped from `environ` and can be rejected fail-closed by the caller (`L3`).
+///
 /// # Safety
 /// Caller MUST invoke this strictly during single-threaded process startup before spawning any
 /// worker, signal, or transport threads (mutating process environment concurrently with other
 /// threads is undefined behavior on Unix).
-pub unsafe fn take_secret_env_at_startup(name: &str) -> Option<String> {
-    let val = std::env::var(name).ok();
+pub unsafe fn take_secret_env_at_startup(name: &str) -> Option<std::ffi::OsString> {
+    let val = std::env::var_os(name);
     if val.is_some() {
         // SAFETY: upheld by caller contract (single-threaded startup before spawning threads).
         unsafe { std::env::remove_var(name) };
@@ -1289,13 +1292,33 @@ mod tests {
     #[test]
     fn detached_command_and_take_secret_env_helpers() {
         const SECRET_VAR: &str = "APACK_TEST_PR6_SECRET_HELPER";
+        const BAD_UTF8_SECRET_VAR: &str = "APACK_TEST_L3_NON_UTF8_SECRET";
         const ISOLATED_CHILD_ENV: &str = "APACK_TEST_PR6_DETACHED_CHILD";
         if std::env::var_os(ISOLATED_CHILD_ENV).is_some() {
             // SAFETY: child runs with `--test-threads=1` on the main thread (single-threaded).
-            assert_eq!(unsafe { take_secret_env_at_startup(SECRET_VAR) }.as_deref(), Some("top-secret-42"));
+            let taken = unsafe { take_secret_env_at_startup(SECRET_VAR) };
+            assert_eq!(taken.as_deref(), Some(std::ffi::OsStr::new("top-secret-42")));
             assert!(std::env::var_os(SECRET_VAR).is_none());
             // SAFETY: still single-threaded inside `--test-threads=1` child.
             assert_eq!(unsafe { take_secret_env_at_startup(SECRET_VAR) }, None);
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                // L3: non-UTF-8 secret MUST still be returned as `Some(OsString)` and stripped from `environ`.
+                // SAFETY: still single-threaded inside `--test-threads=1` child.
+                let bad = unsafe { take_secret_env_at_startup(BAD_UTF8_SECRET_VAR) };
+                assert_eq!(bad.as_deref(), Some(std::ffi::OsStr::from_bytes(b"\xff\xfe")));
+                assert!(std::env::var_os(BAD_UTF8_SECRET_VAR).is_none());
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::ffi::OsStringExt;
+                // L3: ill-formed UTF-16 secret MUST still be returned as `Some(OsString)` and stripped.
+                // SAFETY: still single-threaded inside `--test-threads=1` child.
+                let bad = unsafe { take_secret_env_at_startup(BAD_UTF8_SECRET_VAR) };
+                assert_eq!(bad, Some(std::ffi::OsString::from_wide(&[0xD800])));
+                assert!(std::env::var_os(BAD_UTF8_SECRET_VAR).is_none());
+            }
             #[cfg(unix)]
             {
                 use std::io::Write as _;
@@ -1319,15 +1342,26 @@ mod tests {
         }
 
         let exe = std::env::current_exe().expect("current_exe");
-        let child_out = std::process::Command::new(exe)
-            .args([
-                "--exact",
-                "transport::tests::detached_command_and_take_secret_env_helpers",
-                "--test-threads=1",
-                "--nocapture",
-            ])
-            .env(ISOLATED_CHILD_ENV, "1")
-            .env(SECRET_VAR, "top-secret-42")
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args([
+            "--exact",
+            "transport::tests::detached_command_and_take_secret_env_helpers",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env(ISOLATED_CHILD_ENV, "1")
+        .env(SECRET_VAR, "top-secret-42");
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            cmd.env(BAD_UTF8_SECRET_VAR, std::ffi::OsStr::from_bytes(b"\xff\xfe"));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            cmd.env(BAD_UTF8_SECRET_VAR, std::ffi::OsString::from_wide(&[0xD800]));
+        }
+        let child_out = cmd
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())

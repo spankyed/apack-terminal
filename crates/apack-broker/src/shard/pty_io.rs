@@ -1,6 +1,7 @@
 //! Session effect dispatch, PTY read/write pumps, and Unix poller interest management.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use apack_core::broker::estimate_encoded_bytes;
@@ -25,6 +26,12 @@ use super::protocol::{FgVerifyReq, InflightCredit, ShardCmdPermit};
 use super::{LivePty, ReactorEvent, ShardRunner};
 #[cfg(unix)]
 use super::{PTY_READ_QUANTUM_BYTES, PTY_WRITE_CHUNK_BYTES};
+
+pub(super) enum ChargeInflight {
+    Charged(InflightCredit),
+    Shed,
+    NoSession,
+}
 
 impl ShardRunner {
     pub(super) fn apply_effects(&mut self, session_id: SessionId, effects: Vec<SessionEffect>) {
@@ -76,8 +83,10 @@ impl ShardRunner {
                     };
                     if req_id == RequestId::PUSH && hold.is_none() {
                         // Unsolicited: charged against the session's in-flight credit like raw output.
-                        match self.charge_inflight(session_id, estimate_encoded_bytes(&msg)) {
-                            Some(credit) => self.emit(ReactorEvent::PushEvent {
+                        // Terminal lifecycle events (`Exited` / `StreamClosed`) are never shed.
+                        let must_deliver = matches!(msg, BrokerMsg::Exited { .. } | BrokerMsg::StreamClosed { .. });
+                        match self.charge_inflight(session_id, estimate_encoded_bytes(&msg), must_deliver) {
+                            ChargeInflight::Charged(credit) => self.emit(ReactorEvent::PushEvent {
                                 conn,
                                 stream_id,
                                 attachment,
@@ -85,7 +94,8 @@ impl ShardRunner {
                                 msg,
                                 credit,
                             }),
-                            None => self.emit(ReactorEvent::SendMsg {
+                            ChargeInflight::Shed => {}
+                            ChargeInflight::NoSession => self.emit(ReactorEvent::SendMsg {
                                 conn,
                                 stream_id,
                                 attachment,
@@ -134,8 +144,8 @@ impl ShardRunner {
                 SessionEffect::ViewsDirty => {
                     views_dirty = true;
                 }
-                SessionEffect::VerifyForeground { id, changed, app } => {
-                    self.fg_pending.entry(session_id).or_default().insert(id, (changed, app));
+                SessionEffect::VerifyForeground { .. } => {
+                    self.fg_pending.insert(session_id);
                     fg_dirty = true;
                 }
                 SessionEffect::FetchImageBlob { conn, stream_id, attachment, req_id, blob, offset, max_bytes } => {
@@ -194,7 +204,7 @@ impl ShardRunner {
     }
 
     pub(super) fn flush_all_pending_fg_verify(&mut self) {
-        let pending_ids: Vec<SessionId> = self.fg_pending.keys().copied().collect();
+        let pending_ids: Vec<SessionId> = self.fg_pending.iter().copied().collect();
         for sid in pending_ids {
             self.flush_pending_fg_verify(sid);
         }
@@ -204,42 +214,60 @@ impl ShardRunner {
         if self.fg_inflight.contains(&session_id) {
             return;
         }
-        let Some(items_map) = self.fg_pending.remove(&session_id) else {
+        if !self.fg_pending.remove(&session_id) {
             return;
-        };
+        }
         let Some(sess) = self.sessions.get(&session_id) else {
             return;
         };
+        let items = sess.machine.pending_fg_verifications();
+        if items.is_empty() {
+            return;
+        }
         let pgid = match sess.pty.as_ref() {
             #[cfg(unix)]
             Some(LivePty::Unix { master, .. }) => master.foreground_pgid(),
             _ => None,
         };
-        // Dispatch all pending status verifications for `session_id` as one off-shard batch (one
-        // `argv_for_pid` lookup per session, zero hot-shard sysinfo blocking, and zero dropped slots).
+        // Dispatch all currently live pending status verifications (`<= MAX_STATUSES`) as one
+        // off-shard batch (one `argv_for_pid` lookup per session, bounded memory, zero hot-shard
+        // sysinfo blocking, and zero dropped slots).
         if let Some(tx) = &self.fg_tx {
-            let items: Vec<(String, u64, String)> =
-                items_map.iter().map(|(id, (changed, app))| (id.clone(), *changed, app.clone())).collect();
             match tx.try_send(FgVerifyReq { session_id, pgid, items }) {
                 Ok(()) => {
                     self.fg_inflight.insert(session_id);
                     return;
                 }
                 Err(std::sync::mpsc::TrySendError::Full(_)) => {
-                    // Retain in `fg_pending` and retry as soon as any in-flight verification completes;
-                    // never degrade a spoofed `app=` to `Confirmed::Unknown` under transient backpressure.
-                    self.fg_pending.insert(session_id, items_map);
+                    // Retain `session_id` in `fg_pending` and retry once any in-flight verification
+                    // finishes; never degrade a spoofed `app=` to `Confirmed::Unknown` under transient
+                    // backpressure, and never retain cleared/evicted status IDs off-table.
+                    self.fg_pending.insert(session_id);
                     return;
                 }
-                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {}
+                Err(std::sync::mpsc::TrySendError::Disconnected(req)) => {
+                    let results: Vec<(String, u64, apack_proto::types::Confirmed)> = req
+                        .items
+                        .into_iter()
+                        .map(|(id, changed, _)| (id, changed, apack_proto::types::Confirmed::Unknown))
+                        .collect();
+                    {
+                        let mut state = self.mailbox.lock().unwrap_or_else(|e| e.into_inner());
+                        state.push_back(
+                            super::ShardCmd::ForegroundVerified { session_id, results, from_worker: false },
+                            None,
+                        );
+                        state.woken = true;
+                    }
+                    self.self_wake.wake();
+                    return;
+                }
             }
         }
-        // Fallback ONLY when `fg_tx` is absent or disconnected: resolve as `Confirmed::Unknown`
-        // so `pending_verify` cannot deadlock a `WaitCondition::Status` waiter forever.
-        let results: Vec<(String, u64, apack_proto::types::Confirmed)> = items_map
-            .into_iter()
-            .map(|(id, (changed, _))| (id, changed, apack_proto::types::Confirmed::Unknown))
-            .collect();
+        // Fallback ONLY when `fg_tx` is absent: resolve as `Confirmed::Unknown` so
+        // `pending_verify` cannot deadlock a `WaitCondition::Status` waiter forever.
+        let results: Vec<(String, u64, apack_proto::types::Confirmed)> =
+            items.into_iter().map(|(id, changed, _)| (id, changed, apack_proto::types::Confirmed::Unknown)).collect();
         {
             let mut state = self.mailbox.lock().unwrap_or_else(|e| e.into_inner());
             state.push_back(super::ShardCmd::ForegroundVerified { session_id, results, from_worker: false }, None);
@@ -419,7 +447,7 @@ impl ShardRunner {
         let mut dispatch: Option<(Load, ImageRefusal, Vec<u8>)> = None;
 
         if let Some(sess) = self.sessions.get_mut(&session_id) {
-            if sess.pending_image.is_some() {
+            if sess.pending_image.is_some() || sess.pending_image_feed.is_some() {
                 sess.pending_image_tail.extend_from_slice(bytes);
                 return;
             }
@@ -472,6 +500,7 @@ impl ShardRunner {
                                 machine.on_vt_feed_with(now, wall, &mut effects, |vt, evs| vt.feed(input, evs));
                                 (input.len(), ())
                             });
+                            pace_with(&mut sess.vt_budget, passthrough.len());
                         }
                         if let Some(load) = maybe_load
                             && let Some(refusal) = probe_named_image_load(sess, &load, &mut effects)
@@ -534,7 +563,7 @@ impl ShardRunner {
         let has_raw_subs = self.sessions.get(&session_id).is_some_and(|s| !s.raw_output_subs.is_empty());
         if has_raw_subs
             && !bytes.is_empty()
-            && let Some(credit) = self.charge_inflight(session_id, bytes.len())
+            && let ChargeInflight::Charged(credit) = self.charge_inflight(session_id, bytes.len(), false)
         {
             self.emit(ReactorEvent::PublishRawOutput { session: session_id, bytes: bytes.to_vec(), credit });
         }
@@ -542,16 +571,33 @@ impl ShardRunner {
 
     /// Charges `bytes` of PTY-driven output to `session_id`'s and this shard's in-flight credit,
     /// pausing the session's PTY reads once either reaches its high-water mark. A session that is
-    /// ending is never paused: its exiting child must be able to drain the PTY.
-    pub(super) fn charge_inflight(&mut self, session_id: SessionId, bytes: usize) -> Option<InflightCredit> {
-        let sess = self.sessions.get_mut(&session_id)?;
+    /// draining exit (`ending` / `exit_drain` / `reaped_exit`) is never paused (so its exiting
+    /// child cannot wedge in kernel `ttydrain()`), and instead sheds excess non-terminal output
+    /// once either watermark would be exceeded so `reactor_tx` stays bounded and sibling sessions
+    /// are never starved (`H4`).
+    pub(super) fn charge_inflight(
+        &mut self,
+        session_id: SessionId,
+        bytes: usize,
+        must_deliver: bool,
+    ) -> ChargeInflight {
+        let Some(sess) = self.sessions.get_mut(&session_id) else {
+            return ChargeInflight::NoSession;
+        };
+        if !must_deliver && sess.is_draining_exit() {
+            let sess_bytes = sess.pty_inflight.load(Ordering::Acquire);
+            let shard_bytes = self.pty_inflight.load(Ordering::Acquire);
+            if super::should_pause_pty_inflight(sess_bytes.saturating_add(bytes), shard_bytes.saturating_add(bytes)) {
+                return ChargeInflight::Shed;
+            }
+        }
         let (credit, over) =
             InflightCredit::charge(bytes, &sess.pty_inflight, &self.pty_inflight, &self.inflight_drained);
-        if over && sess.ending.is_none() && !sess.paused_by_pty_inflight {
+        if over && !sess.is_draining_exit() && !sess.paused_by_pty_inflight {
             sess.paused_by_pty_inflight = true;
             self.sync_pty_interest(session_id);
         }
-        Some(credit)
+        ChargeInflight::Charged(credit)
     }
 
     pub(super) fn drain_pty_writes_for(&mut self, session_id: SessionId, sync_and_reap: bool) {

@@ -166,8 +166,12 @@ impl VtEngine for GhosttyEngine {
         let mut links = LinkReader::default();
         let (mut scratch, mut used_bytes, initial_len) = (apack_proto::codec::Writer::new(), 32usize, out.len());
         let mut cut_short = false;
-        for offset in 0..u64::from(count) {
-            let abs = from_line.saturating_add(offset);
+        let oldest = self.first_active_line.saturating_sub(self.scrollback_lines);
+        let req_end = from_line.saturating_add(u64::from(count));
+        let start = from_line.max(oldest);
+        let effective = req_end.saturating_sub(start);
+        for offset in 0..effective {
+            let abs = start.saturating_add(offset);
             let Some(screen_y) = self.epoch_to_screen_row(abs) else {
                 break;
             };

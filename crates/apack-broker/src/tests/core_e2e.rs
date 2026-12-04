@@ -71,11 +71,30 @@ fn cli_parsing_config_and_helpers() {
     let c_none = BrokerConfig::for_socket("/tmp/x").apply_env_overrides(Some("250"), None).unwrap();
     assert_eq!(c_none.start_grace, Duration::from_millis(250));
     assert_eq!(c_none.auth, AuthConfig::None);
-    let c_auth = BrokerConfig::for_socket("/tmp/x").apply_env_overrides(None, Some("secret-key")).unwrap();
+    let c_auth =
+        BrokerConfig::for_socket("/tmp/x").apply_env_overrides(None, Some(std::ffi::OsStr::new("secret-key"))).unwrap();
     assert!(c_auth.auth.is_required());
     // A key that is set but empty is a mistake, not a request to run without authentication.
-    let empty = BrokerConfig::for_socket("/tmp/x").apply_env_overrides(None, Some("")).unwrap_err();
+    let empty =
+        BrokerConfig::for_socket("/tmp/x").apply_env_overrides(None, Some(std::ffi::OsStr::new(""))).unwrap_err();
     assert!(empty.contains("APACK_TERMINAL_AUTH_KEY") && empty.contains("empty"), "{empty}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        // L3: non-UTF-8 auth key must fail closed rather than silently disabling auth.
+        let bad = BrokerConfig::for_socket("/tmp/x")
+            .apply_env_overrides(None, Some(std::ffi::OsStr::from_bytes(b"\xff\xfe")))
+            .unwrap_err();
+        assert!(bad.contains("APACK_TERMINAL_AUTH_KEY") && bad.contains("UTF-8"), "{bad}");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        // L3: ill-formed UTF-16 auth key must fail closed rather than silently disabling auth.
+        let bad_os = std::ffi::OsString::from_wide(&[0xD800]);
+        let bad = BrokerConfig::for_socket("/tmp/x").apply_env_overrides(None, Some(bad_os.as_os_str())).unwrap_err();
+        assert!(bad.contains("APACK_TERMINAL_AUTH_KEY") && bad.contains("UTF-8"), "{bad}");
+    }
 
     assert_eq!(PROXY_REPLAY_CAP, 1_048_576);
 

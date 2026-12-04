@@ -21,6 +21,13 @@ enum ParseState {
     OscEsc(Vec<u8>),
 }
 
+#[derive(Debug, Clone, Default)]
+struct MockLine {
+    text: String,
+    /// `true` when this line soft-wraps onto the immediately following physical row.
+    wrapped: bool,
+}
+
 /// Deterministic, dependency-free pure-Rust VT engine implementing [`VtEngine`].
 #[derive(Debug)]
 pub struct MockVt {
@@ -28,8 +35,8 @@ pub struct MockVt {
     scrollback_limit: usize,
     epoch: u64,
     first_active_line: u64,
-    scrollback: Vec<String>,
-    viewport: Vec<String>,
+    scrollback: Vec<MockLine>,
+    viewport: Vec<MockLine>,
     cursor: CursorState,
     default_cursor_shape: CursorShape,
     default_cursor_blink: bool,
@@ -52,7 +59,7 @@ impl MockVt {
             epoch: 1,
             first_active_line: 0,
             scrollback: Vec::new(),
-            viewport: vec![String::new(); rows],
+            viewport: vec![MockLine::default(); rows],
             cursor: CursorState { col: 0, row: 0, shape: CursorShape::Block, blinking: false, hidden: false },
             default_cursor_shape: CursorShape::Block,
             default_cursor_blink: false,
@@ -66,18 +73,27 @@ impl MockVt {
         }
     }
 
-    /// Returns the plain text of epoch-local absolute line `abs_line` (retained scrollback or viewport).
-    pub fn line_text(&self, abs_line: u64) -> Option<&str> {
+    fn line_entry(&self, abs_line: u64) -> Option<&MockLine> {
         let sb_len = self.scrollback.len() as u64;
         let oldest = self.first_active_line.saturating_sub(sb_len);
         if abs_line < oldest {
             return None;
         }
         if abs_line < self.first_active_line {
-            self.scrollback.get((abs_line - oldest) as usize).map(String::as_str)
+            self.scrollback.get((abs_line - oldest) as usize)
         } else {
-            self.viewport.get((abs_line - self.first_active_line) as usize).map(String::as_str)
+            self.viewport.get((abs_line - self.first_active_line) as usize)
         }
+    }
+
+    /// Returns the plain text of epoch-local absolute line `abs_line` (retained scrollback or viewport).
+    pub fn line_text(&self, abs_line: u64) -> Option<&str> {
+        self.line_entry(abs_line).map(|l| l.text.as_str())
+    }
+
+    /// Returns whether epoch-local absolute line `abs_line` soft-wraps onto `abs_line + 1`.
+    pub fn line_wrapped(&self, abs_line: u64) -> bool {
+        self.line_entry(abs_line).is_some_and(|l| l.wrapped)
     }
 
     fn cursor_abs_line(&self) -> u64 {
@@ -87,11 +103,14 @@ impl MockVt {
     fn put_char(&mut self, ch: char) {
         let cols = usize::from(self.size.cols.get());
         if usize::from(self.cursor.col) >= cols {
-            self.newline();
+            let cur_row = usize::from(self.cursor.row);
+            self.viewport[cur_row].wrapped = true;
+            self.dirty_rows.insert(cur_row as u16);
+            self.newline(true);
         }
         let cur_row = usize::from(self.cursor.row);
         let cur_col = usize::from(self.cursor.col);
-        let line = &mut self.viewport[cur_row];
+        let line = &mut self.viewport[cur_row].text;
         let mut chars: Vec<char> = line.chars().collect();
         if chars.len() <= cur_col {
             chars.resize(cur_col + 1, ' ');
@@ -107,8 +126,12 @@ impl MockVt {
         }
     }
 
-    fn newline(&mut self) {
+    fn newline(&mut self, wrapped: bool) {
         let rows = self.size.rows.get();
+        if !wrapped {
+            let cur_row = usize::from(self.cursor.row);
+            self.viewport[cur_row].wrapped = false;
+        }
         self.cursor.col = 0;
         if self.cursor.row + 1 < rows {
             self.cursor.row += 1;
@@ -124,7 +147,7 @@ impl MockVt {
                     self.scrollback.push(evicted);
                 }
             }
-            self.viewport.push(String::new());
+            self.viewport.push(MockLine::default());
             self.scroll_delta = self.scroll_delta.saturating_add(1);
             // Shift previously dirty row indices up by 1 and mark newly exposed bottom row dirty.
             let mut shifted = BTreeSet::new();
@@ -142,7 +165,7 @@ impl MockVt {
     fn scroll_down_one(&mut self) {
         let rows = self.size.rows.get();
         self.viewport.pop();
-        self.viewport.insert(0, String::new());
+        self.viewport.insert(0, MockLine::default());
         self.scroll_delta = self.scroll_delta.saturating_sub(1);
         let mut shifted = BTreeSet::new();
         for &r in &self.dirty_rows {
@@ -166,7 +189,7 @@ impl MockVt {
                 self.first_active_line = 0;
                 self.scrollback.clear();
                 self.gens.modes += 1;
-                self.viewport.fill_with(String::new);
+                self.viewport.fill_with(MockLine::default);
                 self.cursor.col = 0;
                 self.cursor.row = 0;
                 self.full_dirty = true;
@@ -178,7 +201,7 @@ impl MockVt {
                 self.first_active_line = 0;
                 self.scrollback.clear();
                 self.gens.modes += 1;
-                self.viewport.fill_with(String::new);
+                self.viewport.fill_with(MockLine::default);
                 self.cursor.col = 0;
                 self.cursor.row = 0;
                 self.full_dirty = true;
@@ -215,8 +238,8 @@ impl MockVt {
         }
     }
 
-    fn pack_row(&self, abs_line: u64, text: &str) -> PackedRow {
-        let trimmed = text.trim_end_matches(' ');
+    fn pack_row(&self, abs_line: u64, line: &MockLine) -> PackedRow {
+        let trimmed = line.text.trim_end_matches(' ');
         let runs = if trimmed.is_empty() {
             Vec::new()
         } else {
@@ -232,7 +255,7 @@ impl MockVt {
         };
         PackedRow {
             line: abs_line,
-            flags: 0,
+            flags: if line.wrapped { PackedRow::FLAG_WRAPPED } else { 0 },
             text: String::from(trimmed),
             runs,
             styles: Vec::new(),
@@ -251,7 +274,7 @@ impl VtEngine for MockVt {
                     0x1b => self.parse = ParseState::Esc,
                     0x07 => events.push(VtEvent::Bell),
                     b'\r' => self.cursor.col = 0,
-                    b'\n' => self.newline(),
+                    b'\n' => self.newline(false),
                     0x20..=0x7E => self.put_char(char::from(b)),
                     _ => {}
                 },
@@ -299,7 +322,7 @@ impl VtEngine for MockVt {
         self.epoch += 1;
         self.first_active_line = self.scrollback.len() as u64;
         let rows = usize::from(size.rows.get());
-        self.viewport.resize(rows, String::new());
+        self.viewport.resize(rows, MockLine::default());
         self.cursor.row = self.cursor.row.min(size.rows.get() - 1);
         self.cursor.col = self.cursor.col.min(size.cols.get() - 1);
         self.full_dirty = true;
@@ -343,8 +366,8 @@ impl VtEngine for MockVt {
 
     fn extract_viewport_rows(&self, rows: &[u16], out: &mut Vec<PackedRow>) {
         for &r in rows {
-            if let Some(text) = self.viewport.get(usize::from(r)) {
-                out.push(self.pack_row(self.first_active_line.saturating_add(u64::from(r)), text));
+            if let Some(line) = self.viewport.get(usize::from(r)) {
+                out.push(self.pack_row(self.first_active_line.saturating_add(u64::from(r)), line));
             }
         }
     }
@@ -353,12 +376,16 @@ impl VtEngine for MockVt {
         let mut used_bytes = 32usize;
         let initial_len = out.len();
         let mut scratch = apack_proto::codec::Writer::new();
-        for offset in 0..u64::from(count) {
-            let abs = from_line.saturating_add(offset);
-            let Some(text) = self.line_text(abs) else {
+        let oldest = self.first_active_line.saturating_sub(self.scrollback.len() as u64);
+        let req_end = from_line.saturating_add(u64::from(count));
+        let start = from_line.max(oldest);
+        let effective = req_end.saturating_sub(start);
+        for offset in 0..effective {
+            let abs = start.saturating_add(offset);
+            let Some(line) = self.line_entry(abs) else {
                 return false;
             };
-            let packed = self.pack_row(abs, text);
+            let packed = self.pack_row(abs, line);
             scratch.clear();
             packed.encode(&mut scratch);
             let row_bytes = scratch.as_slice().len();
@@ -397,9 +424,20 @@ impl VtEngine for MockVt {
     }
 
     fn line_at(&self, line: u64) -> Option<CellSpan> {
-        let text = self.line_text(line)?;
-        let end_col = text.chars().count().saturating_sub(1) as u16;
-        Some(CellSpan { start: CellPos { line, col: 0 }, end: CellPos { line, col: end_col } })
+        self.line_entry(line)?;
+        let meta = self.meta();
+        let oldest = meta.oldest_line();
+        let total_lines = meta.total_lines();
+        let mut start = line;
+        while start > oldest && self.line_wrapped(start - 1) {
+            start -= 1;
+        }
+        let mut end = line;
+        while end.saturating_add(1) < total_lines && self.line_wrapped(end) {
+            end += 1;
+        }
+        let end_col = self.line_text(end).map_or(0, |t| t.chars().count().saturating_sub(1)) as u16;
+        Some(CellSpan { start: CellPos { line: start, col: 0 }, end: CellPos { line: end, col: end_col } })
     }
 
     fn text_of(&self, span: CellSpan, max_bytes: usize) -> String {
@@ -415,7 +453,7 @@ impl VtEngine for MockVt {
         let end_line = span.end.line.min(max_line);
         let mut out = String::new();
         'lines: for line in start_line..=end_line {
-            if line > start_line {
+            if line > start_line && !self.line_wrapped(line - 1) {
                 if out.len() + 1 > max_bytes {
                     break;
                 }
@@ -488,25 +526,45 @@ impl VtEngine for MockVt {
         limit: usize,
         out: &mut Vec<CellSpan>,
     ) -> bool {
-        let clamped_from = from_line.max(self.meta().oldest_line());
-        if needle.is_empty() || clamped_from >= to_line {
+        let meta = self.meta();
+        let oldest = meta.oldest_line();
+        let total = meta.total_lines();
+        let clamped_from = from_line.max(oldest);
+        let clamped_to = to_line.min(total);
+        if needle.is_empty() || clamped_from >= clamped_to {
             return false;
         }
         let needle_cmp = if case_sensitive { String::from(needle) } else { needle.to_lowercase() };
         let needle_chars = needle_cmp.chars().count();
-        for line in clamped_from..to_line {
-            let Some(raw) = self.line_text(line) else {
-                break;
-            };
-            let hay = if case_sensitive { String::from(raw) } else { raw.to_lowercase() };
-            for (byte_idx, _) in hay.match_indices(&needle_cmp) {
+        let mut line = clamped_from;
+        while line < clamped_to {
+            // Assemble one logical line starting at `line` (joining soft-wrapped rows within `[clamped_from, clamped_to)`).
+            let mut logical = String::new();
+            let mut pos_map: Vec<(u64, u16)> = Vec::new();
+            let mut cur = line;
+            while let Some(entry) = self.line_entry(cur) {
+                let row_str = if case_sensitive { entry.text.clone() } else { entry.text.to_lowercase() };
+                for (col, ch) in row_str.chars().enumerate() {
+                    logical.push(ch);
+                    pos_map.push((cur, col as u16));
+                }
+                let wraps = entry.wrapped;
+                cur += 1;
+                if !wraps || cur >= clamped_to {
+                    break;
+                }
+            }
+            for (byte_idx, _) in logical.match_indices(&needle_cmp) {
                 if out.len() >= limit {
                     return true;
                 }
-                let start_col = hay[..byte_idx].chars().count() as u16;
-                let end_col = start_col + (needle_chars.saturating_sub(1) as u16);
-                out.push(CellSpan { start: CellPos { line, col: start_col }, end: CellPos { line, col: end_col } });
+                let start_ci = logical[..byte_idx].chars().count();
+                let end_ci = start_ci + needle_chars.saturating_sub(1);
+                if let (Some(&(sl, sc)), Some(&(el, ec))) = (pos_map.get(start_ci), pos_map.get(end_ci)) {
+                    out.push(CellSpan { start: CellPos { line: sl, col: sc }, end: CellPos { line: el, col: ec } });
+                }
             }
+            line = cur;
         }
         false
     }
@@ -558,7 +616,7 @@ impl VtEngine for MockVt {
     }
 
     fn scrollback_bytes(&self) -> u64 {
-        self.scrollback.iter().map(|s| s.len() as u64).sum()
+        self.scrollback.iter().map(|s| s.text.len() as u64).sum()
     }
 
     fn ensure_min_epoch(&mut self, min_epoch: u64) {

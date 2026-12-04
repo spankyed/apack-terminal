@@ -117,6 +117,9 @@ fn deterministic_chaos_simulation_is_reproducible_and_upholds_all_oracles() {
     assert!(r1.frames_verified > 20);
     assert!(r1.keyed_commands_finished > 0);
     assert!(r1.waits_completed > 0);
+    assert!(r1.rows_replies_verified > 0, "FetchRows must be exercised and verified in chaos");
+    assert!(r1.program_statuses_seen > 0, "OSC 7501 ProgramStatus must be exercised in chaos");
+    assert!(r1.pty_pause_toggles > 0, "BACKPRESSURE_PTY pause/resume must be exercised in chaos");
 
     // Run across multiple independent seeds
     for seed in [0u64, 1, 7, 42, 1337] {

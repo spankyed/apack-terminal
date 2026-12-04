@@ -102,6 +102,22 @@ pub fn collect_report(socket_path: &str, auth: &AuthConfig) -> Result<InspectRep
     Ok(build_report(&sessions, metrics))
 }
 
+/// Escapes ASCII and Unicode control characters so untrusted process names cannot inject terminal
+/// escape sequences (CSI/OSC/CR/BEL) when `format_report` is printed to a terminal (`L5`).
+fn sanitize_display_field(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_control() {
+            for esc in ch.escape_default() {
+                out.push(esc);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Formats an [`InspectReport`] as either pretty JSON (with trailing newline) or human-readable plain text.
 pub fn format_report(report: &InspectReport, json: bool) -> String {
     if json {
@@ -128,7 +144,7 @@ pub fn format_report(report: &InspectReport, json: bool) -> String {
         } else {
             "live"
         };
-        let fg = s.foreground.as_deref().unwrap_or("-");
+        let fg = s.foreground.as_deref().map_or_else(|| String::from("-"), sanitize_display_field);
         out.push_str(&format!(
             "  #{:<4} {:>3}x{:<3} {:<7} pid={:<7} fg={:<16} dropped={:<6} title={:?}\n",
             s.id,
@@ -142,4 +158,59 @@ pub fn format_report(report: &InspectReport, json: bool) -> String {
         ));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audit8_l5_format_report_sanitizes_control_chars_in_fg() {
+        let report = InspectReport {
+            sessions: vec![
+                InspectSession {
+                    id: 1,
+                    cols: 80,
+                    rows: 24,
+                    alive: true,
+                    kept: false,
+                    rewound: false,
+                    title: String::from("ok"),
+                    cwd: None,
+                    pid: Some(42),
+                    foreground: Some(String::from("bad\x1b]52;c;AAAA\x07\x1b[2J\r\n\u{009b}end")),
+                    created_ms: 0,
+                    dropped_events: 0,
+                },
+                InspectSession {
+                    id: 2,
+                    cols: 80,
+                    rows: 24,
+                    alive: true,
+                    kept: true,
+                    rewound: false,
+                    title: String::from("plain"),
+                    cwd: None,
+                    pid: Some(43),
+                    foreground: Some(String::from("zsh")),
+                    created_ms: 0,
+                    dropped_events: 0,
+                },
+            ],
+            metrics: InspectMetrics {
+                live_sessions: 2,
+                rewound_sessions: 0,
+                connections: 1,
+                scrollback_bytes: 0,
+                image_store_bytes: 0,
+                total_pty_bytes: 0,
+            },
+        };
+        let rendered = format_report(&report, false);
+        assert!(!rendered.contains('\x1b'), "raw ESC must not appear in formatted report: {rendered:?}");
+        assert!(!rendered.contains('\x07'), "raw BEL must not appear in formatted report: {rendered:?}");
+        assert!(!rendered.contains('\u{009b}'), "raw C1 CSI must not appear in formatted report: {rendered:?}");
+        assert!(!rendered.contains('\r'), "raw CR must not appear in formatted report: {rendered:?}");
+        assert!(rendered.contains("fg=zsh "), "normal fg names remain unquoted: {rendered}");
+    }
 }

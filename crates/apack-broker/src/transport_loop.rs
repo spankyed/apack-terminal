@@ -994,6 +994,33 @@ impl ReactorState {
         let mut closed = false;
 
         while budget != 0 {
+            let fin_pending = match self.conns.get(&conn) {
+                Some(c) => c.fin_pending.load(Ordering::Acquire),
+                None => return,
+            };
+            if fin_pending {
+                // Keep polling `Interest::READ` while `fin_pending` so peer disconnect/EOF or
+                // illegal post-FIN bytes close the half-closed connection immediately (`M3`).
+                let mut probe = [0u8; 64];
+                let read_res = match self.conns.get_mut(&conn) {
+                    Some(c) => c.stream.read(&mut probe),
+                    None => return,
+                };
+                match read_res {
+                    Ok(0) | Ok(_) => {
+                        closed = true;
+                        break;
+                    }
+                    Err(err) => match classify_nonblocking_err(&err) {
+                        NonBlockErr::WouldBlock => break,
+                        NonBlockErr::Interrupted => continue,
+                        NonBlockErr::Fatal => {
+                            closed = true;
+                            break;
+                        }
+                    },
+                }
+            }
             let cap = budget.min(self.read_buf.len());
             let read_res = match self.conns.get_mut(&conn) {
                 Some(c) => c.stream.read(&mut self.read_buf[..cap]),
@@ -1082,8 +1109,7 @@ impl ReactorState {
                 return;
             };
             if c.write_queue.is_empty() {
-                let interest = if c.fin_pending.load(Ordering::Acquire) { Interest::NONE } else { Interest::READ };
-                let _ = self.poller.modify(c.token, interest);
+                let _ = self.poller.modify(c.token, Interest::READ);
                 return;
             }
 
@@ -1101,9 +1127,7 @@ impl ReactorState {
                 }
                 Err(err) => match classify_nonblocking_err(&err) {
                     NonBlockErr::WouldBlock => {
-                        let interest =
-                            if c.fin_pending.load(Ordering::Acquire) { Interest::WRITE } else { Interest::READ_WRITE };
-                        let _ = self.poller.modify(c.token, interest);
+                        let _ = self.poller.modify(c.token, Interest::READ_WRITE);
                         return;
                     }
                     NonBlockErr::Interrupted => continue,
@@ -1703,7 +1727,9 @@ impl ReactorState {
                         c.fin_pending.store(true, Ordering::SeqCst);
                         #[cfg(unix)]
                         {
-                            let interest = if c.write_queue.is_empty() { Interest::NONE } else { Interest::WRITE };
+                            // Keep `Interest::READ` armed so abrupt peer close/EOF cancels in-flight
+                            // waits and frees connection slots immediately (`M3`).
+                            let interest = if c.write_queue.is_empty() { Interest::READ } else { Interest::READ_WRITE };
                             let _ = self.poller.modify(c.token, interest);
                         }
                         c.has_inflight_cmds()
@@ -3285,5 +3311,49 @@ mod reactor_unit_tests {
         assert_eq!(poll_error_backoff(&Ok::<bool, io::Error>(true)), None);
         assert_eq!(poll_error_backoff(&Err::<bool, _>(kind(io::ErrorKind::Interrupted))), None);
         assert_eq!(poll_error_backoff(&Err::<bool, _>(kind(io::ErrorKind::InvalidInput))), Some(POLL_ERROR_BACKOFF));
+    }
+
+    /// Audit-8 M3: a half-closed Unix connection (`fin_pending == true` with in-flight shard work)
+    /// keeps `Interest::READ` armed so abrupt peer close (EOF) or illegal post-FIN bytes close the
+    /// connection immediately instead of leaking connection slots/permits until wait timeout.
+    #[cfg(unix)]
+    #[test]
+    fn audit8_m3_fin_pending_keeps_read_armed_and_closes_on_eof_or_extra_bytes() {
+        let (_tmp, sock, mut state, _mailbox) = make_test_reactor(1 << 20);
+        let now = TimestampMs::from_millis(1);
+
+        // Case 1: peer drops socket after ClientFin while a shard permit is still held.
+        let peer1 = connect_local_stream(&sock).unwrap();
+        state.accept_unix_connections();
+        let (&conn1, _) = state.conns.iter().next().expect("accepted conn1");
+        let _permit1 =
+            state.try_acquire_shard_permit(conn1, StreamId::CONTROL, RequestId::from_raw(1), now).expect("permit1");
+        state.execute_actions(vec![BrokerAction::ClientFin(conn1)], now);
+        assert!(state.conns.contains_key(&conn1), "conn1 stays open while permit1 is held");
+        assert!(state.conns[&conn1].fin_pending.load(Ordering::Acquire));
+        // Flushing empty write queue must keep `Interest::READ` armed.
+        state.flush_unix_writes(conn1);
+        drop(peer1);
+        let mut events = Vec::new();
+        state.poller.poll(&mut events, Some(Duration::from_secs(2))).unwrap();
+        assert!(!events.is_empty(), "poller must wake on peer EOF while fin_pending");
+        state.handle_unix_events(&events);
+        assert!(!state.conns.contains_key(&conn1), "EOF on fin_pending conn must close it immediately");
+
+        // Case 2: peer sends illegal bytes after ClientFin while a shard permit is still held.
+        let mut peer2 = connect_local_stream(&sock).unwrap();
+        state.accept_unix_connections();
+        let (&conn2, _) = state.conns.iter().next().expect("accepted conn2");
+        let _permit2 =
+            state.try_acquire_shard_permit(conn2, StreamId::CONTROL, RequestId::from_raw(1), now).expect("permit2");
+        state.execute_actions(vec![BrokerAction::ClientFin(conn2)], now);
+        assert!(state.conns.contains_key(&conn2));
+        use std::io::Write as _;
+        peer2.write_all(b"EXTRA").unwrap();
+        events.clear();
+        state.poller.poll(&mut events, Some(Duration::from_secs(2))).unwrap();
+        assert!(!events.is_empty(), "poller must wake on post-FIN bytes");
+        state.handle_unix_events(&events);
+        assert!(!state.conns.contains_key(&conn2), "post-FIN bytes must close fin_pending conn immediately");
     }
 }

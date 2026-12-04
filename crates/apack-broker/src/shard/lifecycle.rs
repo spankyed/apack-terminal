@@ -133,10 +133,21 @@ impl ShardRunner {
             return;
         };
         // If `libghostty-vt` is currently sitting inside an open APC (either awaiting an off-shard
-        // image load or mid-scan), abort it with CAN (0x18) so subsequent teardown output is not
-        // swallowed inside the unclosed APC string. Fed like any output, so the recording, whose
-        // last bytes opened that APC, is closed too.
-        if sess.pending_image.is_some() || sess.image_scanner.as_ref().is_some_and(ImageScanner::reading) {
+        // image load, mid-Tier-1 image feed, or mid-scan), abort it with CAN (0x18) so subsequent
+        // teardown output is not swallowed inside the unclosed APC string. Fed like any output, so
+        // the recording, whose last bytes opened that APC, is closed too.
+        if let Some(feed) = sess.pending_image_feed.take() {
+            if feed.is_query {
+                sess.machine.vt_mut().set_kitty_command_bytes(None);
+            }
+            sess.feed_vt(&[0x18], |machine, _, input| {
+                machine.vt_mut().feed(input, &mut Vec::new());
+                (input.len(), ())
+            });
+            if !sess.flush_wal_output_whole(crate::now_unix_ms()) {
+                sess.pending_wal_rollover = true;
+            }
+        } else if sess.pending_image.is_some() || sess.image_scanner.as_ref().is_some_and(ImageScanner::reading) {
             sess.feed_vt(&[0x18], |machine, _, input| {
                 machine.vt_mut().feed(input, &mut Vec::new());
                 (input.len(), ())
@@ -196,9 +207,9 @@ impl ShardRunner {
             let Some(sess) = self.sessions.get_mut(&session_id) else {
                 return;
             };
-            // Defer natural exit while an off-shard Kitty named-source load is still in flight;
-            // explicit termination clears `pending_image` before calling `try_reap_session`.
-            if sess.pending_image.is_some() {
+            // Defer natural exit while an off-shard Kitty named-source load or Tier-1 feed is in
+            // flight; explicit termination clears both before calling `try_reap_session`.
+            if sess.pending_image.is_some() || sess.pending_image_feed.is_some() {
                 return;
             }
             if sess.exit_drain.is_some() {
@@ -254,10 +265,15 @@ impl ShardRunner {
         };
 
         // Output still waiting for VT budget is fed (in later turns) before the tail is read.
+        // Clear flow-control pauses when latching `reaped_exit` so `vt_backlog` always drains (`H3`).
         if let Some(sess) = self.sessions.get_mut(&session_id)
             && (!sess.vt_backlog.is_empty() || sess.replay.is_some())
         {
             sess.reaped_exit = Some((code, signal));
+            sess.paused_by_stream = false;
+            sess.paused_by_raw_flow = false;
+            sess.paused_by_pty_inflight = false;
+            self.sync_pty_interest(session_id);
             return;
         }
         // Drain tail PTY bytes BEFORE finalizing exit so both ordinary tail output and short-lived
@@ -268,6 +284,10 @@ impl ShardRunner {
             && (sess.pending_image.is_some() || !sess.vt_backlog.is_empty())
         {
             sess.reaped_exit = Some((code, signal));
+            sess.paused_by_stream = false;
+            sess.paused_by_raw_flow = false;
+            sess.paused_by_pty_inflight = false;
+            self.sync_pty_interest(session_id);
             return;
         }
 
@@ -348,27 +368,31 @@ impl ShardRunner {
         self.emit(ReactorEvent::SessionEnded { session: session_id });
     }
 
-    /// Drops `session_id` at once (the shard is exiting): a session not yet ending is hung up
-    /// first, then the SIGKILL sweep its `End` would run at the end of the grace runs now.
+    /// Drops `session_id` at once (the shard is exiting or recovering from a panic in `fail()`):
+    /// tears down OS resources (poller, child/process tree, PTY, WAL) strictly BEFORE touching
+    /// VT/machine/effects so a poisoned VT engine or panicking `apply_effects` can never leak
+    /// processes, file descriptors, or an unsealed WAL (`M5`).
     pub(super) fn force_drop_session(&mut self, session_id: SessionId) {
-        // (A no-op for a session already ending; a rewound session ends here and now.)
-        self.end_session(session_id, End::HangUp);
         self.fg_pending.remove(&session_id);
         self.fg_inflight.remove(&session_id);
-        // Tear down PTY/child/descendants and seal the WAL strictly BEFORE emitting `Exited` /
-        // `Waited` so clients observing exit never race an unsealed WAL or live child process, and
-        // any panic in `apply_effects` cannot leak processes or leave the WAL unsealed.
         let mut exit_effects = Vec::new();
         if let Some(sess) = self.sessions.get_mut(&session_id) {
+            sess.replay = None;
+            sess.image_scanner = None;
+            sess.image_ticket = sess.image_ticket.wrapping_add(1);
+            sess.pending_image = None;
+            sess.pending_image_feed = None;
+            sess.pending_image_tail.clear();
+
             #[cfg(unix)]
             {
                 if let Some(LivePty::Unix { token, .. }) = sess.pty {
                     let _ = self.poller.deregister(token);
                     self.token_to_session.remove(&token);
                 }
-                let leader = sess.pid.map(|p| p.pid() as u32);
-                if let (Some(ending), Some(raw)) = (sess.ending.as_mut(), leader) {
+                if let Some(raw) = sess.pid.map(|p| p.pid() as u32) {
                     let leader_running = probe_child_exit_unreaped(raw) == ChildExitProbe::StillRunning;
+                    let ending = sess.ending.get_or_insert_with(|| Ending::new(End::HangUp, Instant::now()));
                     sweep(ending, raw, leader_running);
                 }
             }
@@ -388,20 +412,31 @@ impl ShardRunner {
             if let Some(mut child) = sess.child.take() {
                 let _ = child.wait();
             }
-            super::replay::close_session_wal(
-                sess,
-                &self.shared.engine_abi_hash,
-                &self.shared.image_store,
-                &self.shared.wal_reaper,
-            );
+            let abi_hash = &self.shared.engine_abi_hash;
+            let image_store = &self.shared.image_store;
+            let wal_reaper = &self.shared.wal_reaper;
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                super::replay::close_session_wal(sess, abi_hash, image_store, wal_reaper);
+            }))
+            .is_err()
+                && let Some(wal) = sess.wal.take()
+            {
+                wal_reaper.close_async(wal);
+            }
             // Resolve any registered `Wait`s (and release their holds) before removing the session
             // so clients waiting on a panicking shard never hang forever.
-            if sess.machine.is_alive() {
-                let survivors = sess.ending.as_mut().map(|e| std::mem::take(&mut e.survivors)).unwrap_or_default();
-                sess.machine.on_process_exit(None, None, survivors, now_wall_ms(), &mut exit_effects);
-            }
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if sess.rewound {
+                    sess.machine.on_rewound_close(&mut exit_effects);
+                } else if sess.machine.is_alive() {
+                    let survivors = sess.ending.as_mut().map(|e| std::mem::take(&mut e.survivors)).unwrap_or_default();
+                    sess.machine.on_process_exit(None, None, survivors, now_wall_ms(), &mut exit_effects);
+                }
+            }));
         }
-        self.apply_effects(session_id, exit_effects);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.apply_effects(session_id, exit_effects);
+        }));
         self.sessions.remove(&session_id);
     }
 
@@ -449,6 +484,7 @@ impl ShardRunner {
             // 3. Process async WAL rollover hints or retry deferred rollover while the session is idle.
             if let Some(sess) = self.sessions.get_mut(&id)
                 && sess.wal.is_some()
+                && sess.pending_image_feed.is_none()
             {
                 let at_ground = sess.machine.vt().at_ground();
                 super::replay::maybe_rollover_wal(

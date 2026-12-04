@@ -300,6 +300,27 @@ impl StatusTable {
         self.records.is_empty()
     }
 
+    /// Returns all currently active status record IDs (`<= MAX_STATUSES`).
+    pub fn ids(&self) -> impl Iterator<Item = &str> {
+        self.records.keys().map(String::as_str)
+    }
+
+    /// Returns all currently live status entries awaiting foreground confirmation (`<= MAX_STATUSES`).
+    pub fn pending_fg_verifications(&self) -> Vec<(String, u64, String)> {
+        self.records
+            .iter()
+            .filter_map(|(id, entry)| {
+                if entry.pending_verify
+                    && let Some(app) = &entry.record.app
+                {
+                    Some((id.clone(), entry.record.changed, app.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
     /// Returns the root (`id == ""`) program status, if present.
     pub fn root(&self) -> Option<&StatusRecord> {
         self.records.get("").map(|e| &e.record)

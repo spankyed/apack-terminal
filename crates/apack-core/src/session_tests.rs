@@ -65,6 +65,10 @@ struct StubVt {
     fail_next_resize: bool,
     /// When set, `extract_history_rows` answers with these rows and whether it stopped for the budget.
     history_reply: Option<(Vec<PackedRow>, bool)>,
+    /// When set, `search_lines` answers directly with `(spans, truncated)`.
+    search_override: Option<(Vec<CellSpan>, bool)>,
+    /// When true, `search_matches_overlap()` returns `false` (matching GhosttyEngine).
+    non_overlapping: bool,
 }
 
 impl StubVt {
@@ -87,6 +91,8 @@ impl StubVt {
             text_of_spans: core::cell::RefCell::new(Vec::new()),
             fail_next_resize: false,
             history_reply: None,
+            search_override: None,
+            non_overlapping: false,
         }
     }
 }
@@ -308,9 +314,9 @@ impl VtEngine for StubVt {
         format!("rect:{}:{}", span.start.col, span.end.col)
     }
 
-    // Rows are searched one by one, so where a logical line starts never moves a match.
+    // Rows are searched one by one by default, unless `non_overlapping` is enabled.
     fn search_matches_overlap(&self) -> bool {
-        true
+        !self.non_overlapping
     }
 
     fn search_lines(
@@ -324,6 +330,10 @@ impl VtEngine for StubVt {
     ) -> bool {
         self.last_search_range.set((from_line, to_line));
         self.search_calls.set(self.search_calls.get() + 1);
+        if let Some((spans, trunc)) = &self.search_override {
+            out.extend(spans.iter().copied());
+            return *trunc;
+        }
         if needle.contains("__TRUNC__") {
             return true;
         }
@@ -1220,7 +1230,7 @@ fn session_machine_marks_search_waiters_command_output_and_exit() {
         })
         .expect("expected VerifyForeground");
     fx.clear();
-    s3.apply_status_confirmation("", ch_s3, Confirmed::Matched, &mut fx);
+    s3.apply_status_confirmation("", ch_s3, Confirmed::Matched, ts(1), &mut fx);
     assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::Waited { outcome: WaitOutcome::Met }, .. } if *req_id == RequestId::from_raw(91))));
 
     // Detach cleans up views
@@ -1342,7 +1352,7 @@ fn session_edge_cases_and_boundary_invariants() {
     s_st.attach_stream(k1, att_for(k1), SubFlags::from_bits(SubFlags::EVENTS).unwrap(), None, &mut fx);
     fx.clear();
     s_st.on_pty_output(b"NOOP", ts(10), wall(10), &mut fx);
-    s_st.apply_status_confirmation("", 1, Confirmed::Matched, &mut fx);
+    s_st.apply_status_confirmation("", 1, Confirmed::Matched, ts(11), &mut fx);
     assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { msg: BrokerMsg::ProgramStatus(r), .. } if r.confirmed == Confirmed::Matched)));
 
     // 5. SearchWatch coalesce & compute_dirty_abs_range:
@@ -2727,14 +2737,14 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
         );
         assert!(lfx.is_empty(), "late waiter must stay gated until foreground verification completes");
         // When fg_worker resolves as Confirmed::Unknown, waiters MUST NOT wake (only Confirmed::Matched wakes)!
-        live_sess.apply_status_confirmation("", done_changed, Confirmed::Unknown, &mut lfx);
+        live_sess.apply_status_confirmation("", done_changed, Confirmed::Unknown, ts(4), &mut lfx);
         assert!(
             !lfx.iter().any(|e| matches!(e, SessionEffect::Send { msg: BrokerMsg::Waited { .. }, .. })),
             "Confirmed::Unknown must NOT wake WaitCondition::Status"
         );
         // When fg_worker positively confirms Matched, BOTH waiters wake immediately!
         lfx.clear();
-        live_sess.apply_status_confirmation("", done_changed, Confirmed::Matched, &mut lfx);
+        live_sess.apply_status_confirmation("", done_changed, Confirmed::Matched, ts(5), &mut lfx);
         assert!(lfx.iter().any(|e| matches!(
             e,
             SessionEffect::Send { req_id, msg: BrokerMsg::Waited { outcome: WaitOutcome::Met }, .. }
@@ -2795,7 +2805,7 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
 
     // Confirmed::Mismatched (spoofed!) MUST NOT wake either waiter!
     fx.clear();
-    sess.apply_status_confirmation("", changed1, Confirmed::Mismatched, &mut fx);
+    sess.apply_status_confirmation("", changed1, Confirmed::Mismatched, ts(4), &mut fx);
     assert!(
         !fx.iter().any(|e| matches!(e, SessionEffect::Send { msg: BrokerMsg::Waited { .. }, .. })),
         "mismatched must NOT wake status waiters"
@@ -2825,7 +2835,7 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
         })
         .expect("expected VerifyForeground #2");
     fx.clear();
-    sess.apply_status_confirmation("", changed2, Confirmed::Matched, &mut fx);
+    sess.apply_status_confirmation("", changed2, Confirmed::Matched, ts(6), &mut fx);
     let woken = fx
         .iter()
         .filter(|e| matches!(e, SessionEffect::Send { msg: BrokerMsg::Waited { outcome: WaitOutcome::Met }, .. }))
@@ -2854,7 +2864,7 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
         .expect("expected VerifyForeground #3");
     assert!(!fx.iter().any(|e| matches!(e, SessionEffect::Send { msg: BrokerMsg::Waited { .. }, .. })));
     fx.clear();
-    sess.apply_status_confirmation("", changed3, Confirmed::Unknown, &mut fx);
+    sess.apply_status_confirmation("", changed3, Confirmed::Unknown, ts(8), &mut fx);
     assert!(
         !fx.iter().any(|e| matches!(e, SessionEffect::Send { msg: BrokerMsg::Waited { .. }, .. })),
         "Confirmed::Unknown must NOT wake WaitCondition::Status"
@@ -3072,7 +3082,7 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
                 end_line: None,
             },
             CommandRecord {
-                id: u64::MAX,
+                id: apack_proto::MAX_WIRE_U64,
                 command: None,
                 cwd: None,
                 started_ms: None,
@@ -3086,7 +3096,7 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
     );
     let mut mfx = Vec::new();
     max_mt.on_osc133("C", 0, wall(1), &mut mfx);
-    assert_eq!(max_mt.commands().last().unwrap().id, 2, "must wrap cleanly past u64::MAX and skip existing id=1");
+    assert_eq!(max_mt.commands().last().unwrap().id, 2, "must wrap cleanly past MAX_WIRE_U64 and skip existing id=1");
 
     // prepare_for_live_after_restore (`B2`): finalizes stuck Running command, clears active statuses,
     // resets last_seq unconditionally (even for SAME marks_key!), and assigns non-colliding IDs!
@@ -3940,13 +3950,29 @@ fn audit_b1_session_coalesces_state_events_per_feed_and_rate_limits_bursty_ones(
     assert_eq!(sent(&fx, &|m| matches!(m, BrokerMsg::Bell)), 2);
     assert_eq!(sess.dropped_events(), 3 * dropped_per_kind + 1);
 
-    // A status set and cleared in the same feed sends only the clearing.
+    // An ephemeral status created and cleared in the same feed cancels out completely (H7).
     sess.vt_mut().next_events = vec![
-        VtEvent::ProgramStatus(crate::status::parse_osc7501("id=b;state=working;app=tool").unwrap()),
-        VtEvent::ProgramStatus(crate::status::parse_osc7501("id=b;state=clear").unwrap()),
+        VtEvent::ProgramStatus(crate::status::parse_osc7501("id=ephemeral;state=working;app=tool").unwrap()),
+        VtEvent::ProgramStatus(crate::status::parse_osc7501("id=ephemeral;state=clear").unwrap()),
     ];
     fx.clear();
     sess.on_pty_output(b"NOOP", ts(20_000), wall(20_000), &mut fx);
+    assert_eq!(sent(&fx, &|m| matches!(m, BrokerMsg::ProgramStatus(rec) if rec.id == "ephemeral")), 0);
+    assert_eq!(sent(&fx, &|m| matches!(m, BrokerMsg::ProgramStatusCleared { id } if id == "ephemeral")), 0);
+
+    // A pre-existing status updated and cleared in the same feed sends only the clearing.
+    sess.vt_mut().next_events =
+        vec![VtEvent::ProgramStatus(crate::status::parse_osc7501("id=b;state=working;app=tool").unwrap())];
+    fx.clear();
+    sess.on_pty_output(b"NOOP", ts(21_000), wall(21_000), &mut fx);
+    assert_eq!(sent(&fx, &|m| matches!(m, BrokerMsg::ProgramStatus(rec) if rec.id == "b")), 2);
+
+    sess.vt_mut().next_events = vec![
+        VtEvent::ProgramStatus(crate::status::parse_osc7501("id=b;state=done;app=tool").unwrap()),
+        VtEvent::ProgramStatus(crate::status::parse_osc7501("id=b;state=clear").unwrap()),
+    ];
+    fx.clear();
+    sess.on_pty_output(b"NOOP", ts(22_000), wall(22_000), &mut fx);
     assert_eq!(sent(&fx, &|m| matches!(m, BrokerMsg::ProgramStatus(rec) if rec.id == "b")), 0);
     assert_eq!(sent(&fx, &|m| matches!(m, BrokerMsg::ProgramStatusCleared { id } if id == "b")), 2);
 
@@ -4156,4 +4182,519 @@ fn rows_reply_says_truncated_exactly_when_the_broker_stopped_short() {
     let third = apack_proto::MAX_FRAME_PAYLOAD / 3;
     let big: Vec<PackedRow> = (0..3).map(|l| row(l, "y".repeat(third))).collect();
     assert_eq!(reply_to(Some((big, false))), (2, true));
+}
+
+#[test]
+fn audit8_slice2_event_budgets_fetch_rows_clamp_marks_clamp_and_search_deltas() {
+    use crate::marks::MarksTracker;
+    use apack_proto::MAX_WIRE_U64;
+    use apack_proto::types::CommandRecord;
+
+    // 1. H6: Unvouched OSC 133;C command events + Clipboard/event byte budget cap!
+    let mut sess = SessionMachine::new(
+        sid(80),
+        StubVt::new(40, 4),
+        ResizePolicy::LatestActive,
+        MarksMode::Claimed,
+        CellPx::default(),
+    );
+    let k1 = (conn(1), nz_stream(1));
+    let mut fx = Vec::new();
+    sess.attach_stream(k1, att_for(k1), SubFlags::from_bits(SubFlags::EVENTS).unwrap(), None, &mut fx);
+    // Set a 4 KiB CWD then spam 200 unvouched OSC 133;C events inside one burst window.
+    sess.vt_mut().next_events = vec![VtEvent::Cwd("/".to_owned() + &"a".repeat(4000))];
+    fx.clear();
+    sess.on_pty_output(b"CWD", ts(100), wall(100), &mut fx);
+    sess.vt_mut().next_events = (0..200).map(|_| VtEvent::Osc133 { payload: "C".into(), cursor_line: 0 }).collect();
+    fx.clear();
+    sess.on_pty_output(b"CMD_FLOOD", ts(101), wall(101), &mut fx);
+    let cmd_events = fx
+        .iter()
+        .filter(|e| {
+            matches!(e, SessionEffect::Send { msg: BrokerMsg::CommandStarted(_) | BrokerMsg::CommandFinished(_), .. })
+        })
+        .count();
+    assert_eq!(cmd_events, 64, "unvouched CommandStarted+CommandFinished must be capped at exact window limit");
+    assert!(sess.dropped_events() >= 136, "dropped unvouched command events must be counted");
+
+    // Unvouched CommandFinished is also capped at 64 per window!
+    sess.vt_mut().next_events = (0..100)
+        .flat_map(|_| {
+            [
+                VtEvent::Osc133 { payload: "C".into(), cursor_line: 0 },
+                VtEvent::Osc133 { payload: "D;0".into(), cursor_line: 0 },
+            ]
+        })
+        .collect();
+    fx.clear();
+    sess.on_pty_output(b"CMD_FIN_FLOOD", ts(50_000), wall(50_000), &mut fx);
+    let unvouched_total_cmds = fx
+        .iter()
+        .filter(|e| {
+            matches!(e, SessionEffect::Send { msg: BrokerMsg::CommandStarted(_) | BrokerMsg::CommandFinished(_), .. })
+        })
+        .count();
+    assert_eq!(unvouched_total_cmds, 64, "combined unvouched CommandStarted+CommandFinished must cap at 64");
+
+    // Clipboard byte-budget cap (`MAX_EVENT_BYTES_PER_WINDOW = 2 MiB`): 60 x 64 KiB clipboards
+    // would be ~3.8 MiB (under the 64-count cap) -> byte budget caps before 2 MiB!
+    let big_clip = "C".repeat(65_536);
+    sess.vt_mut().next_events =
+        (0..60).map(|_| VtEvent::Clipboard { selection: "c".into(), data: big_clip.clone() }).collect();
+    fx.clear();
+    sess.on_pty_output(b"CLIP_FLOOD", ts(70_000), wall(70_000), &mut fx);
+    let clip_sent =
+        fx.iter().filter(|e| matches!(e, SessionEffect::Send { msg: BrokerMsg::Clipboard { .. }, .. })).count();
+    assert!(clip_sent < 40, "clipboard byte budget must cap total emitted bytes below 2 MiB, got {clip_sent}");
+    assert!(clip_sent > 0, "first clipboards within 2 MiB must still be admitted");
+
+    // Keyed vouched commands (both CommandStarted AND CommandFinished) bypass the unvouched count cap!
+    let key = MarksKey::parse(b"0123456789abcdef0123456789abcdef").unwrap();
+    let mut keyed = SessionMachine::new(
+        sid(81),
+        StubVt::new(40, 4),
+        ResizePolicy::LatestActive,
+        MarksMode::Keyed(key),
+        CellPx::default(),
+    );
+    keyed.attach_stream(k1, att_for(k1), SubFlags::from_bits(SubFlags::EVENTS).unwrap(), None, &mut fx);
+    keyed.vt_mut().next_events = (1..=80u64)
+        .flat_map(|seq| {
+            [
+                VtEvent::Osc633 { payload: format!("V;S;{seq};{};echo", key.as_str()), cursor_line: 0 },
+                VtEvent::Osc633 { payload: format!("V;F;{seq};{};0;/tmp", key.as_str()), cursor_line: 0 },
+            ]
+        })
+        .collect();
+    fx.clear();
+    keyed.on_pty_output(b"VOUCHED", ts(100), wall(100), &mut fx);
+    let vouched_started =
+        fx.iter().filter(|e| matches!(e, SessionEffect::Send { msg: BrokerMsg::CommandStarted(_), .. })).count();
+    let vouched_finished =
+        fx.iter().filter(|e| matches!(e, SessionEffect::Send { msg: BrokerMsg::CommandFinished(_), .. })).count();
+    assert_eq!(vouched_started, 80, "vouched keyed CommandStarted must bypass unvouched count cap");
+    assert_eq!(vouched_finished, 80, "vouched keyed CommandFinished must bypass unvouched count cap");
+
+    // Direct `SessionMachine::pending_fg_verifications()` unit coverage (H5).
+    assert!(keyed.pending_fg_verifications().is_empty());
+    keyed.vt_mut().next_events =
+        vec![VtEvent::ProgramStatus(crate::status::parse_osc7501("id=sub;state=working;app=claude").unwrap())];
+    fx.clear();
+    keyed.on_pty_output(b"ST_PEND", ts(200), wall(200), &mut fx);
+    let pending = keyed.pending_fg_verifications();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].0, "sub");
+    assert!(pending[0].1 >= 1);
+    assert_eq!(pending[0].2, "claude");
+    keyed.apply_status_confirmation("sub", pending[0].1, Confirmed::Matched, ts(201), &mut fx);
+    assert!(keyed.pending_fg_verifications().is_empty());
+
+    // 2. H7: Same-turn create+evict 300 unique OSC 7501 statuses emits 0 ephemeral ProgramStatusCleared,
+    //    AND cross-turn root app= toggle with 256 inheriting statuses is capped by byte budget!
+    let mut st_sess = SessionMachine::new(
+        sid(82),
+        StubVt::new(40, 4),
+        ResizePolicy::LatestActive,
+        MarksMode::Claimed,
+        CellPx::default(),
+    );
+    st_sess.attach_stream(k1, att_for(k1), SubFlags::from_bits(SubFlags::EVENTS).unwrap(), None, &mut fx);
+    st_sess.vt_mut().next_events = (0..300)
+        .map(|i| {
+            VtEvent::ProgramStatus(
+                crate::status::parse_osc7501(&format!("id=ephem-{i};state=working;title=t")).unwrap(),
+            )
+        })
+        .collect();
+    fx.clear();
+    st_sess.on_pty_output(b"ST_FLOOD", ts(100), wall(100), &mut fx);
+    let cleared = fx
+        .iter()
+        .filter(|e| matches!(e, SessionEffect::Send { msg: BrokerMsg::ProgramStatusCleared { .. }, .. }))
+        .count();
+    assert_eq!(cleared, 0, "ephemeral statuses created and evicted in the same feed must emit 0 Clears");
+
+    // Cross-turn root `app=` toggle across 255 inheriting statuses with large titles/messages:
+    let mut inherit_sess = SessionMachine::new(
+        sid(83),
+        StubVt::new(40, 4),
+        ResizePolicy::LatestActive,
+        MarksMode::Claimed,
+        CellPx::default(),
+    );
+    inherit_sess.attach_stream(k1, att_for(k1), SubFlags::from_bits(SubFlags::EVENTS).unwrap(), None, &mut fx);
+    let big_msg = "M".repeat(250);
+    inherit_sess.vt_mut().next_events = (0..255)
+        .map(|i| {
+            VtEvent::ProgramStatus(
+                crate::status::parse_osc7501(&format!("id=child/{i};state=working;title={big_msg};message={big_msg}"))
+                    .unwrap(),
+            )
+        })
+        .collect();
+    inherit_sess.on_pty_output(b"INIT", ts(1_000), wall(1_000), &mut fx);
+    let mut total_status_events = 0usize;
+    for turn in 0..80u64 {
+        let app = if turn % 2 == 0 { "appA" } else { "appB" };
+        inherit_sess.vt_mut().next_events =
+            vec![VtEvent::ProgramStatus(crate::status::parse_osc7501(&format!("state=working;app={app}")).unwrap())];
+        fx.clear();
+        inherit_sess.on_pty_output(b"TOGGLE", ts(20_000 + turn), wall(20_000 + turn), &mut fx);
+        total_status_events +=
+            fx.iter().filter(|e| matches!(e, SessionEffect::Send { msg: BrokerMsg::ProgramStatus(_), .. })).count();
+    }
+    assert!(
+        total_status_events < 255 * 80,
+        "cross-turn status cascade must hit MAX_EVENT_BYTES_PER_WINDOW cap, got {total_status_events}"
+    );
+    assert!(inherit_sess.dropped_events() > 0);
+    // Reviewer #2 (H6/H7): `apply_status_confirmation` replies for all 256 inheriting statuses
+    // MUST ALSO be gated by `MAX_EVENT_BYTES_PER_WINDOW` so fg_worker replies cannot bypass it!
+    let mut confirm_broadcasts = 0usize;
+    let dropped_before = inherit_sess.dropped_events();
+    let pending_all = inherit_sess.pending_fg_verifications();
+    assert_eq!(pending_all.len(), 256);
+    fx.clear();
+    for (id, changed, _) in pending_all {
+        inherit_sess.apply_status_confirmation(&id, changed, Confirmed::Mismatched, ts(20_081), &mut fx);
+    }
+    confirm_broadcasts +=
+        fx.iter().filter(|e| matches!(e, SessionEffect::Send { msg: BrokerMsg::ProgramStatus(_), .. })).count();
+    assert_eq!(confirm_broadcasts, 0, "apply_status_confirmation must respect exhausted MAX_EVENT_BYTES_PER_WINDOW");
+    assert!(inherit_sess.dropped_events() > dropped_before);
+
+    // 3. H8: FetchRows clamps `from_line < oldest_line` to `oldest_line`, and skips `extract_history_rows`
+    //    entirely when the requested range is completely evicted (`effective_count == 0`).
+    let mut vt_h8 = StubVt::new(20, 4);
+    vt_h8.first_active_line = 50;
+    vt_h8.scrollback = 0; // oldest = 50, active = [50, 54)
+    let mut h8_sess =
+        SessionMachine::new(sid(84), vt_h8, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
+    h8_sess.attach_stream(k1, att_for(k1), SubFlags::from_bits(SubFlags::VIEW).unwrap(), None, &mut fx);
+    fx.clear();
+    let epoch = h8_sess.vt().meta().epoch;
+    h8_sess.handle_stream_msg(
+        k1,
+        att_for(k1),
+        RequestId::from_raw(9),
+        ClientMsg::FetchRows { epoch, from_line: 10, count: 60 },
+        &mut fx,
+    );
+    let h8_rows = fx
+        .iter()
+        .find_map(|e| match e {
+            SessionEffect::Send { msg: BrokerMsg::Rows { rows, .. }, .. } => Some(rows),
+            _ => None,
+        })
+        .expect("Rows reply");
+    assert_eq!(h8_rows.len(), 4, "range [10, 70) clamped to oldest=50 must return active rows [50, 54)");
+    assert_eq!(h8_rows[0].line, 50);
+    assert_eq!(h8_rows.last().unwrap().line, 53);
+
+    // Fully evicted range `[0, 10)` when `oldest == 50`: must NOT invoke `extract_history_rows`!
+    h8_sess.vt_mut().history_reply = Some((
+        vec![PackedRow {
+            line: 50,
+            flags: 0,
+            text: "should-not-read".into(),
+            runs: Vec::new(),
+            styles: Vec::new(),
+            links: Vec::new(),
+            pieces: Vec::new(),
+        }],
+        true,
+    ));
+    fx.clear();
+    h8_sess.handle_stream_msg(
+        k1,
+        att_for(k1),
+        RequestId::from_raw(10),
+        ClientMsg::FetchRows { epoch, from_line: 0, count: 10 },
+        &mut fx,
+    );
+    let (ev_len, ev_trunc) = fx
+        .iter()
+        .find_map(|e| match e {
+            SessionEffect::Send { msg: BrokerMsg::Rows { rows, truncated, .. }, .. } => Some((rows.len(), *truncated)),
+            _ => None,
+        })
+        .expect("Rows reply for fully evicted range");
+    assert_eq!((ev_len, ev_trunc), (0, false));
+
+    // 4. M6: MarksTracker::restore_from_keyframe & apply_wal_marks clamp out-of-range wire fields.
+    let mut mt = MarksTracker::new(MarksMode::Keyed(key));
+    mt.restore_from_keyframe(
+        MarksMode::Keyed(key),
+        u64::MAX,
+        None,
+        0,
+        vec![
+            CommandRecord {
+                id: 5,
+                command: Some("valid".into()),
+                cwd: None,
+                started_ms: Some(10),
+                finished_ms: Some(20),
+                outcome: CommandOutcome::Claimed(Some(0)),
+                prompt_line: None,
+                output_line: None,
+                end_line: None,
+            },
+            CommandRecord {
+                id: 0,
+                command: Some("zero".into()),
+                cwd: None,
+                started_ms: Some(u64::MAX),
+                finished_ms: Some(MAX_WIRE_U64 + 7),
+                outcome: CommandOutcome::Claimed(Some(0)),
+                prompt_line: None,
+                output_line: None,
+                end_line: None,
+            },
+            CommandRecord {
+                id: u64::MAX,
+                command: Some("over".into()),
+                cwd: None,
+                started_ms: Some(10),
+                finished_ms: Some(20),
+                outcome: CommandOutcome::Claimed(Some(0)),
+                prompt_line: None,
+                output_line: None,
+                end_line: None,
+            },
+        ],
+    );
+    assert!(mt.last_seq() <= MAX_WIRE_U64);
+    let restored_cmds = mt.commands();
+    assert_eq!(restored_cmds[0].id, 5);
+    assert_eq!(restored_cmds[1].id, 6, "reassigned IDs must continue after highest valid ID 5, not wrap from u64::MAX");
+    assert_eq!(restored_cmds[2].id, 7);
+    for cmd in restored_cmds {
+        assert!((1..=MAX_WIRE_U64).contains(&cmd.id), "clamped id={}", cmd.id);
+        assert!(cmd.started_ms.is_none_or(|t| t <= MAX_WIRE_U64));
+        assert!(cmd.finished_ms.is_none_or(|t| t <= MAX_WIRE_U64));
+    }
+    mt.apply_wal_marks(Some(key), u64::MAX);
+    assert!(mt.last_seq() <= MAX_WIRE_U64);
+
+    // 5. M7a: Unwrapped continuation ghost match is cleared when dirty line breaks a soft-wrap!
+    let mut vt_m7a = StubVt::new(10, 4);
+    vt_m7a.dirty.full_dirty = false;
+    vt_m7a.search_override =
+        Some((vec![CellSpan { start: CellPos { line: 0, col: 7 }, end: CellPos { line: 1, col: 2 } }], false));
+    let mut m7a =
+        SessionMachine::new(sid(85), vt_m7a, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
+    m7a.attach_stream(k1, att_for(k1), SubFlags::from_bits(SubFlags::VIEW).unwrap(), None, &mut fx);
+    m7a.handle_stream_msg(
+        k1,
+        att_for(k1),
+        RequestId::from_raw(1),
+        ClientMsg::SetSearch { query: "foobar".into(), case_sensitive: true },
+        &mut fx,
+    );
+    // Now line 1 is edited and NO LONGER wrapped to line 0 (`line_at(1)` returns line 1 only),
+    // and the match is gone: dirty_range is [1, 2), which must widen to include line 0!
+    m7a.vt_mut().search_override = Some((Vec::new(), false));
+    m7a.vt_mut().dirty = DirtyViewport { scroll_delta: 0, dirty_rows: vec![1], full_dirty: false };
+    m7a.on_pty_output(b"NOOP", ts(100), wall(100), &mut fx);
+    fx.clear();
+    m7a.poll_timers(ts(500), &mut fx);
+    let m7a_delta = fx
+        .iter()
+        .find_map(|e| match e {
+            SessionEffect::Send { msg: BrokerMsg::SearchDelta { from_line, to_line, added, .. }, .. } => {
+                Some((*from_line, *to_line, added.clone()))
+            }
+            _ => None,
+        })
+        .expect("SearchDelta after breaking soft-wrap");
+    assert_eq!(m7a_delta.0, 0, "delta must widen back to spanning match's start line 0");
+    assert!(m7a_delta.1 >= 2);
+    assert!(m7a_delta.2.is_empty());
+
+    // 6. M7b: Overflow fallback reports actual `full_truncated == false` when full search fits cap!
+    let mut vt_m7b = StubVt::new(10, 4);
+    vt_m7b.dirty.full_dirty = false;
+    vt_m7b.search_override = Some((Vec::new(), false));
+    let mut m7b =
+        SessionMachine::new(sid(86), vt_m7b, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
+    m7b.attach_stream(k1, att_for(k1), SubFlags::from_bits(SubFlags::VIEW).unwrap(), None, &mut fx);
+    m7b.handle_stream_msg(
+        k1,
+        att_for(k1),
+        RequestId::from_raw(1),
+        ClientMsg::SetSearch { query: "x".into(), case_sensitive: true },
+        &mut fx,
+    );
+    // Simulate a delta that reports `truncated = true` (triggers overflow fallback), while the
+    // follow-up full scan has `truncated = false` (StubVt pops `search_override` or we test with
+    // `search_override` returning empty + `truncated = false` on second call? Here `search_override`
+    // is cloned on every call, so trigger overflow via `next_total > MAX_SEARCH_MATCHES` where
+    // `search_override` returns `MAX_SEARCH_MATCHES` items with `truncated = false` on SetSearch,
+    // then 1 item on dirty line 3 -> `MAX + 1 > MAX` triggers fallback -> full scan returns `MAX`
+    // items with `truncated = false`!).
+    let max_spans: Vec<CellSpan> = (0..apack_proto::MAX_SEARCH_MATCHES)
+        .map(|i| CellSpan {
+            start: CellPos { line: 0, col: (i % 10) as u16 },
+            end: CellPos { line: 0, col: (i % 10) as u16 },
+        })
+        .collect();
+    m7b.vt_mut().search_override = Some((max_spans.clone(), false));
+    m7b.handle_stream_msg(
+        k1,
+        att_for(k1),
+        RequestId::from_raw(2),
+        ClientMsg::SetSearch { query: "x".into(), case_sensitive: true },
+        &mut fx,
+    );
+    // Now dirty line 3, where search_override returns `max_spans` (only 1 match on line 3 won't be
+    // retained because line 0 < 3 — wait: put 1 match on line 3 in `max_spans_plus_3`!).
+    let mut spans_with_3 = max_spans;
+    spans_with_3[0] = CellSpan { start: CellPos { line: 3, col: 0 }, end: CellPos { line: 3, col: 0 } };
+    // Put all MAX matches on line 0 initially, then on dirty line 3 return 1 match on line 3:
+    // Actually `search_override` returns the same vec for delta AND full scan, so if `search_override`
+    // has 1 match on line 3 + `MAX - 1` matches on line 0:
+    //   - `SetSearch` (0..4): `line_counts = {0: MAX-1, 3: 1}`, `total = MAX`.
+    //   - Wait: if we make `spans_over` have `MAX` matches on line 0 + 1 match on line 3 (`len = MAX + 1`),
+    //     `added.retain` keeps 1 on line 3 -> `total = MAX + 1 > MAX` -> fallback runs full scan,
+    //     which has `len = MAX + 1` -> `full_truncated = true`.
+    //   - Better: set `SetSearch` with `MAX` matches on line 0, then dirty line 3 with `search_override`
+    //     having `1` match on line 3 (`truncated = false`) -> `next_total = MAX + 1 > MAX` -> fallback
+    //     runs full scan, which returns ONLY that 1 match on line 3 with `truncated = false`!!
+    m7b.vt_mut().search_override =
+        Some((vec![CellSpan { start: CellPos { line: 3, col: 0 }, end: CellPos { line: 3, col: 0 } }], false));
+    m7b.vt_mut().dirty = DirtyViewport { scroll_delta: 0, dirty_rows: vec![3], full_dirty: false };
+    m7b.on_pty_output(b"NOOP", ts(100), wall(100), &mut fx);
+    fx.clear();
+    m7b.poll_timers(ts(500), &mut fx);
+    let m7b_full = fx
+        .iter()
+        .find_map(|e| match e {
+            SessionEffect::Send { msg: BrokerMsg::SearchMatches { matches, truncated, .. }, .. } => {
+                Some((matches.len(), *truncated))
+            }
+            _ => None,
+        })
+        .expect("SearchMatches fallback on overflow");
+    assert_eq!(m7b_full, (1, false), "M7b: overflow fallback must report actual full_truncated=false");
+
+    // Also verify exact boundary (`MAX_SEARCH_MATCHES` -> truncated=false, `MAX_SEARCH_MATCHES + 2` -> truncated=true):
+    let exact_max: Vec<CellSpan> = (0..apack_proto::MAX_SEARCH_MATCHES)
+        .map(|i| CellSpan {
+            start: CellPos { line: 0, col: (i % 10) as u16 },
+            end: CellPos { line: 0, col: (i % 10) as u16 },
+        })
+        .collect();
+    m7b.vt_mut().search_override = Some((exact_max.clone(), false));
+    m7b.handle_stream_msg(
+        k1,
+        att_for(k1),
+        RequestId::from_raw(3),
+        ClientMsg::SetSearch { query: "x".into(), case_sensitive: true },
+        &mut fx,
+    );
+    // Return exact MAX matches on line 3 (triggers overflow MAX + MAX > MAX; full scan returns exact MAX with truncated=false):
+    let exact_max_l3: Vec<CellSpan> = (0..apack_proto::MAX_SEARCH_MATCHES)
+        .map(|i| CellSpan {
+            start: CellPos { line: 3, col: (i % 10) as u16 },
+            end: CellPos { line: 3, col: (i % 10) as u16 },
+        })
+        .collect();
+    m7b.vt_mut().search_override = Some((exact_max_l3, false));
+    m7b.vt_mut().dirty = DirtyViewport { scroll_delta: 0, dirty_rows: vec![3], full_dirty: false };
+    m7b.on_pty_output(b"NOOP", ts(600), wall(600), &mut fx);
+    fx.clear();
+    m7b.poll_timers(ts(1_000), &mut fx);
+    let m7b_exact = fx
+        .iter()
+        .find_map(|e| match e {
+            SessionEffect::Send { msg: BrokerMsg::SearchMatches { matches, truncated, .. }, .. } => {
+                Some((matches.len(), *truncated))
+            }
+            _ => None,
+        })
+        .expect("SearchMatches exact MAX boundary");
+    assert_eq!(m7b_exact, (apack_proto::MAX_SEARCH_MATCHES, false));
+
+    let over_max: Vec<CellSpan> = (0..apack_proto::MAX_SEARCH_MATCHES + 2)
+        .map(|i| CellSpan {
+            start: CellPos { line: 3, col: (i % 10) as u16 },
+            end: CellPos { line: 3, col: (i % 10) as u16 },
+        })
+        .collect();
+    m7b.vt_mut().search_override = Some((over_max, false));
+    m7b.vt_mut().dirty = DirtyViewport { scroll_delta: 0, dirty_rows: vec![3], full_dirty: false };
+    m7b.on_pty_output(b"NOOP", ts(1_100), wall(1_100), &mut fx);
+    fx.clear();
+    m7b.poll_timers(ts(1_500), &mut fx);
+    let m7b_over = fx
+        .iter()
+        .find_map(|e| match e {
+            SessionEffect::Send { msg: BrokerMsg::SearchMatches { matches, truncated, .. }, .. } => {
+                Some((matches.len(), *truncated))
+            }
+            _ => None,
+        })
+        .expect("SearchMatches over MAX boundary");
+    assert_eq!(m7b_over, (apack_proto::MAX_SEARCH_MATCHES, true));
+
+    // 7. M7c: Eviction + non-adjacent dirty range emits two disjoint SearchDeltas (head + dirty),
+    //    while eviction + adjacent dirty range merges into one combined SearchDelta!
+    let mut vt_m7c = StubVt::new(20, 4);
+    vt_m7c.non_overlapping = true;
+    vt_m7c.first_active_line = 100;
+    vt_m7c.scrollback = 50; // oldest = 50
+    vt_m7c.dirty.full_dirty = false;
+    let mut m7c =
+        SessionMachine::new(sid(87), vt_m7c, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
+    m7c.attach_stream(k1, att_for(k1), SubFlags::from_bits(SubFlags::VIEW).unwrap(), None, &mut fx);
+    m7c.handle_stream_msg(
+        k1,
+        att_for(k1),
+        RequestId::from_raw(1),
+        ClientMsg::SetSearch { query: "abc".into(), case_sensitive: true },
+        &mut fx,
+    );
+    // Advance oldest from 50 -> 55 AND dirty only row 3 (abs line 108), leaving 56..100 untouched!
+    m7c.vt_mut().first_active_line = 105;
+    m7c.vt_mut().scrollback = 50; // oldest = 55
+    m7c.vt_mut().dirty = DirtyViewport { scroll_delta: 0, dirty_rows: vec![3], full_dirty: false };
+    m7c.on_pty_output(b"NOOP", ts(100), wall(100), &mut fx);
+    fx.clear();
+    m7c.poll_timers(ts(500), &mut fx);
+    let deltas: Vec<(u64, u64)> = fx
+        .iter()
+        .filter_map(|e| match e {
+            SessionEffect::Send { msg: BrokerMsg::SearchDelta { from_line, to_line, .. }, .. } => {
+                Some((*from_line, *to_line))
+            }
+            _ => None,
+        })
+        .collect();
+    // Expect: eviction [50, 55), head [55, 56), and dirty [100, 109) — NO single delta spanning 55..109!
+    assert_eq!(deltas.len(), 3, "expected eviction + head + disjoint dirty deltas, got {deltas:?}");
+    assert_eq!(deltas[0], (50, 55));
+    assert_eq!(deltas[1], (55, 56));
+    assert!(deltas[2].0 >= 100, "dirty delta must not merge across untouched middle lines: {deltas:?}");
+
+    // Adjacent case (`head_hi >= lo`): eviction to 105 with zero scrollback so `oldest == first_active == 105`
+    // and dirty row 0 (`lo == 105 <= head_hi == 106`) merges head + dirty into ONE delta!
+    m7c.vt_mut().first_active_line = 106;
+    m7c.vt_mut().scrollback = 0; // oldest = 106
+    m7c.vt_mut().dirty = DirtyViewport { scroll_delta: 0, dirty_rows: vec![0], full_dirty: false };
+    m7c.on_pty_output(b"NOOP", ts(600), wall(600), &mut fx);
+    fx.clear();
+    m7c.poll_timers(ts(1_000), &mut fx);
+    let adj_deltas: Vec<(u64, u64)> = fx
+        .iter()
+        .filter_map(|e| match e {
+            SessionEffect::Send { msg: BrokerMsg::SearchDelta { from_line, to_line, .. }, .. } => {
+                Some((*from_line, *to_line))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(adj_deltas.len(), 2, "adjacent head + dirty must merge into 1 delta (+ eviction): {adj_deltas:?}");
+    assert_eq!(adj_deltas[0], (55, 106));
+    assert_eq!(adj_deltas[1].0, 106);
 }
