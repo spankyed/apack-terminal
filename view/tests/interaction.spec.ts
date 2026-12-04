@@ -699,14 +699,12 @@ describe('hovering a detected link', () => {
     const clock = new TestClock()
     const blobA = new Uint8Array(32).fill(0xa1)
     const blobB = new Uint8Array(32).fill(0xb2)
-    const { source, painter, view, painted } = mountedView({ clock })
+    const { source, view, painted } = mountedView({ clock })
     const rows = Array.from({ length: 12 }, (_, i) => row(i, `line ${i}`))
     source.imagesGen = 1
     source.imagePlacements = [
       // Placement A: pixel-sized (`cellSpan: [0, 0]`, `pixelSize: [100, 100]` -> 5 rows at cellHeight=20) on line 0
       {
-        imageId: 1,
-        placementId: 1,
         blob: blobA,
         line: 0,
         col: 0,
@@ -718,8 +716,6 @@ describe('hovering a detected link', () => {
       },
       // Placement B: anchored directly on fold header line 6 (folded 6..9)
       {
-        imageId: 2,
-        placementId: 1,
         blob: blobB,
         line: 6,
         col: 0,
