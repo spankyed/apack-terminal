@@ -430,6 +430,18 @@ impl LiveSession {
             && !self.tail_drained
     }
 
+    /// `true` when this session is otherwise eligible to read its PTY but was skipped this turn
+    /// solely because its per-turn VT budget was already exhausted (`Audit-10 #10`).
+    /// Called by `shard_windows::drain_windows_ptys` on Windows and unit-tested cross-platform.
+    #[allow(dead_code)]
+    pub(crate) fn deferred_by_vt_budget(&self, turn: u64) -> bool {
+        self.vt_budget.exhausted(turn)
+            && !self.is_pty_paused()
+            && self.vt_backlog.is_empty()
+            && self.reaped_exit.is_none()
+            && !self.tail_drained
+    }
+
     /// `true` while the session is tearing down or draining final output after child exit.
     pub(crate) fn is_draining_exit(&self) -> bool {
         self.ending.is_some() || self.exit_drain.is_some() || self.reaped_exit.is_some()

@@ -97,6 +97,9 @@ impl MarksTracker {
         let last_seq = last_seq.min(MAX_WIRE_U64);
         let active_index = commands.iter().rposition(|c| matches!(c.outcome, CommandOutcome::Running));
         for (idx, cmd) in commands.iter_mut().enumerate() {
+            cmd.command =
+                cmd.command.take().map(|s| truncate_utf8(&s, MAX_EVENT_STRING_BYTES)).filter(|s| !s.is_empty());
+            cmd.cwd = cmd.cwd.take().map(|s| truncate_utf8(&s, MAX_EVENT_STRING_BYTES)).filter(|s| !s.is_empty());
             cmd.prompt_line = None;
             cmd.output_line = None;
             cmd.end_line = None;
@@ -132,13 +135,20 @@ impl MarksTracker {
     /// sequence. A record turning the tracker [`MarksMode::Claimed`] unvouches its commands, as
     /// [`Self::restore_from_keyframe`] does.
     pub fn apply_wal_marks(&mut self, key: Option<MarksKey>, last_seq: u64) {
-        self.mode = match key {
+        let next_mode = match key {
             Some(k) => MarksMode::Keyed(k),
             None => {
                 unvouch(self.commands.make_contiguous());
                 MarksMode::Claimed
             }
         };
+        if next_mode != self.mode {
+            self.active_vouched_seq = None;
+            self.pending_command = None;
+            self.at_prompt = false;
+            self.pending_prompt_line = None;
+        }
+        self.mode = next_mode;
         self.last_seq = self.last_seq.max(last_seq.min(MAX_WIRE_U64));
         if self.last_seq < MAX_WIRE_U64 {
             self.next_id = self.next_id.max(self.last_seq + 1);
@@ -428,6 +438,7 @@ impl MarksTracker {
         };
         match kind {
             "A" => {
+                self.active_vouched_seq = None;
                 if let Some(idx) = self.active_index.take()
                     && let Some(cmd) = self.commands.get_mut(idx)
                 {
@@ -463,6 +474,7 @@ impl MarksTracker {
                 }
             }
             "C" => {
+                self.active_vouched_seq = None;
                 if let Some(prev_idx) = self.active_index.take()
                     && let Some(prev) = self.commands.get_mut(prev_idx)
                 {
@@ -488,6 +500,7 @@ impl MarksTracker {
                 effects.push(MarkEffect::CommandStarted(record));
             }
             "D" => {
+                self.active_vouched_seq = None;
                 self.pending_command = None;
                 let status_str = arg.map(|s| s.split(';').next().unwrap_or(s));
                 let parsed_code = status_str.and_then(parse_exit_status);
@@ -818,5 +831,102 @@ mod tests {
             assert_eq!(rec.id, expected, "after a checkpoint at {last_seq}");
             assert!(round_trips(rec), "{rec:?}");
         }
+    }
+
+    #[test]
+    fn audit10_marks_wal_transition_clears_vouched_seq_and_keyframe_truncates_strings() {
+        let k1 = MarksKey::parse(b"0123456789abcdef0123456789abcdef").unwrap();
+        let k2 = MarksKey::parse(b"fedcba9876543210fedcba9876543210").unwrap();
+        let mut fx = Vec::new();
+
+        // 1. Keyed(K1) -> Claimed -> unvouched E+C -> Keyed(K2) -> V;F;5;K2;0;/tmp must NOT vouch forged cmd!
+        let mut t = MarksTracker::new(MarksMode::Keyed(k1));
+        t.on_osc633("V;S;5;0123456789abcdef0123456789abcdef;legit", 0, WallMs::from_millis(1), &mut fx);
+        assert_eq!(t.active_vouched_seq(), Some(5));
+        t.apply_wal_marks(None, 5);
+        assert_eq!(t.active_vouched_seq(), None, "Keyed -> Claimed must clear active_vouched_seq");
+        t.on_osc133("E;forged_cmd", 1, WallMs::from_millis(2), &mut fx);
+        t.on_osc133("C", 1, WallMs::from_millis(3), &mut fx);
+        t.apply_wal_marks(Some(k2), 5);
+        t.on_osc633("V;F;5;fedcba9876543210fedcba9876543210;0;/tmp", 2, WallMs::from_millis(4), &mut fx);
+        let forged = t.commands().into_iter().find(|c| c.command.as_deref() == Some("forged_cmd")).unwrap();
+        assert!(
+            !matches!(forged.outcome, CommandOutcome::Exited(_)),
+            "unvouched command must never become Exited across mode switch: {forged:?}"
+        );
+
+        // 1b. Claimed -> Keyed transition also clears `at_prompt` and `pending_prompt_line` so an
+        //     unvouched OSC 133;A in Claimed mode cannot make a Keyed session appear idle or stamp
+        //     its prompt line onto the first vouched command!
+        let mut t_idle = MarksTracker::new(MarksMode::Claimed);
+        t_idle.on_osc133("A", 5, WallMs::from_millis(1), &mut fx);
+        assert!(t_idle.is_idle());
+        t_idle.apply_wal_marks(Some(k2), 0);
+        assert!(!t_idle.is_idle(), "Claimed -> Keyed transition must clear unvouched at_prompt");
+        fx.clear();
+        t_idle.on_osc633("V;S;1;fedcba9876543210fedcba9876543210;ls", 9, WallMs::from_millis(2), &mut fx);
+        assert_eq!(t_idle.commands()[0].prompt_line, None, "Claimed -> Keyed must clear pending_prompt_line");
+
+        // 2. Direct Keyed(K1) -> Keyed(K2) key rotation clears active_vouched_seq and pending_command.
+        let mut t2 = MarksTracker::new(MarksMode::Keyed(k1));
+        t2.on_osc633("V;S;5;0123456789abcdef0123456789abcdef;legit", 0, WallMs::from_millis(1), &mut fx);
+        t2.on_osc133("E;stale_pending", 0, WallMs::from_millis(1), &mut fx);
+        t2.apply_wal_marks(Some(k2), 5);
+        assert_eq!(t2.active_vouched_seq(), None, "key rotation must clear active_vouched_seq");
+        t2.on_osc633("V;F;5;fedcba9876543210fedcba9876543210;0;/tmp", 1, WallMs::from_millis(2), &mut fx);
+        assert!(
+            !matches!(t2.commands()[0].outcome, CommandOutcome::Exited(_)),
+            "K2 finish must not vouch command started under K1"
+        );
+
+        // 3. Same-key checkpoint preserves active_vouched_seq so a legitimate in-flight V;F still vouches.
+        let mut t3 = MarksTracker::new(MarksMode::Keyed(k1));
+        t3.on_osc633("V;S;5;0123456789abcdef0123456789abcdef;legit", 0, WallMs::from_millis(1), &mut fx);
+        t3.apply_wal_marks(Some(k1), 5);
+        assert_eq!(t3.active_vouched_seq(), Some(5), "same-key checkpoint preserves active_vouched_seq");
+        t3.on_osc633("V;F;5;0123456789abcdef0123456789abcdef;0;/tmp", 1, WallMs::from_millis(2), &mut fx);
+        assert_eq!(t3.commands()[0].outcome, CommandOutcome::Exited(VouchedExitCode::from_vouched(0)));
+
+        // 4. Audit-10 #7: restore_from_keyframe truncates oversized command/cwd to MAX_EVENT_STRING_BYTES
+        //    and drops empty strings.
+        let huge_cmd = "A".repeat(MAX_EVENT_STRING_BYTES + 2048);
+        let huge_cwd = alloc::format!("/{}", "b".repeat(MAX_EVENT_STRING_BYTES + 2048));
+        let mut t4 = MarksTracker::new(MarksMode::Claimed);
+        t4.restore_from_keyframe(
+            MarksMode::Claimed,
+            2,
+            None,
+            0,
+            alloc::vec![
+                CommandRecord {
+                    id: 1,
+                    command: Some(huge_cmd),
+                    cwd: Some(huge_cwd),
+                    started_ms: Some(1),
+                    finished_ms: Some(2),
+                    outcome: CommandOutcome::Claimed(Some(0)),
+                    prompt_line: None,
+                    output_line: None,
+                    end_line: None,
+                },
+                CommandRecord {
+                    id: 2,
+                    command: Some(String::new()),
+                    cwd: Some(String::new()),
+                    started_ms: Some(3),
+                    finished_ms: Some(4),
+                    outcome: CommandOutcome::Claimed(Some(0)),
+                    prompt_line: None,
+                    output_line: None,
+                    end_line: None,
+                },
+            ],
+        );
+        let cmds = t4.commands();
+        assert_eq!(cmds[0].command.as_deref().map(str::len), Some(MAX_EVENT_STRING_BYTES));
+        assert_eq!(cmds[0].cwd.as_deref().map(str::len), Some(MAX_EVENT_STRING_BYTES));
+        assert_eq!(cmds[1].command, None, "empty command must normalize to None");
+        assert_eq!(cmds[1].cwd, None, "empty cwd must normalize to None");
+        assert_eq!(t4.last_cwd().map(str::len), Some(MAX_EVENT_STRING_BYTES));
     }
 }

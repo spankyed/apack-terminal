@@ -130,6 +130,7 @@ export class Input {
     field.addEventListener('compositionend', this.compositionEnd)
     field.addEventListener('input', this.inserted)
     field.addEventListener('paste', this.pasted)
+    field.addEventListener('drop', this.dropped)
     field.addEventListener('copy', this.copied)
     field.addEventListener('focus', this.focus)
     field.addEventListener('blur', this.blur)
@@ -184,6 +185,7 @@ export class Input {
     this.field.removeEventListener('compositionend', this.compositionEnd)
     this.field.removeEventListener('input', this.inserted)
     this.field.removeEventListener('paste', this.pasted)
+    this.field.removeEventListener('drop', this.dropped)
     this.field.removeEventListener('copy', this.copied)
     this.field.removeEventListener('focus', this.focus)
     this.field.removeEventListener('blur', this.blur)
@@ -304,6 +306,20 @@ export class Input {
   }
 
   /**
+   * Routes drop/paste insertions and any text carrying newlines or ESC (`\r`, `\n`, `\x1b`)
+   * through `options.paste` so bracketed paste and `confirmPaste` can never be bypassed via raw
+   * `sendText` (`Audit-10 #12`).
+   */
+  private sendOrPaste(text: string, forcePaste = false): void {
+    if (forcePaste || /[\r\n\x1b]/.test(text)) {
+      this.options.paste(text)
+      return
+    }
+    this.source.sendText(text)
+    this.options.typed?.()
+  }
+
+  /**
    * Sends what the composition has put in the field since it began, by position: the text between the start
    * and what follows the caret. The field is cleared only once composition has ended, since an input method
    * loses its composition when the field's value is set under it.
@@ -319,11 +335,10 @@ export class Input {
       this.held = { start: end, suffix: suffix }
     }
     if (text === '') return
-    this.source.sendText(text)
-    this.options.typed?.()
+    this.sendOrPaste(text)
   }
 
-  /** Text put in the field by something other than a key or a composition: a picker, dictation */
+  /** Text put in the field by something other than a key or a composition: a picker, dictation, drop */
   private readonly inserted = (event: Event) => {
     if (this.composing || (event as InputEvent).isComposing) return
     const text = this.field.value
@@ -332,8 +347,17 @@ export class Input {
     const sent = text === this.keyText ? '' : text
     this.clearKeyText()
     if (sent === '') return
-    this.source.sendText(sent)
-    this.options.typed?.()
+    const inputType = (event as InputEvent).inputType ?? ''
+    const forcePaste = inputType === 'insertFromDrop'
+      || inputType === 'insertFromPaste'
+      || inputType === 'insertFromPasteAsQuotation'
+    this.sendOrPaste(sent, forcePaste)
+  }
+
+  private readonly dropped = (event: DragEvent) => {
+    event.preventDefault()
+    const text = event.dataTransfer?.getData('text/plain') ?? ''
+    if (text !== '') this.options.paste(text)
   }
 
   private readonly pasted = (event: ClipboardEvent) => {

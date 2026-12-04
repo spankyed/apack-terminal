@@ -307,6 +307,22 @@ fn is_only_unsafe_fn_decl(code: &str) -> bool {
     })
 }
 
+/// Returns `true` when `<` at `lt_idx` can legitimately open a Rust generic argument list:
+/// immediately after turbofish `::` (`transmute::<u32, f32>`) or immediately after a CamelCase
+/// type identifier (`Result<u32, Error>`, `My_Type_<u32, Error>`). Rejects lowercase variables
+/// (`a<b`), digits (`1<b`), `SCREAMING_CASE` constants (`MAX<b`), and whitespace (`a < b`).
+fn precedes_generic_angle(bytes: &[u8], lt_idx: usize) -> bool {
+    if lt_idx >= 2 && bytes[lt_idx - 2] == b':' && bytes[lt_idx - 1] == b':' {
+        return true;
+    }
+    let mut start = lt_idx;
+    while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+        start -= 1;
+    }
+    let ident = &bytes[start..lt_idx];
+    ident.first().is_some_and(u8::is_ascii_uppercase) && ident.iter().any(u8::is_ascii_lowercase)
+}
+
 /// Returns `true` if `s` contains a `,` outside `(...)`, `[...]`, open `#[...]` attributes, and
 /// closed `<...>` generic lists (top-level separator such as between `match` arms or struct fields,
 /// unlike `let (a, b) = unsafe { ... }`, `f(a, unsafe { ... })`, or
@@ -362,8 +378,19 @@ fn has_top_level_comma(s: &str, mut attr_depth: usize) -> bool {
                 i += 2;
                 continue;
             }
-            b'<' if paren_depth == 0 => open_angles.push(false),
-            b'>' if paren_depth == 0 => {
+            // Right-shift `>>` when fewer than two generic angle brackets are open cannot close a
+            // generic argument list (`Audit-10 #13`).
+            b'>' if bytes.get(i + 1) == Some(&b'>') && open_angles.len() < 2 => {
+                i += 2;
+                continue;
+            }
+            b'<' if paren_depth == 0 && precedes_generic_angle(bytes, i) => {
+                open_angles.push(false);
+            }
+            b'>' if paren_depth == 0
+                && !bytes.get(i + 1).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                && !bytes.get(i.wrapping_sub(1)).is_some_and(u8::is_ascii_whitespace) =>
+            {
                 let _ = open_angles.pop();
             }
             b',' if paren_depth == 0 => {
@@ -793,6 +820,38 @@ mod tests {
             "pub fn exported() {}",
         ];
         assert!(is_justified(&multiline_cfg_attr, 3));
+        // 11. Audit-10 #13: comparison pairs (`a < b, b > a` and unspaced `a<b, b>a` or `a<b, b > a`)
+        //     must NOT masquerade as generic angle brackets and swallow a top-level comma, while
+        //     genuine generics (`Result<u32, Error>`, `My_Type_<u32, f32>`, `transmute::<u32, f32>`)
+        //     still pass.
+        let struct_lit_cmp =
+            ["let _ = Pair {", "    // SAFETY: x only", "    x: a < b, y: b > a && unsafe { boom() },", "};"];
+        assert!(!is_justified(&struct_lit_cmp, 2));
+        let struct_lit_cmp_tight =
+            ["let _ = Pair {", "    // SAFETY: x only", "    x: a<b, y: b>a && unsafe { boom() },", "};"];
+        assert!(!is_justified(&struct_lit_cmp_tight, 2));
+        let array_cmp_mixed =
+            ["let _ = [", "    // SAFETY: elem 0 only", "    a<b, b > (0) && unsafe { boom() },", "];"];
+        assert!(!is_justified(&array_cmp_mixed, 2));
+        let underscore_generic = ["// SAFETY: ptr is valid.", "let x: My_Type_<u32, Error> = unsafe { read(ptr) };"];
+        assert!(is_justified(&underscore_generic, 1));
+        let leading_lt_comma = ["// SAFETY: first only", "<a, b> && unsafe { boom() }"];
+        assert!(!is_justified(&leading_lt_comma, 1));
+        let ident_underscore_after_gt = ["// SAFETY: first only", "Foo<b, b>_c && unsafe { boom() }"];
+        assert!(!is_justified(&ident_underscore_after_gt, 1));
+        for bypass in [
+            "x: a<b, y: b> a && unsafe { boom() },",
+            "a<b, b>(0) && unsafe { boom() },",
+            "a<b, c>>1 && unsafe { boom() },",
+            "Foo<b, c>>1 && unsafe { boom() },",
+            "Foo<b, b > (0) && unsafe { boom() },",
+            "Foo<b, b>a && unsafe { boom() },",
+            "MAX<b, b> a && unsafe { boom() },",
+            "1<b, b> 0 && unsafe { boom() },",
+            ":<a, b> && unsafe { boom() },",
+        ] {
+            assert!(!is_justified(&["// SAFETY: first only", bypass], 1), "must reject bypass: {bypass}");
+        }
         // 8. `ROOTS` includes `benches`.
         assert!(ROOTS.contains(&"benches"));
     }

@@ -934,6 +934,16 @@ impl<V: VtEngine> SessionMachine<V> {
         }
 
         self.notify_views_dirty(effects);
+
+        if !self.waiters.is_empty() {
+            if self.marks.is_idle() {
+                self.wake_waiters(|c| matches!(c, WaitCondition::Idle), effects);
+            }
+            if self.waiters.iter().any(|w| matches!(w.condition, WaitCondition::Text(_))) {
+                let meta = self.vt.meta();
+                self.check_text_waiters(meta.oldest_line(), meta.total_lines(), true, effects);
+            }
+        }
     }
 
     /// Returns the earliest pending timer deadline for this session (DEC 2026 hold, search flush, or wait timeout).

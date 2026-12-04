@@ -708,7 +708,18 @@ pub(super) fn feed_replay(sess: &mut LiveSession, turn: u64, effects: &mut Vec<S
             WalRecord::Marks { key, last_seq } => {
                 machine.replay_record(&ReplayRecord::Marks { key: *key, last_seq: *last_seq });
             }
-            WalRecord::Keyframe(_) | WalRecord::Gap { .. } => {}
+            WalRecord::Gap { .. } => {
+                if !machine.vt().at_ground() {
+                    // An off-ground gap (e.g. a shed >16 MiB named-source image or NonGroundCap drop)
+                    // can leave the replay VT inside an unclosed APC/OSC; CAN (0x18) returns it to
+                    // ground so subsequent recorded output records are never swallowed (`Audit-10 #11`).
+                    let _ = machine.replay_output_with(WallMs::from_millis(timed.at_ms), |vt, events| {
+                        vt.feed(&[0x18], events);
+                        1
+                    });
+                }
+            }
+            WalRecord::Keyframe(_) => {}
         }
         pending.next += 1;
         pending.offset = 0;
@@ -1519,5 +1530,60 @@ mod tests {
             .read_blob(blobs_after[0], apack_proto::types::ImageEncoding::Png)
             .expect("replacement blob B must be persisted on disk");
         assert!(!loaded.is_empty(), "replacement blob B must not be dropped by live_blob_cap ordering");
+    }
+
+    #[test]
+    fn audit10_wal_gap_returns_offground_replay_vt_to_ground() {
+        let store = Arc::new(Mutex::new(ImageStore::new(16 << 20)));
+        let cfg = GhosttyConfig::new(GridSize::new(40, 4).unwrap());
+        let machine = SessionMachine::new(
+            SessionId::new(98).unwrap(),
+            GhosttyEngine::new(cfg).unwrap(),
+            ResizePolicy::LatestActive,
+            MarksMode::Claimed,
+            CellPx::default(),
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let writer = WalWriter::open_or_create(
+            tmp.path().join("gap_rec"),
+            [0xaa; 16],
+            1,
+            WalConfig::default(),
+            RecordingRegistry::new(),
+        )
+        .unwrap();
+        let mut sess = live_session(machine, WalWorker::spawn(writer));
+        let fresh = GhosttyEngine::new(GhosttyConfig::new(GridSize::new(40, 4).unwrap())).unwrap();
+        let kf = capture_keyframe(&sess.machine, &[0u8; 32]);
+        let mut fx = Vec::new();
+        let progress = sess.machine.restore_replaying(fresh, restore_keyframe(&kf.visual), false, &mut fx);
+        sess.replay = Some(PendingReplay {
+            progress,
+            records: vec![
+                apack_wal::TimedRecord { at_ms: 10, record: WalRecord::Output(b"\x1b_Gopen_apc_without_st".to_vec()) },
+                apack_wal::TimedRecord {
+                    at_ms: 20,
+                    record: WalRecord::Gap { dropped_bytes: 17 << 20, reason: apack_wal::GapReason::BacklogOverflow },
+                },
+                apack_wal::TimedRecord { at_ms: 30, record: WalRecord::Output(b"AFTER_GAP_VISIBLE".to_vec()) },
+            ],
+            next: 0,
+            offset: 0,
+            trailing_resize: None,
+            then_live: None,
+        });
+        assert!(feed_replay(&mut sess, 1, &mut fx));
+        assert!(sess.machine.vt().at_ground(), "replay VT must return to ground across an off-ground Gap");
+        let text = sess.machine.vt().text_of(
+            apack_proto::types::CellSpan {
+                start: apack_proto::types::CellPos { line: 0, col: 0 },
+                end: apack_proto::types::CellPos { line: 3, col: 39 },
+            },
+            1024,
+        );
+        assert!(text.contains("AFTER_GAP_VISIBLE"), "output after off-ground Gap must not be swallowed: {text:?}");
+        let reaper = WalReaper::new();
+        close_session_wal(&mut sess, &[0u8; 32], &store, &reaper);
+        assert!(reaper.drain_bounded(std::time::Duration::from_secs(3)));
     }
 }

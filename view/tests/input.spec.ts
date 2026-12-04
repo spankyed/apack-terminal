@@ -150,4 +150,68 @@ describe('Input & keyboard handling', () => {
     expect(leftWrites).toBe(2)
     input.dispose()
   })
+
+  it('routes drop events, drop/paste inputTypes, and multi-line/ESC insertions through paste()', async () => {
+    const pasted: string[] = []
+    const source = new FakeSource()
+    const input = new Input(source, {
+      mac: true,
+      paste: (text) => pasted.push(text),
+      copy: () => {},
+      focused: () => {},
+    })
+    const { field } = input
+
+    // 1. Direct drop event calls preventDefault() and routes through options.paste
+    const dropEv = new Event('drop', { bubbles: true, cancelable: true }) as DragEvent
+    Object.defineProperty(dropEv, 'dataTransfer', { value: { getData: () => 'dropped\nrm -rf /' } })
+    field.dispatchEvent(dropEv)
+    expect(dropEv.defaultPrevented).toBe(true)
+    expect(pasted).toEqual(['dropped\nrm -rf /'])
+    expect(source.texts).toEqual([])
+
+    // 2. input event with insertFromDrop / insertFromPaste / insertFromPasteAsQuotation routes through paste
+    for (const inputType of ['insertFromDrop', 'insertFromPaste', 'insertFromPasteAsQuotation']) {
+      field.value = `via-${inputType}`
+      const ev = new Event('input', { bubbles: true })
+      Object.defineProperty(ev, 'inputType', { value: inputType })
+      field.dispatchEvent(ev)
+    }
+    expect(pasted).toEqual([
+      'dropped\nrm -rf /',
+      'via-insertFromDrop',
+      'via-insertFromPaste',
+      'via-insertFromPasteAsQuotation',
+    ])
+    expect(source.texts).toEqual([])
+
+    // 3. Generic input carrying \n, \r (normalized to \n by <textarea>), or ESC (\x1b) routes
+    //    through paste instead of raw sendText
+    for (const dangerous of ['line1\nline2', 'cmd\r', '\x1b[201~evil']) {
+      field.value = dangerous
+      field.dispatchEvent(new Event('input', { bubbles: true }))
+    }
+    expect(pasted.slice(-3)).toEqual(['line1\nline2', 'cmd\n', '\x1b[201~evil'])
+    expect(source.texts).toEqual([])
+
+    // 4. Composition committing text with newline routes through paste; plain text still uses sendText
+    field.dispatchEvent(new Event('compositionstart'))
+    field.value = 'first\nsecond'
+    field.dispatchEvent(new Event('compositionend'))
+    expect(pasted.at(-1)).toBe('first\nsecond')
+    expect(source.texts).toEqual([])
+
+    field.value = 'plain-emoji-🎉'
+    field.dispatchEvent(new Event('input', { bubbles: true }))
+    expect(source.texts).toEqual(['plain-emoji-🎉'])
+
+    // 5. After dispose(), drop listener is detached
+    const countBefore = pasted.length
+    input.dispose()
+    const afterDispose = new Event('drop', { bubbles: true, cancelable: true }) as DragEvent
+    Object.defineProperty(afterDispose, 'dataTransfer', { value: { getData: () => 'ignored' } })
+    field.dispatchEvent(afterDispose)
+    expect(afterDispose.defaultPrevented).toBe(false)
+    expect(pasted).toHaveLength(countBefore)
+  })
 })

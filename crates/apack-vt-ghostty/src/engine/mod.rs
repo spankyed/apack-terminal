@@ -37,7 +37,8 @@ pub(crate) use ffi_queries::{read_grapheme_codepoints, resolve_reconciled_size, 
 pub(crate) use snapshot::KittyTrailer;
 #[cfg(test)]
 pub(crate) use snapshot::{
-    KITTY_TRAILER_LEN, MAX_TRAILER_STORED_IDS, check_decode_loop_outcome, last_snapshot_record_end,
+    KITTY_TRAILER_LEN, MAX_TRAILER_STORED_IDS, check_decode_loop_outcome, derive_continuation_kitty_state,
+    last_snapshot_record_end,
 };
 #[cfg(test)]
 pub(crate) use vt_impl::coalesce_feed_events;
@@ -202,15 +203,10 @@ impl NamedImageProbe {
         let Some(inner) = self.0.strip_prefix(b"G").and_then(|s| s.strip_suffix(Self::SUFFIX)) else {
             return false;
         };
-        let mut is_q = false;
-        for kv in inner.split(|&b| b == b',') {
-            if let Some(val) = kv.strip_prefix(b"a=") {
-                is_q = val == b"q"
-                    || std::str::from_utf8(val).ok().and_then(|s| s.strip_prefix('+').unwrap_or(s).parse::<u16>().ok())
-                        == Some(u16::from(b'q'));
-            }
-        }
-        is_q
+        let mut cmd = KittyCmd::default();
+        cmd.feed(inner);
+        cmd.feed(b";");
+        cmd.is_query()
     }
 }
 
@@ -286,7 +282,7 @@ enum KittyValState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KittyCmdOutcome {
     FinalTransmit { id: u32, is_frame: bool },
-    MoreTransmit { id: u32, is_frame: bool },
+    MoreTransmit { id: u32, is_frame: bool, non_direct: bool },
     Delete,
     Refused,
     Other,
@@ -310,6 +306,7 @@ pub(crate) struct KittyCmd {
     is_frame: bool,
     is_delete: bool,
     non_direct: bool,
+    is_query: bool,
 }
 
 impl Default for KittyCmd {
@@ -326,6 +323,7 @@ impl Default for KittyCmd {
             is_frame: false,
             is_delete: false,
             non_direct: false,
+            is_query: false,
         }
     }
 }
@@ -493,10 +491,11 @@ impl KittyCmd {
         match self.hdr {
             KittyHdr::ValA => match self.val_state {
                 KittyValState::Char | KittyValState::Num => {
-                    // 'T' (84), 'd' (100), 'f' (102), 't' (116)
+                    // 'T' (84), 'd' (100), 'f' (102), 'q' (113), 't' (116)
                     self.transmit = matches!(self.val_acc, 84 | 102 | 116);
                     self.is_frame = self.val_acc == 102;
                     self.is_delete = self.val_acc == 100;
+                    self.is_query = self.val_acc == 113;
                 }
                 KittyValState::Empty | KittyValState::NumUnderscore | KittyValState::Bad => self.refused = true,
             },
@@ -508,8 +507,10 @@ impl KittyCmd {
                 KittyValState::Empty | KittyValState::NumUnderscore | KittyValState::Bad => self.refused = true,
             },
             KittyHdr::ValI => match self.val_state {
-                KittyValState::Num => self.image_id = self.val_acc,
-                KittyValState::Empty | KittyValState::Char | KittyValState::NumUnderscore | KittyValState::Bad => {
+                // Mirror `libghostty-vt` `Parser.finishValue`: 1-byte ASCII chars (e.g. `i=a` -> 97)
+                // and decimal integers are both accepted for `i=`.
+                KittyValState::Char | KittyValState::Num => self.image_id = self.val_acc,
+                KittyValState::Empty | KittyValState::NumUnderscore | KittyValState::Bad => {
                     self.refused = true;
                 }
             },
@@ -544,11 +545,16 @@ impl KittyCmd {
         if !self.transmit {
             return KittyCmdOutcome::Other;
         }
-        if self.more && !self.non_direct {
-            KittyCmdOutcome::MoreTransmit { id: self.image_id, is_frame: self.is_frame }
+        if self.more {
+            KittyCmdOutcome::MoreTransmit { id: self.image_id, is_frame: self.is_frame, non_direct: self.non_direct }
         } else {
             KittyCmdOutcome::FinalTransmit { id: self.image_id, is_frame: self.is_frame }
         }
+    }
+
+    pub(crate) fn is_query(mut self) -> bool {
+        self.finish_current_val();
+        !self.refused && self.is_query
     }
 
     #[cfg(test)]
@@ -643,6 +649,7 @@ impl KittyCmd {
             is_frame: (raw[2] & 8) != 0,
             is_delete: (raw[2] & 16) != 0,
             non_direct: (raw[2] & 32) != 0,
+            is_query: false,
         })
     }
 }
@@ -735,6 +742,10 @@ pub struct GhosttyEngine {
     stored_image_gens: [HashMap<u32, Option<u64>>; 2],
     /// Auto-assigned (`i=0`/omitted) and animation-frame (`a=f`) commits per screen since last prune (`H1`).
     stored_images_auto: [u32; 2],
+    /// Pending decoder-reported Kitty image floor for a screen restored by `restore_snapshot_with`
+    /// that was not yet active at restore time, hydrated lazily on first switch to that screen so
+    /// explicit trailer IDs on the inactive screen are never double-counted (`Audit-10 #1`).
+    restored_kitty_floor: [u32; 2],
     /// Maximum stored images allowed per screen before deterministic `a=d,d=R,...` pruning (`H1`).
     max_stored_images: usize,
     /// Placement scan counter for testing amortized scan bounds (`M1`).
@@ -866,6 +877,7 @@ impl GhosttyEngine {
             placement_near_cap_scans: [0; 2],
             stored_image_gens: [HashMap::new(), HashMap::new()],
             stored_images_auto: [0; 2],
+            restored_kitty_floor: [0; 2],
             max_stored_images: MAX_STORED_IMAGES_PER_SCREEN,
             #[cfg(test)]
             placement_total_scans: Cell::new(0),

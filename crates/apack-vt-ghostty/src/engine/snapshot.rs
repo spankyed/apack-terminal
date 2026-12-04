@@ -13,11 +13,72 @@ use super::callbacks::{
     cb_bell, cb_clipboard_write, cb_notification, cb_program_status, cb_progress, cb_pwd_changed, cb_render_hold,
     cb_reset, cb_semantic_prompt, cb_size, cb_title_changed, cb_unknown_sequence, cb_write_pty, ffi_guard,
 };
-use super::ffi_queries::{handle_at_ground, query_alt_screen, query_scrollback_rows, read_u16, track_active_top};
+use super::ffi_queries::{
+    handle_at_ground, query_alt_screen, query_scrollback_rows, read_continuation_buf, read_u16, track_active_top,
+};
 use super::vt_impl::apply_cursor_defaults;
-use super::{ApcState, CURSOR_BLINK_MODE, CallbackState, GhosttyEngine};
+use super::{ApcState, CURSOR_BLINK_MODE, CallbackState, GhosttyEngine, KittyCmd};
 
 const CONTINUATION_MAX_BYTES: usize = 4096;
+
+/// Derives authoritative `(ApcState, KittyCmd)` from a restored terminal's retained continuation
+/// bytes so a missing or forged [`KittyTrailer`] can never hide an open Kitty APC/SOS/PM
+/// continuation (`Audit-10 #1`).
+pub(crate) fn derive_continuation_kitty_state(cont: &[u8]) -> (ApcState, KittyCmd) {
+    let mut apc = ApcState::Outside;
+    let mut cmd = KittyCmd::default();
+    let mut esc = false;
+    for &b in cont {
+        if esc {
+            esc = b == 0x1b;
+            if matches!(b, b'_' | b'X' | b'^' | 0x98 | 0x9e | 0x9f) {
+                apc = ApcState::Opened;
+                cmd.reset();
+            }
+            continue;
+        }
+        match apc {
+            ApcState::Outside => match b {
+                0x1b => esc = true,
+                0x98 | 0x9e | 0x9f => {
+                    apc = ApcState::Opened;
+                    cmd.reset();
+                }
+                _ => {}
+            },
+            ApcState::Opened | ApcState::Kitty | ApcState::Other => match b {
+                0x1b => {
+                    apc = ApcState::Outside;
+                    cmd.reset();
+                    esc = true;
+                }
+                0x18 | 0x1a | 0x80..=0x97 | 0x99..=0x9d => {
+                    apc = ApcState::Outside;
+                    cmd.reset();
+                }
+                b if super::is_apc_passed_over(b) => {}
+                b'G' if apc == ApcState::Opened => {
+                    apc = ApcState::Kitty;
+                }
+                _ if apc == ApcState::Opened => {
+                    apc = ApcState::Other;
+                }
+                b if apc == ApcState::Kitty => {
+                    cmd.feed(&[b]);
+                }
+                _ => {}
+            },
+        }
+    }
+    (apc, cmd)
+}
+
+fn read_decoder_u32(decoder: sys::SnapshotDecoder, key: sys::SnapshotDecoderData::Type) -> u32 {
+    let mut val = 0u32;
+    // SAFETY: `decoder` is live after READY and `key` writes `uint32_t` (or returns `NO_VALUE`).
+    let res = unsafe { sys::ghostty_snapshot_decoder_get(decoder, key, (&raw mut val).cast()) };
+    if res == sys::Result::SUCCESS { val } else { 0 }
+}
 
 /// Ends the engine's trailer on a snapshot ([`KittyTrailer`]).
 const KITTY_TRAILER_MAGIC: [u8; 8] = *b"APKKTX3\0";
@@ -253,7 +314,7 @@ impl GhosttyEngine {
         let res = self.restore_snapshot_inner(snapshot, &alloc);
         let usage = alloc.usage();
         match res {
-            Ok((new_handle, new_mark, new_size, trailer)) => {
+            Ok((new_handle, new_mark, new_size, trailer, restored_kitty_images)) => {
                 // Commit swap atomically with allocator ownership: free old mark and old handle
                 // strictly before replacing `self.alloc`, and install `alloc` immediately so no
                 // unwind after installing `new_handle` can drop `alloc` while `self.handle` uses it.
@@ -294,9 +355,16 @@ impl GhosttyEngine {
                 let active_screen = usize::from(self.alt_screen);
                 let mut kitty_gen = [0u64; 2];
                 kitty_gen[active_screen] = self.raw_images_gen;
+                // Reconcile non-ground APC/KittyCmd state directly against `libghostty-vt`'s
+                // retained continuation buffer so a missing/forged trailer cannot hide an open
+                // Kitty APC/SOS/PM continuation (`Audit-10 #1`).
+                let (apc, cmd) = match read_continuation_buf(self.handle, CONTINUATION_MAX_BYTES) {
+                    Some(cont) => derive_continuation_kitty_state(&cont),
+                    None => (if handle_at_ground(self.handle) { ApcState::Outside } else { trailer.apc }, trailer.cmd),
+                };
                 self.kitty = super::KittyTransfers {
-                    apc: if handle_at_ground(self.handle) { ApcState::Outside } else { trailer.apc },
-                    cmd: trailer.cmd,
+                    apc,
+                    cmd,
                     bytes: trailer.bytes,
                     generation: kitty_gen,
                     abort_pending: trailer.abort_pending,
@@ -304,17 +372,16 @@ impl GhosttyEngine {
                     active_transmit_id: trailer.active_transmit_id,
                     aborted: 0,
                 };
-                // `libghostty-vt` snapshots only the active screen's Kitty storage, so hydrating
-                // `maps[active_screen]` covers every restored image (`maps[1 - active_screen]` has
-                // no stored images in `libghostty-vt`, so `None` is already exact ground truth).
+                // Preserve trailer explicit IDs for both screens, immediately hydrate & floor the
+                // active screen against `restored_kitty_images[active_screen]`, and defer hydrating
+                // the inactive screen until the first screen switch so explicit IDs on the inactive
+                // screen are never double-counted against `stored_images_auto` (`Audit-10 #1`).
                 let [ids0, ids1] = trailer.stored_image_ids;
-                let mut maps: [std::collections::HashMap<u32, Option<u64>>; 2] =
+                self.stored_image_gens =
                     [ids0.into_iter().map(|id| (id, None)).collect(), ids1.into_iter().map(|id| (id, None)).collect()];
-                for (&id, slot) in &mut maps[active_screen] {
-                    *slot = super::ffi_queries::query_image_generation_by_id(self.handle, id);
-                }
-                self.stored_image_gens = maps;
                 self.stored_images_auto = trailer.stored_images_auto;
+                self.restored_kitty_floor = restored_kitty_images;
+                self.hydrate_restored_screen(active_screen);
                 // The restored placements are checked against the cap on the next feed.
                 self.placement_cap_gen = [0; 2];
                 self.placement_cap_pending = [false; 2];
@@ -327,11 +394,27 @@ impl GhosttyEngine {
         }
     }
 
+    pub(super) fn hydrate_restored_screen(&mut self, screen: usize) {
+        let floor = std::mem::take(&mut self.restored_kitty_floor[screen]);
+        if floor == 0 {
+            return;
+        }
+        let mut live_mapped = 0u32;
+        for (&id, slot) in &mut self.stored_image_gens[screen] {
+            *slot = super::ffi_queries::query_image_generation_by_id(self.handle, id);
+            if slot.is_some() {
+                live_mapped = live_mapped.saturating_add(1);
+            }
+        }
+        let missing = floor.saturating_sub(live_mapped);
+        self.stored_images_auto[screen] = self.stored_images_auto[screen].max(missing);
+    }
+
     fn restore_snapshot_inner(
         &self,
         snapshot: &[u8],
         alloc: &CappedAllocator,
-    ) -> Result<(sys::Terminal, sys::TrackedGridRef, GridSize, KittyTrailer), GhosttyError> {
+    ) -> Result<(sys::Terminal, sys::TrackedGridRef, GridSize, KittyTrailer, [u32; 2]), GhosttyError> {
         let (snapshot, trailer) = KittyTrailer::split(snapshot);
         let mut decoder: sys::SnapshotDecoder = std::ptr::null_mut();
         // SAFETY: `decoder` is a valid out-pointer; `snapshot` outlives the decoder below, and `alloc`
@@ -377,7 +460,8 @@ impl GhosttyEngine {
             unsafe { sys::ghostty_snapshot_decoder_free(decoder) };
             return Err(GhosttyError { call: "ghostty_snapshot_decoder_ready", code: sys::Result::OUT_OF_MEMORY });
         }
-        // Validate grid geometry immediately after header decode BEFORE decoding history/image records.
+        // Validate grid geometry and declared Kitty image counts immediately after READY BEFORE
+        // decoding history/image records (`Audit-10 #1`).
         let Some(new_size) = read_u16(new_handle, sys::TerminalData::COLS)
             .zip(read_u16(new_handle, sys::TerminalData::ROWS))
             .and_then(|(c, r)| GridSize::new(c, r))
@@ -389,6 +473,19 @@ impl GhosttyEngine {
             }
             return Err(GhosttyError { call: "restore_snapshot(grid_size)", code: sys::Result::INVALID_VALUE });
         };
+        let primary_imgs = read_decoder_u32(decoder, sys::SnapshotDecoderData::KITTY_IMAGES_PRIMARY);
+        let alt_imgs = read_decoder_u32(decoder, sys::SnapshotDecoderData::KITTY_IMAGES_ALTERNATE);
+        let max_restored = self.max_stored_images.saturating_add(16).min(MAX_TRAILER_STORED_IDS);
+        if usize::try_from(primary_imgs).unwrap_or(usize::MAX) > max_restored
+            || usize::try_from(alt_imgs).unwrap_or(usize::MAX) > max_restored
+        {
+            // SAFETY: freeing both decoder and handle on excessive Kitty image count.
+            unsafe {
+                sys::ghostty_snapshot_decoder_free(decoder);
+                sys::ghostty_terminal_free(new_handle);
+            }
+            return Err(GhosttyError { call: "restore_snapshot(kitty_images)", code: sys::Result::INVALID_VALUE });
+        }
 
         // SAFETY: decode all remaining history/image records while both `decoder` and `new_handle` are live.
         let mut finished = false;
@@ -448,7 +545,7 @@ impl GhosttyEngine {
             crate::input::set_mode(new_handle, super::SYNC_OUTPUT_MODE, true);
         }
 
-        Ok((new_handle, new_mark, new_size, trailer))
+        Ok((new_handle, new_mark, new_size, trailer, [primary_imgs, alt_imgs]))
     }
 
     pub(super) fn configure_handle(&self, handle: sys::Terminal, preserve_blink: bool) -> Result<(), GhosttyError> {

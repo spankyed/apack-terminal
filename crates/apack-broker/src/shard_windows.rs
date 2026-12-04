@@ -159,6 +159,12 @@ impl ShardRunner {
                     }
                     _ => (false, false),
                 },
+                Some(sess) if sess.deferred_by_vt_budget(turn) => {
+                    // `ConPtyBridge` wakeups are edge-triggered; if this session spent its turn
+                    // budget finishing replay/images/backlog, spin immediately so ready output/EOF
+                    // in `output_rx` is not stranded for 2-5s (`Audit-10 #10`).
+                    (false, matches!(sess.pty.as_ref(), Some(LivePty::Windows { eof: false, .. })))
+                }
                 _ => (false, false),
             };
             any_exhausted |= exhausted;

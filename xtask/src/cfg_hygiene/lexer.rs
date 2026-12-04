@@ -6,6 +6,7 @@ pub(super) enum TokKind {
     StringLit(String),
     CharLit,
     NumberLit,
+    Lifetime,
     Punct(String),
 }
 
@@ -45,6 +46,7 @@ impl Tok {
                     | "pub"
             ),
             TokKind::NumberLit | TokKind::StringLit(_) | TokKind::CharLit => true,
+            TokKind::Lifetime => false,
             TokKind::Punct(p) => matches!(p.as_str(), ")" | "]"),
         }
     }
@@ -146,6 +148,7 @@ pub(super) fn tokenize(source: &str) -> Vec<Tok> {
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
+            out.push(Tok { line, kind: TokKind::Lifetime });
             continue;
         }
 

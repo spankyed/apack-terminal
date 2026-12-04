@@ -10,6 +10,16 @@ pub(super) fn skip_attached_construct(tokens: &[Tok], start: usize) -> usize {
     }
     let mut i = start;
 
+    // Labeled block or loop (`'blk: { ... }`, `'outer: loop { ... }`, `'a: for ...`, `'a: while ...`).
+    if matches!(tokens.get(i).map(|t| &t.kind), Some(TokKind::Lifetime))
+        && tokens.get(i + 1).is_some_and(|t| t.is_punct(":"))
+    {
+        i += 2;
+        if i >= tokens.len() {
+            return i;
+        }
+    }
+
     if tokens[i].is_punct("{") {
         return find_matching_delim(tokens, i, "{", "}").map_or(tokens.len(), |c| c + 1);
     }
@@ -245,7 +255,7 @@ pub(super) fn external_mod_name(slice: &[Tok]) -> Option<&str> {
     if slice.get(kw_idx + 2).is_some_and(|t| t.is_punct(";")) { Some(name.as_str()) } else { None }
 }
 
-pub(super) fn inspect_windows_construct(slice: &[Tok]) -> Option<String> {
+pub(super) fn inspect_windows_construct(slice: &[Tok], in_struct_def: bool, in_enum_def: bool) -> Option<String> {
     if slice.is_empty() {
         return None;
     }
@@ -294,16 +304,24 @@ pub(super) fn inspect_windows_construct(slice: &[Tok]) -> Option<String> {
         }
     }
 
-    // Struct field: `[pub[(...)]] ident : Type [,|}]`
+    // Struct field declaration: `[pub[(...)]] ident : Type [,|}]` — exempt ONLY inside a
+    // `struct`/`union` (or struct enum variant) definition; struct-literal field initializers like
+    // `MyStruct { #[cfg(windows)] value: if a > b { ... } }` MUST be inspected (`Audit-10 #5`).
     if let Some(TokKind::Ident(_)) = slice.get(kw_idx).map(|t| &t.kind)
         && slice.get(kw_idx + 1).is_some_and(|t| t.is_punct(":"))
     {
-        return None;
+        if in_struct_def {
+            return None;
+        }
+        return find_mutable_logic_reason(&slice[kw_idx + 2..])
+            .map(|reason| format!("mutable Windows-only logic ({reason}) outside .cargo/windows-only"));
     }
 
-    // Enum variant without `=>` (e.g. `Windows { bridge: ConPtyBridge, eof: bool },`)
+    // Enum variant declaration: exempt ONLY inside an `enum` definition, so uppercase constructor
+    // expressions like `#[cfg(windows)] Some(if a > b { ... })` are inspected (`Audit-10 #5`).
     let fat_arrow_pos = find_top_level_punct(slice, "=>");
-    if fat_arrow_pos.is_none()
+    if in_enum_def
+        && fat_arrow_pos.is_none()
         && !slice[0].is_ident("let")
         && !slice[0].is_ident("if")
         && !slice[0].is_ident("match")
@@ -482,6 +500,9 @@ fn find_mutable_logic_reason(tokens: &[Tok]) -> Option<&'static str> {
         }
         if tok.is_ident("match") {
             return Some("`match` dispatch");
+        }
+        if tok.is_ident("include") && tokens.get(i + 1).is_some_and(|t| t.is_punct("!")) {
+            return Some("`include!` macro");
         }
 
         if let TokKind::Punct(p) = &tok.kind {

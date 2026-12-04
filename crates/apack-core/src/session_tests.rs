@@ -4958,4 +4958,64 @@ fn audit9_b2_h3_l3_deferred_status_bounded_wait_scans_and_multiline_wait() {
     s_idle.poll_timers(ts(51), &mut fx);
     assert!(s_idle.vt().text_of_spans.borrow().is_empty(), "Idle timeout must not scan scrollback");
     assert_eq!(s_idle.next_deadline(), Some(ts(160)), "Idle timeout must keep pending TextWaitFlush armed");
+
+    // 11. Audit-10 #8: `finish_replay` re-evaluates pending `Text` and `Idle` waiters after `Seek`!
+    let mut vt_seek0 = StubVt::new(80, 4);
+    vt_seek0.next_events = vec![VtEvent::Osc133 { payload: "C".into(), cursor_line: 0 }];
+    let mut s_seek =
+        SessionMachine::new(sid(100), vt_seek0, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
+    s_seek.on_pty_output(b"running", ts(1), wall(1), &mut fx);
+    fx.clear();
+    s_seek.register_wait(
+        conn(1),
+        RequestId::from_raw(31),
+        WaitCondition::Text("SEEK_FOUND".into()),
+        5_000,
+        ts(2),
+        &mut fx,
+    );
+    s_seek.register_wait(conn(1), RequestId::from_raw(32), WaitCondition::Idle, 5_000, ts(2), &mut fx);
+    s_seek.register_wait(
+        conn(1),
+        RequestId::from_raw(33),
+        WaitCondition::Text("NOT_THERE".into()),
+        5_000,
+        ts(2),
+        &mut fx,
+    );
+    assert!(fx.is_empty(), "none of the 3 waiters should be satisfied before seek");
+
+    let mut target_vt = StubVt::new(80, 4);
+    target_vt.use_row_text_of = true;
+    target_vt.rows[0] = "SEEK_FOUND".into();
+    target_vt.next_events = vec![VtEvent::Osc133 { payload: "A".into(), cursor_line: 0 }];
+    fx.clear();
+    s_seek.restore_from_replay(
+        target_vt,
+        crate::session::RestoreKeyframe {
+            cell_px: CellPx::default(),
+            marks_mode: MarksMode::Claimed,
+            marks_last_seq: 0,
+            marks_active_vouched_seq: None,
+            marks_refused: 0,
+            commands: Vec::new(),
+        },
+        &[crate::session::ReplayRecord::Output { at_ms: wall(10), bytes: b"SEEK_FOUND" }],
+        true,
+        &mut fx,
+    );
+    for expected_id in [31u32, 32] {
+        assert!(
+            fx.iter().any(|e| matches!(
+                e,
+                SessionEffect::Send { req_id, msg: BrokerMsg::Waited { outcome: WaitOutcome::Met }, .. }
+                    if *req_id == RequestId::from_raw(expected_id)
+            )),
+            "finish_replay must wake satisfied waiter req_id={expected_id}: {fx:?}"
+        );
+    }
+    assert!(
+        !fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, .. } if *req_id == RequestId::from_raw(33))),
+        "unmatched Text waiter 33 must remain pending after finish_replay"
+    );
 }

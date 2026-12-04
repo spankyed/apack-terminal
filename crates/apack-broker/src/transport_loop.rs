@@ -100,6 +100,21 @@ const LISTENER_TOKEN: PollToken = PollToken(0);
 #[cfg(unix)]
 const CONN_READ_QUANTUM: usize = 131_072;
 
+/// Maximum Unix `accept()` attempts per reactor turn before yielding to sibling sockets, timers,
+/// shard events, and graceful shutdown (`Audit-10 #3`).
+#[cfg(unix)]
+const MAX_ACCEPTS_PER_TURN: usize = 64;
+
+/// Maximum bytes flushed to one Unix client socket per reactor turn before yielding to peers
+/// (`Audit-10 #9`).
+#[cfg(unix)]
+const CONN_WRITE_QUANTUM: usize = 262_144;
+
+/// Maximum `writev` syscalls per Unix client socket per reactor turn so a trickling peer draining
+/// tiny increments cannot starve the single-threaded reactor (`Audit-10 #9`).
+#[cfg(unix)]
+const MAX_WRITEV_CALLS_PER_TURN: usize = 64;
+
 #[cfg(unix)]
 const CONN_READ_BUF_BYTES: usize = 65_536;
 
@@ -401,15 +416,34 @@ enum DrainProgress {
 
 #[cfg(unix)]
 fn drain_unix_queue_nonblocking(stream: &mut Stream, queue: &mut VecDeque<(Vec<u8>, usize)>) -> DrainProgress {
+    drain_unix_queue_bounded(stream, queue, CONN_WRITE_QUANTUM, MAX_WRITEV_CALLS_PER_TURN)
+}
+
+#[cfg(unix)]
+fn drain_unix_queue_bounded(
+    stream: &mut Stream,
+    queue: &mut VecDeque<(Vec<u8>, usize)>,
+    max_bytes: usize,
+    max_calls: usize,
+) -> DrainProgress {
+    let mut written_total = 0usize;
+    let mut calls = 0usize;
     loop {
         if queue.is_empty() {
             return DrainProgress::Done;
+        }
+        if written_total >= max_bytes || calls >= max_calls {
+            return DrainProgress::WouldBlock;
         }
         let slices: Vec<IoSlice<'_>> =
             queue.iter().take(MAX_WRITEV_IOVS).map(|(buf, off)| IoSlice::new(&buf[*off..])).collect();
         match write_vectored_some(stream, &slices) {
             Ok(0) => return DrainProgress::Closed,
-            Ok(written) => advance_write_queue(queue, written),
+            Ok(written) => {
+                written_total = written_total.saturating_add(written);
+                calls += 1;
+                advance_write_queue(queue, written);
+            }
             Err(err) => match classify_nonblocking_err(&err) {
                 NonBlockErr::WouldBlock => return DrainProgress::WouldBlock,
                 NonBlockErr::Interrupted => continue,
@@ -597,6 +631,8 @@ pub(crate) fn run_control_reactor(
 
     #[cfg(unix)]
     let mut poll_events = Vec::with_capacity(64);
+    #[cfg(unix)]
+    let mut hit_unix_accept_cap = false;
 
     while !state.should_exit() {
         if state.shutdown_flag.load(Ordering::Acquire) && !state.shutting_down {
@@ -658,6 +694,9 @@ pub(crate) fn run_control_reactor(
             Some(until) => wait_for.min(until.saturating_duration_since(Instant::now())),
             None => wait_for,
         };
+        #[cfg(unix)]
+        let wait_for = clamp_reactor_wait(wait_for, hit_shard_event_cap || hit_unix_accept_cap);
+        #[cfg(not(unix))]
         let wait_for = clamp_reactor_wait(wait_for, hit_shard_event_cap);
         #[cfg(windows)]
         let wait_for = clamp_win_wait(wait_for, hit_win_event_cap);
@@ -665,9 +704,10 @@ pub(crate) fn run_control_reactor(
         #[cfg(unix)]
         {
             poll_events.clear();
+            hit_unix_accept_cap = false;
             let polled = state.poller.poll(&mut poll_events, Some(wait_for));
             if polled.is_ok() {
-                state.handle_unix_events(&poll_events);
+                hit_unix_accept_cap = state.handle_unix_events(&poll_events);
             } else if let Some(pause) = poll_error_backoff(&polled) {
                 std::thread::sleep(pause);
             }
@@ -899,10 +939,11 @@ impl ReactorState {
     }
 
     #[cfg(unix)]
-    fn handle_unix_events(&mut self, events: &[PollEvent]) {
+    fn handle_unix_events(&mut self, events: &[PollEvent]) -> bool {
+        let mut hit_accept_cap = false;
         for ev in events {
             if ev.token == LISTENER_TOKEN {
-                self.accept_unix_connections();
+                hit_accept_cap |= self.accept_unix_connections();
                 continue;
             }
             if self.draining_unix.contains_key(&ev.token) {
@@ -919,6 +960,7 @@ impl ReactorState {
                 self.read_unix_conn(conn);
             }
         }
+        hit_accept_cap
     }
 
     #[cfg(unix)]
@@ -960,8 +1002,21 @@ impl ReactorState {
     }
 
     #[cfg(unix)]
-    fn accept_unix_connections(&mut self) {
+    fn accept_unix_connections(&mut self) -> bool {
+        self.accept_unix_connections_bounded(MAX_ACCEPTS_PER_TURN)
+    }
+
+    #[cfg(unix)]
+    fn accept_unix_connections_bounded(&mut self, max_accepts: usize) -> bool {
+        let mut attempts = 0usize;
         while let Some(listener) = self.listener.as_ref() {
+            if self.shutdown_flag.load(Ordering::Acquire) {
+                return false;
+            }
+            if attempts >= max_accepts {
+                return true;
+            }
+            attempts += 1;
             match listener.accept() {
                 Ok(stream) => {
                     let peer_ok = matches!(verify_peer_is_current_user(&stream), Ok(true));
@@ -1003,15 +1058,16 @@ impl ReactorState {
                 }
                 Err(err) => match accept_error_action(&err) {
                     AcceptErrorAction::Retry => continue,
-                    AcceptErrorAction::Done => break,
+                    AcceptErrorAction::Done => return false,
                     AcceptErrorAction::BackOff => {
                         let _ = self.poller.deregister(LISTENER_TOKEN);
                         self.accept_backoff_until = Some(compute_accept_backoff_deadline(Instant::now()));
-                        break;
+                        return false;
                     }
                 },
             }
         }
+        false
     }
 
     #[cfg(unix)]
@@ -1065,6 +1121,13 @@ impl ReactorState {
 
     #[cfg(unix)]
     fn flush_unix_writes_inner(&mut self, conn: ConnId) {
+        self.flush_unix_writes_bounded(conn, CONN_WRITE_QUANTUM, MAX_WRITEV_CALLS_PER_TURN);
+    }
+
+    #[cfg(unix)]
+    fn flush_unix_writes_bounded(&mut self, conn: ConnId, max_bytes: usize, max_calls: usize) {
+        let mut written_total = 0usize;
+        let mut calls = 0usize;
         loop {
             // Pull outbound messages up to a bounded watermark so excess data stays in `BrokerCore`
             // where 5-tier priority + WFQ and the 16 MiB `SlowReader` limit are enforced.
@@ -1108,6 +1171,10 @@ impl ReactorState {
                 let _ = self.poller.modify(c.token, Interest::READ);
                 return;
             }
+            if written_total >= max_bytes || calls >= max_calls {
+                let _ = self.poller.modify(c.token, Interest::READ_WRITE);
+                return;
+            }
 
             let slices: Vec<IoSlice<'_>> =
                 c.write_queue.iter().take(MAX_WRITEV_IOVS).map(|(buf, off)| IoSlice::new(&buf[*off..])).collect();
@@ -1118,6 +1185,8 @@ impl ReactorState {
                     return;
                 }
                 Ok(written) => {
+                    written_total = written_total.saturating_add(written);
+                    calls += 1;
                     c.write_queue_bytes = c.write_queue_bytes.saturating_sub(written);
                     advance_write_queue(&mut c.write_queue, written);
                 }
@@ -3385,5 +3454,93 @@ mod reactor_unit_tests {
         let listener2 = bind_local_listener(&sock).expect("replacement must bind immediately");
         drop(listener2);
         drop(hold2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit10_unix_accept_and_write_quantums_bound_per_turn_work() {
+        let (_tmp, sock, mut state, _mb) = make_test_reactor(1 << 20);
+        // 1. Audit-10 #3: `accept_unix_connections_bounded` caps per-turn accepts and honors `shutdown_flag`.
+        let _peers: Vec<_> = (0..4).map(|_| connect_local_stream(&sock).unwrap()).collect();
+        assert!(state.accept_unix_connections_bounded(2), "must report hit_accept_cap when backlog remains");
+        assert_eq!(state.conns.len(), 2, "must accept at most max_accepts connections in one turn");
+        assert!(!state.accept_unix_connections_bounded(4), "must drain remaining 2 connections and return false");
+        assert_eq!(state.conns.len(), 4);
+
+        let _peer5 = connect_local_stream(&sock).unwrap();
+        state.shutdown_flag.store(true, Ordering::Release);
+        assert!(
+            !state.accept_unix_connections_bounded(4),
+            "accept_unix_connections_bounded must abort immediately when shutdown_flag is set"
+        );
+        assert_eq!(state.conns.len(), 4, "must not accept new connections after shutdown_flag");
+        state.shutdown_flag.store(false, Ordering::Release);
+        // Drain peer5, then connect MAX_ACCEPTS_PER_TURN + 1 peers and verify `handle_unix_events`
+        // propagates `hit_accept_cap = true` cleanly.
+        assert!(!state.accept_unix_connections_bounded(4));
+        let _burst: Vec<_> = (0..=MAX_ACCEPTS_PER_TURN).map(|_| connect_local_stream(&sock).unwrap()).collect();
+        let listener_ev = [PollEvent { token: LISTENER_TOKEN, readable: true, writable: false, hangup: false }];
+        assert!(
+            state.handle_unix_events(&listener_ev),
+            "handle_unix_events must return hit_accept_cap=true when accept burst exceeds MAX_ACCEPTS_PER_TURN"
+        );
+        assert!(!state.handle_unix_events(&listener_ev), "second turn drains the remaining peer");
+
+        // 2. Audit-10 #9: `drain_unix_queue_bounded` enforces both `max_bytes` and `max_calls`.
+        let make_iov_queue = |chunks: usize, chunk_len: usize| -> VecDeque<(Vec<u8>, usize)> {
+            (0..chunks).map(|i| (vec![(i as u8).wrapping_add(1); chunk_len], 0)).collect()
+        };
+        let (&conn1, _) = state.conns.iter().next().unwrap();
+        // `MAX_WRITEV_IOVS + 1` chunks of 8 bytes -> 1st writev writes `MAX_WRITEV_IOVS * 8` bytes.
+        let first_call_bytes = MAX_WRITEV_IOVS * 8;
+        let mut q_bytes = make_iov_queue(MAX_WRITEV_IOVS + 1, 8);
+        assert!(matches!(
+            drain_unix_queue_bounded(
+                &mut state.conns.get_mut(&conn1).unwrap().stream,
+                &mut q_bytes,
+                first_call_bytes,
+                10
+            ),
+            DrainProgress::WouldBlock
+        ));
+        assert_eq!(q_bytes.len(), 1, "must yield once written_total >= max_bytes");
+        let mut q_exact = make_iov_queue(MAX_WRITEV_IOVS + 1, 8);
+        assert!(matches!(
+            drain_unix_queue_bounded(
+                &mut state.conns.get_mut(&conn1).unwrap().stream,
+                &mut q_exact,
+                first_call_bytes + 1,
+                10
+            ),
+            DrainProgress::Done
+        ));
+        assert!(q_exact.is_empty(), "must continue when written_total < max_bytes");
+        let mut q_calls = make_iov_queue(MAX_WRITEV_IOVS + 1, 8);
+        assert!(matches!(
+            drain_unix_queue_bounded(&mut state.conns.get_mut(&conn1).unwrap().stream, &mut q_calls, 4096, 1),
+            DrainProgress::WouldBlock
+        ));
+        assert_eq!(q_calls.len(), 1, "must yield once calls >= max_calls (1)");
+
+        // 3. Audit-10 #9: `flush_unix_writes_bounded` enforces both `max_bytes` and `max_calls`.
+        {
+            let c = state.conns.get_mut(&conn1).unwrap();
+            c.write_queue = make_iov_queue(MAX_WRITEV_IOVS + 1, 8);
+            c.write_queue_bytes = (MAX_WRITEV_IOVS + 1) * 8;
+        }
+        state.flush_unix_writes_bounded(conn1, first_call_bytes, 10);
+        assert_eq!(state.conns[&conn1].write_queue.len(), 1, "flush must yield at written_total >= max_bytes");
+        state.flush_unix_writes_bounded(conn1, first_call_bytes, 10);
+        assert!(state.conns[&conn1].write_queue.is_empty(), "follow-up flush drains remainder");
+
+        {
+            let c = state.conns.get_mut(&conn1).unwrap();
+            c.write_queue = make_iov_queue(MAX_WRITEV_IOVS + 1, 8);
+            c.write_queue_bytes = (MAX_WRITEV_IOVS + 1) * 8;
+        }
+        state.flush_unix_writes_bounded(conn1, 4096, 1);
+        assert_eq!(state.conns[&conn1].write_queue.len(), 1, "flush must yield at calls >= max_calls");
+        state.flush_unix_writes_bounded(conn1, 4096, 1);
+        assert!(state.conns[&conn1].write_queue.is_empty());
     }
 }

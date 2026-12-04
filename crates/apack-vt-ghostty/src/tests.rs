@@ -4045,12 +4045,18 @@ fn audit9_r3_vt_kitty_anim_delete_frame_and_parser_fixes() {
         c.feed(hdr);
         c.outcome()
     };
-    assert_eq!(parse(b"a=t,i=1,m=2;"), KittyCmdOutcome::MoreTransmit { id: 1, is_frame: false });
-    assert_eq!(parse(b"a=t,i=1,m=x;"), KittyCmdOutcome::MoreTransmit { id: 1, is_frame: false });
+    assert_eq!(parse(b"a=t,i=1,m=2;"), KittyCmdOutcome::MoreTransmit { id: 1, is_frame: false, non_direct: false });
+    assert_eq!(parse(b"a=t,i=1,m=x;"), KittyCmdOutcome::MoreTransmit { id: 1, is_frame: false, non_direct: false });
     assert_eq!(parse(b"a=t,i=1,m=0;"), KittyCmdOutcome::FinalTransmit { id: 1, is_frame: false });
-    assert_eq!(parse(b"a=t,t=f,i=1,m=1;"), KittyCmdOutcome::FinalTransmit { id: 1, is_frame: false });
-    assert_eq!(parse(b"a=t,t=f,t=d,i=1,m=1;"), KittyCmdOutcome::MoreTransmit { id: 1, is_frame: false });
-    assert_eq!(parse(b"a=t,t=100,i=1,m=1;"), KittyCmdOutcome::MoreTransmit { id: 1, is_frame: false });
+    assert_eq!(parse(b"a=t,t=f,i=1,m=1;"), KittyCmdOutcome::MoreTransmit { id: 1, is_frame: false, non_direct: true });
+    assert_eq!(
+        parse(b"a=t,t=f,t=d,i=1,m=1;"),
+        KittyCmdOutcome::MoreTransmit { id: 1, is_frame: false, non_direct: false }
+    );
+    assert_eq!(
+        parse(b"a=t,t=100,i=1,m=1;"),
+        KittyCmdOutcome::MoreTransmit { id: 1, is_frame: false, non_direct: false }
+    );
     assert_eq!(parse(b"a=d,d=i,i=1"), KittyCmdOutcome::Delete);
     assert_eq!(parse(b"a=100,d=i,i=1"), KittyCmdOutcome::Delete);
     assert_eq!(parse(b"a=d,a=t,i=3;"), KittyCmdOutcome::FinalTransmit { id: 3, is_frame: false });
@@ -4077,4 +4083,200 @@ fn audit9_r3_vt_kitty_anim_delete_frame_and_parser_fixes() {
     assert_eq!(vt_m2.stored_images_tracked(), 2);
     vt_m2.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=2,q=2;{px}\x1b\\").as_bytes(), &mut ev);
     assert_eq!(vt_m2.stored_images_tracked(), 2, "t=f,m=1 must not poison subsequent i=2 overwrite");
+}
+
+#[test]
+fn audit10_vt_snapshot_kitty_caps_continuations_cmd_differentials_and_probe_query() {
+    use crate::engine::{ApcState, KittyCmd, KittyCmdOutcome, NamedImageProbe, derive_continuation_kitty_state};
+
+    let px = "AQIDBA=="; // 1x1 RGBA
+    let mk_vt = || {
+        let mut cfg = GhosttyConfig::new(GridSize::new(20, 4).unwrap());
+        cfg.cell_px = CellPx { width: 8, height: 16 };
+        GhosttyEngine::new(cfg).unwrap()
+    };
+    let mut ev = Vec::new();
+
+    // 1. Audit-10 #1: Hostile snapshot with stripped KittyTrailer cannot zero out stored_images_tracked
+    //    or bypass `max_stored_images + 16`, nor hide a mid-Kitty-APC continuation!
+    let mut src = mk_vt();
+    for i in 1..=25u32 {
+        src.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i={i},q=2;{px}\x1b\\").as_bytes(), &mut ev);
+    }
+    let full_snap = src.export_snapshot(4 << 20).unwrap();
+    // Strip the KittyTrailer by keeping only the libghostty-vt prefix (the last `KITTY_TRAILER_LEN + 25*4` bytes).
+    let raw_snap = &full_snap[..full_snap.len() - crate::engine::KITTY_TRAILER_LEN - 25 * 4];
+    // (a) Restoring into an engine with `max_stored_images = 4` (cap = 4 + 16 = 20 < 25) MUST fail,
+    //     while `max_stored_images = 9` (exact boundary cap = 9 + 16 = 25) MUST succeed!
+    let mut small = mk_vt();
+    small.set_max_stored_images(4);
+    assert!(
+        small.restore_snapshot(raw_snap).is_err(),
+        "snapshot declaring 25 Kitty images must be rejected when max_stored_images + 16 = 20"
+    );
+    let mut exact_primary = mk_vt();
+    exact_primary.set_max_stored_images(9);
+    exact_primary.restore_snapshot(raw_snap).unwrap();
+    assert_eq!(exact_primary.stored_images_tracked(), 25, "exact boundary cap=25 must restore and track all 25");
+
+    // (a2) Alternate-screen cap enforcement (exact boundary passes, +2 rejects) AND inactive-screen
+    //      lazy hydration (primary explicit IDs must NOT double-count when restored while on alt-screen!).
+    let mut alt_src = mk_vt();
+    for i in 1..=6u32 {
+        alt_src.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i={i},q=2;{px}\x1b\\").as_bytes(), &mut ev);
+    }
+    alt_src.feed(b"\x1b[?1049h", &mut ev);
+    for i in 1..=22u32 {
+        alt_src.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i={i},q=2;{px}\x1b\\").as_bytes(), &mut ev);
+    }
+    let alt_full_snap = alt_src.export_snapshot(4 << 20).unwrap();
+    let alt_raw_snap = &alt_full_snap[..alt_full_snap.len() - crate::engine::KITTY_TRAILER_LEN - (6 + 22) * 4];
+    let mut alt_too_small = mk_vt();
+    alt_too_small.set_max_stored_images(4); // cap = 20 < 22 (strictly +2 over cap)
+    assert!(
+        alt_too_small.restore_snapshot(alt_raw_snap).is_err(),
+        "alt-screen snapshot declaring 22 Kitty images must be rejected when cap=20"
+    );
+    let mut alt_exact = mk_vt();
+    alt_exact.set_max_stored_images(6); // exact cap = 6 + 16 = 22
+    alt_exact.restore_snapshot(&alt_full_snap).unwrap();
+    assert_eq!(alt_exact.stored_images_tracked(), 22);
+    // Exiting alt-screen must hydrate primary lazily WITHOUT double-counting its 6 explicit IDs!
+    alt_exact.feed(b"\x1b[?1049l", &mut ev);
+    assert_eq!(
+        alt_exact.stored_images_tracked(),
+        6,
+        "valid trailer must NOT double-count primary explicit IDs after alt-screen restore"
+    );
+    // Stripped trailer on alt-screen must STILL hydrate primary to 6 upon switching back, including
+    // when the exit slice also triggers `reconcile_pty_size_divergence` via DEC mode 40 (`\x1b[?40h`)!
+    for exit_seq in [b"\x1b[?1049l".as_slice(), b"\x1b[?1049l\x1b[?40h".as_slice()] {
+        let mut alt_stripped = mk_vt();
+        alt_stripped.set_max_stored_images(6);
+        alt_stripped.restore_snapshot(alt_raw_snap).unwrap();
+        assert_eq!(alt_stripped.stored_images_tracked(), 22);
+        alt_stripped.feed(exit_seq, &mut ev);
+        assert_eq!(
+            alt_stripped.stored_images_tracked(),
+            6,
+            "stripped trailer must hydrate all 6 primary images on first switch back via {exit_seq:?}"
+        );
+    }
+    // Full reset (`ESC c`) clears pending `restored_kitty_floor` as well.
+    let mut alt_reset = mk_vt();
+    alt_reset.set_max_stored_images(6);
+    alt_reset.restore_snapshot(alt_raw_snap).unwrap();
+    alt_reset.feed(b"\x1bc", &mut ev);
+    assert_eq!(alt_reset.stored_images_tracked(), 0);
+
+    // (b) Restoring into an engine with `max_stored_images = 10` (cap = 26 >= 25) succeeds and floors
+    //     `stored_images_tracked()` to >= 25 even with the trailer stripped!
+    let mut ok_dst = mk_vt();
+    ok_dst.set_max_stored_images(10);
+    ok_dst.restore_snapshot(raw_snap).unwrap();
+    assert!(
+        ok_dst.stored_images_tracked() >= 25,
+        "stripped trailer must still account for all 25 restored Kitty images, got {}",
+        ok_dst.stored_images_tracked()
+    );
+    // (c) Mid-Kitty-APC/SOS/PM snapshot with stripped trailer must derive `ApcState::Kitty` from
+    //     the continuation buffer so finishing the control string counts `stored_images_tracked()`!
+    for open in [
+        b"\x1b_Ga=t,f=32,s=1,v=1,q=2;".as_slice(),
+        b"\x1bXGa=t,f=32,s=1,v=1,q=2;".as_slice(),
+        b"\x1b^Ga=t,f=32,s=1,v=1,q=2;".as_slice(),
+        b"\x1b[1;2\x1b_Ga=t,f=32,s=1,v=1,q=2;".as_slice(),
+        b"\x1b\x9fGa=t,f=32,s=1,v=1,q=2;".as_slice(),
+        b"\x1b_Gfirst\x1b\x9fGa=t,f=32,s=1,v=1,q=2;".as_slice(),
+    ] {
+        let mut mid = mk_vt();
+        mid.feed(open, &mut ev);
+        let mid_snap = mid.export_snapshot(4 << 20).unwrap();
+        let mid_raw = &mid_snap[..mid_snap.len() - crate::engine::KITTY_TRAILER_LEN];
+        let mut mid_dst = mk_vt();
+        mid_dst.restore_snapshot(mid_raw).unwrap();
+        mid_dst.feed(format!("{px}\x1b\\").as_bytes(), &mut ev);
+        assert_eq!(
+            mid_dst.stored_images_tracked(),
+            1,
+            "mid-Kitty snapshot with stripped trailer must still track committed image for {open:?}"
+        );
+    }
+    // Direct unit checks for `derive_continuation_kitty_state` (APC/SOS/PM 7-bit & 8-bit, double ESC,
+    // passed-over bytes, CAN/SUB/C1/trailing-ESC exits, non-ground prefixes).
+    assert_eq!(derive_continuation_kitty_state(b"").0, ApcState::Outside);
+    assert_eq!(derive_continuation_kitty_state(b"\x1b[1;2").0, ApcState::Outside);
+    assert_eq!(derive_continuation_kitty_state(b"\x1b_").0, ApcState::Opened);
+    assert_eq!(derive_continuation_kitty_state(b"\x9f").0, ApcState::Opened);
+    assert_eq!(derive_continuation_kitty_state(b"\x98").0, ApcState::Opened);
+    assert_eq!(derive_continuation_kitty_state(b"\x9e").0, ApcState::Opened);
+    assert_eq!(derive_continuation_kitty_state(b"\x1b_\x9fG").0, ApcState::Kitty);
+    assert_eq!(derive_continuation_kitty_state(b"\x1b_Xother").0, ApcState::Other);
+    assert_eq!(derive_continuation_kitty_state(b"\x1b_Ga=t,i=7;\x1b").0, ApcState::Outside);
+    assert_eq!(derive_continuation_kitty_state(b"\x1b_Ga=t,i=7;\x18").0, ApcState::Outside);
+    assert_eq!(derive_continuation_kitty_state(b"\x1b_Ga=t,i=7;\x1a").0, ApcState::Outside);
+    assert_eq!(derive_continuation_kitty_state(b"\x1b_Ga=t,i=7;\x9c").0, ApcState::Outside);
+    assert_eq!(derive_continuation_kitty_state(b"\x1b_Ga=t,i=7;\x9b1;2").0, ApcState::Outside);
+    assert_eq!(derive_continuation_kitty_state(b"\x1b_Ga=t,i=7;\x9d0;title").0, ApcState::Outside);
+    let (apc_double_esc, cmd_double_esc) = derive_continuation_kitty_state(b"\x1b\x1b_Ga=t,i=7;");
+    assert_eq!(apc_double_esc, ApcState::Kitty);
+    assert_eq!(cmd_double_esc.outcome(), KittyCmdOutcome::FinalTransmit { id: 7, is_frame: false });
+    let (apc_chained, cmd_chained) = derive_continuation_kitty_state(b"\x1b_Ga=t,i=1;\x1b^Ga=t,i=9;");
+    assert_eq!(apc_chained, ApcState::Kitty);
+    assert_eq!(cmd_chained.outcome(), KittyCmdOutcome::FinalTransmit { id: 9, is_frame: false });
+
+    // 2. Audit-10 #6: KittyCmd / track_kitty_transfers differentials vs libghostty-vt:
+    // (a) Continuation chunk with `t=f,m=1` while `in_chunked_transmit` is open must preserve `active_transmit_id`.
+    let mut vt_cont = mk_vt();
+    vt_cont.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=1,q=2;{px}\x1b\\").as_bytes(), &mut ev);
+    assert_eq!(vt_cont.stored_images_tracked(), 1);
+    vt_cont.feed(
+        b"\x1b_Ga=t,f=32,s=1,v=1,i=1,m=1,q=2;AQ==\x1b\\\x1b_Gt=f,m=1,q=2;Ag==\x1b\\\x1b_Gm=0,q=2;AwQ=\x1b\\",
+        &mut ev,
+    );
+    assert_eq!(
+        vt_cont.stored_images_tracked(),
+        1,
+        "continuation chunk with t=f,m=1 must keep active_transmit_id=1 so overwrite deduplicates"
+    );
+    // (b) Poisoned `in_chunked_transmit` + chunked `a=f,i=1,r=1,m=1` must clear `active_transmit_id` to 0!
+    let mut vt_af = mk_vt();
+    vt_af.set_max_stored_images(20);
+    vt_af.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=1,q=2;{px}\x1b\\").as_bytes(), &mut ev);
+    assert_eq!(vt_af.stored_images_tracked(), 1);
+    vt_af.feed(b"\x1b_Ga=t,i=1,x=bad,m=1,q=2;\x1b\\", &mut ev);
+    vt_af.feed(b"\x1b_Ga=f,f=32,s=1,v=1,i=1,r=1,m=1,q=2;AQ==\x1b\\\x1b_Gm=0,q=2;AgME\x1b\\", &mut ev);
+    assert_eq!(
+        vt_af.stored_images_tracked(),
+        2,
+        "chunked a=f after poisoned in_chunked_transmit must clear active_transmit_id and charge stored_images_auto"
+    );
+    // (c) Single-char `i=a` (= 97) must parse and deduplicate identically to libghostty-vt!
+    let mut cmd_ia = KittyCmd::default();
+    cmd_ia.feed(b"a=t,i=a;");
+    assert_eq!(cmd_ia.outcome(), KittyCmdOutcome::FinalTransmit { id: u32::from(b'a'), is_frame: false });
+    let mut cmd_da = KittyCmd::default();
+    cmd_da.feed(b"a=d,d=i,i=a;");
+    assert_eq!(cmd_da.outcome(), KittyCmdOutcome::Delete);
+    let mut vt_ia = mk_vt();
+    vt_ia.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=a,q=2;{px}\x1b\\").as_bytes(), &mut ev);
+    vt_ia.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=a,q=2;{px}\x1b\\").as_bytes(), &mut ev);
+    assert_eq!(vt_ia.stored_images_tracked(), 1, "repeated i=a overwrites must deduplicate");
+    assert_eq!(vt_ia.kitty_transfer_bytes(), 0, "i=a commit must reset kitty_transfer_bytes");
+
+    // 3. Audit-10 #14: NamedImageProbe::is_query must follow libghostty-vt PIECE_BYTES=11 / multi-char key rules!
+    assert!(NamedImageProbe::parse(b"Ga=q,t=f;AA==\x1b\\\x1b_".to_vec()).unwrap().is_query());
+    assert!(NamedImageProbe::parse(b"Ga=113,t=f;AA==\x1b\\\x1b_".to_vec()).unwrap().is_query());
+    assert!(
+        !NamedImageProbe::parse(b"Gx=123456789012,a=q;AA==\x1b\\\x1b_".to_vec()).unwrap().is_query(),
+        ">11-byte value enters sticky ValueIgnored so subsequent a=q is ignored by libghostty-vt"
+    );
+    assert!(
+        !NamedImageProbe::parse(b"Gxx=1,a=q;AA==\x1b\\\x1b_".to_vec()).unwrap().is_query(),
+        "multi-char key enters sticky KeyIgnored so subsequent a=q is ignored by libghostty-vt"
+    );
+    assert!(
+        !NamedImageProbe::parse(b"Ga=q,i=9999999999;AA==\x1b\\\x1b_".to_vec()).unwrap().is_query(),
+        "refused query header must not report is_query=true"
+    );
 }

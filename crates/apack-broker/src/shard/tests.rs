@@ -185,6 +185,35 @@ mod win_shard_tests {
         }
         assert!(saw_paused_after, "unpaused ConPTY must drain its output");
 
+        // Audit-10 #10: an unpaused Windows session (`eof == false`) skipped solely due to
+        // `vt_budget.exhausted(turn)` must make `drain_windows_ptys` return `true` so the shard
+        // spins immediately instead of sleeping 2-5s while ready output/EOF sits in `output_rx`.
+        runner.turn = 99;
+        for sess in runner.sessions.values_mut() {
+            sess.vt_budget.enter(99);
+            sess.vt_budget.charge(Duration::from_millis(20));
+        }
+        if let Some(LivePty::Windows { eof, .. }) = runner.sessions.get_mut(&live_id).unwrap().pty.as_mut() {
+            *eof = false;
+        }
+        assert!(
+            runner.drain_windows_ptys(PTY_READ_QUANTUM_BYTES),
+            "Windows session deferred by vt_budget with eof=false must signal exhausted=true"
+        );
+        for sess in runner.sessions.values_mut() {
+            if let Some(LivePty::Windows { eof, .. }) = sess.pty.as_mut() {
+                *eof = true;
+            }
+        }
+        assert!(
+            !runner.drain_windows_ptys(PTY_READ_QUANTUM_BYTES),
+            "Windows session deferred by vt_budget with eof=true must signal exhausted=false"
+        );
+        if let Some(LivePty::Windows { eof, .. }) = runner.sessions.get_mut(&live_id).unwrap().pty.as_mut() {
+            *eof = false;
+        }
+        runner.turn = 100;
+
         // Direct `begin_win_exit_drain` + `drain_conpty_quantum` check for (true, false) EOF and
         // (false, false) empty using live_id's already-active bridge (no 3rd ConPTY spawn or DSR wait).
         let mut live_sess = runner.sessions.remove(&live_id).expect("live session");
@@ -4163,7 +4192,8 @@ mod image_source_shard_tests {
                 if bytes.len() > 4096 && bytes.ends_with(b"\x1b"))
         });
         assert!(has_batched_st, "M4: WAL whole-batch for >4 KiB a=q must include its closing ESC ST");
-        // Feed the trailing `\\` in the next read: VT returns cleanly to ground!
+        // Feed the trailing `\\` in the next read (fresh turn so unoptimized builds don't defer to vt_backlog):
+        runner.turn += 1;
         runner.ingest_pty_bytes(sid_q, b"\\AFTER_Q");
         assert!(runner.sessions[&sid_q].machine.vt().at_ground(), "split ST query must return to ground");
         assert!(cursor_text(&runner, sid_q).contains("AFTER_Q"));
@@ -4633,6 +4663,96 @@ mod image_source_shard_tests {
         assert!(
             runner.sessions[&sid_l1_rew].machine.vt().images().is_empty(),
             "replayed WAL must also abandon i=1 and show 0 phantom images"
+        );
+
+        // 9. Audit-10 #10: `LiveSession::deferred_by_vt_budget(turn)` is true iff `vt_budget` is
+        //    exhausted and the session is otherwise eligible to read its PTY.
+        let sid_def = SessionId::new(211).unwrap();
+        insert_image_session(&mut runner, sid_def, false);
+        {
+            let sess = runner.sessions.get_mut(&sid_def).unwrap();
+            assert!(!sess.deferred_by_vt_budget(1), "fresh budget is not deferred");
+            sess.vt_budget.enter(1);
+            sess.vt_budget.charge(Duration::from_millis(20));
+            assert!(sess.deferred_by_vt_budget(1), "exhausted eligible session must report deferred");
+            assert!(!sess.deferred_by_vt_budget(2), "next turn resets budget");
+            sess.vt_backlog.push(b'x');
+            assert!(!sess.deferred_by_vt_budget(1), "non-empty vt_backlog is not deferred-only");
+            sess.vt_backlog.clear();
+            sess.paused_by_stream = true;
+            assert!(!sess.deferred_by_vt_budget(1), "paused PTY is not deferred");
+            sess.paused_by_stream = false;
+            sess.reaped_exit = Some((Some(0), None));
+            assert!(!sess.deferred_by_vt_budget(1), "reaped session is not deferred");
+            sess.reaped_exit = None;
+            sess.tail_drained = true;
+            assert!(!sess.deferred_by_vt_budget(1), "tail_drained session is not deferred");
+        }
+
+        // 10. Audit-10 #11: when a resolved named-source image is shed (`pending_wal_rollover = true`)
+        //     with non-empty `pending_image_tail`, `feed_pending_images` rolls over the WAL BEFORE
+        //     ingesting `tail` so `tail` lands in the fresh segment after the shed Gap!
+        let sid_shed = SessionId::new(212).unwrap();
+        let shed_rec = tmp.path().join("audit10_shed_tail_wal");
+        insert_image_session(&mut runner, sid_shed, true);
+        // `max_backlog_bytes = 80 KiB` (> ~66 KiB snapshot keyframe + tail, < ~87.4 KiB base64 of
+        // a 128x128 RGBA image) so the resolved `t=f` image is shed via `WalRecord::Gap` while the
+        // rollover keyframe + tail fit cleanly in the new segment.
+        let small_wal_cfg = WalConfig { max_backlog_bytes: 80 * 1024, ..WalConfig::default() };
+        record_session(&mut runner, sid_shed, &shed_rec, small_wal_cfg);
+        let big_file = tmp.path().join("big_rgba.bin");
+        std::fs::write(&big_file, vec![0xffu8; 128 * 128 * 4]).unwrap();
+        let big_b64 = String::from_utf8(encoded(big_file.to_string_lossy().as_bytes())).unwrap();
+        let seq_with_tail = format!("\x1b_Ga=T,f=32,s=128,v=128,i=1,t=f,q=2,C=1;{big_b64}\x1b\\TAIL_IN_NEW_SEGMENT");
+        runner.ingest_pty_bytes(sid_shed, seq_with_tail.as_bytes());
+        wait_and_drain_image(&mut runner, sid_shed);
+        while !runner.sessions[&sid_shed].vt_backlog.is_empty() {
+            runner.turn += 1;
+            runner.feed_vt_backlogs();
+        }
+        runner.finish_and_remove_session(sid_shed, Some(0), None);
+        assert!(runner.shared.wal_reaper.drain_bounded(Duration::from_secs(5)));
+        let shed_reader = WalReader::open(&shed_rec, &runner.shared.wal_registry).unwrap();
+        assert!(
+            shed_reader.segments().len() >= 2,
+            "shed >max_backlog t=f image with non-empty tail must roll over before ingesting tail"
+        );
+        let tail_slice = shed_reader.latest_segment_records().unwrap().unwrap();
+        assert!(
+            tail_slice.tail_records.iter().any(|r| {
+                matches!(&r.record, apack_wal::WalRecord::Output(bytes) if bytes.windows(19).any(|w| w == b"TAIL_IN_NEW_SEGMENT"))
+            }),
+            "rollover must happen BEFORE ingesting tail so TAIL_IN_NEW_SEGMENT is recorded as Output in the new segment"
+        );
+        let sid_shed_rew = SessionId::new(213).unwrap();
+        runner.handle_rewind(
+            sid_shed_rew,
+            conn_ro,
+            RequestId::from_raw(90),
+            shed_rec.to_str().unwrap(),
+            Some(u64::MAX),
+            None,
+        );
+        while runner.sessions[&sid_shed_rew].replay.is_some() {
+            t_rew += 1;
+            runner.turn = t_rew;
+            runner.feed_replays();
+        }
+        let vt_rew = runner.sessions[&sid_shed_rew].machine.vt();
+        let meta_rew = vt_rew.meta();
+        let replayed_tail = vt_rew.text_of(
+            apack_proto::types::CellSpan {
+                start: apack_proto::types::CellPos { line: meta_rew.oldest_line(), col: 0 },
+                end: apack_proto::types::CellPos {
+                    line: meta_rew.total_lines().saturating_sub(1),
+                    col: meta_rew.size.cols.get().saturating_sub(1),
+                },
+            },
+            1024,
+        );
+        assert!(
+            replayed_tail.contains("TAIL_IN_NEW_SEGMENT"),
+            "tail output after shed named-source image must survive WAL replay: {replayed_tail:?}"
         );
     }
 }

@@ -360,3 +360,184 @@ fn audit8_m16_external_mod_allowlist_any_test_and_for_else_blocks() {
         .unwrap();
     check(tmp.path()).expect("allowlisted inline-scoped nested Windows mod must pass");
 }
+
+#[test]
+fn audit10_cfg_attr_struct_lit_constructor_include_and_labeled_test_block() {
+    // 1. Audit-10 #4: `#[cfg_attr(not(windows), cfg(any()))]` (outer, inner, nested, and external
+    //    `mod`) is semantically equivalent to `#[cfg(windows)]` and must be enforced identically.
+    let cfg_attr_fn = "#[cfg_attr(not(windows), cfg(any()))]\npub fn hidden(x: usize) -> usize { x + 1 }\n";
+    let res = scan_source("crates/demo/src/lib.rs", cfg_attr_fn);
+    assert_eq!(res.violations.len(), 1, "outer cfg_attr(not(windows), cfg(any())) must fail: {:?}", res.violations);
+    assert!(res.violations[0].reason.contains("hidden"));
+
+    let nested_cfg_attr =
+        "#[cfg_attr(not(windows), cfg_attr(unix, cfg(any())))]\npub fn nested_hidden(x: usize) -> usize { x + 1 }\n";
+    let res = scan_source("crates/demo/src/lib.rs", nested_cfg_attr);
+    assert_eq!(res.violations.len(), 1, "nested cfg_attr must fail: {:?}", res.violations);
+    assert!(res.violations[0].reason.contains("nested_hidden"));
+
+    let inner_cfg_attr = "#![cfg_attr(not(windows), cfg(any()))]\npub fn inner_hidden() {}\n";
+    let res = scan_source("crates/demo/src/lib.rs", inner_cfg_attr);
+    assert_eq!(res.violations.len(), 1, "inner #![cfg_attr(..., cfg(any()))] must fail: {:?}", res.violations);
+
+    // Non-Windows-only cfg_attr (e.g. `#[cfg_attr(test, cfg(any()))]` — disabled in tests, active on Linux+Windows)
+    // must NOT false-positive.
+    let benign_cfg_attr = "#[cfg_attr(test, cfg(any()))]\npub fn non_test_fn(x: usize) -> usize { x + 1 }\n";
+    assert!(scan_source("crates/demo/src/lib.rs", benign_cfg_attr).violations.is_empty());
+
+    // `#[cfg_attr(not(windows), cfg(any()))] mod unallowlisted;` must require allowlisting in `.cargo/windows-only`.
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join(".cargo")).unwrap();
+    std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+    std::fs::create_dir_all(tmp.path().join("crates/demo/src")).unwrap();
+    std::fs::write(tmp.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(tmp.path().join("crates/demo/src/win.rs"), "#![cfg(windows)]\npub fn ok() {}\n").unwrap();
+    std::fs::write(tmp.path().join(".cargo/windows-only"), "crates/demo/src/win.rs\n").unwrap();
+    std::fs::write(
+        tmp.path().join("crates/demo/src/lib.rs"),
+        "#[cfg_attr(not(windows), cfg(any()))]\nmod hidden_mod;\n",
+    )
+    .unwrap();
+    std::fs::write(tmp.path().join("crates/demo/src/hidden_mod.rs"), "pub fn f(x: u32) -> u32 { x + 1 }\n").unwrap();
+    let err = check(tmp.path()).unwrap_err();
+    assert!(err.contains("hidden_mod"), "cfg_attr Windows external mod must require allowlist: {err}");
+
+    // Stacked `#[cfg(windows)] #[cfg_attr(windows, path = "win_secret.rs")] mod win;` and nested
+    // `#[cfg_attr(all(), cfg_attr(windows, path = "win_secret.rs"))] mod backend;` must validate `win_secret.rs`.
+    std::fs::write(tmp.path().join("crates/demo/src/win_secret.rs"), "pub fn s(x: u32) -> u32 { x + 1 }\n").unwrap();
+    std::fs::write(
+        tmp.path().join("crates/demo/src/lib.rs"),
+        "#[cfg(windows)]\n#[cfg_attr(windows, path = \"win_secret.rs\")]\nmod win;\n",
+    )
+    .unwrap();
+    let err = check(tmp.path()).unwrap_err();
+    assert!(err.contains("win_secret.rs"), "cfg(windows)+cfg_attr(windows, path) must validate target: {err}");
+
+    std::fs::write(
+        tmp.path().join("crates/demo/src/lib.rs"),
+        "#[cfg_attr(all(), cfg_attr(windows, path = \"win_secret.rs\"))]\nmod backend;\n",
+    )
+    .unwrap();
+    let err = check(tmp.path()).unwrap_err();
+    assert!(err.contains("win_secret.rs"), "nested cfg_attr path must validate target: {err}");
+
+    // `Tri::Unknown` `cfg_attr(feature = ..., path = "allowlisted")` must NOT suppress validating
+    // the default module (`unlisted_win_secret.rs`) compiled when that feature is off!
+    std::fs::write(
+        tmp.path().join("crates/demo/src/lib.rs"),
+        "#[cfg(windows)]\n#[cfg_attr(feature = \"never_enabled\", path = \"win.rs\")]\nmod unlisted_win_secret;\n",
+    )
+    .unwrap();
+    std::fs::write(tmp.path().join("crates/demo/src/unlisted_win_secret.rs"), "pub fn s(x: u32) -> u32 { x + 1 }\n")
+        .unwrap();
+    let err = check(tmp.path()).unwrap_err();
+    assert!(
+        err.contains("unlisted_win_secret"),
+        "Tri::Unknown cfg_attr path must NOT suppress default fallback mod check: {err}"
+    );
+
+    // Inside an allowlisted `.cargo/windows-only` file, `#[cfg_attr(all(), path = "unlisted_child.rs")]`
+    // must STILL validate `unlisted_child.rs`!
+    std::fs::write(tmp.path().join("crates/demo/src/lib.rs"), "#[cfg(windows)]\nmod win;\n").unwrap();
+    std::fs::write(
+        tmp.path().join("crates/demo/src/win.rs"),
+        "#![cfg(windows)]\n#[cfg_attr(all(), path = \"unlisted_child.rs\")]\nmod child;\n",
+    )
+    .unwrap();
+    std::fs::write(tmp.path().join("crates/demo/src/unlisted_child.rs"), "pub fn c(x: u32) -> u32 { x + 1 }\n")
+        .unwrap();
+    let err = check(tmp.path()).unwrap_err();
+    assert!(
+        err.contains("unlisted_child.rs"),
+        "cfg_attr(all(), path = ...) inside allowlisted windows-only file must validate target: {err}"
+    );
+
+    // 2. Audit-10 #5a: struct-literal fields & tuple-variant constructors with `#[cfg(windows)]`
+    //    must NOT be exempted as struct field declarations or enum variant declarations — even when
+    //    contextual keyword `union` is used as a local variable or function name earlier!
+    let union_var_bypass = concat!(
+        "fn f(union: u32) -> Pair {\n",
+        "    (union, Pair {\n",
+        "        #[cfg(windows)]\n",
+        "        val: if union > 0 { 1 } else { 2 },\n",
+        "    }).1\n",
+        "}\n",
+    );
+    let res = scan_source("crates/demo/src/lib.rs", union_var_bypass);
+    assert_eq!(res.violations.len(), 1, "contextual `union` var must not exempt struct literal: {:?}", res.violations);
+
+    let union_as_bypass = concat!(
+        "fn f(union: u32) -> Pair {\n",
+        "    let _ = { union as usize };\n",
+        "    Pair {\n",
+        "        #[cfg(windows)]\n",
+        "        val: if union > 0 { 1 } else { 2 },\n",
+        "    }\n",
+        "}\n",
+    );
+    let res = scan_source("crates/demo/src/lib.rs", union_as_bypass);
+    assert_eq!(res.violations.len(), 1, "`union as ...` must not exempt struct literal: {:?}", res.violations);
+    let struct_lit = "fn f(a: u32, b: u32) -> S {\n    S {\n        #[cfg(windows)]\n        value: if a > b { a + 1 } else { b },\n    }\n}\n";
+    let res = scan_source("crates/demo/src/lib.rs", struct_lit);
+    assert_eq!(res.violations.len(), 1, "struct literal field logic must be rejected: {:?}", res.violations);
+
+    let tuple_ctor = "fn f(a: u32, b: u32) -> Option<u32> {\n    #[cfg(windows)]\n    return Some(if a > b { a + 1 } else { b });\n    #[cfg(not(windows))]\n    None\n}\n";
+    let res = scan_source("crates/demo/src/lib.rs", tuple_ctor);
+    assert_eq!(res.violations.len(), 1, "tuple constructor expression must be rejected: {:?}", res.violations);
+
+    let bare_tuple_ctor =
+        "fn f(a: u32, b: u32) -> Option<u32> {\n    #[cfg(windows)]\n    Some(if a > b { a + 1 } else { b })\n}\n";
+    let res = scan_source("crates/demo/src/lib.rs", bare_tuple_ctor);
+    assert_eq!(res.violations.len(), 1, "bare Some(...) expression must be rejected: {:?}", res.violations);
+
+    // Genuine `struct`, `union`, `enum` variant, and struct-variant field declarations remain allowed!
+    let real_defs = concat!(
+        "pub struct RealStruct {\n",
+        "    #[cfg(windows)]\n",
+        "    pub field: u32,\n",
+        "}\n",
+        "pub union RealUnion {\n",
+        "    #[cfg(windows)]\n",
+        "    pub raw: u32,\n",
+        "    pub other: u32,\n",
+        "}\n",
+        "pub enum RealEnum {\n",
+        "    #[cfg(windows)]\n",
+        "    TupleVar(u32),\n",
+        "    StructVar {\n",
+        "        #[cfg(windows)]\n",
+        "        inner: u32,\n",
+        "    },\n",
+        "}\n",
+    );
+    let res = scan_source("crates/demo/src/lib.rs", real_defs);
+    assert!(res.violations.is_empty(), "real struct/union/enum declarations must pass: {:?}", res.violations);
+
+    // 3. Audit-10 #5b: `#[cfg(windows)] include!(...)` and `core::include!(...)` must be rejected.
+    let inc_src = "#[cfg(windows)]\ninclude!(\"win_secret.rs\");\n";
+    let res = scan_source("crates/demo/src/lib.rs", inc_src);
+    assert_eq!(res.violations.len(), 1, "include! must be rejected: {:?}", res.violations);
+    assert!(res.violations[0].reason.contains("include!"), "reason: {:?}", res.violations[0].reason);
+
+    let qual_inc = "#[cfg(windows)]\ncore::include!(\"win_secret.rs\");\n";
+    let res = scan_source("crates/demo/src/lib.rs", qual_inc);
+    assert_eq!(res.violations.len(), 1, "core::include! must be rejected: {:?}", res.violations);
+
+    // 4. Audit-10 #5c: labeled `#[cfg(test)] 'blk: { ... }` must skip ONLY the labeled block and
+    //    NOT swallow a following `#[cfg(windows)]` violation.
+    let labeled_test = concat!(
+        "fn f(x: u32) {\n",
+        "    #[cfg(test)]\n",
+        "    'blk: { let _ = x; }\n",
+        "    #[cfg(windows)]\n",
+        "    if x > 0 { drop(x); }\n",
+        "}\n",
+    );
+    let res = scan_source("crates/demo/src/lib.rs", labeled_test);
+    assert_eq!(
+        res.violations.len(),
+        1,
+        "labeled #[cfg(test)] block must not mask next cfg(windows): {:?}",
+        res.violations
+    );
+}

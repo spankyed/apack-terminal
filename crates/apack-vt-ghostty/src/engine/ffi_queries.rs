@@ -392,6 +392,30 @@ pub(super) fn handle_at_ground(handle: sys::Terminal) -> bool {
     }
 }
 
+/// Reads `handle`'s retained parser continuation bytes (up to `max_bytes`). Returns `None` if
+/// querying the buffer fails, or `Some(Vec::new())` when at ground.
+pub(super) fn read_continuation_buf(handle: sys::Terminal, max_bytes: usize) -> Option<Vec<u8>> {
+    let mut written = 0usize;
+    // SAFETY: passing null buffer with length 0 queries continuation byte length cleanly
+    // (`SUCCESS` when empty/at-ground, `OUT_OF_SPACE` with `written = required_len` when non-empty).
+    let probe = unsafe { sys::ghostty_terminal_continuation_buf(handle, std::ptr::null_mut(), 0, &raw mut written) };
+    match probe {
+        sys::Result::SUCCESS => return Some(Vec::new()),
+        sys::Result::OUT_OF_SPACE => {}
+        _ => return None,
+    }
+    let cap = written.min(max_bytes);
+    let mut buf = vec![0u8; cap];
+    let mut copied = 0usize;
+    // SAFETY: `buf` has capacity `cap` matching the passed length.
+    let res = unsafe { sys::ghostty_terminal_continuation_buf(handle, buf.as_mut_ptr(), buf.len(), &raw mut copied) };
+    if !matches!(res, sys::Result::SUCCESS | sys::Result::OUT_OF_SPACE) {
+        return None;
+    }
+    buf.truncate(copied.min(cap));
+    Some(buf)
+}
+
 /// Reads grapheme cluster codepoints from `grid_ref` into `out`, retrying on `OUT_OF_SPACE` up to
 /// [`MAX_CLUSTER_CODEPOINTS`] so clusters with `> 16` codepoints are never silently dropped.
 pub(crate) fn read_grapheme_codepoints(grid_ref: &sys::GridRef, out: &mut Vec<u32>) -> bool {
