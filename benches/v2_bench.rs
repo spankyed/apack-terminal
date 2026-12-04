@@ -778,6 +778,7 @@ fn capture_keyframe(engine: &GhosttyEngine, size: GridSize, cell_px: CellPx) -> 
         marks_last_seq: 0,
         marks_active_vouched_seq: None,
         marks_refused: 0,
+        last_cwd: None,
         commands: vec![],
     };
     let snapshot_bytes =

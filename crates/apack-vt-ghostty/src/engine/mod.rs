@@ -37,8 +37,8 @@ pub(crate) use ffi_queries::{read_grapheme_codepoints, resolve_reconciled_size, 
 pub(crate) use snapshot::KittyTrailer;
 #[cfg(test)]
 pub(crate) use snapshot::{
-    KITTY_TRAILER_LEN, MAX_TRAILER_STORED_IDS, check_decode_loop_outcome, derive_continuation_kitty_state,
-    last_snapshot_record_end, read_decoder_u32,
+    DecoderU32Key, KITTY_TRAILER_LEN, MAX_TRAILER_STORED_IDS, check_decode_loop_outcome,
+    derive_continuation_kitty_state, last_snapshot_record_end, read_decoder_u32,
 };
 #[cfg(test)]
 pub(crate) use vt_impl::coalesce_feed_events;

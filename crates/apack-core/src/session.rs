@@ -354,6 +354,8 @@ pub struct RestoreKeyframe {
     pub marks_active_vouched_seq: Option<u64>,
     /// Count of refused forged/replayed vouched marks at the keyframe.
     pub marks_refused: u64,
+    /// Last accepted shell working directory at the keyframe, if any.
+    pub last_cwd: Option<String>,
     /// Bounded command history ring captured at the keyframe.
     pub commands: Vec<CommandRecord>,
 }
@@ -790,6 +792,7 @@ impl<V: VtEngine> SessionMachine<V> {
             keyframe.marks_last_seq,
             keyframe.marks_active_vouched_seq,
             keyframe.marks_refused,
+            keyframe.last_cwd,
             keyframe.commands,
         );
 

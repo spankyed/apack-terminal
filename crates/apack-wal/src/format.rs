@@ -236,6 +236,8 @@ pub struct VisualKeyframe {
     pub marks_active_vouched_seq: Option<u64>,
     /// Total refused forged/replayed marks.
     pub marks_refused: u64,
+    /// Last accepted shell working directory at keyframe capture time, if any.
+    pub last_cwd: Option<String>,
     /// Bounded command history ring (`<= MAX_COMMANDS`).
     pub commands: Vec<CommandRecord>,
 }
@@ -245,6 +247,9 @@ impl VisualKeyframe {
         check_payload_limit(self.primary_rows.len(), MAX_VISUAL_PRIMARY_ROWS, "visual primary_rows")?;
         check_payload_limit(self.alt_rows.len(), MAX_VISUAL_ALT_ROWS, "visual alt_rows")?;
         check_payload_limit(self.images.len(), MAX_VISUAL_IMAGES, "visual images")?;
+        if let Some(cwd) = &self.last_cwd {
+            check_payload_limit(cwd.len(), apack_proto::MAX_STRING_BYTES, "visual last_cwd")?;
+        }
         check_payload_limit(self.commands.len(), MAX_COMMANDS, "visual commands")?;
         Ok(())
     }
@@ -263,6 +268,7 @@ impl VisualKeyframe {
         w.var_u64(self.marks_last_seq);
         w.opt(self.marks_active_vouched_seq.as_ref(), |w, seq| w.var_u64(*seq));
         w.var_u64(self.marks_refused);
+        w.opt(self.last_cwd.as_ref(), |w, cwd| w.str(cwd));
         w.slice(&self.commands, |w, cmd| cmd.encode(w));
     }
 
@@ -280,6 +286,7 @@ impl VisualKeyframe {
         let marks_last_seq = r.var_u64()?;
         let marks_active_vouched_seq = r.opt(Reader::var_u64)?;
         let marks_refused = r.var_u64()?;
+        let last_cwd = r.opt(Reader::str)?;
         let commands = r.vec_bounded(MAX_COMMANDS, "visual commands", CommandRecord::decode)?;
         Ok(Self {
             size,
@@ -295,6 +302,7 @@ impl VisualKeyframe {
             marks_last_seq,
             marks_active_vouched_seq,
             marks_refused,
+            last_cwd,
             commands,
         })
     }

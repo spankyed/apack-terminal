@@ -1780,12 +1780,16 @@ impl ReactorState {
     }
 
     pub(crate) fn execute_actions(&mut self, actions: Vec<BrokerAction>, now: TimestampMs) {
+        let mut pending_outbound = HashSet::new();
         for action in actions {
             match action {
                 BrokerAction::OutboundReady(conn) => {
-                    self.flush_writes(conn);
+                    pending_outbound.insert(conn);
                 }
                 BrokerAction::ClientFin(conn) => {
+                    if pending_outbound.remove(&conn) {
+                        self.flush_writes(conn);
+                    }
                     let has_inflight = if let Some(c) = self.conns.get(&conn) {
                         // SeqCst Dekker pair with `ShardCmdPermit::drop`.
                         c.fin_pending.store(true, Ordering::SeqCst);
@@ -2047,6 +2051,9 @@ impl ReactorState {
                     }
                 }
             }
+        }
+        for conn in pending_outbound {
+            self.flush_writes(conn);
         }
     }
 }
@@ -3541,5 +3548,41 @@ mod reactor_unit_tests {
         assert_eq!(state.conns[&conn1].write_queue.len(), 1, "flush must yield at calls >= max_calls");
         state.flush_unix_writes_bounded(conn1, 4096, 1);
         assert!(state.conns[&conn1].write_queue.is_empty());
+
+        // 4. PR #145 R2 L2: `execute_actions` coalesces duplicate `OutboundReady(conn)` per batch
+        //    under a single `MAX_WRITEV_CALLS_PER_TURN` budget, while flushing ahead of `ClientFin`.
+        let total_chunks = MAX_WRITEV_CALLS_PER_TURN * MAX_WRITEV_IOVS + 1;
+        {
+            let c = state.conns.get_mut(&conn1).unwrap();
+            c.write_queue = make_iov_queue(total_chunks, 1);
+            c.write_queue_bytes = total_chunks;
+        }
+        state.execute_actions(
+            vec![BrokerAction::OutboundReady(conn1), BrokerAction::OutboundReady(conn1)],
+            TimestampMs::from_millis(1),
+        );
+        assert_eq!(
+            state.conns[&conn1].write_queue.len(),
+            1,
+            "duplicate OutboundReady in one batch must coalesce to a single flush_writes quantum"
+        );
+        state.execute_actions(vec![BrokerAction::OutboundReady(conn1)], TimestampMs::from_millis(2));
+        assert!(state.conns[&conn1].write_queue.is_empty());
+
+        // Also verify `[OutboundReady(conn1), ClientFin(conn1)]` flushes pending outbound before ClientFin
+        // checks `write_queue` while an in-flight command holds the connection open.
+        let _inflight_permit = state
+            .try_acquire_shard_permit(conn1, StreamId::CONTROL, RequestId::from_raw(1), TimestampMs::from_millis(2))
+            .expect("shard permit available");
+        {
+            let c = state.conns.get_mut(&conn1).unwrap();
+            c.write_queue = make_iov_queue(1, 4);
+            c.write_queue_bytes = 4;
+        }
+        state.execute_actions(
+            vec![BrokerAction::OutboundReady(conn1), BrokerAction::ClientFin(conn1)],
+            TimestampMs::from_millis(3),
+        );
+        assert!(state.conns[&conn1].write_queue.is_empty(), "OutboundReady before ClientFin must flush first");
     }
 }

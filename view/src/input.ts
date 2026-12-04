@@ -66,7 +66,7 @@ const CONTROL_CHARS_RE = /[\x00-\x1f\x7f-\x9f]/
  * characters; all other insertion types (`insertFromDrop`, `insertFromPaste`, `insertFromYank`,
  * `insertReplacementText`, etc.) fail closed through `options.paste`.
  */
-const DIRECT_INPUT_TYPES = new Set(['', 'insertText', 'insertCompositionText'])
+const DIRECT_INPUT_TYPES = new Set(['', 'insertText', 'insertCompositionText', 'insertFromComposition'])
 
 /** Whether a string is a control character, which no key types */
 function isControl(character: string): boolean {

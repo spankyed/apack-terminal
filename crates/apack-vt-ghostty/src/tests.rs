@@ -4321,22 +4321,22 @@ fn audit10_vt_snapshot_kitty_caps_continuations_cmd_differentials_and_probe_quer
         "refused query header must not report is_query=true"
     );
 
-    // 4. `read_decoder_u32` returns Ok(0) on NO_VALUE ONLY when `allow_no_value == true`,
-    //    and propagates NO_VALUE as Err when `allow_no_value == false`.
+    // 4. `read_decoder_u32` returns Ok(0) on NO_VALUE ONLY for `DecoderU32Key::KittyImagesAlternate`,
+    //    and propagates NO_VALUE as Err for `DecoderU32Key::KittyImagesPrimary`.
     let mut raw_dec = std::ptr::null_mut();
     // SAFETY: `raw_dec` is a valid out-pointer and `ghostty_snapshot_decoder_new_buf` uses the default allocator with empty input.
     let new_res = unsafe {
         ghostty_vt_rs_sys::ghostty_snapshot_decoder_new_buf(std::ptr::null(), &raw mut raw_dec, std::ptr::null(), 0)
     };
     assert_eq!(new_res, ghostty_vt_rs_sys::Result::SUCCESS);
-    assert_eq!(
-        crate::engine::read_decoder_u32(raw_dec, ghostty_vt_rs_sys::SnapshotDecoderData::KITTY_IMAGES_ALTERNATE, true)
-            .expect("NO_VALUE is allowed when allow_no_value is true"),
-        0
-    );
-    let err =
-        crate::engine::read_decoder_u32(raw_dec, ghostty_vt_rs_sys::SnapshotDecoderData::KITTY_IMAGES_ALTERNATE, false)
-            .expect_err("NO_VALUE must fail when allow_no_value is false");
+    // SAFETY: `raw_dec` is a live `SnapshotDecoder` created above.
+    let alt_count =
+        unsafe { crate::engine::read_decoder_u32(raw_dec, crate::engine::DecoderU32Key::KittyImagesAlternate) }
+            .expect("NO_VALUE is allowed for KittyImagesAlternate");
+    assert_eq!(alt_count, 0);
+    // SAFETY: `raw_dec` is still live until freed below.
+    let err = unsafe { crate::engine::read_decoder_u32(raw_dec, crate::engine::DecoderU32Key::KittyImagesPrimary) }
+        .expect_err("NO_VALUE must fail for KittyImagesPrimary");
     assert_eq!(err.code, ghostty_vt_rs_sys::Result::NO_VALUE);
     // SAFETY: `raw_dec` was allocated by `ghostty_snapshot_decoder_new_buf` above and is freed once here.
     unsafe { ghostty_vt_rs_sys::ghostty_snapshot_decoder_free(raw_dec) };

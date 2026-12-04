@@ -8,6 +8,7 @@
 use alloc::collections::{BTreeSet, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::num::NonZeroU64;
 
 use apack_proto::types::{CommandOutcome, CommandRecord, MarksKey, UnknownReason, VouchedExitCode};
 use apack_proto::{MAX_COMMANDS, MAX_WIRE_U64};
@@ -42,6 +43,14 @@ pub enum MarkEffect {
 /// compile-time impossible for a `Claimed` session to carry `active_vouched_seq`, for a `Keyed`
 /// session to carry an unvouched `pending_command`, or for a mode transition to forget resetting a
 /// sibling transient field.
+/// Active running keyed command paired with its non-zero vouched sequence number (`1..=MAX_WIRE_U64`),
+/// making `Running`-without-`vouched_seq` and `seq == 0` compile-time unrepresentable.
+#[derive(Debug, Clone, Copy)]
+struct ActiveVouched {
+    index: usize,
+    seq: NonZeroU64,
+}
+
 #[derive(Debug)]
 enum ModeState {
     Claimed {
@@ -52,8 +61,7 @@ enum ModeState {
     },
     Keyed {
         key: MarksKey,
-        active_index: Option<usize>,
-        active_vouched_seq: Option<u64>,
+        active: Option<ActiveVouched>,
         pending_prompt_line: Option<u64>,
         at_prompt: bool,
     },
@@ -65,13 +73,7 @@ impl ModeState {
             MarksMode::Claimed => {
                 Self::Claimed { active_index: None, pending_prompt_line: None, pending_command: None, at_prompt: false }
             }
-            MarksMode::Keyed(key) => Self::Keyed {
-                key,
-                active_index: None,
-                active_vouched_seq: None,
-                pending_prompt_line: None,
-                at_prompt: false,
-            },
+            MarksMode::Keyed(key) => Self::Keyed { key, active: None, pending_prompt_line: None, at_prompt: false },
         }
     }
 
@@ -84,13 +86,8 @@ impl ModeState {
 
     fn active_index(&self) -> Option<usize> {
         match self {
-            Self::Claimed { active_index, .. } | Self::Keyed { active_index, .. } => *active_index,
-        }
-    }
-
-    fn set_active_index(&mut self, idx: Option<usize>) {
-        match self {
-            Self::Claimed { active_index, .. } | Self::Keyed { active_index, .. } => *active_index = idx,
+            Self::Claimed { active_index, .. } => *active_index,
+            Self::Keyed { active, .. } => active.map(|a| a.index),
         }
     }
 
@@ -166,6 +163,7 @@ impl MarksTracker {
         last_seq: u64,
         active_vouched_seq: Option<u64>,
         refused: u64,
+        last_cwd: Option<String>,
         mut commands: Vec<CommandRecord>,
     ) {
         let drop_n = commands.len().saturating_sub(MAX_COMMANDS);
@@ -175,7 +173,17 @@ impl MarksTracker {
             unvouch(&mut commands);
         }
         let last_seq = last_seq.min(MAX_WIRE_U64);
-        let active_index = commands.iter().rposition(|c| matches!(c.outcome, CommandOutcome::Running));
+        let raw_active_index = commands.iter().rposition(|c| matches!(c.outcome, CommandOutcome::Running));
+        let keyed_active = raw_active_index.and_then(|index| {
+            active_vouched_seq
+                .filter(|&seq| seq <= last_seq)
+                .and_then(NonZeroU64::new)
+                .map(|seq| ActiveVouched { index, seq })
+        });
+        let effective_active_index = match mode {
+            MarksMode::Claimed => raw_active_index,
+            MarksMode::Keyed(_) => keyed_active.map(|a| a.index),
+        };
         for (idx, cmd) in commands.iter_mut().enumerate() {
             cmd.command =
                 cmd.command.take().map(|s| truncate_utf8(&s, MAX_EVENT_STRING_BYTES)).filter(|s| !s.is_empty());
@@ -185,7 +193,7 @@ impl MarksTracker {
             cmd.end_line = None;
             cmd.started_ms = cmd.started_ms.map(|ms| ms.min(MAX_WIRE_U64));
             cmd.finished_ms = cmd.finished_ms.map(|ms| ms.min(MAX_WIRE_U64));
-            if matches!(cmd.outcome, CommandOutcome::Running) && Some(idx) != active_index {
+            if matches!(cmd.outcome, CommandOutcome::Running) && Some(idx) != effective_active_index {
                 cmd.outcome = match mode {
                     MarksMode::Keyed(_) => CommandOutcome::Unknown(UnknownReason::Superseded),
                     MarksMode::Claimed => CommandOutcome::Claimed(None),
@@ -194,26 +202,21 @@ impl MarksTracker {
         }
         let max_cmd_id = commands.iter().map(|c| c.id).max().unwrap_or(0);
         self.state = match mode {
-            MarksMode::Claimed => {
-                ModeState::Claimed { active_index, pending_prompt_line: None, pending_command: None, at_prompt: false }
-            }
-            MarksMode::Keyed(key) => ModeState::Keyed {
-                key,
-                active_index,
-                active_vouched_seq: if active_index.is_some() {
-                    active_vouched_seq.filter(|&seq| seq > 0 && seq <= last_seq)
-                } else {
-                    None
-                },
+            MarksMode::Claimed => ModeState::Claimed {
+                active_index: raw_active_index,
                 pending_prompt_line: None,
+                pending_command: None,
                 at_prompt: false,
             },
+            MarksMode::Keyed(key) => {
+                ModeState::Keyed { key, active: keyed_active, pending_prompt_line: None, at_prompt: false }
+            }
         };
         self.last_seq = last_seq;
         self.refused = refused.min(MAX_WIRE_U64);
         self.next_id = next_command_id(max_cmd_id.max(last_seq));
         self.commands = commands.into();
-        self.last_cwd = self.commands.iter().rev().find_map(|c| c.cwd.clone());
+        self.last_cwd = last_cwd.map(|s| truncate_utf8(&s, MAX_EVENT_STRING_BYTES)).filter(|s| !s.is_empty());
     }
 
     /// Applies a replayed WAL `Marks` checkpoint record, restoring the trust mode and monotonic
@@ -252,11 +255,10 @@ impl MarksTracker {
 
     /// Returns `true` when the shell is currently idle at a prompt (no running command).
     pub fn is_idle(&self) -> bool {
-        match &self.state {
-            ModeState::Claimed { at_prompt, active_index, .. } | ModeState::Keyed { at_prompt, active_index, .. } => {
-                *at_prompt && active_index.is_none()
-            }
-        }
+        let at_prompt = match &self.state {
+            ModeState::Claimed { at_prompt, .. } | ModeState::Keyed { at_prompt, .. } => *at_prompt,
+        };
+        at_prompt && self.state.active_index().is_none()
     }
 
     /// Returns the shell marker trust mode (`Claimed` or `Keyed`).
@@ -272,8 +274,8 @@ impl MarksTracker {
     /// Returns the vouched sequence number of the currently running keyed command, if any.
     pub fn active_vouched_seq(&self) -> Option<u64> {
         match &self.state {
-            ModeState::Keyed { active_vouched_seq, .. } => *active_vouched_seq,
-            ModeState::Claimed { .. } => None,
+            ModeState::Keyed { active: Some(a), .. } => Some(a.seq.get()),
+            ModeState::Keyed { active: None, .. } | ModeState::Claimed { .. } => None,
         }
     }
 
@@ -385,9 +387,10 @@ impl MarksTracker {
         if carried.len() != 32 || !ct_eq_32(expected.as_bytes(), &to_32(carried.as_bytes())) {
             return false;
         }
-        let Some(seq) = parse_counted(seq_str) else {
+        let Some(seq_nz) = parse_counted(seq_str).and_then(NonZeroU64::new) else {
             return false;
         };
+        let seq = seq_nz.get();
         let rest = parts.next();
 
         match kind {
@@ -396,9 +399,9 @@ impl MarksTracker {
                     return false;
                 }
                 self.last_seq = seq;
-                if let ModeState::Keyed { active_index, pending_prompt_line, at_prompt, .. } = &mut self.state {
+                if let ModeState::Keyed { active, pending_prompt_line, at_prompt, .. } = &mut self.state {
                     *pending_prompt_line = Some(cursor_line);
-                    if active_index.is_none() {
+                    if active.is_none() {
                         *at_prompt = true;
                         effects.push(MarkEffect::PromptArrived);
                     }
@@ -414,9 +417,9 @@ impl MarksTracker {
                 }
                 self.last_seq = seq;
                 let (prev_idx, prompt_line) = match &mut self.state {
-                    ModeState::Keyed { active_index, pending_prompt_line, at_prompt, .. } => {
+                    ModeState::Keyed { active, pending_prompt_line, at_prompt, .. } => {
                         *at_prompt = false;
-                        (active_index.take(), pending_prompt_line.take())
+                        (active.take().map(|a| a.index), pending_prompt_line.take())
                     }
                     ModeState::Claimed { .. } => unreachable!(),
                 };
@@ -442,10 +445,7 @@ impl MarksTracker {
                     output_line: Some(cursor_line),
                     end_line: None,
                 };
-                self.push_command(record.clone());
-                if let ModeState::Keyed { active_vouched_seq, .. } = &mut self.state {
-                    *active_vouched_seq = Some(seq);
-                }
+                self.push_command(record.clone(), Some(seq_nz));
                 effects.push(MarkEffect::CommandStarted(record));
                 true
             }
@@ -456,13 +456,11 @@ impl MarksTracker {
                 let Some((status_str, raw_cwd)) = rest_str.split_once(';') else {
                     return false;
                 };
-                let ModeState::Keyed { active_index, active_vouched_seq, at_prompt, .. } = &mut self.state else {
-                    unreachable!()
-                };
-                let Some(idx) = *active_index else {
+                let ModeState::Keyed { active, at_prompt, .. } = &mut self.state else { unreachable!() };
+                let Some(cur_active) = *active else {
                     return false;
                 };
-                if *active_vouched_seq != Some(seq) {
+                if cur_active.seq != seq_nz {
                     return false;
                 }
                 let outcome = if status_str.is_empty() {
@@ -474,8 +472,8 @@ impl MarksTracker {
                     CommandOutcome::Exited(VouchedExitCode::from_vouched(code))
                 };
 
-                *active_index = None;
-                *active_vouched_seq = None;
+                let idx = cur_active.index;
+                *active = None;
                 *at_prompt = true;
                 let new_cwd = if raw_cwd.is_empty() {
                     None
@@ -588,7 +586,7 @@ impl MarksTracker {
                     output_line: Some(cursor_line),
                     end_line: None,
                 };
-                self.push_command(record.clone());
+                self.push_command(record.clone(), None);
                 effects.push(MarkEffect::CommandStarted(record));
             }
             "D" => {
@@ -614,12 +612,18 @@ impl MarksTracker {
         }
     }
 
-    fn push_command(&mut self, record: CommandRecord) {
+    fn push_command(&mut self, record: CommandRecord, vouched_seq: Option<NonZeroU64>) {
         if self.commands.len() == MAX_COMMANDS {
             self.commands.pop_front();
         }
         self.commands.push_back(record);
-        self.state.set_active_index(Some(self.commands.len() - 1));
+        let index = self.commands.len() - 1;
+        match &mut self.state {
+            ModeState::Claimed { active_index, .. } => *active_index = Some(index),
+            ModeState::Keyed { active, .. } => {
+                *active = vouched_seq.map(|seq| ActiveVouched { index, seq });
+            }
+        }
     }
 }
 
@@ -783,7 +787,7 @@ mod tests {
         ];
 
         let mut t = MarksTracker::new(MarksMode::Claimed);
-        t.restore_from_keyframe(MarksMode::Claimed, 0, None, 0, keyframe.clone());
+        t.restore_from_keyframe(MarksMode::Claimed, 0, None, 0, None, keyframe.clone());
         assert_eq!(
             ids_and_outcomes(&t),
             vec![
@@ -800,7 +804,7 @@ mod tests {
 
         // Keyed: what the recording's key vouched for stays vouched, and IDs are still unique.
         let mut t = MarksTracker::new(MarksMode::Keyed(key));
-        t.restore_from_keyframe(MarksMode::Keyed(key), 9, None, 0, keyframe);
+        t.restore_from_keyframe(MarksMode::Keyed(key), 9, None, 0, None, keyframe);
         let restored = ids_and_outcomes(&t);
         assert_eq!(restored.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![5, 8, 9, 7, 10]);
         assert_eq!((restored[0].1, restored[3].1), (exited, exited));
@@ -811,7 +815,7 @@ mod tests {
         t.apply_wal_marks(None, 9);
         assert_eq!((ids_and_outcomes(&t)[0].1, ids_and_outcomes(&t)[3].1), (claimed, claimed));
         let mut t = MarksTracker::new(MarksMode::Keyed(key));
-        t.restore_from_keyframe(MarksMode::Keyed(key), 9, None, 0, vec![record(4, exited)]);
+        t.restore_from_keyframe(MarksMode::Keyed(key), 9, None, 0, None, vec![record(4, exited)]);
         t.prepare_for_live_after_restore(MarksMode::Keyed(key), WallMs::from_millis(5));
         assert_eq!(ids_and_outcomes(&t), vec![(4, exited)]);
         t.prepare_for_live_after_restore(MarksMode::Claimed, WallMs::from_millis(5));
@@ -826,7 +830,7 @@ mod tests {
             record(u64::MAX, unknown),
             record(MAX_WIRE_U64, unknown),
         ];
-        t.restore_from_keyframe(MarksMode::Claimed, u64::MAX, None, 0, top);
+        t.restore_from_keyframe(MarksMode::Claimed, u64::MAX, None, 0, None, top);
         assert_eq!(t.commands().iter().map(|c| c.id).collect::<Vec<_>>(), vec![MAX_WIRE_U64, 1, 2, 3]);
         assert_eq!(t.last_seq(), MAX_WIRE_U64);
     }
@@ -879,7 +883,7 @@ mod tests {
         };
         for mode in [MarksMode::Claimed, MarksMode::Keyed(MarksKey::parse(KEY.as_bytes()).unwrap())] {
             let mut t = MarksTracker::new(mode);
-            t.restore_from_keyframe(mode, WIRE_MAX, None, 0, alloc::vec![record(WIRE_MAX), record(1)]);
+            t.restore_from_keyframe(mode, WIRE_MAX, None, 0, None, alloc::vec![record(WIRE_MAX), record(1)]);
             let mut fx = Vec::new();
             t.on_osc633("C", 0, WallMs::from_millis(3), &mut fx);
             t.on_osc633("D;0", 1, WallMs::from_millis(4), &mut fx);
@@ -998,8 +1002,9 @@ mod tests {
 
         // 2b. restore_from_keyframe clamps refused to MAX_WIRE_U64 and on_osc633 saturates.
         let mut t_ref = MarksTracker::new(MarksMode::Claimed);
-        t_ref.restore_from_keyframe(MarksMode::Claimed, 0, None, u64::MAX, Vec::new());
+        t_ref.restore_from_keyframe(MarksMode::Claimed, 0, None, u64::MAX, Some(String::new()), Vec::new());
         assert_eq!(t_ref.refused(), MAX_WIRE_U64);
+        assert_eq!(t_ref.last_cwd(), None, "empty last_cwd in keyframe must normalize to None");
         t_ref.on_osc633("V", 0, WallMs::from_millis(1), &mut fx);
         t_ref.on_osc633("V;bad", 0, WallMs::from_millis(2), &mut fx);
         assert_eq!(t_ref.refused(), MAX_WIRE_U64);
@@ -1023,8 +1028,8 @@ mod tests {
         t_ep.on_osc133("C", 2, WallMs::from_millis(2), &mut fx);
         assert_eq!(t_ep.commands()[0].prompt_line, None, "on_epoch_change must clear pending_prompt_line");
 
-        // 4. Audit-10 #7: restore_from_keyframe truncates oversized command/cwd to MAX_EVENT_STRING_BYTES
-        //    and drops empty strings.
+        // 4. Audit-10 #7 & PR #145 R2 M1/M2: restore_from_keyframe truncates oversized command/cwd/last_cwd,
+        //    never resurrects Claimed cwd when `last_cwd` is None, and finalizes orphaned Keyed Running records.
         let huge_cmd = "A".repeat(MAX_EVENT_STRING_BYTES + 2048);
         let huge_cwd = alloc::format!("/{}", "b".repeat(MAX_EVENT_STRING_BYTES + 2048));
         let mut t4 = MarksTracker::new(MarksMode::Claimed);
@@ -1033,6 +1038,7 @@ mod tests {
             2,
             None,
             0,
+            Some(huge_cwd.clone()),
             alloc::vec![
                 CommandRecord {
                     id: 1,
@@ -1064,5 +1070,47 @@ mod tests {
         assert_eq!(cmds[1].command, None, "empty command must normalize to None");
         assert_eq!(cmds[1].cwd, None, "empty cwd must normalize to None");
         assert_eq!(t4.last_cwd().map(str::len), Some(MAX_EVENT_STRING_BYTES));
+
+        let mut t_keyed_orphan = MarksTracker::new(MarksMode::Claimed);
+        t_keyed_orphan.restore_from_keyframe(
+            MarksMode::Keyed(k1),
+            5,
+            None,
+            0,
+            None,
+            alloc::vec![
+                CommandRecord {
+                    id: 1,
+                    command: Some(String::from("claimed")),
+                    cwd: Some(String::from("/evil")),
+                    started_ms: Some(1),
+                    finished_ms: Some(2),
+                    outcome: CommandOutcome::Claimed(Some(0)),
+                    prompt_line: None,
+                    output_line: None,
+                    end_line: None,
+                },
+                CommandRecord {
+                    id: 2,
+                    command: Some(String::from("orphan")),
+                    cwd: None,
+                    started_ms: Some(3),
+                    finished_ms: None,
+                    outcome: CommandOutcome::Running,
+                    prompt_line: None,
+                    output_line: None,
+                    end_line: None,
+                },
+            ],
+        );
+        assert_eq!(t_keyed_orphan.last_cwd(), None, "Keyed restore with last_cwd=None must not resurrect /evil");
+        assert_eq!(
+            t_keyed_orphan.commands()[1].outcome,
+            CommandOutcome::Unknown(UnknownReason::Superseded),
+            "Running Keyed command without valid active_vouched_seq must be finalized"
+        );
+        fx.clear();
+        t_keyed_orphan.on_osc633("V;A;6;0123456789abcdef0123456789abcdef", 0, WallMs::from_millis(4), &mut fx);
+        assert!(t_keyed_orphan.is_idle(), "V;A after orphaned Keyed Running restore must reach idle");
     }
 }

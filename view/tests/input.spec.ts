@@ -213,6 +213,21 @@ describe('Input & keyboard handling', () => {
     field.dispatchEvent(new Event('input', { bubbles: true }))
     expect(source.texts).toEqual(['plain-emoji-🎉'])
 
+    // W3C `insertFromComposition` (WebKit/Safari finalized IME commit) sends plain text via sendText,
+    // while still routing any control characters through paste.
+    field.value = 'かな'
+    const imeCommit = new Event('input', { bubbles: true })
+    Object.defineProperty(imeCommit, 'inputType', { value: 'insertFromComposition' })
+    field.dispatchEvent(imeCommit)
+    expect(source.texts).toEqual(['plain-emoji-🎉', 'かな'])
+
+    field.value = 'かな\n'
+    const imeNewline = new Event('input', { bubbles: true })
+    Object.defineProperty(imeNewline, 'inputType', { value: 'insertFromComposition' })
+    field.dispatchEvent(imeNewline)
+    expect(pasted.at(-1)).toBe('かな\n')
+    expect(source.texts).toEqual(['plain-emoji-🎉', 'かな'])
+
     // 5. After dispose(), drop listener is detached
     const countBefore = pasted.length
     input.dispose()

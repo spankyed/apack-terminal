@@ -448,8 +448,8 @@ fn audit10_cfg_attr_struct_lit_constructor_include_and_labeled_test_block() {
         .unwrap();
     let err = check(tmp.path()).unwrap_err();
     assert!(
-        err.contains("unlisted_child.rs"),
-        "cfg_attr(all(), path = ...) inside allowlisted windows-only file must validate target: {err}"
+        err.contains("crates/demo/src/unlisted_child.rs"),
+        "cfg_attr(all(), path = ...) inside non-mod.rs file must resolve against file_dir: {err}"
     );
 
     // 2. Audit-10 #5a: struct-literal fields & tuple-variant constructors with `#[cfg(windows)]`
@@ -551,6 +551,20 @@ fn audit10_cfg_attr_struct_lit_constructor_include_and_labeled_test_block() {
     ] {
         let r = scan_source("crates/demo/src/lib.rs", cfg_bool_bypass);
         assert_eq!(r.violations.len(), 1, "cfg(true/false) bypass must be rejected:\n{cfg_bool_bypass}");
+        assert!(
+            !r.violations[0].reason.contains("malformed"),
+            "cfg(true/false) must parse cleanly, not as malformed: {:?}",
+            r.violations
+        );
+    }
+    for cfg_bool_ok in [
+        "#[cfg(false)]\npub fn disabled(x: usize) -> usize { x + 1 }\n",
+        "#[cfg(true)]\npub fn enabled(x: usize) -> usize { x + 1 }\n",
+        "#[cfg_attr(false, allow(dead_code))]\npub fn attr_false(x: usize) -> usize { x + 1 }\n",
+        "fn f(x: usize) {\n    #[cfg(windows)]\n    {\n        #[cfg(false)]\n        if x > 0 { drop(x); }\n    }\n}\n",
+    ] {
+        let r = scan_source("crates/demo/src/lib.rs", cfg_bool_ok);
+        assert!(r.violations.is_empty(), "valid cfg(true/false) must not false-positive: {:?}", r.violations);
     }
     // (b) Inline `const { ... }` blocks and nested `const` items:
     for const_bypass in [
@@ -658,4 +672,202 @@ fn audit10_cfg_attr_struct_lit_constructor_include_and_labeled_test_block() {
     let unix_then_win =
         "#[cfg(unix)]\nmod u {\n    #[cfg(windows)]\n    pub fn unreachable(x: usize) -> usize { x + 1 }\n}\n";
     assert!(scan_source("crates/demo/src/lib.rs", unix_then_win).violations.is_empty());
+
+    // 7. PR #145 Round-2 adversarial regression suite (B1, H4–H9, M8, M9, L4):
+    // B1: `#[cfg_attr(not(windows), path = "unix_impl.rs")] mod win_secret;` compiles `win_secret.rs`
+    //     exclusively on Windows prod and MUST require allowlisting `win_secret.rs`:
+    std::fs::write(tmp2.path().join("src/main.rs"), "#[cfg(unix)]\nfn main() {}\n").unwrap();
+    std::fs::write(
+        tmp2.path().join("crates/demo/src/lib.rs"),
+        "#[cfg_attr(not(windows), path = \"unix_impl.rs\")]\nmod win_secret;\n",
+    )
+    .unwrap();
+    std::fs::write(tmp2.path().join("crates/demo/src/unix_impl.rs"), "pub fn f() {}\n").unwrap();
+    std::fs::write(tmp2.path().join("crates/demo/src/win_secret.rs"), "pub fn f(x: u32) -> u32 { x + 1 }\n").unwrap();
+    std::fs::write(tmp2.path().join(".cargo/windows-only"), "crates/demo/src/win.rs\n").unwrap();
+    let err = check(tmp2.path()).unwrap_err();
+    assert!(err.contains("crates/demo/src/win_secret.rs"), "B1 default cfg_attr target must be checked: {err}");
+
+    // H4, H5, M9 & L4: non-`mod.rs` `#[path]`, inline `#[path = "evil"] mod`, `./` & `../` lexical
+    // normalization, and `#[cfg(unix)] mod` inside `.cargo/windows-only`:
+    std::fs::create_dir_all(tmp2.path().join("crates/demo/src/evil")).unwrap();
+    std::fs::write(tmp2.path().join("crates/demo/src/evil/windows.rs"), "pub fn f(x: u32) -> u32 { x + 1 }\n").unwrap();
+    std::fs::write(
+        tmp2.path().join("crates/demo/src/lib.rs"),
+        "#[path = \"evil\"]\nmod win {\n    #[cfg(windows)]\n    mod windows;\n}\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(tmp2.path().join("crates/demo/src/win")).unwrap();
+    std::fs::write(tmp2.path().join("crates/demo/src/win/windows.rs"), "#![cfg(windows)]\npub fn ok() {}\n").unwrap();
+    std::fs::write(tmp2.path().join(".cargo/windows-only"), "crates/demo/src/win.rs\ncrates/demo/src/win/windows.rs\n")
+        .unwrap();
+    let err = check(tmp2.path()).unwrap_err();
+    assert!(err.contains("crates/demo/src/evil/windows.rs"), "H5 inline mod #[path] must resolve evil/: {err}");
+
+    // Allowlisted relative `./` and `../` paths + `#[cfg(unix)] mod` inside `.cargo/windows-only` must pass:
+    let tmp3 = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp3.path().join(".cargo")).unwrap();
+    std::fs::create_dir_all(tmp3.path().join("src")).unwrap();
+    std::fs::create_dir_all(tmp3.path().join("crates/demo/src")).unwrap();
+    std::fs::write(tmp3.path().join("src/main.rs"), "#[cfg(unix)]\nfn main() {}\n").unwrap();
+    std::fs::write(
+        tmp3.path().join("crates/demo/src/lib.rs"),
+        "mod sub {\n    #[cfg(windows)]\n    #[path = \".././win.rs\"]\n    mod w;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(tmp3.path().join("crates/demo/src/win.rs"), "#![cfg(windows)]\n#[cfg(unix)]\nmod unix_impl;\n")
+        .unwrap();
+    std::fs::write(tmp3.path().join(".cargo/windows-only"), "crates/demo/src/win.rs\n").unwrap();
+    check(tmp3.path()).expect("M9 normalized .././ path and L4 #[cfg(unix)] mod in windows-only file must pass");
+
+    // H6: `#[cfg_attr(not(windows), test)]` and `::core::prelude::v1::test`:
+    for cfg_attr_test in [
+        "#[cfg_attr(not(windows), test)]\npub fn sneaky(x: usize) -> usize { x + 1 }\n",
+        "#[cfg_attr(unix, ::core::prelude::v1::test)]\npub fn sneaky2(x: usize) -> usize { x + 1 }\n",
+    ] {
+        let r = scan_source("crates/demo/src/lib.rs", cfg_attr_test);
+        assert_eq!(r.violations.len(), 1, "H6 cfg_attr(..., test) bypass must fail:\n{cfg_attr_test}");
+    }
+
+    // H7: Raw identifiers (`r#cfg`, `r#windows`, `r#not`, `r#cfg_attr`, `r#include`, `r#path`):
+    for raw_bypass in [
+        "#[r#cfg(windows)]\npub fn a(x: usize) -> usize { x + 1 }\n",
+        "#[cfg(r#windows)]\npub fn b(x: usize) -> usize { x + 1 }\n",
+        "#[cfg(r#not(r#unix))]\npub fn c(x: usize) -> usize { x + 1 }\n",
+        "#[cfg(r#target_os = \"windows\")]\npub fn d(x: usize) -> usize { x + 1 }\n",
+        "#[r#cfg_attr(r#not(r#windows), r#cfg(r#any()))]\npub fn e(x: usize) -> usize { x + 1 }\n",
+        "#[cfg(windows)]\nr#include!(\"win_secret.rs\");\n",
+    ] {
+        let r = scan_source("crates/demo/src/lib.rs", raw_bypass);
+        assert_eq!(r.violations.len(), 1, "H7 raw ident bypass must fail:\n{raw_bypass}");
+    }
+
+    // H8: Exact CI target constants & Boolean contradiction solver:
+    for sat_bypass in [
+        "#[cfg(target_vendor = \"pc\")]\npub fn a(x: usize) -> usize { x + 1 }\n",
+        "#[cfg(not(target_vendor = \"unknown\"))]\npub fn b(x: usize) -> usize { x + 1 }\n",
+        "#[cfg(any(windows, target_vendor = \"apple\"))]\npub fn c(x: usize) -> usize { x + 1 }\n",
+        "#[cfg(not(target_env = \"gnu\"))]\npub fn d(x: usize) -> usize { x + 1 }\n",
+        "#[cfg(any(windows, target_env = \"musl\"))]\npub fn e(x: usize) -> usize { x + 1 }\n",
+        "#[cfg(any(windows, doctest))]\npub fn f(x: usize) -> usize { x + 1 }\n",
+        "#[cfg(any(windows, target_endian = \"big\"))]\npub fn g(x: usize) -> usize { x + 1 }\n",
+        "#[cfg(any(windows, target_pointer_width = \"32\"))]\npub fn h(x: usize) -> usize { x + 1 }\n",
+        "#[cfg(any(windows, all(feature = \"x\", not(feature = \"x\"))))]\npub fn i(x: usize) -> usize { x + 1 }\n",
+    ] {
+        let r = scan_source("crates/demo/src/lib.rs", sat_bypass);
+        assert_eq!(r.violations.len(), 1, "H8 target/SAT bypass must fail:\n{sat_bypass}");
+    }
+
+    // H9: Macro opacity (`macro_rules!`, `vec!`, `matches!`):
+    for macro_bypass in [
+        "macro_rules! hide_win {\n    () => {\n        #[cfg(windows)]\n        pub fn secret(x: usize) -> usize { if x > 0 { x + 1 } else { 0 } }\n    };\n}\nhide_win!();\n",
+        "macro_rules! hide_meta {\n    ($f:ident) => {\n        #[cfg(windows)]\n        pub fn $f(x: usize) -> usize { x + 1 }\n    };\n}\n",
+        "#[cfg(windows)]\nmacro_rules! win_logic { ($x:expr) => { if $x > 0 { $x + 1 } else { 0 } }; }\n",
+        "pub fn f(a: usize, b: usize) -> Vec<usize> {\n    #[cfg(windows)]\n    { return vec![if a > b { a + 1 } else { b }]; }\n    #[cfg(not(windows))]\n    { Vec::new() }\n}\n",
+        "pub fn g(x: Option<usize>) -> bool {\n    #[cfg(windows)]\n    { return matches!(x, Some(n) if n > 0); }\n    #[cfg(not(windows))]\n    { false }\n}\n",
+    ] {
+        let r = scan_source("crates/demo/src/lib.rs", macro_bypass);
+        assert!(!r.violations.is_empty(), "H9 macro bypass must fail:\n{macro_bypass}");
+    }
+
+    // M8 & L4: `GenericParam`, `FnArg`, `ForeignMod`/`ForeignItem`, `Trait` supertraits/bounds,
+    // `Closure`/`Cast` types, fail-closed malformed `#[cfg]`, and nested `#[cfg(test)]` exemption:
+    for ast_gap in [
+        "pub struct GenS<#[cfg(windows)] const N: usize = { if 1 > 0 { 1 + 2 } else { 3 } }>;\n",
+        "#[cfg(windows)]\npub trait WinTr: Tr<{ if 1 > 0 { 1 + 2 } else { 3 } }> {}\n",
+        "#[cfg(windows)]\npub trait WinTr2 { type Out: Tr<{ if 1 > 0 { 1 + 2 } else { 3 } }>; }\n",
+        "pub fn fn_arg_cfg(#[cfg(windows)] _x: [u8; if 1 > 0 { 1 + 2 } else { 3 }]) {}\n",
+        "#[cfg(windows)]\nunsafe extern \"C\" { fn f(x: [u8; if 1 > 0 { 1 + 2 } else { 3 }]); }\n",
+        "unsafe extern \"C\" { #[cfg(windows)] fn f(x: [u8; if 1 > 0 { 1 + 2 } else { 3 }]); }\n",
+        "fn f() {\n    #[cfg(windows)]\n    let _c = |x: [u8; if 1 > 0 { 1 + 2 } else { 3 }]| x;\n}\n",
+        "fn f(p: *const u8) {\n    #[cfg(windows)]\n    let _p = p as *const [u8; if 1 > 0 { 1 + 2 } else { 3 }];\n}\n",
+        "#[cfg(windows, unix)]\npub fn malformed_cfg() {}\n",
+    ] {
+        let r = scan_source("crates/demo/src/lib.rs", ast_gap);
+        assert_eq!(r.violations.len(), 1, "M8/L4 AST/parse gap must fail:\n{ast_gap}");
+    }
+    let nested_test_in_win =
+        "fn f(x: usize) {\n    #[cfg(windows)]\n    {\n        #[cfg(test)]\n        if x > 0 { drop(x); }\n    }\n}\n";
+    assert!(scan_source("crates/demo/src/lib.rs", nested_test_in_win).violations.is_empty());
+
+    // 8. Re-verification regression suite (Defects 1–8):
+    // Defect 1: Inline `mod` with `#[cfg_attr(..., path = "...")]` must propagate path-selection clauses to child `mod leaf;`:
+    let tmp4 = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp4.path().join(".cargo")).unwrap();
+    std::fs::create_dir_all(tmp4.path().join("src")).unwrap();
+    std::fs::create_dir_all(tmp4.path().join("crates/demo/src/win_dir")).unwrap();
+    std::fs::create_dir_all(tmp4.path().join("crates/demo/src/unix_dir")).unwrap();
+    std::fs::write(tmp4.path().join("src/main.rs"), "#[cfg(unix)]\nfn main() {}\n").unwrap();
+    std::fs::write(
+        tmp4.path().join("crates/demo/src/lib.rs"),
+        "#[cfg_attr(not(windows), path = \"unix_dir\")]\nmod win_dir {\n    mod leaf;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(tmp4.path().join("crates/demo/src/unix_dir/leaf.rs"), "pub fn ok() {}\n").unwrap();
+    std::fs::write(tmp4.path().join("crates/demo/src/win_dir/leaf.rs"), "pub fn bad(x: u32) -> u32 { x + 1 }\n")
+        .unwrap();
+    std::fs::write(tmp4.path().join("crates/demo/src/other_win.rs"), "#![cfg(windows)]\n").unwrap();
+    std::fs::write(tmp4.path().join(".cargo/windows-only"), "crates/demo/src/other_win.rs\n").unwrap();
+    let err = check(tmp4.path()).unwrap_err();
+    assert!(err.contains("crates/demo/src/win_dir/leaf.rs"), "inline mod cfg_attr path leaf must fail: {err}");
+
+    // Defect 3, 4, 5, 6a, 6b, 7:
+    for r2_reverify_bypass in [
+        "#[cfg(any(windows, linux))]\npub fn bare_linux(x: usize) -> usize { x + 1 }\n",
+        concat!(
+            "#[cfg(any(windows, all(feature = \"f0\", not(feature = \"f0\"), ",
+            "feature = \"f1\", feature = \"f2\", feature = \"f3\", feature = \"f4\", ",
+            "feature = \"f5\", feature = \"f6\", feature = \"f7\", feature = \"f8\", ",
+            "feature = \"f9\", feature = \"f10\", feature = \"f11\", feature = \"f12\", ",
+            "feature = \"f13\", feature = \"f14\", feature = \"f15\", feature = \"f16\", feature = \"f17\")))]\n",
+            "pub fn atom_overflow(x: usize) -> usize { x + 1 }\n",
+        ),
+        "#[cfg(windows)]\nmacro_rules! m_sub { ($a:expr, $b:expr) => { $a - $b }; }\n",
+        "#[cfg(windows)]\nmacro_rules! m_eq { ($a:expr, $b:expr) => { $a == $b }; }\n",
+        "#[cfg(windows)]\nmacro_rules! m_ne { ($a:expr, $b:expr) => { $a != $b }; }\n",
+        "#[cfg(windows)]\nmacro_rules! m_not { ($x:expr) => { !$x }; }\n",
+        "#[cfg(windows)]\nmacro_rules! m_and { ($a:expr, $b:expr) => { $a && $b }; }\n",
+        "#[cfg(windows)]\nmacro_rules! m_or { ($a:expr, $b:expr) => { $a | $b }; }\n",
+        "macro_rules! sneaky_inherit {\n    ($f:ident) => {\n        #[cfg(not(test))]\n        mod inner {\n            #[cfg(any(test, windows))]\n            pub fn $f(x: usize) -> usize { x + 1 }\n        }\n    };\n}\n",
+        "macro_rules! wire_win {\n    ($m:ident) => {\n        #[cfg_attr(not(windows), path = \"unix_impl.rs\")]\n        mod $m;\n    };\n}\n",
+        "#[cfg_attr(not(windows), tokio::test(flavor = \"current_thread\"))]\npub fn sneaky_tokio(x: usize) -> usize { x + 1 }\n",
+    ] {
+        let r = scan_source("crates/demo/src/lib.rs", r2_reverify_bypass);
+        assert!(!r.violations.is_empty(), "re-verify bypass must be rejected:\n{r2_reverify_bypass}");
+    }
+
+    // Defect 6c & 8: Macro thin wiring / macro `#[cfg(test)]` & cross-platform `target_arch` must NOT false-positive:
+    for r2_reverify_clean in [
+        "macro_rules! w { ($f:ident) => { #[cfg(windows)] use crate::win::h; pub fn $f(x: usize) -> usize { x + 1 } }; }\n",
+        "macro_rules! t { ($f:ident) => { #[cfg(test)] pub fn $f() { #[cfg(windows)] if true {} } }; }\n",
+        "#[cfg(target_arch = \"aarch64\")]\npub fn neon_path(x: usize) -> usize { x + 1 }\n",
+        "#[cfg(all(target_arch = \"x86_64\", target_arch = \"aarch64\"))]\npub fn dead_arch(x: usize) -> usize { x + 1 }\n",
+    ] {
+        let r = scan_source("crates/demo/src/lib.rs", r2_reverify_clean);
+        assert!(
+            r.violations.is_empty(),
+            "clean macro/arch case must not false-positive: {:?}\n{r2_reverify_clean}",
+            r.violations
+        );
+    }
+
+    // 9. Round-3 re-verification suite (`r#true`, unattributed macro `mod $m;`, `$vis mod`, generic `<...>`, `return !($x)`):
+    for r3_bypass in [
+        "#[cfg(any(windows, r#true))]\npub fn raw_true_bypass(x: usize) -> usize { x + 1 }\n",
+        "#[cfg_attr(not(windows), path = \"unix_dir\")]\nmod win_dir {\n    macro_rules! load_sub { ($m:ident) => { mod $m; }; }\n}\n",
+        "macro_rules! wire_vis_mod {\n    ($vis:vis, $m:ident) => {\n        #[cfg_attr(not(windows), path = \"unix_impl.rs\")]\n        $vis mod $m;\n    };\n}\n",
+        "macro_rules! sneaky_brace {\n    ($f:ident) => {\n        #[cfg(not(test))]\n        pub trait T<const N: usize = { 1 }> {\n            #[cfg(any(test, windows))]\n            fn $f(x: usize) -> usize { x + 1 }\n        }\n    };\n}\n",
+        "#[cfg(windows)]\nmacro_rules! win_ret_not { ($x:expr) => { return !($x); }; }\n",
+    ] {
+        let r = scan_source("crates/demo/src/lib.rs", r3_bypass);
+        assert!(!r.violations.is_empty(), "r3 bypass must be rejected:\n{r3_bypass}");
+    }
+    let r3_win_file =
+        scan_source_inner("crates/demo/src/win.rs", "macro_rules! load_sub { ($m:ident) => { mod $m; }; }\n", true);
+    assert!(!r3_win_file.violations.is_empty(), "unattributed mod $m in windows-only file must fail closed");
+    let r3_test_generics = "macro_rules! test_generics {\n    ($f:ident) => {\n        #[cfg(test)]\n        pub fn $f<A, B>() {\n            #[cfg(windows)]\n            if true {}\n        }\n    };\n}\n";
+    assert!(
+        scan_source("crates/demo/src/lib.rs", r3_test_generics).violations.is_empty(),
+        "#[cfg(test)] generic fn in macro must not false-positive"
+    );
 }

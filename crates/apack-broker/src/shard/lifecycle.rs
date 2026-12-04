@@ -518,9 +518,8 @@ impl ShardRunner {
                 && sess.wal.is_some()
                 && sess.pending_image_feed.is_none()
             {
-                super::replay::sync_wal_image_blobs(sess, &self.shared.image_store, &self.shared.wal_reaper);
                 let at_ground = sess.machine.vt().at_ground();
-                super::replay::maybe_rollover_wal(
+                super::replay::flush_wal_rollover_and_blobs(
                     sess,
                     crate::now_unix_ms(),
                     at_ground,

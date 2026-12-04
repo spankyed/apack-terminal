@@ -249,7 +249,7 @@ impl ShardRunner {
                     let tail = std::mem::take(&mut sess.pending_image_tail);
                     if tail.is_empty() || sess.pending_wal_rollover {
                         let at_ground = sess.machine.vt().at_ground();
-                        super::replay::maybe_rollover_wal(
+                        super::replay::flush_wal_rollover_and_blobs(
                             sess,
                             now_ms,
                             at_ground,
@@ -257,7 +257,6 @@ impl ShardRunner {
                             &self.shared.image_store,
                             &self.shared.wal_reaper,
                         );
-                        super::replay::sync_wal_image_blobs(sess, &self.shared.image_store, &self.shared.wal_reaper);
                     }
                     finished_st_and_tail = Some((feed.st, tail));
                 } else {

@@ -23,7 +23,7 @@ const CONTINUATION_MAX_BYTES: usize = 4096;
 
 /// Derives authoritative `(ApcState, KittyCmd)` from a restored terminal's retained continuation
 /// bytes by feeding `cont` through `libghostty-vt`'s own `ghostty_terminal_vt_write_until`
-/// boundary state machine on a tiny `1x1` scratch terminal (zero scrollback, images disabled).
+/// boundary state machine on a tiny `1x1` scratch terminal (images disabled).
 ///
 /// Running `libghostty-vt` directly eliminates any shadow VT500 parser differential across C0/C1,
 /// UTF-8, OSC, DCS, ESC, and APC/SOS/PM transitions. Empty continuations (~99.9% of snapshots)
@@ -97,14 +97,26 @@ pub(crate) fn derive_continuation_kitty_state(cont: &[u8]) -> (ApcState, KittyCm
     (apc, cmd)
 }
 
-pub(crate) fn read_decoder_u32(
-    decoder: sys::SnapshotDecoder,
-    key: sys::SnapshotDecoderData::Type,
-    allow_no_value: bool,
-) -> Result<u32, GhosttyError> {
+/// Closed set of `uint32_t`-valued `SnapshotDecoderData` queries so callers can never pass an
+/// 8-byte query tag into a 4-byte stack destination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DecoderU32Key {
+    KittyImagesPrimary,
+    KittyImagesAlternate,
+}
+
+/// Queries a `uint32_t` field from `decoder`.
+///
+/// # Safety
+/// `decoder` must be a live `sys::SnapshotDecoder` handle created by `libghostty-vt` and not yet freed.
+pub(crate) unsafe fn read_decoder_u32(decoder: sys::SnapshotDecoder, key: DecoderU32Key) -> Result<u32, GhosttyError> {
+    let (raw_key, allow_no_value) = match key {
+        DecoderU32Key::KittyImagesPrimary => (sys::SnapshotDecoderData::KITTY_IMAGES_PRIMARY, false),
+        DecoderU32Key::KittyImagesAlternate => (sys::SnapshotDecoderData::KITTY_IMAGES_ALTERNATE, true),
+    };
     let mut val = 0u32;
-    // SAFETY: `decoder` is live after READY and `key` writes `uint32_t` (or `NO_VALUE` when allowed).
-    let res = unsafe { sys::ghostty_snapshot_decoder_get(decoder, key, (&raw mut val).cast()) };
+    // SAFETY: caller guarantees `decoder` is live, and `DecoderU32Key` restricts `raw_key` to `uint32_t` queries.
+    let res = unsafe { sys::ghostty_snapshot_decoder_get(decoder, raw_key, (&raw mut val).cast()) };
     if res == sys::Result::SUCCESS {
         Ok(val)
     } else if allow_no_value && res == sys::Result::NO_VALUE {
@@ -513,20 +525,21 @@ impl GhosttyEngine {
             }
             return Err(GhosttyError { call: "restore_snapshot(grid_size)", code: sys::Result::INVALID_VALUE });
         };
-        let (primary_imgs, alt_imgs) =
-            match read_decoder_u32(decoder, sys::SnapshotDecoderData::KITTY_IMAGES_PRIMARY, false).and_then(|p| {
-                read_decoder_u32(decoder, sys::SnapshotDecoderData::KITTY_IMAGES_ALTERNATE, true).map(|a| (p, a))
-            }) {
-                Ok(counts) => counts,
-                Err(err) => {
-                    // SAFETY: freeing both decoder and handle on decoder query failure.
-                    unsafe {
-                        sys::ghostty_snapshot_decoder_free(decoder);
-                        sys::ghostty_terminal_free(new_handle);
-                    }
-                    return Err(err);
+        // SAFETY: `decoder` is live after READY until freed below.
+        let (primary_imgs, alt_imgs) = match unsafe { read_decoder_u32(decoder, DecoderU32Key::KittyImagesPrimary) }
+            // SAFETY: `decoder` remains live after the primary query above.
+            .and_then(|p| unsafe { read_decoder_u32(decoder, DecoderU32Key::KittyImagesAlternate) }.map(|a| (p, a)))
+        {
+            Ok(counts) => counts,
+            Err(err) => {
+                // SAFETY: freeing both decoder and handle on decoder query failure.
+                unsafe {
+                    sys::ghostty_snapshot_decoder_free(decoder);
+                    sys::ghostty_terminal_free(new_handle);
                 }
-            };
+                return Err(err);
+            }
+        };
         let max_restored = self.max_stored_images.saturating_add(16).min(MAX_TRAILER_STORED_IDS);
         if usize::try_from(primary_imgs).unwrap_or(usize::MAX) > max_restored
             || usize::try_from(alt_imgs).unwrap_or(usize::MAX) > max_restored

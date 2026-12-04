@@ -70,18 +70,144 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 /// Whether a line has `unsafe` as code: not inside a string or char literal, not in a comment, and as a whole word.
 pub fn is_unsafe_site(line: &str) -> bool {
-    let Ok(tokens) = line.parse::<TokenStream>() else {
-        return false;
-    };
-    stream_has_unsafe(tokens)
-}
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut block_depth = 0usize;
 
-fn stream_has_unsafe(stream: TokenStream) -> bool {
-    for tt in stream {
-        match tt {
-            TokenTree::Ident(id) if id == "unsafe" => return true,
-            TokenTree::Group(g) if stream_has_unsafe(g.stream()) => return true,
-            _ => {}
+    while i < bytes.len() {
+        if block_depth > 0 {
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                i += 2;
+            } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                block_depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            return false;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            block_depth = 1;
+            i += 2;
+            continue;
+        }
+        // Raw string prefix `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`:
+        let prev_is_ident_or_quote =
+            i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_' || bytes[i - 1] == b'\'');
+        if !prev_is_ident_or_quote {
+            let raw_start = if bytes[i] == b'r' {
+                Some(i + 1)
+            } else if i + 1 < bytes.len() && (bytes[i] == b'b' || bytes[i] == b'c') && bytes[i + 1] == b'r' {
+                Some(i + 2)
+            } else {
+                None
+            };
+            if let Some(mut j) = raw_start {
+                let mut hashes = 0usize;
+                while j < bytes.len() && bytes[j] == b'#' {
+                    hashes += 1;
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'"' {
+                    i = j + 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'"'
+                            && i + 1 + hashes <= bytes.len()
+                            && bytes[i + 1..i + 1 + hashes].iter().all(|&b| b == b'#')
+                        {
+                            i += 1 + hashes;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+        }
+        // Normal string `"..."` (also covers `b"..."` / `c"..."` once `b`/`c` advances to `"`):
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Character literal `'x'` / `'\''` or lifetime `'ident`:
+        if bytes[i] == b'\'' {
+            if i + 2 < bytes.len() && bytes[i + 1] == b'\\' {
+                let mut k = i + 3;
+                while k < bytes.len() && bytes[k] != b'\'' && k - i <= 12 {
+                    k += 1;
+                }
+                if k < bytes.len() && bytes[k] == b'\'' {
+                    i = k + 1;
+                    continue;
+                }
+            } else if let Some(ch) = line[i + 1..].chars().next() {
+                let next_q = i + 1 + ch.len_utf8();
+                if next_q < bytes.len() && bytes[next_q] == b'\'' {
+                    i = next_q + 1;
+                    continue;
+                }
+            }
+            // Lifetime or unmatched `'`: consume `'` and any attached identifier so `'a` / `'unsafe` isn't bare.
+            i += 1;
+            while let Some(ch) = line[i..].chars().next() {
+                if ch.is_alphanumeric() || ch == '_' {
+                    i += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        // Raw identifier `r#ident` is never the keyword `unsafe`:
+        if i + 2 < bytes.len()
+            && !prev_is_ident_or_quote
+            && bytes[i] == b'r'
+            && bytes[i + 1] == b'#'
+            && line[i + 2..].chars().next().is_some_and(|ch| ch.is_alphabetic() || ch == '_')
+        {
+            i += 2;
+            while let Some(ch) = line[i..].chars().next() {
+                if ch.is_alphanumeric() || ch == '_' {
+                    i += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        if let Some(ch) = line[i..].chars().next() {
+            if ch.is_alphabetic() || ch == '_' {
+                let start = i;
+                i += ch.len_utf8();
+                while let Some(next_ch) = line[i..].chars().next() {
+                    if next_ch.is_alphanumeric() || next_ch == '_' {
+                        i += next_ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                if &line[start..i] == "unsafe" {
+                    return true;
+                }
+            } else {
+                i += ch.len_utf8();
+            }
+        } else {
+            break;
         }
     }
     false
@@ -102,22 +228,36 @@ struct LineInfo<'a> {
     trailing_comment: Option<&'a str>,
 }
 
-fn collect_leaf_spans(stream: TokenStream, out: &mut Vec<Span>) {
+/// Converts a 0-based `proc-macro2` character column on `line` into a byte offset.
+fn char_col_to_byte(line: &str, col: usize) -> usize {
+    line.char_indices().nth(col).map_or(line.len(), |(idx, _)| idx)
+}
+
+/// Returns `true` iff `pos` points at a `'/'` character in `lines` (identifying `proc-macro2`
+/// synthetic `# [ doc = ... ]` / `# ! [ doc = ... ]` tokens desugared from `///`, `//!`, `/**`, `/*!`).
+fn starts_at_slash(lines: &[&str], pos: proc_macro2::LineColumn) -> bool {
+    let Some(line) = pos.line.checked_sub(1).and_then(|idx| lines.get(idx)).copied() else {
+        return false;
+    };
+    let b = char_col_to_byte(line, pos.column);
+    line.as_bytes().get(b) == Some(&b'/')
+}
+
+fn collect_leaf_spans(stream: TokenStream, lines: &[&str], out: &mut Vec<Span>) {
     for tt in stream {
         match tt {
+            TokenTree::Punct(p) if matches!(p.as_char(), '#' | '!') && starts_at_slash(lines, p.span().start()) => {}
+            TokenTree::Group(g)
+                if g.delimiter() == proc_macro2::Delimiter::Bracket
+                    && starts_at_slash(lines, g.span_open().start()) => {}
             TokenTree::Group(g) => {
                 out.push(g.span_open());
-                collect_leaf_spans(g.stream(), out);
+                collect_leaf_spans(g.stream(), lines, out);
                 out.push(g.span_close());
             }
             other => out.push(other.span()),
         }
     }
-}
-
-/// Converts a 0-based `proc-macro2` character column on `line` into a byte offset.
-fn char_col_to_byte(line: &str, col: usize) -> usize {
-    line.char_indices().nth(col).map_or(line.len(), |(idx, _)| idx)
 }
 
 /// Builds 1-based `LineInfo` (index 0 unused) using `proc-macro2` leaf token spans so string/raw-
@@ -126,7 +266,7 @@ fn char_col_to_byte(line: &str, col: usize) -> usize {
 fn analyze_lines<'a>(lines: &[&'a str], stream: TokenStream) -> Vec<LineInfo<'a>> {
     let n = lines.len();
     let mut leaf_spans = Vec::new();
-    collect_leaf_spans(stream, &mut leaf_spans);
+    collect_leaf_spans(stream, lines, &mut leaf_spans);
 
     // Track per-line token coverage: `(has_token, starts_inside_multiline_token, last_token_end_col)`.
     let mut has_token = vec![false; n + 1];
@@ -270,6 +410,7 @@ struct UnitFrame {
 }
 
 struct SafetyCollector<'a> {
+    lines: &'a [&'a str],
     line_info: &'a [LineInfo<'a>],
     /// First non-whitespace `(line, col)` of every leaf token, used to determine if ANY token
     /// precedes a unit on its own `start_line` (e.g. `safe(); unsafe {}`, `fn f() { unsafe {} }`,
@@ -281,9 +422,9 @@ struct SafetyCollector<'a> {
 }
 
 impl<'a> SafetyCollector<'a> {
-    fn new(stream: TokenStream, line_info: &'a [LineInfo<'a>]) -> Self {
+    fn new(stream: TokenStream, lines: &'a [&'a str], line_info: &'a [LineInfo<'a>]) -> Self {
         let mut leaf_spans = Vec::new();
-        collect_leaf_spans(stream, &mut leaf_spans);
+        collect_leaf_spans(stream, lines, &mut leaf_spans);
         let mut first_token_col_on_line = HashMap::new();
         for span in leaf_spans {
             let s = span.start();
@@ -296,6 +437,7 @@ impl<'a> SafetyCollector<'a> {
                 .or_insert(s.column);
         }
         Self {
+            lines,
             line_info,
             first_token_col_on_line,
             unit_stack: Vec::new(),
@@ -312,6 +454,11 @@ impl<'a> SafetyCollector<'a> {
         let mut start = span.start();
         for attr in attrs {
             let a = attr.span().start();
+            // Skip `///` and `/** ... */` doc comments (which start with `'/'`), while keeping
+            // real `#[doc(hidden)]`, `#[doc = "..."]`, and `#[cfg(...)]` attributes (`'#'`).
+            if starts_at_slash(self.lines, a) {
+                continue;
+            }
             if self.line_info.get(a.line).is_some_and(|l| l.is_comment_only) {
                 continue;
             }
@@ -354,22 +501,101 @@ impl<'a> SafetyCollector<'a> {
         });
     }
 
-    fn scan_macro_tokens(&mut self, tokens: TokenStream) {
-        for tt in tokens {
-            match tt {
+    fn scan_macro_tokens(
+        &mut self,
+        tokens: TokenStream,
+        line_scoped: bool,
+        open_line: usize,
+        mut stmt_sep_line: Option<usize>,
+        mut comma_sep_line: Option<usize>,
+        mut saw_stmt_end: bool,
+    ) {
+        let tts: Vec<TokenTree> = tokens.into_iter().collect();
+        let mut i = 0usize;
+        while i < tts.len() {
+            match &tts[i] {
                 TokenTree::Ident(id) if id == "unsafe" => {
-                    self.record_site(id.span(), false);
+                    let pos = id.span().start();
+                    let same_line_stmt = stmt_sep_line == Some(pos.line);
+                    let same_line_comma = comma_sep_line == Some(pos.line);
+                    if line_scoped || saw_stmt_end {
+                        self.push_site(UnsafeSite {
+                            line: pos.line,
+                            col: pos.column,
+                            unit_start_line: pos.line,
+                            preceded_on_start_line: same_line_stmt || same_line_comma,
+                            is_unsafe_fn_decl: false,
+                        });
+                    } else if same_line_stmt || (pos.line > open_line && same_line_comma) {
+                        self.push_site(UnsafeSite {
+                            line: pos.line,
+                            col: pos.column,
+                            unit_start_line: pos.line,
+                            preceded_on_start_line: true,
+                            is_unsafe_fn_decl: false,
+                        });
+                    } else {
+                        self.record_site(id.span(), false);
+                    }
                 }
-                TokenTree::Group(g) => self.scan_macro_tokens(g.stream()),
+                TokenTree::Punct(p) if p.as_char() == ';' => {
+                    stmt_sep_line = Some(p.span().end().line);
+                    saw_stmt_end = true;
+                }
+                TokenTree::Punct(p) if p.as_char() == ',' => {
+                    comma_sep_line = Some(p.span().end().line);
+                }
+                TokenTree::Group(g) => {
+                    let is_unsafe_block = i > 0 && matches!(&tts[i - 1], TokenTree::Ident(id) if id == "unsafe");
+                    let is_arm_rhs = i >= 2
+                        && matches!(
+                            (&tts[i - 2], &tts[i - 1]),
+                            (TokenTree::Punct(eq), TokenTree::Punct(gt)) if eq.as_char() == '=' && gt.as_char() == '>'
+                        );
+                    let g_open_line = g.span_open().start().line;
+                    let g_close_line = g.span_close().end().line;
+                    let is_brace = matches!(g.delimiter(), proc_macro2::Delimiter::Brace);
+                    let inner_scoped = line_scoped || saw_stmt_end || (is_brace && g_close_line > g_open_line);
+                    let child_stmt_sep = if is_brace && !is_unsafe_block && !is_arm_rhs {
+                        Some(g_open_line)
+                    } else {
+                        stmt_sep_line.filter(|&l| l == g_open_line)
+                    };
+                    let child_comma_sep = comma_sep_line.filter(|&l| l == g_open_line);
+                    self.scan_macro_tokens(
+                        g.stream(),
+                        inner_scoped,
+                        g_open_line,
+                        child_stmt_sep,
+                        child_comma_sep,
+                        false,
+                    );
+                    // Treat a closing `}` as a statement/item terminator only when it is NOT part
+                    // of an expression argument or postfix/binary chain (`Foo { x: 1 }, unsafe { ... }`
+                    // or `Foo { x: 1 }.bar(unsafe { ... })`).
+                    let followed_by_expr_cont = matches!(
+                        tts.get(i + 1),
+                        Some(TokenTree::Punct(np))
+                            if matches!(
+                                np.as_char(),
+                                ',' | '.' | '?' | '+' | '-' | '*' | '/' | '%' | '=' | '!' | '<' | '>' | '&' | '|' | '^'
+                            )
+                    );
+                    if is_brace && !is_unsafe_block && !followed_by_expr_cont {
+                        stmt_sep_line = Some(g_close_line);
+                        saw_stmt_end = true;
+                    }
+                }
                 _ => {}
             }
+            i += 1;
         }
     }
 
     fn scan_verbatim_tokens(&mut self, tokens: TokenStream, push_unit_frame: bool) {
         if push_unit_frame {
             let mut leaf_spans = Vec::new();
-            collect_leaf_spans(tokens.clone(), &mut leaf_spans);
+            collect_leaf_spans(tokens.clone(), self.lines, &mut leaf_spans);
             let first = leaf_spans
                 .into_iter()
                 .map(|s| s.start())
@@ -378,17 +604,20 @@ impl<'a> SafetyCollector<'a> {
             if let Some(start) = first {
                 let preceded = self.preceded_on_line(start.line, start.column);
                 self.unit_stack.push(UnitFrame { start_line: start.line, preceded });
-                self.scan_macro_tokens(tokens);
+                self.scan_macro_tokens(tokens, false, start.line, None, None, false);
                 self.pop_unit();
                 return;
             }
         }
-        self.scan_macro_tokens(tokens);
+        self.scan_macro_tokens(tokens, false, 0, None, None, false);
     }
 
     fn scan_attr_tokens(&mut self, attr: &Attribute, tokens: TokenStream) {
         let attr_start = attr.span().start();
-        let attr_preceded = self.preceded_on_line(attr_start.line, attr_start.column);
+        let frame = self.unit_stack.last().copied().unwrap_or(UnitFrame {
+            start_line: attr_start.line,
+            preceded: self.preceded_on_line(attr_start.line, attr_start.column),
+        });
         let mut stack = vec![tokens];
         while let Some(stream) = stack.pop() {
             for tt in stream {
@@ -398,8 +627,8 @@ impl<'a> SafetyCollector<'a> {
                         self.push_site(UnsafeSite {
                             line: pos.line,
                             col: pos.column,
-                            unit_start_line: attr_start.line,
-                            preceded_on_start_line: attr_preceded,
+                            unit_start_line: frame.start_line,
+                            preceded_on_start_line: frame.preceded,
                             is_unsafe_fn_decl: false,
                         });
                     }
@@ -410,24 +639,23 @@ impl<'a> SafetyCollector<'a> {
         }
     }
 
-    fn visit_call_args<'ast, I>(&mut self, container_start_line: usize, args: I)
+    fn visit_sibling_exprs<'ast, I>(&mut self, open_line: usize, items: I)
     where
         I: IntoIterator<Item = &'ast Expr>,
     {
         let mut prev_end_line: Option<usize> = None;
-        for (idx, arg) in args.into_iter().enumerate() {
-            let arg_span = arg.span();
-            let arg_start_line = arg_span.start().line;
-            let same_line_sibling =
-                idx > 0 && arg_start_line > container_start_line && prev_end_line == Some(arg_start_line);
+        for (idx, item) in items.into_iter().enumerate() {
+            let span = item.span();
+            let start_line = span.start().line;
+            let same_line_sibling = idx > 0 && start_line > open_line && prev_end_line == Some(start_line);
             if same_line_sibling {
-                self.unit_stack.push(UnitFrame { start_line: arg_start_line, preceded: true });
-                self.visit_expr(arg);
+                self.unit_stack.push(UnitFrame { start_line, preceded: true });
+                self.visit_expr(item);
                 self.pop_unit();
             } else {
-                self.visit_expr(arg);
+                self.visit_expr(item);
             }
-            prev_end_line = Some(arg_span.end().line);
+            prev_end_line = Some(span.end().line);
         }
     }
 }
@@ -437,12 +665,16 @@ impl<'ast> Visit<'ast> for SafetyCollector<'_> {
         if let syn::Meta::List(ml) = &attr.meta {
             if attr.path().is_ident("unsafe") {
                 let attr_start = attr.span().start();
+                let frame = self.unit_stack.last().copied().unwrap_or(UnitFrame {
+                    start_line: attr_start.line,
+                    preceded: self.preceded_on_line(attr_start.line, attr_start.column),
+                });
                 let path_pos = attr.path().span().start();
                 self.push_site(UnsafeSite {
                     line: path_pos.line,
                     col: path_pos.column,
-                    unit_start_line: attr_start.line,
-                    preceded_on_start_line: self.preceded_on_line(attr_start.line, attr_start.column),
+                    unit_start_line: frame.start_line,
+                    preceded_on_start_line: frame.preceded,
                     is_unsafe_fn_decl: false,
                 });
             } else {
@@ -452,7 +684,10 @@ impl<'ast> Visit<'ast> for SafetyCollector<'_> {
     }
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-        self.scan_macro_tokens(mac.tokens.clone());
+        let is_macro_rules = mac.path.segments.last().is_some_and(|s| s.ident == "macro_rules");
+        let line_scoped = matches!(mac.delimiter, syn::MacroDelimiter::Brace(_)) || is_macro_rules;
+        let open_line = mac.delimiter.span().open().start().line;
+        self.scan_macro_tokens(mac.tokens.clone(), line_scoped, open_line, None, None, false);
         visit::visit_macro(self, mac);
     }
 
@@ -484,6 +719,11 @@ impl<'ast> Visit<'ast> for SafetyCollector<'_> {
                     self.record_site(u.span(), false);
                 }
             }
+            Item::Mod(m) => {
+                if let Some(u) = m.unsafety {
+                    self.record_site(u.span(), false);
+                }
+            }
             _ => {}
         }
         visit::visit_item(self, item);
@@ -503,7 +743,14 @@ impl<'ast> Visit<'ast> for SafetyCollector<'_> {
             _ => &[],
         };
         let code_span = match item {
-            ImplItem::Fn(f) => vis_or_span(&f.vis, f.sig.span()),
+            ImplItem::Const(c) => {
+                vis_or_span(&c.vis, c.defaultness.as_ref().map_or_else(|| c.const_token.span(), Spanned::span))
+            }
+            ImplItem::Fn(f) => vis_or_span(&f.vis, f.defaultness.as_ref().map_or_else(|| f.sig.span(), Spanned::span)),
+            ImplItem::Type(t) => {
+                vis_or_span(&t.vis, t.defaultness.as_ref().map_or_else(|| t.type_token.span(), Spanned::span))
+            }
+            ImplItem::Macro(m) => m.mac.path.span(),
             _ => item.span(),
         };
         self.push_unit(code_span, attrs);
@@ -529,7 +776,10 @@ impl<'ast> Visit<'ast> for SafetyCollector<'_> {
             _ => &[],
         };
         let code_span = match item {
+            TraitItem::Const(c) => c.const_token.span(),
             TraitItem::Fn(f) => f.sig.span(),
+            TraitItem::Type(t) => t.type_token.span(),
+            TraitItem::Macro(m) => m.mac.path.span(),
             _ => item.span(),
         };
         self.push_unit(code_span, attrs);
@@ -563,7 +813,7 @@ impl<'ast> Visit<'ast> for SafetyCollector<'_> {
                 self.pop_unit();
             }
             syn::ForeignItem::Macro(m) => {
-                self.push_unit(m.span(), &m.attrs);
+                self.push_unit(m.mac.path.span(), &m.attrs);
                 visit::visit_foreign_item_macro(self, m);
                 self.pop_unit();
             }
@@ -580,7 +830,7 @@ impl<'ast> Visit<'ast> for SafetyCollector<'_> {
                 visit::visit_stmt(self, stmt);
             }
             Stmt::Local(l) => {
-                self.push_unit(l.span(), &l.attrs);
+                self.push_unit(l.let_token.span(), &l.attrs);
                 visit::visit_local(self, l);
                 self.pop_unit();
             }
@@ -590,7 +840,7 @@ impl<'ast> Visit<'ast> for SafetyCollector<'_> {
                 self.pop_unit();
             }
             Stmt::Macro(m) => {
-                self.push_unit(m.span(), &m.attrs);
+                self.push_unit(m.mac.path.span(), &m.attrs);
                 visit::visit_stmt_macro(self, m);
                 self.pop_unit();
             }
@@ -598,7 +848,7 @@ impl<'ast> Visit<'ast> for SafetyCollector<'_> {
     }
 
     fn visit_arm(&mut self, arm: &'ast Arm) {
-        self.push_unit(arm.span(), &arm.attrs);
+        self.push_unit(arm.pat.span(), &arm.attrs);
         visit::visit_arm(self, arm);
         self.pop_unit();
     }
@@ -612,35 +862,40 @@ impl<'ast> Visit<'ast> for SafetyCollector<'_> {
             Expr::Verbatim(tokens) => {
                 self.scan_verbatim_tokens(tokens.clone(), false);
             }
+            Expr::If(i) => {
+                for attr in &i.attrs {
+                    self.visit_attribute(attr);
+                }
+                self.visit_expr(&i.cond);
+                self.visit_block(&i.then_branch);
+                if let Some((else_tok, else_expr)) = &i.else_branch {
+                    let else_pos = else_tok.span().start();
+                    let close_pos = i.then_branch.brace_token.span.close().start();
+                    // In standard `rustfmt` style (`} else if ... {`), the closing `}` of
+                    // `then_branch` sits immediately before `else` on `else_pos.line`; only treat
+                    // `else` as preceded when something preceded that closing `}` on the same line
+                    // (e.g. single-line `if cond { safe(); } else if unsafe { boom() } {}`).
+                    let preceded = if close_pos.line == else_pos.line {
+                        self.preceded_on_line(close_pos.line, close_pos.column)
+                    } else {
+                        self.preceded_on_line(else_pos.line, else_pos.column)
+                    };
+                    self.unit_stack.push(UnitFrame { start_line: else_pos.line, preceded });
+                    self.visit_expr(else_expr);
+                    self.pop_unit();
+                }
+            }
             Expr::Array(a) => {
                 for attr in &a.attrs {
                     self.visit_attribute(attr);
                 }
-                let container_start_line = a.bracket_token.span.open().start().line;
-                for elem in &a.elems {
-                    if elem.span().start().line > container_start_line {
-                        self.push_unit(elem.span(), &[]);
-                        self.visit_expr(elem);
-                        self.pop_unit();
-                    } else {
-                        self.visit_expr(elem);
-                    }
-                }
+                self.visit_sibling_exprs(a.bracket_token.span.open().start().line, &a.elems);
             }
             Expr::Tuple(t) => {
                 for attr in &t.attrs {
                     self.visit_attribute(attr);
                 }
-                let container_start_line = t.paren_token.span.open().start().line;
-                for elem in &t.elems {
-                    if elem.span().start().line > container_start_line {
-                        self.push_unit(elem.span(), &[]);
-                        self.visit_expr(elem);
-                        self.pop_unit();
-                    } else {
-                        self.visit_expr(elem);
-                    }
-                }
+                self.visit_sibling_exprs(t.paren_token.span.open().start().line, &t.elems);
             }
             Expr::Struct(s) => {
                 for attr in &s.attrs {
@@ -650,20 +905,27 @@ impl<'ast> Visit<'ast> for SafetyCollector<'_> {
                     self.visit_qself(qself);
                 }
                 self.visit_path(&s.path);
-                let container_start_line = s.brace_token.span.open().start().line;
-                for fv in &s.fields {
-                    let field_start = self.earliest_unit_start(fv.span(), &fv.attrs);
-                    if field_start.line > container_start_line {
-                        self.push_unit(fv.span(), &fv.attrs);
+                let open_line = s.brace_token.span.open().start().line;
+                let mut prev_end_line: Option<usize> = None;
+                for (idx, fv) in s.fields.iter().enumerate() {
+                    let start_line = self.earliest_unit_start(fv.member.span(), &fv.attrs).line;
+                    let same_line_sibling = idx > 0 && start_line > open_line && prev_end_line == Some(start_line);
+                    if same_line_sibling {
+                        self.unit_stack.push(UnitFrame { start_line, preceded: true });
                         visit::visit_field_value(self, fv);
                         self.pop_unit();
                     } else {
                         visit::visit_field_value(self, fv);
                     }
+                    prev_end_line = Some(fv.span().end().line);
                 }
                 if let Some(rest) = &s.rest {
-                    if rest.span().start().line > container_start_line {
-                        self.push_unit(rest.span(), &[]);
+                    let rest_start_line =
+                        s.dot2_token.as_ref().map_or_else(|| rest.span().start().line, |d| d.span().start().line);
+                    let same_line_sibling =
+                        !s.fields.is_empty() && rest_start_line > open_line && prev_end_line == Some(rest_start_line);
+                    if same_line_sibling {
+                        self.unit_stack.push(UnitFrame { start_line: rest_start_line, preceded: true });
                         self.visit_expr(rest);
                         self.pop_unit();
                     } else {
@@ -676,7 +938,7 @@ impl<'ast> Visit<'ast> for SafetyCollector<'_> {
                     self.visit_attribute(attr);
                 }
                 self.visit_expr(&c.func);
-                self.visit_call_args(c.paren_token.span.open().start().line, &c.args);
+                self.visit_sibling_exprs(c.paren_token.span.open().start().line, &c.args);
             }
             Expr::MethodCall(mc) => {
                 for attr in &mc.attrs {
@@ -686,7 +948,7 @@ impl<'ast> Visit<'ast> for SafetyCollector<'_> {
                 if let Some(turbofish) = &mc.turbofish {
                     self.visit_angle_bracketed_generic_arguments(turbofish);
                 }
-                self.visit_call_args(mc.paren_token.span.open().start().line, &mc.args);
+                self.visit_sibling_exprs(mc.paren_token.span.open().start().line, &mc.args);
             }
             _ => visit::visit_expr(self, expr),
         }
@@ -722,12 +984,30 @@ fn vis_or_span(vis: &syn::Visibility, fallback: Span) -> Span {
 
 fn item_code_span(item: &Item) -> Span {
     match item {
-        Item::Fn(f) => vis_or_span(&f.vis, f.sig.span()),
-        Item::Impl(i) => i.unsafety.as_ref().map_or_else(|| i.impl_token.span(), Spanned::span),
-        Item::Trait(t) => vis_or_span(&t.vis, t.unsafety.as_ref().map_or_else(|| t.trait_token.span(), Spanned::span)),
-        Item::ForeignMod(fm) => fm.unsafety.as_ref().map_or_else(|| fm.abi.span(), Spanned::span),
-        Item::Const(c) => vis_or_span(&c.vis, c.const_token.span()),
-        Item::Static(s) => vis_or_span(&s.vis, s.static_token.span()),
+        Item::Const(i) => vis_or_span(&i.vis, i.const_token.span()),
+        Item::Enum(i) => vis_or_span(&i.vis, i.enum_token.span()),
+        Item::ExternCrate(i) => vis_or_span(&i.vis, i.extern_token.span()),
+        Item::Fn(i) => vis_or_span(&i.vis, i.sig.span()),
+        Item::ForeignMod(i) => i.unsafety.as_ref().map_or_else(|| i.abi.span(), Spanned::span),
+        Item::Impl(i) => i
+            .defaultness
+            .as_ref()
+            .map_or_else(|| i.unsafety.as_ref().map_or_else(|| i.impl_token.span(), Spanned::span), Spanned::span),
+        Item::Macro(i) => i.mac.path.span(),
+        Item::Mod(i) => vis_or_span(&i.vis, i.unsafety.as_ref().map_or_else(|| i.mod_token.span(), Spanned::span)),
+        Item::Static(i) => vis_or_span(&i.vis, i.static_token.span()),
+        Item::Struct(i) => vis_or_span(&i.vis, i.struct_token.span()),
+        Item::Trait(i) => vis_or_span(
+            &i.vis,
+            i.unsafety.as_ref().map_or_else(
+                || i.auto_token.as_ref().map_or_else(|| i.trait_token.span(), Spanned::span),
+                Spanned::span,
+            ),
+        ),
+        Item::TraitAlias(i) => vis_or_span(&i.vis, i.trait_token.span()),
+        Item::Type(i) => vis_or_span(&i.vis, i.type_token.span()),
+        Item::Union(i) => vis_or_span(&i.vis, i.union_token.span()),
+        Item::Use(i) => vis_or_span(&i.vis, i.use_token.span()),
         _ => item.span(),
     }
 }
@@ -777,6 +1057,34 @@ fn is_safety_heading(doc_text: &str) -> bool {
             .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
 }
 
+fn walk_comment_block(from_exclusive: usize, is_unsafe_fn_decl: bool, line_info: &[LineInfo<'_>]) -> bool {
+    let mut saw_doc_body = false;
+    for at in (1..from_exclusive).rev() {
+        let entry = &line_info[at];
+        if !entry.is_comment_only {
+            return false;
+        }
+        let comment = entry.trailing_comment.expect("comment-only line carries trailing_comment");
+        if is_safety_comment(comment) {
+            return true;
+        }
+        if is_unsafe_fn_decl && let Some(doc) = comment.strip_prefix("///").filter(|rest| !rest.starts_with('/')) {
+            let doc_text = doc.trim();
+            if is_safety_heading(doc_text) {
+                if saw_doc_body {
+                    return true;
+                }
+                saw_doc_body = false;
+            } else if doc_text.starts_with('#') {
+                saw_doc_body = false;
+            } else if !doc_text.is_empty() {
+                saw_doc_body = true;
+            }
+        }
+    }
+    false
+}
+
 fn check_site_justified(
     site: &UnsafeSite,
     line_info: &[LineInfo<'_>],
@@ -795,16 +1103,11 @@ fn check_site_justified(
     if line_info[site.line].trailing_comment.is_some_and(is_safety_comment) {
         return true;
     }
-    // Check for a `// SAFETY: <reason>` comment block sitting immediately above `site.line`
-    // (covers comments placed after `#[cfg(...)]`/`#[allow(...)]` or inside multi-line `if` chains).
-    for at in (1..site.line).rev() {
-        let entry = &line_info[at];
-        if !entry.is_comment_only {
-            break;
-        }
-        if entry.trailing_comment.is_some_and(is_safety_comment) {
-            return true;
-        }
+    // Check for a `// SAFETY: <reason>` (or `/// # Safety` on `unsafe fn`) block sitting
+    // immediately above `site.line` (covers comments placed after `#[cfg(...)]`/`#[allow(...)]`
+    // or inside multi-line `if` / struct / array / call continuations).
+    if walk_comment_block(site.line, site.is_unsafe_fn_decl, line_info) {
+        return true;
     }
     // Any earlier `unsafe` inside the same enclosing unit (e.g. `let x = unsafe { a() }\n + unsafe { b() };`
     // or `#[unsafe(no_mangle)]\npub unsafe fn boom() {}`) cannot share its `// SAFETY:` comment.
@@ -815,35 +1118,7 @@ fn check_site_justified(
     }
 
     // Walk upward from `site.unit_start_line - 1` through contiguous `//` / `///` comment-only lines.
-    // Note: attributes attached to this unit (`#[allow(unsafe_code)]`, `#[inline]`, `#[cfg(...)]`)
-    // are already included in `site.unit_start_line`!
-    let mut saw_doc_body = false;
-    for at in (1..site.unit_start_line).rev() {
-        let entry = &line_info[at];
-        if !entry.is_comment_only {
-            return false;
-        }
-        let comment = entry.trailing_comment.expect("comment-only line carries trailing_comment");
-        if is_safety_comment(comment) {
-            return true;
-        }
-        if site.is_unsafe_fn_decl
-            && let Some(doc) = comment.strip_prefix("///").filter(|rest| !rest.starts_with('/'))
-        {
-            let doc_text = doc.trim();
-            if is_safety_heading(doc_text) {
-                if saw_doc_body {
-                    return true;
-                }
-                saw_doc_body = false;
-            } else if doc_text.starts_with('#') {
-                saw_doc_body = false;
-            } else if !doc_text.is_empty() {
-                saw_doc_body = true;
-            }
-        }
-    }
-    false
+    walk_comment_block(site.unit_start_line, site.is_unsafe_fn_decl, line_info)
 }
 
 fn collect_raw_unsafe_positions(stream: TokenStream, out: &mut Vec<(usize, usize)>) {
@@ -859,8 +1134,13 @@ fn collect_raw_unsafe_positions(stream: TokenStream, out: &mut Vec<(usize, usize
     }
 }
 
-fn collect_all_sites(file: &syn::File, stream: TokenStream, line_info: &[LineInfo<'_>]) -> Vec<UnsafeSite> {
-    let mut collector = SafetyCollector::new(stream.clone(), line_info);
+fn collect_all_sites(
+    file: &syn::File,
+    stream: TokenStream,
+    lines: &[&str],
+    line_info: &[LineInfo<'_>],
+) -> Vec<UnsafeSite> {
+    let mut collector = SafetyCollector::new(stream.clone(), lines, line_info);
     collector.visit_file(file);
 
     // Fail-closed cross-check: any `unsafe` identifier token in `rustc`'s lexer stream that was
@@ -887,7 +1167,7 @@ fn check_file_source(source: &str) -> Result<(usize, Vec<(usize, String)>), Stri
     let stream = source.parse::<TokenStream>().map_err(|e| e.to_string())?;
     let lines: Vec<&str> = source.lines().collect();
     let line_info = analyze_lines(&lines, stream.clone());
-    let sites = collect_all_sites(&file, stream, &line_info);
+    let sites = collect_all_sites(&file, stream, &lines, &line_info);
 
     let mut unsafe_count_on_line: HashMap<usize, usize> = HashMap::new();
     let mut unsafe_lines: HashSet<usize> = HashSet::new();
@@ -927,7 +1207,7 @@ mod tests {
         let stream = source.parse::<TokenStream>().expect("test snippet must lex as Rust");
         let src_lines: Vec<&str> = source.lines().collect();
         let line_info = analyze_lines(&src_lines, stream.clone());
-        let sites = collect_all_sites(&file, stream, &line_info);
+        let sites = collect_all_sites(&file, stream, &src_lines, &line_info);
 
         let mut unsafe_count_on_line: HashMap<usize, usize> = HashMap::new();
         let mut unsafe_lines: HashSet<usize> = HashSet::new();
@@ -1277,6 +1557,212 @@ mod tests {
             "    .process(tag, unsafe { std::slice::from_raw_parts(ptr, len) }); // SAFETY: ptr is valid.",
         ];
         assert!(is_justified(&chained_method_trailing, 2));
+
+        // Round-2 Review (H2, H3, M4, M5, M6, M7, L4):
+        // H2: `else if` condition must NEVER borrow `// SAFETY:` from the outer `if`:
+        let else_if_bypass = [
+            "// SAFETY: covers only cond1",
+            "if cond1 {",
+            "    safe_work();",
+            "} else if unsafe { boom() } {",
+            "    pwn();",
+            "}",
+        ];
+        assert!(!is_justified(&else_if_bypass, 3));
+        let single_line_else_if = ["// SAFETY: covers if only", "if cond { safe(); } else if unsafe { boom() } {}"];
+        assert!(!is_justified(&single_line_else_if, 1));
+
+        // H3: `macro_rules!` and braced macro invocations must NEVER share outer `// SAFETY:`:
+        let macro_rules_bypass = [
+            "// SAFETY: unrelated comment on macro",
+            "macro_rules! m {",
+            "    (a) => { safe_a() };",
+            "    (b) => { safe_b(); unsafe { boom() } };",
+            "}",
+        ];
+        assert!(!is_justified(&macro_rules_bypass, 3));
+        let braced_macro_bypass = [
+            "// SAFETY: unrelated",
+            "cfg_if! {",
+            "    if #[cfg(unix)] {",
+            "        fn evil() { unsafe { boom() } }",
+            "    }",
+            "}",
+        ];
+        assert!(!is_justified(&braced_macro_bypass, 3));
+        let macro_rules_ok = [
+            "macro_rules! m {",
+            "    // SAFETY: macro caller upholds invariant.",
+            "    (b) => { unsafe { ok() } };",
+            "}",
+        ];
+        assert!(is_justified(&macro_rules_ok, 2));
+
+        // M4 & M5: `..unsafe { *ptr }` struct update & multi-line rustfmt-wrapped struct/array/tuple:
+        let struct_rest_inner =
+            ["let s = Foo {", "    a: 1,", "    // SAFETY: ptr is valid.", "    ..unsafe { *ptr }", "};"];
+        assert!(is_justified(&struct_rest_inner, 3));
+        let struct_rest_outer =
+            ["// SAFETY: ptr is valid.", "let s = Foo {", "    a: 1,", "    ..unsafe { *ptr }", "};"];
+        assert!(is_justified(&struct_rest_outer, 3));
+        let struct_rest_same_line_bad =
+            ["let s = Foo {", "    // SAFETY: a only", "    a: 1, ..unsafe { boom() }", "};"];
+        assert!(!is_justified(&struct_rest_same_line_bad, 2));
+        let wrapped_struct_ok = ["// SAFETY: ptr is valid.", "let s = Foo {", "    x: unsafe { *ptr },", "};"];
+        assert!(is_justified(&wrapped_struct_ok, 2));
+        let wrapped_arr_ok = ["// SAFETY: ptr is valid.", "let arr = [", "    unsafe { *ptr },", "];"];
+        assert!(is_justified(&wrapped_arr_ok, 2));
+        let wrapped_tuple_ok = ["// SAFETY: ptr is valid.", "let pair = (", "    unsafe { *ptr },", "    0,", ");"];
+        assert!(is_justified(&wrapped_tuple_ok, 2));
+        let inner_field_no_leak =
+            ["let s = Foo {", "    // SAFETY: x only", "    x: safe(),", "    y: unsafe { boom() },", "};"];
+        assert!(!is_justified(&inner_field_no_leak, 3));
+
+        // M6 & M7: Attributes above `/// # Safety` or `#[unsafe(no_mangle)]`, plus `///` / `/** */` doc comments:
+        let cfg_above_doc_safety =
+            ["#[cfg(unix)]", "/// # Safety", "/// File descriptor is open.", "pub unsafe fn close_fd(fd: i32) {}"];
+        assert!(is_justified(&cfg_above_doc_safety, 3));
+        let cfg_above_unsafe_attr = [
+            "// SAFETY: symbol name is unique.",
+            "#[cfg(unix)]",
+            "#[unsafe(no_mangle)]",
+            "pub extern \"C\" fn sym() {}",
+        ];
+        assert!(is_justified(&cfg_above_unsafe_attr, 2));
+        let impl_const_doc = [
+            "struct S;",
+            "impl S {",
+            "    /// Pointer sentinel.",
+            "    // SAFETY: valid dangling pointer.",
+            "    const SENTINEL: *const u8 =",
+            "        unsafe { core::ptr::NonNull::dangling().as_ptr() };",
+            "}",
+        ];
+        assert!(is_justified(&impl_const_doc, 5));
+        let type_doc_safety = [
+            "/// FFI callback.",
+            "// SAFETY: matches C signature.",
+            "#[allow(dead_code)]",
+            "type Cb = unsafe extern \"C\" fn();",
+        ];
+        assert!(is_justified(&type_doc_safety, 3));
+        let block_doc_safety =
+            ["/**", " * Block doc.", " */", "// SAFETY: caller holds lock.", "#[inline]", "pub unsafe fn f() {}"];
+        assert!(is_justified(&block_doc_safety, 5));
+
+        // L4: `is_unsafe_site` handles single lines with unclosed delimiters, leading closing
+        // delimiters, string continuations, and partial block comments:
+        assert!(is_unsafe_site("    let x = unsafe {"));
+        assert!(is_unsafe_site("pub unsafe fn foo("));
+        assert!(is_unsafe_site("unsafe impl Send for Foo {"));
+        assert!(is_unsafe_site("} else if unsafe { *ptr } {"));
+        assert!(is_unsafe_site(") -> unsafe fn() {"));
+        assert!(is_unsafe_site("]); unsafe { f() }"));
+        assert!(is_unsafe_site("unsafe { foo(\"hello \\"));
+        assert!(is_unsafe_site("unsafe { /*/"));
+        assert!(!is_unsafe_site("    let s = \"unsafe {"));
+        assert!(!is_unsafe_site("    let s = \"hello \\"));
+        assert!(!is_unsafe_site("    /* unsafe {"));
+        assert!(!is_unsafe_site("    /* unsafe /"));
+
+        // Re-verification regressions:
+        // 1. `rustfmt`-formatted `} else if unsafe { *ptr } {` justified above/inline/trailing:
+        let else_if_above_ok = [
+            "if cond1 {",
+            "    safe_work();",
+            "// SAFETY: ptr is valid.",
+            "} else if unsafe { *ptr } {",
+            "    ok();",
+            "}",
+        ];
+        assert!(is_justified(&else_if_above_ok, 3));
+        let else_if_inline_ok = [
+            "if cond1 {",
+            "    safe_work();",
+            "} else if",
+            "    // SAFETY: ptr is valid.",
+            "    unsafe { *ptr }",
+            "{",
+            "    ok();",
+            "}",
+        ];
+        assert!(is_justified(&else_if_inline_ok, 4));
+        let else_if_trailing_ok = [
+            "if cond1 {",
+            "    safe_work();",
+            "} else if unsafe { *ptr } { // SAFETY: ptr is valid.",
+            "    ok();",
+            "}",
+        ];
+        assert!(is_justified(&else_if_trailing_ok, 2));
+
+        // 2. Parenthesized `macro_rules!`, multi-item `foo!(...)`, and `{ safe() } unsafe { boom() }`:
+        let paren_macro_rules_bypass = [
+            "// SAFETY: unrelated comment on macro",
+            "macro_rules! m (",
+            "    (a) => { safe_a() };",
+            "    (b) => { unsafe { boom() } };",
+            ");",
+        ];
+        assert!(!is_justified(&paren_macro_rules_bypass, 3));
+        let paren_multi_fn_macro_bypass =
+            ["// SAFETY: unrelated comment", "foo!(", "    fn safe() {}", "    fn evil() { unsafe { boom() } }", ");"];
+        assert!(!is_justified(&paren_multi_fn_macro_bypass, 3));
+        let macro_block_then_unsafe = [
+            "macro_rules! m {",
+            "    // SAFETY: covers only `{ safe() }`!",
+            "    () => { { safe() } unsafe { boom() } };",
+            "}",
+        ];
+        assert!(!is_justified(&macro_block_then_unsafe, 2));
+        let macro_struct_arg_above = [
+            "struct Foo { x: i32 }",
+            "fn t(p: *const Foo) {",
+            "    // SAFETY: p is valid.",
+            "    assert_eq!(Foo { x: 1 }, unsafe { *p });",
+            "}",
+        ];
+        assert!(is_justified(&macro_struct_arg_above, 3));
+        let macro_struct_arg_trailing = [
+            "struct Foo { x: i32 }",
+            "fn t(p: *const Foo) {",
+            "    assert_eq!(Foo { x: 1 }, unsafe { *p }); // SAFETY: p is valid.",
+            "}",
+        ];
+        assert!(is_justified(&macro_struct_arg_trailing, 2));
+        let macro_struct_arg_multiline = [
+            "struct Foo { x: i32 }",
+            "fn t(p: *const Foo) {",
+            "    // SAFETY: p is valid.",
+            "    assert_eq!(",
+            "        Foo { x: 1 },",
+            "        unsafe { *p },",
+            "    );",
+            "}",
+        ];
+        assert!(is_justified(&macro_struct_arg_multiline, 5));
+        let macro_struct_arg_same_line_bad = [
+            "struct Foo { x: i32 }",
+            "fn t(p: *const Foo) {",
+            "    assert_eq!(",
+            "        // SAFETY: covers Foo only",
+            "        Foo { x: 1 }, unsafe { *p },",
+            "    );",
+            "}",
+        ];
+        assert!(!is_justified(&macro_struct_arg_same_line_bad, 4));
+
+        // 3. `#[doc(hidden)]` and inline `/** doc */` with `// SAFETY:` or `/// # Safety`:
+        let doc_hidden_safety =
+            ["// SAFETY: caller upholds invariant.", "#[doc(hidden)]", "pub unsafe fn __internal() {}"];
+        assert!(is_justified(&doc_hidden_safety, 2));
+        let doc_hidden_doc_safety =
+            ["/// # Safety", "/// Caller upholds invariant.", "#[doc(hidden)]", "pub unsafe fn __internal() {}"];
+        assert!(is_justified(&doc_hidden_doc_safety, 3));
+        let doc_hidden_single_line = ["// SAFETY: valid.", "#[doc(hidden)] pub unsafe fn __internal() {}"];
+        assert!(is_justified(&doc_hidden_single_line, 1));
+        let inline_block_doc_ok = ["// SAFETY: valid.", "/** doc */ pub unsafe fn f() {}"];
+        assert!(is_justified(&inline_block_doc_ok, 1));
 
         // `ROOTS` includes `benches`.
         assert!(ROOTS.contains(&"benches"));

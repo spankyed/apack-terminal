@@ -106,6 +106,7 @@ fn sample_keyframe(blob_a: Option<BlobHash>, blob_b: Option<BlobHash>, abi: Opti
         marks_last_seq: 7,
         marks_active_vouched_seq: Some(7),
         marks_refused: 2,
+        last_cwd: Some(String::from("/tmp")),
         commands: vec![CommandRecord {
             id: 1,
             command: Some(String::from("ls -la")),
@@ -332,6 +333,13 @@ fn decode_and_scan_reject_bombs_corrupt_headers_and_non_monotonic_records() {
     bad_kf.visual.commands = vec![template_cmd; MAX_COMMANDS + 1];
     assert!(matches!(
         encode_framed_record(100, &WalRecord::Keyframe(Box::new(bad_kf)), &mut Vec::new()),
+        Err(WalError::LimitExceeded(_))
+    ));
+
+    let mut bad_cwd_kf = sample_keyframe(None, None, None);
+    bad_cwd_kf.visual.last_cwd = Some("x".repeat(apack_proto::MAX_STRING_BYTES + 1));
+    assert!(matches!(
+        encode_framed_record(100, &WalRecord::Keyframe(Box::new(bad_cwd_kf)), &mut Vec::new()),
         Err(WalError::LimitExceeded(_))
     ));
 

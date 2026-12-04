@@ -2248,6 +2248,7 @@ fn session_machine_runtime_accessors_and_nonblocking_pty_peek_consume() {
             marks_last_seq: 5,
             marks_active_vouched_seq: None,
             marks_refused: 2,
+            last_cwd: None,
             commands: Vec::new(),
         },
         &[],
@@ -2939,6 +2940,7 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
             marks_last_seq: 10,
             marks_active_vouched_seq: None,
             marks_refused: 1,
+            last_cwd: prior_cmd.cwd.clone(),
             commands: vec![prior_cmd.clone()],
         },
         &tail,
@@ -3007,6 +3009,7 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
             marks_last_seq: 11,
             marks_active_vouched_seq: None,
             marks_refused: 0,
+            last_cwd: prior_cmd.cwd.clone(),
             commands: vec![prior_cmd.clone()],
         },
         &tail_no_epoch,
@@ -3048,7 +3051,7 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
         });
     }
     let mut mt = MarksTracker::new(MarksMode::Claimed);
-    mt.restore_from_keyframe(MarksMode::Keyed(key), 99, Some(99), 4, many_cmds);
+    mt.restore_from_keyframe(MarksMode::Keyed(key), 99, Some(99), 4, None, many_cmds);
     assert_eq!(mt.commands().len(), MAX_COMMANDS);
     assert_eq!(mt.commands()[0].id, 4);
     assert_eq!(mt.commands().last().unwrap().id, (MAX_COMMANDS + 3) as u64);
@@ -3069,6 +3072,7 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
         u64::MAX,
         None,
         0,
+        None,
         vec![
             CommandRecord {
                 id: 1,
@@ -3108,8 +3112,9 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
             cell_px: CellPx { width: 8, height: 16 },
             marks_mode: MarksMode::Keyed(key),
             marks_last_seq: 50,
-            marks_active_vouched_seq: None,
+            marks_active_vouched_seq: Some(50),
             marks_refused: 0,
+            last_cwd: None,
             commands: vec![
                 CommandRecord {
                     id: 1,
@@ -3193,6 +3198,7 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
         1,
         Some(1),
         0,
+        None,
         vec![
             CommandRecord {
                 id: 10,
@@ -3248,22 +3254,24 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
         end_line: None,
     };
     let mut zero_seq_mt = MarksTracker::new(MarksMode::Claimed);
-    // 1. Keyed + running + active_vouched_seq = Some(0) -> rejected (None)
-    zero_seq_mt.restore_from_keyframe(MarksMode::Keyed(key), 0, Some(0), 0, vec![running_cmd(5)]);
+    // 1. Keyed + running + active_vouched_seq = Some(0) -> rejected (None) and Running normalized to Superseded
+    zero_seq_mt.restore_from_keyframe(MarksMode::Keyed(key), 0, Some(0), 0, None, vec![running_cmd(5)]);
     assert_eq!(zero_seq_mt.active_vouched_seq(), None);
+    assert_eq!(zero_seq_mt.commands()[0].outcome, CommandOutcome::Unknown(UnknownReason::Superseded));
     zero_seq_mt.on_osc633(&format!("V;F;5;{};0;/bad", key.as_str()), 0, wall(31), &mut rmt_fx);
     assert_eq!(zero_seq_mt.refused(), 1);
     // 2. Claimed + running + Some(1) -> None
-    zero_seq_mt.restore_from_keyframe(MarksMode::Claimed, 5, Some(1), 0, vec![running_cmd(1)]);
+    zero_seq_mt.restore_from_keyframe(MarksMode::Claimed, 5, Some(1), 0, None, vec![running_cmd(1)]);
     assert_eq!(zero_seq_mt.active_vouched_seq(), None);
     // 3. Keyed + NO running command + Some(1) -> None
-    zero_seq_mt.restore_from_keyframe(MarksMode::Keyed(key), 5, Some(1), 0, vec![finished_cmd(1)]);
+    zero_seq_mt.restore_from_keyframe(MarksMode::Keyed(key), 5, Some(1), 0, None, vec![finished_cmd(1)]);
     assert_eq!(zero_seq_mt.active_vouched_seq(), None);
-    // 4. Keyed + running + Some(6) > last_seq(5) -> None
-    zero_seq_mt.restore_from_keyframe(MarksMode::Keyed(key), 5, Some(6), 0, vec![running_cmd(5)]);
+    // 4. Keyed + running + Some(6) > last_seq(5) -> None and Running normalized to Superseded
+    zero_seq_mt.restore_from_keyframe(MarksMode::Keyed(key), 5, Some(6), 0, None, vec![running_cmd(5)]);
     assert_eq!(zero_seq_mt.active_vouched_seq(), None);
+    assert_eq!(zero_seq_mt.commands()[0].outcome, CommandOutcome::Unknown(UnknownReason::Superseded));
     // 5. Keyed + running + Some(5) <= last_seq(5) -> Some(5)
-    zero_seq_mt.restore_from_keyframe(MarksMode::Keyed(key), 5, Some(5), 0, vec![running_cmd(5)]);
+    zero_seq_mt.restore_from_keyframe(MarksMode::Keyed(key), 5, Some(5), 0, None, vec![running_cmd(5)]);
     assert_eq!(zero_seq_mt.active_vouched_seq(), Some(5));
 
     // Also cover `SessionMachine::marks_active_vouched_seq` across None -> Some(2) -> None:
@@ -3474,6 +3482,7 @@ fn text_matches_in_range_chunked_halves_on_max_string_truncation() {
             marks_last_seq: 0,
             marks_active_vouched_seq: None,
             marks_refused: 0,
+            last_cwd: None,
             commands: vec![],
         },
         &[ReplayRecord::Resize { size: target_size, cell_px: target_px }],
@@ -3513,6 +3522,7 @@ fn text_matches_in_range_chunked_halves_on_max_string_truncation() {
             marks_last_seq: 0,
             marks_active_vouched_seq: None,
             marks_refused: 0,
+            last_cwd: None,
             commands: vec![stale_kf_cmd],
         },
         &[ReplayRecord::Output { at_ms: wall(50), bytes: b"ALT" }],
@@ -4087,6 +4097,7 @@ fn audit_b3_a_record_replayed_in_parts_is_the_record_replayed_whole() {
         marks_last_seq: 0,
         marks_active_vouched_seq: None,
         marks_refused: 0,
+        last_cwd: None,
         commands: Vec::new(),
     };
     let events = || vec![VtEvent::Title("T1".into()), VtEvent::Osc133 { payload: "C".into(), cursor_line: 0 }];
@@ -4428,6 +4439,7 @@ fn audit8_slice2_event_budgets_fetch_rows_clamp_marks_clamp_and_search_deltas() 
         u64::MAX,
         None,
         0,
+        None,
         vec![
             CommandRecord {
                 id: 5,
@@ -4998,6 +5010,7 @@ fn audit9_b2_h3_l3_deferred_status_bounded_wait_scans_and_multiline_wait() {
             marks_last_seq: 0,
             marks_active_vouched_seq: None,
             marks_refused: 0,
+            last_cwd: None,
             commands: Vec::new(),
         },
         &[crate::session::ReplayRecord::Output { at_ms: wall(10), bytes: b"SEEK_FOUND" }],
