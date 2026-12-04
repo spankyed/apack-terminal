@@ -552,9 +552,10 @@ impl GhosttyEngine {
     pub fn active_image_blobs(&self) -> Vec<apack_proto::types::BlobHash> {
         self.ensure_images_synced();
         let cache = self.image_cache.borrow();
+        let mut seen = std::collections::HashSet::with_capacity(cache.blobs.len());
         let mut out = Vec::with_capacity(cache.blobs.len());
         for &(blob, _, _) in cache.blobs.values() {
-            if !out.contains(&blob) {
+            if seen.insert(blob) {
                 out.push(blob);
             }
         }

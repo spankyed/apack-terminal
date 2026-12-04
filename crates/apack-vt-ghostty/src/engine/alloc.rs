@@ -1,4 +1,6 @@
-//! The allocator every engine terminal allocates through, byte-capped while a snapshot is decoded.
+//! The allocator every engine terminal allocates through: byte-capped during snapshot decode
+//! (`SNAPSHOT_DECODE_MAX_BYTES`) and bounded on live terminals (`LIVE_TERMINAL_MAX_BYTES` total,
+//! `LIVE_ALLOC_MAX_BYTES` per allocation).
 //!
 //! Each terminal gets its own [`CappedAllocator`] backed by Rust's global allocator, with no
 //! `resize` or `remap` (the library grows a block by allocating, copying and freeing), so the
@@ -10,8 +12,9 @@
 //! bytes are read, so a few hostile bytes could ask for gigabytes. The decoder and the terminal it
 //! returns allocate through an allocator that refuses any allocation that would take what is live
 //! past its cap while the snapshot is decoded: the decode then fails with `OUT_OF_MEMORY` and the
-//! restore falls back like any other bad snapshot. Once decoded, the cap is lifted (the terminal is
-//! held to the engine's own limits like any other), and the allocator lives as long as the terminal.
+//! restore falls back like any other bad snapshot. Once decoded, [`CappedAllocator::set_live_caps`]
+//! switches to the live terminal limits (`512 MiB` total, `112 MiB` per allocation), blocking
+//! `libghostty-vt`'s `128–400 MiB` `o=z` zlib-bomb allocations before decompression runs.
 
 use std::alloc::Layout;
 use std::cell::Cell;
@@ -26,6 +29,16 @@ use ghostty_vt_rs_sys as sys;
 /// `64 MiB` for its screens and the decoder's own buffers.
 pub(crate) const SNAPSHOT_DECODE_MAX_BYTES: usize =
     crate::SCROLLBACK_MAX_BYTES + 2 * (crate::SESSION_IMAGE_STORAGE_BYTES as usize) + (64 << 20);
+
+/// Most bytes a live terminal may hold at once (`512 MiB`): scrollback (`256 MiB`), both screens'
+/// image storage (`2 × 64 MiB`), plus `128 MiB` for screens and transient decoding buffers.
+pub(crate) const LIVE_TERMINAL_MAX_BYTES: usize =
+    crate::SCROLLBACK_MAX_BYTES + 2 * (crate::SESSION_IMAGE_STORAGE_BYTES as usize) + (128 << 20);
+
+/// Largest single allocation a live terminal may request (`112 MiB`): fits a full `64 MiB` Kitty
+/// image plus `1.5×` `ArrayList` growth during chunked transfers, while refusing `libghostty-vt`'s
+/// `128–400 MiB` `o=z` zlib-bomb allocations before decompression runs.
+pub(crate) const LIVE_ALLOC_MAX_BYTES: usize = 112 << 20;
 
 /// Allocators not yet freed (their states, which each terminal's library side points to).
 #[cfg(test)]
@@ -43,6 +56,7 @@ struct CappedState {
     live: Cell<usize>,
     peak: Cell<usize>,
     cap: Cell<usize>,
+    max_alloc: Cell<usize>,
     refused: Cell<u64>,
 }
 
@@ -54,8 +68,18 @@ pub(crate) struct CappedAllocator(NonNull<CappedState>);
 unsafe impl Send for CappedAllocator {}
 
 impl CappedAllocator {
-    /// An allocator refusing to hold more than `cap` bytes at once.
+    /// An allocator refusing to hold more than `cap` bytes at once (with `max_alloc == cap`).
     pub(crate) fn new(cap: usize) -> Self {
+        Self::with_limits(cap, cap)
+    }
+
+    /// An allocator for a live terminal bounded by [`LIVE_TERMINAL_MAX_BYTES`] total and
+    /// [`LIVE_ALLOC_MAX_BYTES`] per single allocation.
+    pub(crate) fn for_live() -> Self {
+        Self::with_limits(LIVE_TERMINAL_MAX_BYTES, LIVE_ALLOC_MAX_BYTES)
+    }
+
+    fn with_limits(cap: usize, max_alloc: usize) -> Self {
         let state = NonNull::from(Box::leak(Box::new(CappedState {
             vtable: sys::AllocatorVtable {
                 alloc: Some(capped_alloc),
@@ -68,6 +92,7 @@ impl CappedAllocator {
             live: Cell::new(0),
             peak: Cell::new(0),
             cap: Cell::new(cap),
+            max_alloc: Cell::new(max_alloc),
             refused: Cell::new(0),
         })));
         #[cfg(test)]
@@ -92,9 +117,10 @@ impl CappedAllocator {
         unsafe { self.0.as_ref() }
     }
 
-    /// Lifts the cap: the decode is over and the terminal is held to the engine's own limits.
-    pub(crate) fn uncap(&self) {
-        self.state().cap.set(usize::MAX);
+    /// Switches from the snapshot decode cap to the live terminal caps once decode finishes.
+    pub(crate) fn set_live_caps(&self) {
+        self.state().cap.set(LIVE_TERMINAL_MAX_BYTES);
+        self.state().max_alloc.set(LIVE_ALLOC_MAX_BYTES);
     }
 
     /// The most bytes held through this allocator at once, and the allocations refused for the cap.
@@ -124,6 +150,10 @@ unsafe extern "C" fn capped_alloc(ctx: *mut c_void, len: usize, alignment: u8, _
             return std::ptr::null_mut();
         };
         let alloc_bytes = layout.size();
+        if alloc_bytes > state.max_alloc.get() {
+            state.refused.set(state.refused.get().saturating_add(1));
+            return std::ptr::null_mut();
+        }
         let Some(live) = state.live.get().checked_add(alloc_bytes).filter(|&live| live <= state.cap.get()) else {
             state.refused.set(state.refused.get().saturating_add(1));
             return std::ptr::null_mut();

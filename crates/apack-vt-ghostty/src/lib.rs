@@ -38,22 +38,30 @@ pub const MAX_FEED_SLICE_BYTES: usize = 4096;
 /// cut never changes the terminal: `libghostty-vt` parses it all the same.
 pub const MAX_FEED_SLICE_ESCAPES: usize = 2;
 
-/// Length of the slice `window` begins with that holds at most [`MAX_FEED_SLICE_ESCAPES`] `ESC`
-/// bytes: up to the next one past that, or all of it (never `0` for a window that is not empty).
+/// Length of one VT feed slice from `window`:
+/// - When `!at_ground` (an escape/control sequence is already in flight), ends before the first
+///   `ESC` at index `> 0` so the in-flight sequence finishes and reconciles before any new escape.
+/// - When `at_ground`, holds at most [`MAX_FEED_SLICE_ESCAPES`] `ESC` bytes, stopping before the
+///   second `ESC` if the first escape sequence contains `?` (a DEC private CSI such as
+///   `\x1b[?40;3h`), so no slice can both enable and reset mode 40 around `DECCOLM`.
 #[must_use]
-pub(crate) fn escape_capped_len(window: &[u8]) -> usize {
-    // Most windows (text, an image's payload) hold no `ESC`: `contains` finds that with libcore's
-    // memchr, and the loop is plain so it stays cheap in an unoptimized build too.
+pub(crate) fn feed_slice_len(window: &[u8], at_ground: bool) -> usize {
     if !window.contains(&0x1b) {
         return window.len();
     }
-    let mut seen = 0;
+    if !at_ground {
+        return window[1..].iter().position(|&b| b == 0x1b).map_or(window.len(), |i| i + 1);
+    }
+    let mut seen = 0usize;
+    let mut saw_private = false;
     for (at, &byte) in window.iter().enumerate() {
         if byte == 0x1b {
-            if seen == MAX_FEED_SLICE_ESCAPES {
+            if seen == MAX_FEED_SLICE_ESCAPES || (seen == 1 && saw_private) {
                 return at;
             }
             seen += 1;
+        } else if seen == 1 && byte == b'?' {
+            saw_private = true;
         }
     }
     window.len()

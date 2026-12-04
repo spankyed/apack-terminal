@@ -24,7 +24,7 @@ use crate::placeholders::{PLACEHOLDER, PlaceholderRun, Said, fit};
 use crate::rows::{ROW_LINK_BYTES, fits_row_text, intern_link};
 use crate::{
     GLOBAL_IMAGE_STORE_BYTES, GLOBAL_SCROLLBACK_PRESSURE_BYTES, MAX_FEED_SLICE_ESCAPES, SESSION_IMAGE_STORAGE_BYTES,
-    UNKNOWN_OSC_MAX_BYTES, escape_capped_len,
+    UNKNOWN_OSC_MAX_BYTES, feed_slice_len,
 };
 
 fn grid(cols: u16, rows: u16) -> GridSize {
@@ -1826,7 +1826,7 @@ fn pr114_round3_deccolm_reconcile_row_col_bounds_and_event_coalescing() {
     vt.feed(b"\x1b[?2048h", &mut ev);
     let epoch_before = vt.meta().epoch;
     ev.clear();
-    vt.feed(b"\x1b[?40h\x1b[?3lafter-deccolm", &mut ev);
+    vt.feed(b"\x1b[?40;3hafter-deccolm", &mut ev);
     assert_eq!(vt.meta().size, grid(120, 24));
     assert_eq!(vt.live_cols_rows(), (120, 24));
     assert!(vt.meta().epoch > epoch_before, "DECCOLM reconciliation must bump epoch");
@@ -1876,13 +1876,13 @@ fn pr114_round3_deccolm_reconcile_row_col_bounds_and_event_coalescing() {
     vt.feed(b"\x1b[?2026h", &mut ev);
     assert!(ev.contains(&VtEvent::SyncOutput(true)));
     ev.clear();
-    vt.feed(b"\x1b[?40h\x1b[?3l", &mut ev);
+    vt.feed(b"\x1b[?40;3h", &mut ev);
     assert!(ev.contains(&VtEvent::SyncOutput(false)), "cross-chunk DECCOLM must release SyncOutput(false)");
     assert!(!ev.iter().any(|e| matches!(e, VtEvent::DeviceResponse(_))));
 
-    // Same-chunk DEC mode 2026 + DECCOLM must emit `SyncOutput(false)` AFTER `SyncOutput(true)`.
+    // Same-slice DEC mode 2026 + DECCOLM must emit `SyncOutput(false)` AFTER `SyncOutput(true)`.
     ev.clear();
-    vt.feed(b"\x1b[?2026h\x1b[?40h\x1b[?3l", &mut ev);
+    vt.feed(b"\x1b[?2026h\x1b[?40;3h", &mut ev);
     let syncs: Vec<bool> = ev
         .iter()
         .filter_map(|e| match e {
@@ -1896,7 +1896,7 @@ fn pr114_round3_deccolm_reconcile_row_col_bounds_and_event_coalescing() {
     //    subsequent `vt.resize(40x24, ...)` never hits a stale-size no-op.
     let mut narrow = GhosttyEngine::new(GhosttyConfig::new(grid(40, 24))).unwrap();
     ev.clear();
-    narrow.feed(b"\x1b[?40h\x1b[?3hwide?", &mut ev);
+    narrow.feed(b"\x1b[?40;3hwide?", &mut ev);
     assert_eq!(narrow.meta().size, grid(40, 24));
     assert_eq!(narrow.live_cols_rows(), (40, 24));
     assert!(narrow.resize(grid(40, 24), CellPx::default(), &mut ev));
@@ -1950,23 +1950,24 @@ fn pr114_round3_deccolm_reconcile_row_col_bounds_and_event_coalescing() {
         ]
     );
 
-    // 5. M7: Same-width 80x24 DECCOLM and same-slice round-trip DECCOLM clear DEC mode 2026 silently
-    //    inside `libghostty-vt`; `GhosttyEngine` must still emit `VtEvent::SyncOutput(false)`.
+    // 5. M7: Same-width 132x24 DECCOLM (`size_diverged == false`) and round-trip DECCOLM clear DEC
+    //    mode 2026 silently inside `libghostty-vt`; `GhosttyEngine` must still emit `SyncOutput(false)`.
+    let mut vt132 = GhosttyEngine::new(GhosttyConfig::new(grid(132, 24))).unwrap();
+    let mut ev132 = Vec::new();
+    vt132.feed(b"\x1b[?2026h\x1b[?40;3h", &mut ev132);
+    assert!(ev132.contains(&VtEvent::SyncOutput(true)), "mode 2026h must emit SyncOutput(true): {ev132:?}");
+    assert_eq!(
+        ev132.iter().filter(|e| **e == VtEvent::SyncOutput(false)).count(),
+        1,
+        "same-width 132-col DECCOLM must release mode 2026 with exactly one SyncOutput(false): {ev132:?}"
+    );
+    // Round-trip DECCOLM on 80x24: hold in slice 1, compound DECCOLM in slice 2.
     let mut vt80 = GhosttyEngine::new(GhosttyConfig::new(grid(80, 24))).unwrap();
     let mut ev80 = Vec::new();
-    vt80.feed(b"\x1b[?2026h\x1b[?40h\x1b[?3l", &mut ev80);
-    assert!(ev80.contains(&VtEvent::SyncOutput(true)), "mode 2026h must emit SyncOutput(true): {ev80:?}");
-    assert_eq!(
-        ev80.iter().filter(|e| **e == VtEvent::SyncOutput(false)).count(),
-        1,
-        "same-width 80-col DECCOLM must release mode 2026 with exactly one SyncOutput(false): {ev80:?}"
-    );
-    // Round-trip DECCOLM across slices: hold in slice 1, flip 132->80 in slice 2.
-    ev80.clear();
     vt80.feed(b"\x1b[?2026h", &mut ev80);
     assert_eq!(ev80, vec![VtEvent::SyncOutput(true)]);
     ev80.clear();
-    vt80.feed(b"\x1b[?40h\x1b[?3h\x1b[?3l", &mut ev80);
+    vt80.feed(b"\x1b[?40;3h\x1b[?3l", &mut ev80);
     assert!(ev80.contains(&VtEvent::SyncOutput(false)), "round-trip DECCOLM must emit SyncOutput(false): {ev80:?}");
     // Explicit resize while mode 2026 is held must also emit SyncOutput(false), and restore_snapshot
     // must sync `sync_output_held` from the restored handle so a pre-restore hold cannot leak across
@@ -2115,12 +2116,16 @@ fn audit_b3_feed_paced_slices_as_told_and_stops_where_told() {
 #[test]
 fn audit_b3_a_slice_holds_at_most_two_escapes() {
     assert_eq!(MAX_FEED_SLICE_ESCAPES, 2);
-    assert_eq!(escape_capped_len(b""), 0);
-    assert_eq!(escape_capped_len(b"plain text"), 10);
-    assert_eq!(escape_capped_len(b"\x1b\x1b"), 2, "two is one slice");
-    assert_eq!(escape_capped_len(b"\x1b\x1b\x1b"), 2, "the third starts the next");
-    assert_eq!(escape_capped_len(b"a\x1b[1mb\x1b[0mc\x1b[2md"), 11);
-    assert_eq!(escape_capped_len(b"\x9b?3h\x9b?3h\x9b?3h\x9b?3h\x9b?3h"), 20, "an 8-bit CSI at ground is text");
+    assert_eq!(feed_slice_len(b"", true), 0);
+    assert_eq!(feed_slice_len(b"plain text", true), 10);
+    assert_eq!(feed_slice_len(b"\x1b\x1b", true), 2, "two is one slice");
+    assert_eq!(feed_slice_len(b"\x1b\x1b\x1b", true), 2, "the third starts the next");
+    assert_eq!(feed_slice_len(b"a\x1b[1mb\x1b[0mc\x1b[2md", true), 11);
+    assert_eq!(feed_slice_len(b"\x9b?3h\x9b?3h\x9b?3h\x9b?3h\x9b?3h", true), 20, "an 8-bit CSI at ground is text");
+    assert_eq!(feed_slice_len(b"?\x1b[1m\x1b[0m", true), 9, "'?' before first ESC must not trigger private cap");
+    assert_eq!(feed_slice_len(b"\x1b[?40;3h\x1b[?3;40l", true), 8, "private CSI ends before second ESC");
+    assert_eq!(feed_slice_len(b"[?40;3h\x1b[?3;40l", false), 7, "off-ground slice ends before next ESC");
+    assert_eq!(feed_slice_len(b"\x1b[?3l", false), 5, "off-ground slice starting with ESC consumes it");
 
     let mut bytes = vec![b'a'; 4000];
     for _ in 0..50 {
@@ -2546,6 +2551,7 @@ fn osc8_uris_the_library_keeps_are_short_and_never_empty() {
 fn snapshot_decode_cap_is_a_sessions_terminal_and_64_mib() {
     assert_eq!(crate::engine::SNAPSHOT_DECODE_MAX_BYTES, 448 << 20);
     assert_eq!(crate::SCROLLBACK_MAX_BYTES + 2 * (SESSION_IMAGE_STORAGE_BYTES as usize) + (64 << 20), 448 << 20);
+    assert_eq!(crate::engine::LIVE_TERMINAL_MAX_BYTES, 512 << 20);
 }
 
 /// A restored terminal is held to the decode cap only while it is decoded: afterwards it stores
@@ -2835,8 +2841,10 @@ fn audit_m28_a_restored_terminal_ends_a_transfer_where_the_live_one_did() {
     assert_eq!(trailer.bytes, [counted, 0]);
     // The second chunk took the count past the limit; the ending waits for ground.
     assert_eq!((trailer.abort_pending, trailer.apc), ([true, false], ApcState::Kitty));
-    assert_eq!(KITTY_TRAILER_LEN, 27);
-    for (at, byte) in [(16, 4u8), (17, 4), (18, 32), (19, b'X'), (KITTY_TRAILER_LEN - 1, 0xFF)] {
+    assert_eq!(KITTY_TRAILER_LEN, 30);
+    for (at, byte) in
+        [(16, 4u8), (17, 4), (18, 10), (18, 12 << 4), (19, 32), (21, 0x04), (22, b'X'), (KITTY_TRAILER_LEN - 1, 0xFF)]
+    {
         let mut bad = snap.clone();
         bad[library.len() + at] = byte;
         let (whole, nothing) = KittyTrailer::split(&bad);
@@ -2967,16 +2975,17 @@ fn audit7_kitty_offground_chains_alt_toggle_bitmask_delete_and_deccolm_disarm() 
     }
 
     // 3b. `wait_ground` with ONLY `abort_pending[0]` (no `placement_cap_pending`) must stop at
-    //     primary ground mid-slice (`[0m\x1b[?1049h`) BEFORE switching to alt screen.
+    //     ground on the very byte (`\`) that completes ST rather than consuming trailing text first.
     let mut vt_wg = restore_near_cap();
     vt_wg.feed(format!("\x1b_Ga=T,f=32,s=2,v=2,i=7,q=2,m=1;{}\x1b", "A".repeat(128)).as_bytes(), &mut Vec::new());
     assert_eq!(vt_wg.kitty_transfers_aborted(), 0);
-    vt_wg.feed(b"[0m\x1b[?1049h", &mut Vec::new());
-    assert_eq!(
-        vt_wg.kitty_transfers_aborted(),
-        1,
-        "wait_ground must stop at primary ground before \\x1b[?1049h switches to alt screen"
-    );
+    let mut slices = Vec::new();
+    vt_wg.feed_paced(b"\\HELLO", false, &mut Vec::new(), &mut |fed| {
+        slices.push(fed);
+        64
+    });
+    assert_eq!(vt_wg.kitty_transfers_aborted(), 1);
+    assert_eq!(slices, vec![0, 1, 5], "wait_ground must stop immediately at GROUND ('\\\\') before 'HELLO'");
 
     // 3c. Snapshot round-trip preserves alt-screen `abort_pending = [false, true]` and `[true, true]`.
     let make_screen_near_cap = |primary_bytes: u64, alt_bytes: u64, on_alt: bool| {
@@ -3038,11 +3047,12 @@ fn audit7_kitty_offground_chains_alt_toggle_bitmask_delete_and_deccolm_disarm() 
         vt.kitty_transfer_bytes()
     );
 
-    // 4b. Direct coverage of `KittyCmd` streaming parser states (header terminators, split slices).
+    // 4b. Direct coverage of `KittyCmd` streaming parser states (header terminators, passed-over
+    //     bytes, numeric keys, animation frames, malformed fail-closed, split slices, codec).
     let mut cmd = crate::engine::KittyCmd::default();
     assert!(cmd.is_final_transmit());
     cmd.feed(b"a=t\x1b\\");
-    assert!(cmd.is_final_transmit(), "non-graphic ESC terminator must not overwrite action");
+    assert!(cmd.is_final_transmit(), "ESC terminator must finish a=t without overwriting action");
     cmd.reset();
     cmd.feed(b"i=1;,m=1");
     assert!(cmd.is_final_transmit(), "semicolon must stop header parsing before payload");
@@ -3054,8 +3064,74 @@ fn audit7_kitty_offground_chains_alt_toggle_bitmask_delete_and_deccolm_disarm() 
     cmd.feed(b"z=-1,a=T,m=1,m=0;AAAA");
     assert!(cmd.is_final_transmit(), "negative z-index and m=1,m=0 with a=T must parse as final transmit");
     cmd.reset();
-    cmd.feed(b"xx,a=d");
-    assert!(cmd.is_final_transmit(), "malformed key without '=' must stop header parsing");
+    cmd.feed(b"a=116,m=00;AAAA");
+    assert!(cmd.is_final_transmit(), "numeric a=116 ('t') and m=00 must parse as final transmit");
+    cmd.reset();
+    cmd.feed(b"a=84,m=01;AAAA");
+    assert!(!cmd.is_final_transmit(), "numeric m=01 must parse as more=true");
+    cmd.reset();
+    cmd.feed(b"a=f,m=0;AAAA");
+    assert!(cmd.is_final_transmit(), "a=f animation frame final chunk must parse as final transmit");
+    cmd.reset();
+    cmd.feed(b"\xffa=p,i=1,q=2\x1b\\");
+    assert!(!cmd.is_final_transmit(), "passed-over 0xff before a=p must not misclassify as transmit");
+    cmd.reset();
+    cmd.feed(b" =1,a=p,i=1,q=2\x1b\\");
+    assert!(!cmd.is_final_transmit(), "unknown 1-byte space key before a=p must not hide a=p");
+    cmd.reset();
+    cmd.feed(b";=1,a=p");
+    assert!(cmd.is_final_transmit(), "leading semicolon in Key0 must stop header parsing before payload");
+    cmd.reset();
+    cmd.feed(b"a=p,xx=1,a=t\x1b\\");
+    assert!(
+        !cmd.is_final_transmit(),
+        "multi-byte key enters sticky ValueIgnored/KeyIgnored so trailing a=t is ignored"
+    );
+    cmd.reset();
+    cmd.feed(b"a=p,z=111111111111,a=t\x1b\\");
+    assert!(!cmd.is_final_transmit(), "overlong >11-byte value enters sticky ValIgnored so trailing a=t is ignored");
+    cmd.reset();
+    cmd.feed(b"a=p,a=000000000084\x1b\\");
+    assert!(!cmd.is_final_transmit(), "overlong >11-byte numeric a= enters ValIgnored without committing");
+    cmd.reset();
+    cmd.feed(b"a=p,=1,a=t;AAAA");
+    assert!(!cmd.is_final_transmit(), "empty key '=' enters sticky ValIgnored so trailing a=t is ignored");
+    cmd.reset();
+    cmd.feed(b"=1\x1b\\");
+    assert!(cmd.is_final_transmit(), "empty key '=' enters ValIgnored (not KeyIgnored) and keeps default a=t");
+    cmd.reset();
+    cmd.feed(b"xx=1\x1b\\");
+    assert!(cmd.is_final_transmit(), "KeyIgnored '=' enters ValIgnored and keeps default a=t at ST");
+    cmd.reset();
+    cmd.feed(b"xx=1,yy\x1b\\");
+    assert!(!cmd.is_final_transmit(), "ValIgnored ',' transitions to KeyIgnored, which fails closed at ST without '='");
+    cmd.reset();
+    cmd.feed(b"xx=1;,yy\x1b\\");
+    assert!(cmd.is_final_transmit(), "ValIgnored ';' enters Payload so trailing ',yy' is payload not KeyIgnored");
+    cmd.reset();
+    cmd.feed(b"a=t,xx=1;AAAA");
+    assert!(cmd.is_final_transmit(), "ValIgnored ending at ';' preserves previously committed a=t");
+    cmd.reset();
+    cmd.feed(b"a=t,xx;AAAA");
+    assert!(cmd.is_final_transmit(), "KeyIgnored ending at ';' preserves previously committed a=t");
+    // Fail-closed on malformed headers.
+    for bad in [
+        &b"xx\x1b\\"[..],
+        b",a=t",
+        b"a;AAAA",
+        b"a,m=0",
+        b"a\x1b\\",
+        b"a=;AAAA",
+        b"a=tx;AAAA",
+        b"a=10@;AAAA",
+        b"m=2;AAAA",
+        b"m=x;AAAA",
+        b"m=;AAAA",
+    ] {
+        cmd.reset();
+        cmd.feed(bad);
+        assert!(!cmd.is_final_transmit(), "malformed Kitty header {:?} must fail closed", String::from_utf8_lossy(bad));
+    }
     cmd.reset();
     cmd.feed(b"m=1");
     assert!(!cmd.is_final_transmit(), "m=1 continuation must not be classified as final transmit");
@@ -3064,11 +3140,27 @@ fn audit7_kitty_offground_chains_alt_toggle_bitmask_delete_and_deccolm_disarm() 
     assert!(!cmd.is_final_transmit());
     cmd.reset();
     assert!(cmd.is_final_transmit(), "reset must restore default final-transmit state");
-    for raw in 0u8..=31 {
-        let decoded = crate::engine::KittyCmd::decode(raw).expect("0..=31 must decode");
-        assert_eq!(decoded.encode(), raw, "KittyCmd bit packing round-trip failed for {raw}");
+    for hdr in 0u8..=9 {
+        for piece_len in [0u8, 1, 11] {
+            for flags in 0u8..=31 {
+                let acc: u16 = match (hdr, flags & 3) {
+                    (5, _) => 116,
+                    (6, _) => 1,
+                    (_, 3) => 1000,
+                    _ => 84,
+                };
+                let [lo, hi] = acc.to_le_bytes();
+                let raw = [hdr + piece_len * 16, flags, lo, hi];
+                let decoded = crate::engine::KittyCmd::decode(raw).expect("valid KittyCmd must decode");
+                assert_eq!(decoded.encode(), raw, "KittyCmd round-trip failed for {raw:?}");
+            }
+        }
     }
-    assert!(crate::engine::KittyCmd::decode(32).is_none(), "out-of-range KittyCmd byte must be rejected");
+    assert!(crate::engine::KittyCmd::decode([10, 0, 0, 0]).is_none());
+    assert!(crate::engine::KittyCmd::decode([12 << 4, 0, 0, 0]).is_none());
+    assert!(crate::engine::KittyCmd::decode([0, 32, 0, 0]).is_none());
+    let [lo, hi] = 1001u16.to_le_bytes();
+    assert!(crate::engine::KittyCmd::decode([0, 0, lo, hi]).is_none());
 
     // 5. `0x18` (CAN) under `wait_ground` returns `APC_END | GROUND` and must clear `ApcState::Kitty`,
     //    and `OSC_END` followed immediately by `G` must not enter `ApcState::Kitty`.
@@ -3094,4 +3186,220 @@ fn audit7_kitty_offground_chains_alt_toggle_bitmask_delete_and_deccolm_disarm() 
         !ev.contains(&VtEvent::EpochChanged),
         "mode 40 must be disarmed after DECCOLM reconcile so bare CSI ?3l does not reflow"
     );
+}
+
+/// Builds a valid RFC 1950 zlib stream that inflates to `uncompressed_len` zero bytes using fixed
+/// Huffman deflate (length=258, distance=1 back-references: ~13 bits per 258 zeros).
+fn zlib_zeros(uncompressed_len: usize) -> Vec<u8> {
+    fn put_bits(out: &mut Vec<u8>, acc: &mut u32, nbits: &mut u32, val: u32, count: u32) {
+        *acc |= val << *nbits;
+        *nbits += count;
+        while *nbits >= 8 {
+            out.push((*acc & 0xff) as u8);
+            *acc >>= 8;
+            *nbits -= 8;
+        }
+    }
+    let mut out = vec![0x78u8, 0x01]; // zlib header: CMF=0x78, FLG=0x01
+    let (mut acc, mut nbits) = (0u32, 0u32);
+    put_bits(&mut out, &mut acc, &mut nbits, 1, 1); // BFINAL = 1
+    put_bits(&mut out, &mut acc, &mut nbits, 1, 2); // BTYPE = 01 (fixed Huffman)
+    if uncompressed_len > 0 {
+        // Literal 0 -> 8-bit fixed code 00110000 reversed = 0x0c.
+        put_bits(&mut out, &mut acc, &mut nbits, 0x0c, 8);
+        let mut rem = uncompressed_len - 1;
+        while rem >= 258 {
+            // Length 258 = symbol 285 -> 8-bit fixed code 11000101 reversed = 0xa3; dist 1 = code 0 (5 bits).
+            put_bits(&mut out, &mut acc, &mut nbits, 0xa3, 8);
+            put_bits(&mut out, &mut acc, &mut nbits, 0, 5);
+            rem -= 258;
+        }
+        while rem > 0 {
+            put_bits(&mut out, &mut acc, &mut nbits, 0x0c, 8);
+            rem -= 1;
+        }
+    }
+    // End-of-block symbol 256 -> 7-bit fixed code 0000000.
+    put_bits(&mut out, &mut acc, &mut nbits, 0, 7);
+    if nbits > 0 {
+        out.push((acc & 0xff) as u8);
+    }
+    // Adler-32 of N zero bytes: s1 = 1, s2 = (1 + N) mod 65521.
+    let s1: u32 = 1;
+    let s2: u32 = (1u64 + uncompressed_len as u64).rem_euclid(65521) as u32;
+    let adler = (s2 << 16) | s1;
+    out.extend_from_slice(&adler.to_be_bytes());
+    out
+}
+
+/// Audit-8 Slice 1 regressions: B1 (`o=z` zlib bomb live allocator cap), B2 (passed-over bytes
+/// before `G` + SOS/PM ignore), H1 (`KittyCmd` differentials mid-transfer), H2 (compound 80-col
+/// `DECCOLM`), M1 (placement-cap hysteresis), M2 (mode 2026 preserved across snapshot restore),
+/// and L2 (off-ground `preserve_blink` preserves `DEFAULT_CURSOR_BLINK`).
+#[test]
+fn audit8_slice1_vt_kitty_zlib_passed_over_deccolm_hysteresis_and_restore_modes() {
+    // B1: Live allocator refuses 400 MiB `o=z` RGBA and PNG zlib bombs without RSS spike (both
+    // on fresh terminals and on terminals restored from a snapshot).
+    let tiny_zlib_b64 = base64_encode(&zlib_zeros(64));
+    let raw_bomb = format!("\x1b_Ga=t,f=32,s=10000,v=10000,i=1,o=z,q=2;{tiny_zlib_b64}\x1b\\");
+    let png_bomb_b64 = base64_encode(&zlib_zeros(160 << 20));
+    let png_bomb = format!("\x1b_Ga=t,f=100,i=2,o=z,q=2;{png_bomb_b64}\x1b\\");
+
+    let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(40, 5))).unwrap();
+    vt.feed(raw_bomb.as_bytes(), &mut Vec::new());
+    let (peak1, refused1) = vt.alloc_usage();
+    assert!(refused1 > 0, "400 MiB o=z RGBA allocation must be refused by live allocator");
+    assert!(peak1 < 128 << 20, "400 MiB o=z RGBA peak {peak1} exceeded live cap");
+    vt.feed(png_bomb.as_bytes(), &mut Vec::new());
+    let (peak2, refused2) = vt.alloc_usage();
+    assert!(refused2 > refused1, "160 MiB o=z PNG doubling must be refused by live allocator");
+    assert!(peak2 <= crate::engine::LIVE_TERMINAL_MAX_BYTES);
+    // Legitimate image still loads cleanly afterwards.
+    let px = kitty_px([11, 22, 33, 255]);
+    vt.feed(format!("\x1b_Ga=T,f=32,s=1,v=1,i=5,q=2,C=1;{px}\x1b\\").as_bytes(), &mut Vec::new());
+    assert_eq!(vt.placement_counts().get(&5), Some(&1));
+
+    // Restored terminal also keeps live allocator caps active (`set_live_caps`, never `usize::MAX`).
+    let snap = vt.export_snapshot(8 << 20).unwrap();
+    let mut restored = GhosttyEngine::new(GhosttyConfig::new(grid(40, 5))).unwrap();
+    restored.restore_snapshot(&snap).unwrap();
+    restored.feed(raw_bomb.as_bytes(), &mut Vec::new());
+    let (r_peak, r_refused) = restored.alloc_usage();
+    assert!(r_refused > 0, "restored terminal must keep live allocator cap active");
+    assert!(r_peak < 128 << 20, "restored terminal peak {r_peak} exceeded live cap");
+
+    // B2: Passed-over bytes (`0xff`, `0x98`) before `G` inside an APC, AND SOS (`\x1bX`) / PM
+    // (`\x1b^`) strings (which `libghostty-vt` executes as Kitty APCs too), must all enter
+    // `ApcState::Kitty` and accumulate transfer bytes (even split 1 byte per slice).
+    let mut vt_po = GhosttyEngine::new(GhosttyConfig::new(grid(40, 5))).unwrap();
+    vt_po.feed(format!("\x1bXGa=T,f=32,s=1,v=1,i=1,q=2,C=1;{px}\x1b\\").as_bytes(), &mut Vec::new());
+    assert_eq!(vt_po.placement_counts().get(&1), Some(&1), "libghostty-vt executes Kitty inside SOS");
+    vt_po.feed(b"\x1bXGa=t,m=1;AAAAAAAA\x1b\\", &mut Vec::new());
+    let after_sos = vt_po.kitty_transfer_bytes();
+    assert!(after_sos > 0, "SOS Kitty transfer must count toward kitty_transfer_bytes");
+    vt_po.feed(b"\x1b^Ga=t,m=1;AAAAAAAA\x1b\\", &mut Vec::new());
+    assert!(vt_po.kitty_transfer_bytes() > after_sos, "PM Kitty transfer must count toward kitty_transfer_bytes");
+    let before_po = vt_po.kitty_transfer_bytes();
+    vt_po.feed_paced(b"\x1b_\xff\x98Ga=T,f=32,s=2,v=2,i=3,q=2,m=1;AAAAAAAA\x1b\\", false, &mut Vec::new(), &mut |_| 1);
+    assert!(
+        vt_po.kitty_transfer_bytes() > before_po,
+        "passed-over bytes before 'G' must still enter ApcState::Kitty and accumulate transfer bytes"
+    );
+
+    // Crafted snapshot with `ApcState::Opened` mid-CSI + `\x9fG` must not panic on `cmd_offset > consumed`.
+    let mut vt_desync = GhosttyEngine::new(GhosttyConfig::new(grid(40, 5))).unwrap();
+    vt_desync.feed(b"\x1b[1", &mut Vec::new());
+    let mut bad_snap = vt_desync.export_snapshot(1 << 20).unwrap();
+    let apc_idx = bad_snap.len() - crate::engine::KITTY_TRAILER_LEN + 17;
+    bad_snap[apc_idx] = 1; // ApcState::Opened while library is in csi_param
+    let mut vt_desync2 = GhosttyEngine::new(GhosttyConfig::new(grid(40, 5))).unwrap();
+    vt_desync2.restore_snapshot(&bad_snap).unwrap();
+    vt_desync2.feed(b"\x9fG", &mut Vec::new());
+    // At-ground snapshot with forged `ApcState::Opened` must sanitize to `ApcState::Outside`.
+    let mut vt_gnd = GhosttyEngine::new(GhosttyConfig::new(grid(40, 5))).unwrap();
+    let mut gnd_snap = vt_gnd.export_snapshot(1 << 20).unwrap();
+    let gnd_apc_idx = gnd_snap.len() - crate::engine::KITTY_TRAILER_LEN + 17;
+    gnd_snap[gnd_apc_idx] = 1;
+    vt_gnd.restore_snapshot(&gnd_snap).unwrap();
+    vt_gnd.feed(b"G_NOT_KITTY", &mut Vec::new());
+    assert_eq!(vt_gnd.kitty_transfer_bytes(), 0, "at-ground restore must sanitize ApcState::Opened to Outside");
+
+    // H1: Header differentials (`0xff`, leading ` =1`, sticky `ValIgnored`/`KeyIgnored`, >11-byte
+    // value/numeric `a=`) must NOT reset an in-flight `m=1` transfer byte counter.
+    let mut vt_h1 = GhosttyEngine::new(GhosttyConfig::new(grid(40, 5))).unwrap();
+    vt_h1.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=1,q=2;{px}\x1b\\").as_bytes(), &mut Vec::new());
+    vt_h1.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=2,q=2;{px}\x1b\\").as_bytes(), &mut Vec::new());
+    vt_h1.feed(b"\x1b_Ga=T,f=32,s=2,v=2,i=3,q=2,m=1;AAAAAAAA\x1b\\", &mut Vec::new());
+    let mid = vt_h1.kitty_transfer_bytes();
+    assert!(mid > 0);
+    for bypass in [
+        &b"\x1b_G\xffa=p,i=1,q=2,C=1\x1b\\"[..],
+        b"\x1b_G =1,a=p,i=1,q=2,C=1\x1b\\",
+        b"\x1b_Ga=p,i=1,q=2,C=1,xx=1,a=t\x1b\\",
+        b"\x1b_Ga=p,i=1,q=2,C=1,z=111111111111,a=t\x1b\\",
+        b"\x1b_Ga=p,i=1,q=2,C=1,a=000000000084\x1b\\",
+        b"\x1b_G\xffa=d,d=I,i=2,q=2\x1b\\",
+        b"\x1b_G =1,a=d,d=I,i=1,q=2\x1b\\",
+    ] {
+        vt_h1.feed(bypass, &mut Vec::new());
+        assert!(
+            vt_h1.kitty_transfer_bytes() >= mid,
+            "H1 bypass {:?} reset in-flight transfer counter (was {mid}, now {})",
+            String::from_utf8_lossy(bypass),
+            vt_h1.kitty_transfer_bytes()
+        );
+    }
+
+    // H2: Compound `\x1b[?40;3h\x1b[?3l`, `\x1b[?40;3h\x1b[?3;40l` (80-col), `\x1b[?40;3h\x1b[?40l`
+    // (132-col), and split-feed `\x1b` + `[?40;3h\x1b[?3;40l` must all disarm mode 40 and emit
+    // `EpochChanged`.
+    for (cols, seqs) in [
+        (80u16, vec![&b"\x1b[?40;3h\x1b[?3l"[..]]),
+        (80, vec![&b"\x1b[?40;3h\x1b[?3;40l"[..]]),
+        (132, vec![&b"\x1b[?40;3h\x1b[?40l"[..]]),
+        (80, vec![&b"\x1b"[..], &b"[?40;3h\x1b[?3;40l"[..]]),
+    ] {
+        let mut vtc = GhosttyEngine::new(GhosttyConfig::new(grid(cols, 24))).unwrap();
+        let mut ev = Vec::new();
+        for s in seqs {
+            vtc.feed(s, &mut ev);
+        }
+        assert!(ev.contains(&VtEvent::EpochChanged), "H2 {cols}-col compound DECCOLM must emit EpochChanged: {ev:?}");
+        ev.clear();
+        vtc.feed(b"\x1b[?3h", &mut ev);
+        assert!(
+            !ev.contains(&VtEvent::EpochChanged),
+            "mode 40 must be disarmed after H2 {cols}-col DECCOLM so bare CSI ?3h does not resize"
+        );
+    }
+
+    // M1: Exactly MAX_IMAGE_PLACEMENTS (4096) does not evict; 4097 evicts with hysteresis to <= 3/4.
+    let mut vt_m1 = GhosttyEngine::new(GhosttyConfig::new(grid(40, 5))).unwrap();
+    let mut batch = Vec::new();
+    for id in 1..=(crate::MAX_IMAGE_PLACEMENTS as u32) {
+        use std::io::Write as _;
+        let _ = write!(batch, "\x1b_Ga=T,f=32,s=1,v=1,i={id},q=2,C=1;{px}\x1b\\");
+    }
+    vt_m1.feed(&batch, &mut Vec::new());
+    assert_eq!(vt_m1.placement_counts().values().sum::<usize>(), crate::MAX_IMAGE_PLACEMENTS);
+    let extra = format!("\x1b_Ga=T,f=32,s=1,v=1,i={},q=2,C=1;{px}\x1b\\", crate::MAX_IMAGE_PLACEMENTS as u32 + 1);
+    vt_m1.feed(extra.as_bytes(), &mut Vec::new());
+    let remaining: usize = vt_m1.placement_counts().values().sum();
+    assert!(
+        remaining <= crate::MAX_IMAGE_PLACEMENTS * 3 / 4,
+        "placement cap must evict with hysteresis to <= {} (got {remaining})",
+        crate::MAX_IMAGE_PLACEMENTS * 3 / 4
+    );
+
+    // M2: Snapshot restore preserves DEC mode 2026 (`sync_output_held`) for both zero and non-zero cell_px.
+    let mut vt_m2 = GhosttyEngine::new(GhosttyConfig::new(grid(40, 5))).unwrap();
+    vt_m2.feed(b"\x1b[?2026h", &mut Vec::new());
+    let snap_2026 = vt_m2.export_snapshot(1 << 20).unwrap();
+    for cell_px in [CellPx::default(), CellPx { width: 8, height: 16 }] {
+        let mut cfg = GhosttyConfig::new(grid(40, 5));
+        cfg.cell_px = cell_px;
+        let mut r = GhosttyEngine::new(cfg).unwrap();
+        r.restore_snapshot(&snap_2026).unwrap();
+        let mut rev = Vec::new();
+        r.feed(b"\x1b[?2026l", &mut rev);
+        assert!(
+            rev.contains(&VtEvent::SyncOutput(false)),
+            "restored mode 2026 must remain active until CSI ?2026l (cell_px={cell_px:?}): {rev:?}"
+        );
+    }
+
+    // L2: Off-ground restore with `cursor_defaults = Some((Block, false))` and active mode 12=true
+    // preserves mode 12=true AND keeps `DEFAULT_CURSOR_BLINK = false` so CSI 0 q resets to false.
+    let cfg_l2 = GhosttyConfig::new(grid(40, 5));
+    let mut vt_l2 = GhosttyEngine::new(cfg_l2.clone()).unwrap();
+    vt_l2.set_cursor_defaults(CursorShape::Block, false);
+    vt_l2.feed(b"\x1b[?12h\x1b[", &mut Vec::new()); // off-ground mid-CSI
+    assert!(!vt_l2.at_ground());
+    let snap_l2 = vt_l2.export_snapshot(1 << 20).unwrap();
+    let mut r_l2 = GhosttyEngine::new(cfg_l2).unwrap();
+    r_l2.set_cursor_defaults(CursorShape::Block, false);
+    r_l2.restore_snapshot(&snap_l2).unwrap();
+    assert!(r_l2.meta().cursor.blinking, "restored mode 12=true must be preserved off-ground");
+    r_l2.feed(b"0m\x1b[0 q", &mut Vec::new()); // finish CSI, then DECSCUSR 0 (reset to default)
+    assert!(!r_l2.meta().cursor.blinking, "CSI 0 q must restore DEFAULT_CURSOR_BLINK=false after off-ground restore");
 }

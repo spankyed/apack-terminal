@@ -21,7 +21,7 @@ use crate::image_store::{ImageStore, install_png_decoder};
 use crate::input::InputEncoders;
 
 #[cfg(test)]
-pub(crate) use alloc::{SNAPSHOT_DECODE_MAX_BYTES, live_allocators};
+pub(crate) use alloc::{LIVE_TERMINAL_MAX_BYTES, SNAPSHOT_DECODE_MAX_BYTES, live_allocators};
 #[cfg(test)]
 pub(crate) use callbacks::{escape_osc633_field, ffi_guard, sanitize_osc633_body};
 #[cfg(test)]
@@ -216,34 +216,66 @@ pub(crate) enum ApcState {
     Other,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum KittyKey {
-    A,
-    M,
-    Other,
+/// Bytes silently discarded inside `libghostty-vt`'s `apc_string` state (matching
+/// `crates/apack-os/src/image_sources/scan.rs`).
+#[inline]
+pub(super) const fn is_apc_passed_over(byte: u8) -> bool {
+    byte == 0x98 || byte >= 0x9e
 }
+
+/// Maximum token length retained by `libghostty-vt`'s Kitty graphics header parser (`PIECE_BYTES`).
+const KITTY_PIECE_MAX: u8 = 11;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum KittyHdr {
     #[default]
-    Key,
-    Eq(KittyKey),
-    Val(KittyKey),
+    Key0,
+    KeyA,
+    KeyM,
+    KeyOther,
+    KeyIgnored,
+    ValA,
+    ValM,
+    ValOther,
+    ValIgnored,
     Payload,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum KittyValState {
+    #[default]
+    Empty,
+    Char,
+    Num,
+    Bad,
+}
+
 /// Zero-allocation streaming parser for the current Kitty APC's `a=` (action) and `m=` (more)
-/// control keys, stopping at `;` or any non-graphic byte (`ESC`, `0x9c`, `CAN`, etc.).
+/// control keys, mirroring `libghostty-vt`'s `apc_string` passed-over bytes (`0x98 | 0x9e..=0xff`),
+/// `PIECE_BYTES = 11` token limit, sticky `KeyIgnored`/`ValIgnored` transitions, numeric/character
+/// values (`a=t|T|f|116|84|102`, `m=0|1`), and fail-closed handling on malformed headers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct KittyCmd {
     hdr: KittyHdr,
+    piece_len: u8,
+    val_state: KittyValState,
+    val_acc: u16,
     transmit: bool,
     more: bool,
+    refused: bool,
 }
 
 impl Default for KittyCmd {
     fn default() -> Self {
-        Self { hdr: KittyHdr::Key, transmit: true, more: false }
+        Self {
+            hdr: KittyHdr::Key0,
+            piece_len: 0,
+            val_state: KittyValState::Empty,
+            val_acc: 0,
+            transmit: true,
+            more: false,
+            refused: false,
+        }
     }
 }
 
@@ -257,61 +289,207 @@ impl KittyCmd {
             if self.hdr == KittyHdr::Payload {
                 break;
             }
-            if b == b';' || !b.is_ascii_graphic() {
+            if is_apc_passed_over(b) {
+                continue;
+            }
+            if matches!(b, 0x18 | 0x1a | 0x1b) || b >= 0x80 {
+                self.finish_current_val();
                 self.hdr = KittyHdr::Payload;
                 break;
             }
             match self.hdr {
-                KittyHdr::Key => {
-                    let key = match b {
-                        b'a' => KittyKey::A,
-                        b'm' => KittyKey::M,
-                        _ => KittyKey::Other,
-                    };
-                    self.hdr = KittyHdr::Eq(key);
-                }
-                KittyHdr::Eq(k) => self.hdr = if b == b'=' { KittyHdr::Val(k) } else { KittyHdr::Payload },
-                KittyHdr::Val(_) if b == b',' => self.hdr = KittyHdr::Key,
-                KittyHdr::Val(KittyKey::A) => self.transmit = matches!(b, b't' | b'T'),
-                KittyHdr::Val(KittyKey::M) => self.more = b != b'0',
-                KittyHdr::Val(KittyKey::Other) | KittyHdr::Payload => {}
+                KittyHdr::Key0 => match b {
+                    b';' => self.hdr = KittyHdr::Payload,
+                    b'=' => self.hdr = KittyHdr::ValIgnored,
+                    b',' => {
+                        self.refused = true;
+                        self.hdr = KittyHdr::Payload;
+                    }
+                    b'a' => self.hdr = KittyHdr::KeyA,
+                    b'm' => self.hdr = KittyHdr::KeyM,
+                    _ => self.hdr = KittyHdr::KeyOther,
+                },
+                KittyHdr::KeyA | KittyHdr::KeyM | KittyHdr::KeyOther => match b {
+                    b'=' => {
+                        self.piece_len = 0;
+                        self.val_state = KittyValState::Empty;
+                        self.val_acc = 0;
+                        self.hdr = match self.hdr {
+                            KittyHdr::KeyA => KittyHdr::ValA,
+                            KittyHdr::KeyM => KittyHdr::ValM,
+                            _ => KittyHdr::ValOther,
+                        };
+                    }
+                    b';' | b',' => {
+                        self.refused = true;
+                        self.hdr = KittyHdr::Payload;
+                    }
+                    _ => self.hdr = KittyHdr::KeyIgnored,
+                },
+                KittyHdr::KeyIgnored => match b {
+                    b'=' => self.hdr = KittyHdr::ValIgnored,
+                    b';' => self.hdr = KittyHdr::Payload,
+                    _ => {}
+                },
+                KittyHdr::ValA | KittyHdr::ValM => match b {
+                    b',' => {
+                        self.finish_current_val();
+                        self.piece_len = 0;
+                        self.hdr = KittyHdr::Key0;
+                    }
+                    b';' => {
+                        self.finish_current_val();
+                        self.piece_len = 0;
+                        self.hdr = KittyHdr::Payload;
+                    }
+                    _ if self.piece_len < KITTY_PIECE_MAX => {
+                        self.piece_len += 1;
+                        self.push_val_byte(b);
+                    }
+                    _ => {
+                        self.piece_len = 0;
+                        self.hdr = KittyHdr::ValIgnored;
+                    }
+                },
+                KittyHdr::ValOther => match b {
+                    b',' => {
+                        self.piece_len = 0;
+                        self.hdr = KittyHdr::Key0;
+                    }
+                    b';' => {
+                        self.piece_len = 0;
+                        self.hdr = KittyHdr::Payload;
+                    }
+                    _ if self.piece_len < KITTY_PIECE_MAX => self.piece_len += 1,
+                    _ => {
+                        self.piece_len = 0;
+                        self.hdr = KittyHdr::ValIgnored;
+                    }
+                },
+                KittyHdr::ValIgnored => match b {
+                    b',' => self.hdr = KittyHdr::KeyIgnored,
+                    b';' => self.hdr = KittyHdr::Payload,
+                    _ => {}
+                },
+                KittyHdr::Payload => {}
             }
         }
     }
 
-    pub(crate) fn is_final_transmit(self) -> bool {
-        self.transmit && !self.more
+    fn push_val_byte(&mut self, b: u8) {
+        match self.val_state {
+            KittyValState::Empty => {
+                if b.is_ascii_digit() {
+                    self.val_state = KittyValState::Num;
+                    self.val_acc = u16::from(b - b'0');
+                } else {
+                    self.val_state = KittyValState::Char;
+                    self.val_acc = u16::from(b);
+                }
+            }
+            KittyValState::Num if b.is_ascii_digit() => {
+                self.val_acc = self.val_acc.saturating_mul(10).saturating_add(u16::from(b - b'0')).min(1000);
+            }
+            KittyValState::Char | KittyValState::Num | KittyValState::Bad => {
+                self.val_state = KittyValState::Bad;
+            }
+        }
     }
 
-    pub(crate) fn encode(self) -> u8 {
+    fn finish_current_val(&mut self) {
+        match self.hdr {
+            KittyHdr::ValA => match self.val_state {
+                KittyValState::Char | KittyValState::Num => {
+                    // 'T' (84), 'f' (102), 't' (116)
+                    self.transmit = matches!(self.val_acc, 84 | 102 | 116);
+                }
+                KittyValState::Empty | KittyValState::Bad => self.refused = true,
+            },
+            KittyHdr::ValM => match self.val_state {
+                KittyValState::Num if self.val_acc <= 1 => {
+                    self.more = self.val_acc == 1;
+                }
+                KittyValState::Empty | KittyValState::Char | KittyValState::Num | KittyValState::Bad => {
+                    self.refused = true;
+                }
+            },
+            KittyHdr::KeyA | KittyHdr::KeyM | KittyHdr::KeyOther | KittyHdr::KeyIgnored => {
+                self.refused = true;
+            }
+            KittyHdr::Key0 | KittyHdr::ValOther | KittyHdr::ValIgnored | KittyHdr::Payload => {}
+        }
+    }
+
+    pub(crate) fn is_final_transmit(mut self) -> bool {
+        self.finish_current_val();
+        !self.refused && self.transmit && !self.more
+    }
+
+    pub(crate) fn encode(self) -> [u8; 4] {
         let hdr: u8 = match self.hdr {
-            KittyHdr::Key => 0,
-            KittyHdr::Eq(KittyKey::A) => 1,
-            KittyHdr::Eq(KittyKey::M) => 2,
-            KittyHdr::Eq(KittyKey::Other) => 3,
-            KittyHdr::Val(KittyKey::A) => 4,
-            KittyHdr::Val(KittyKey::M) => 5,
-            KittyHdr::Val(KittyKey::Other) => 6,
-            KittyHdr::Payload => 7,
+            KittyHdr::Key0 => 0,
+            KittyHdr::KeyA => 1,
+            KittyHdr::KeyM => 2,
+            KittyHdr::KeyOther => 3,
+            KittyHdr::KeyIgnored => 4,
+            KittyHdr::ValA => 5,
+            KittyHdr::ValM => 6,
+            KittyHdr::ValOther => 7,
+            KittyHdr::ValIgnored => 8,
+            KittyHdr::Payload => 9,
         };
-        hdr + u8::from(self.transmit) * 8 + u8::from(self.more) * 16
+        let vs: u8 = match self.val_state {
+            KittyValState::Empty => 0,
+            KittyValState::Char => 1,
+            KittyValState::Num => 2,
+            KittyValState::Bad => 3,
+        };
+        let state_byte = hdr + self.piece_len * 16;
+        let flags = vs + u8::from(self.transmit) * 4 + u8::from(self.more) * 8 + u8::from(self.refused) * 16;
+        let [lo, hi] = self.val_acc.to_le_bytes();
+        [state_byte, flags, lo, hi]
     }
 
-    pub(crate) fn decode(raw: u8) -> Option<Self> {
-        if raw > 31 {
+    pub(crate) fn decode(raw: [u8; 4]) -> Option<Self> {
+        let hdr = match raw[0] & 15 {
+            0 => KittyHdr::Key0,
+            1 => KittyHdr::KeyA,
+            2 => KittyHdr::KeyM,
+            3 => KittyHdr::KeyOther,
+            4 => KittyHdr::KeyIgnored,
+            5 => KittyHdr::ValA,
+            6 => KittyHdr::ValM,
+            7 => KittyHdr::ValOther,
+            8 => KittyHdr::ValIgnored,
+            9 => KittyHdr::Payload,
+            _ => return None,
+        };
+        let piece_len = raw[0] >> 4;
+        if piece_len > KITTY_PIECE_MAX {
             return None;
         }
-        let hdr = match raw & 7 {
-            0 => KittyHdr::Key,
-            1 => KittyHdr::Eq(KittyKey::A),
-            2 => KittyHdr::Eq(KittyKey::M),
-            3 => KittyHdr::Eq(KittyKey::Other),
-            4 => KittyHdr::Val(KittyKey::A),
-            5 => KittyHdr::Val(KittyKey::M),
-            6 => KittyHdr::Val(KittyKey::Other),
-            _ => KittyHdr::Payload,
+        if raw[1] > 31 {
+            return None;
+        }
+        let val_state = match raw[1] & 3 {
+            0 => KittyValState::Empty,
+            1 => KittyValState::Char,
+            2 => KittyValState::Num,
+            _ => KittyValState::Bad,
         };
-        Some(Self { hdr, transmit: (raw & 8) != 0, more: (raw & 16) != 0 })
+        let val_acc = u16::from_le_bytes([raw[2], raw[3]]);
+        if val_acc > 1000 {
+            return None;
+        }
+        Some(Self {
+            hdr,
+            piece_len,
+            val_state,
+            val_acc,
+            transmit: (raw[1] & 4) != 0,
+            more: (raw[1] & 8) != 0,
+            refused: (raw[1] & 16) != 0,
+        })
     }
 }
 
@@ -403,7 +581,7 @@ impl GhosttyEngine {
         install_png_decoder();
 
         let mut handle: sys::Terminal = std::ptr::null_mut();
-        let terminal_alloc = alloc::CappedAllocator::new(usize::MAX);
+        let terminal_alloc = alloc::CappedAllocator::for_live();
         // SAFETY: `handle` is a valid out-pointer; `terminal_alloc` outlives `handle` (kept in
         // `Self::alloc`, freed after `handle`, or dropped below only after `handle` is freed).
         let res = unsafe {
@@ -556,31 +734,40 @@ impl GhosttyEngine {
         let Some((lc, lr)) = live_cols.zip(live_rows) else {
             return false;
         };
-        if lc == self.size.cols.get() && lr == self.size.rows.get() {
+        let size_diverged = lc != self.size.cols.get() || lr != self.size.rows.get();
+        let allow_132 = crate::input::query_mode(self.handle, ALLOW_80_132_MODE);
+        if !size_diverged && !allow_132 {
             return false;
         }
-        // Disarm DEC mode 40 (`allow 80/132`) so a one-time `\x1b[?40h` does not leave subsequent
-        // `\x1b[?3h`/`\x1b[?3l` sequences resizing the grid repeatedly across slices.
-        crate::input::set_mode(self.handle, ALLOW_80_132_MODE, false);
-        // SAFETY: `self.handle` is live for `&mut self`; restore broker-authoritative geometry.
-        let res = unsafe {
-            sys::ghostty_terminal_resize(
-                self.handle,
-                self.size.cols.get(),
-                self.size.rows.get(),
-                u32::from(self.cell_px.width),
-                u32::from(self.cell_px.height),
-            )
-        };
-        let restore_events = self.callbacks.with_mut(|cb| std::mem::take(&mut cb.events));
-        for ev in restore_events {
-            if !matches!(ev, VtEvent::DeviceResponse(_)) {
-                post_events.push(ev);
-            }
+        // Always disarm DEC mode 40 (`allow 80/132`) even on same-width round-trips
+        // (`\x1b[?40;3h\x1b[?3l` on an 80-col terminal) so subsequent `\x1b[?3h`/`\x1b[?3l`
+        // sequences cannot keep reflowing scrollback across slices.
+        if allow_132 {
+            crate::input::set_mode(self.handle, ALLOW_80_132_MODE, false);
         }
-        let actual_cols = read_u16(self.handle, sys::TerminalData::COLS).unwrap_or(lc);
-        let actual_rows = read_u16(self.handle, sys::TerminalData::ROWS).unwrap_or(lr);
-        let committed = resolve_reconciled_size(res, self.size, actual_cols, actual_rows);
+        let committed = if size_diverged {
+            // SAFETY: `self.handle` is live for `&mut self`; restore broker-authoritative geometry.
+            let res = unsafe {
+                sys::ghostty_terminal_resize(
+                    self.handle,
+                    self.size.cols.get(),
+                    self.size.rows.get(),
+                    u32::from(self.cell_px.width),
+                    u32::from(self.cell_px.height),
+                )
+            };
+            let restore_events = self.callbacks.with_mut(|cb| std::mem::take(&mut cb.events));
+            for ev in restore_events {
+                if !matches!(ev, VtEvent::DeviceResponse(_)) {
+                    post_events.push(ev);
+                }
+            }
+            let actual_cols = read_u16(self.handle, sys::TerminalData::COLS).unwrap_or(lc);
+            let actual_rows = read_u16(self.handle, sys::TerminalData::ROWS).unwrap_or(lr);
+            resolve_reconciled_size(res, self.size, actual_cols, actual_rows)
+        } else {
+            self.size
+        };
         self.size = committed;
         self.alt_screen = query_alt_screen(self.handle);
         self.scrollback_lines = query_scrollback_rows(self.handle);
@@ -612,6 +799,12 @@ impl GhosttyEngine {
     #[cfg(test)]
     pub(crate) fn kitty_transfer_bytes(&self) -> u64 {
         self.kitty.bytes[usize::from(self.alt_screen)]
+    }
+
+    /// Allocator `(peak_bytes, refused_allocs)` for this live terminal.
+    #[cfg(test)]
+    pub(crate) fn alloc_usage(&self) -> (usize, u64) {
+        self.alloc.usage()
     }
 
     /// Kitty transfers ended for going past [`crate::KITTY_TRANSFER_MAX_BYTES`].
