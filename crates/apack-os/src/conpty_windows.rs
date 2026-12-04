@@ -221,12 +221,13 @@ fn pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
 /// `UpdateProcThreadAttribute` keeps pointers to the values it is given, which "must persist until the
 /// attribute list is destroyed using `DeleteProcThreadAttributeList`"
 /// (<https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute>).
-/// The pseudoconsole's value is the `HPCON` itself, and the job list is `jobs`, a boxed array whose
-/// address does not move with the struct and which is freed only after `Drop` has deleted the list.
+/// Both `storage` and `jobs` are held as raw heap pointers rather than `Vec`/`Box` fields so moving
+/// `Self` out of `new` or calling `as_ptr(&self)` never asserts unique `noalias` access over memory
+/// still referenced by the attribute list, and `Drop` deletes the list strictly before freeing them.
 struct AttributeList {
-    /// `usize`-aligned storage for the opaque list (a `Vec<u8>` would not be pointer-aligned).
-    storage: Vec<usize>,
-    jobs: Box<[HANDLE; 1]>,
+    /// `usize`-aligned heap storage for the opaque list (a `Vec<u8>` would not be pointer-aligned).
+    storage: *mut [usize],
+    jobs: *mut [HANDLE; 1],
     initialized: bool,
 }
 
@@ -239,13 +240,11 @@ impl AttributeList {
         if bytes == 0 {
             return Err(io::Error::last_os_error());
         }
-        let mut list = Self {
-            storage: vec![0usize; bytes.div_ceil(size_of::<usize>())],
-            jobs: Box::new([job]),
-            initialized: false,
-        };
-        // SAFETY: `storage` holds at least `bytes` bytes, pointer-aligned, and is not moved while the
-        // list lives (only the `Vec` header moves with `Self`).
+        let storage = Box::into_raw(vec![0usize; bytes.div_ceil(size_of::<usize>())].into_boxed_slice());
+        let jobs = Box::into_raw(Box::new([job]));
+        let mut list = Self { storage, jobs, initialized: false };
+        // SAFETY: `storage` holds at least `bytes` bytes, pointer-aligned, and is heap-allocated
+        // via `Box::into_raw` so moving `list` never moves or invalidates the buffer.
         if unsafe { InitializeProcThreadAttributeList(list.as_ptr(), ATTRIBUTES, 0, &mut bytes) } == 0 {
             return Err(io::Error::last_os_error());
         }
@@ -268,13 +267,14 @@ impl AttributeList {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: `PROC_THREAD_ATTRIBUTE_JOB_LIST` takes a pointer to an array of job handles and its
-        // size in bytes; `jobs` is boxed, so the pointer stays valid until `Drop` deletes the list.
+        // size in bytes; `jobs` is heap-allocated via `Box::into_raw` and stays valid until `Drop`
+        // deletes the list and then reclaims `jobs`.
         if unsafe {
             UpdateProcThreadAttribute(
                 list.as_ptr(),
                 0,
                 PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
-                list.jobs.as_ptr().cast(),
+                list.jobs.cast_const().cast(),
                 size_of::<[HANDLE; 1]>(),
                 std::ptr::null_mut(),
                 std::ptr::null(),
@@ -286,8 +286,8 @@ impl AttributeList {
         Ok(list)
     }
 
-    fn as_ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
-        self.storage.as_mut_ptr().cast()
+    fn as_ptr(&self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+        self.storage.cast()
     }
 }
 
@@ -295,15 +295,21 @@ impl Drop for AttributeList {
     fn drop(&mut self) {
         if self.initialized {
             // SAFETY: the list was initialized by `InitializeProcThreadAttributeList` and is deleted
-            // once, before `storage` and `jobs` are freed.
+            // once, strictly before `jobs` and `storage` are freed below.
             unsafe { DeleteProcThreadAttributeList(self.as_ptr()) };
         }
+        // SAFETY: `self.jobs` came from `Box::into_raw` in `AttributeList::new`, is uniquely owned
+        // here, and `DeleteProcThreadAttributeList` has already released the list's pointer to it.
+        unsafe { drop(Box::from_raw(self.jobs)) };
+        // SAFETY: `self.storage` came from `Box::into_raw` in `AttributeList::new`, is uniquely owned
+        // here, and `DeleteProcThreadAttributeList` has already finished using the buffer.
+        unsafe { drop(Box::from_raw(self.storage)) };
     }
 }
 
 /// What `CreateProcessW` is given, each buffer NUL-terminated as it requires.
 struct Launch {
-    application: Vec<u16>,
+    application: Option<Vec<u16>>,
     command_line: Vec<u16>,
     environment: Vec<u16>,
     current_directory: Option<Vec<u16>>,
@@ -315,7 +321,7 @@ impl Launch {
         Ok(Self {
             application,
             command_line,
-            environment: environment_block(cmd),
+            environment: environment_block(cmd)?,
             current_directory: current_directory(cmd),
         })
     }
@@ -324,7 +330,7 @@ impl Launch {
 /// Creates the child attached to `console` and already inside `job`, returning its process handle and
 /// PID. Fails, creating nothing, when the job cannot be assigned.
 fn create_in_job(launch: &mut Launch, console: &PseudoConsole, job: HANDLE) -> io::Result<(OwnedHandle, u32)> {
-    let mut attributes = AttributeList::new(console.handle, job)?;
+    let attributes = AttributeList::new(console.handle, job)?;
     // SAFETY: an all-zero `STARTUPINFOEXW` is a valid empty value; the fields set below are the only
     // ones read.
     let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
@@ -338,14 +344,15 @@ fn create_in_job(launch: &mut Launch, console: &PseudoConsole, job: HANDLE) -> i
     startup.lpAttributeList = attributes.as_ptr();
     // SAFETY: an all-zero `PROCESS_INFORMATION` is a valid out-value.
     let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    let application = launch.application.as_ref().map_or(std::ptr::null(), Vec::as_ptr);
     let current_directory = launch.current_directory.as_ref().map_or(std::ptr::null(), |dir| dir.as_ptr());
-    // SAFETY: every buffer is NUL-terminated (the environment double-NUL-terminated, as
+    // SAFETY: every non-null buffer is NUL-terminated (the environment double-NUL-terminated, as
     // `CREATE_UNICODE_ENVIRONMENT` requires) and outlives the call; `command_line` is mutable as
     // `CreateProcessW` requires; `startup` carries an initialized attribute list that outlives the call;
     // `bInheritHandles` is FALSE, so no handle of the broker reaches the child.
     let created = unsafe {
         CreateProcessW(
-            launch.application.as_ptr(),
+            application,
             launch.command_line.as_mut_ptr(),
             std::ptr::null(),
             std::ptr::null(),
@@ -543,15 +550,44 @@ impl ChildKiller for ConPtyKiller {
     }
 }
 
-/// The program to run and the full command line, as `portable-pty`'s `CommandBuilder::cmdline` built
-/// them: the default program is `%ComSpec%` (else `cmd.exe`); a named one is looked for on the child's
-/// `PATH` with its `PATHEXT` extensions; each argument is quoted by [`append_quoted`].
-fn command_line(cmd: &CommandBuilder) -> io::Result<(Vec<u16>, Vec<u16>)> {
+/// Resolves the default shell when `CommandBuilder` has no explicit program: `%ComSpec%`, then
+/// `%SystemRoot%\System32\cmd.exe`, falling back to bare `"cmd.exe"`.
+fn default_shell(cmd: &CommandBuilder) -> std::ffi::OsString {
+    if let Some(comspec) = cmd.get_env("ComSpec") {
+        return comspec.to_owned();
+    }
+    if let Some(root) = cmd.get_env("SystemRoot") {
+        return PathBuf::from(root).join("System32").join("cmd.exe").into_os_string();
+    }
+    std::ffi::OsString::from("cmd.exe")
+}
+
+/// The resolved program (if found as a regular file) and the full command line: the default program
+/// is `%ComSpec%` (else `%SystemRoot%\System32\cmd.exe`, else `"cmd.exe"`); a named one is looked
+/// for on the child's `PATH` with its `PATHEXT` extensions (files only, never directories); each
+/// argument is quoted by [`append_quoted`]. Unresolved bare names leave `application` as `None` so
+/// `CreateProcessW` gets a null `lpApplicationName` instead of a bare name.
+fn command_line(cmd: &CommandBuilder) -> io::Result<(Option<Vec<u16>>, Vec<u16>)> {
     let argv = cmd.get_argv();
-    let exe: std::ffi::OsString = match argv.first() {
-        None => cmd.get_env("ComSpec").unwrap_or(OsStr::new("cmd.exe")).to_owned(),
-        Some(program) => search_path(cmd, program),
+    let (application, exe) = match argv.first() {
+        None => {
+            let prog = default_shell(cmd);
+            let resolved = (Path::new(&prog).is_absolute() && Path::new(&prog).is_file()).then(|| prog.clone());
+            (resolved, prog)
+        }
+        Some(program) => {
+            if program.encode_wide().any(|unit| unit == 0) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("program {program:?} contains a NUL")));
+            }
+            match search_path(cmd, program) {
+                Some(found) => (Some(found.clone()), found),
+                None => (None, program.to_owned()),
+            }
+        }
     };
+    if exe.encode_wide().any(|unit| unit == 0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("program {exe:?} contains a NUL")));
+    }
     let mut line = Vec::new();
     append_quoted(&exe, &mut line);
     for arg in argv.iter().skip(1) {
@@ -562,31 +598,36 @@ fn command_line(cmd: &CommandBuilder) -> io::Result<(Vec<u16>, Vec<u16>)> {
         append_quoted(arg, &mut line);
     }
     line.push(0);
-    Ok((to_wide_nul(&exe), line))
+    Ok((application.as_deref().map(to_wide_nul), line))
 }
 
-/// `portable-pty`'s program search, kept as it was: the name as given in each `PATH` directory, then
-/// with each `PATHEXT` extension replacing its own; the bare name when nothing matches.
-fn search_path(cmd: &CommandBuilder, exe: &OsStr) -> std::ffi::OsString {
-    if let Some(path) = cmd.get_env("PATH") {
-        let extensions = cmd.get_env("PATHEXT").unwrap_or(OsStr::new(".EXE"));
-        for dir in std::env::split_paths(path) {
-            let candidate = dir.join(exe);
-            if candidate.exists() {
-                return candidate.into_os_string();
-            }
-            for ext in std::env::split_paths(extensions) {
-                let Some(ext) = ext.to_str().and_then(|e| e.strip_prefix('.')) else {
-                    continue;
-                };
-                let with_ext = dir.join(exe).with_extension(ext);
-                if with_ext.exists() {
-                    return with_ext.into_os_string();
-                }
+/// Program search across `PATH` + `PATHEXT`: matches regular files only (`is_file()`, skipping
+/// directories and empty `PATH` segments) and returns `None` when nothing matches.
+fn search_path(cmd: &CommandBuilder, exe: &OsStr) -> Option<std::ffi::OsString> {
+    if Path::new(exe).is_absolute() {
+        return Path::new(exe).is_file().then(|| exe.to_owned());
+    }
+    let path = cmd.get_env("PATH")?;
+    let extensions = cmd.get_env("PATHEXT").unwrap_or(OsStr::new(".EXE"));
+    for dir in std::env::split_paths(path) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join(exe);
+        if candidate.is_file() {
+            return Some(candidate.into_os_string());
+        }
+        for ext in std::env::split_paths(extensions) {
+            let Some(ext) = ext.to_str().and_then(|e| e.strip_prefix('.')) else {
+                continue;
+            };
+            let with_ext = dir.join(exe).with_extension(ext);
+            if with_ext.is_file() {
+                return Some(with_ext.into_os_string());
             }
         }
     }
-    exe.to_owned()
+    None
 }
 
 /// Appends `arg` quoted for `CommandLineToArgvW` / the MSVC runtime, exactly as `portable-pty` did
@@ -627,11 +668,23 @@ fn append_quoted(arg: &OsStr, line: &mut Vec<u16>) {
 
 /// The child's environment block: `CommandBuilder`'s full environment (the process's, merged with the
 /// registry's as `portable-pty` does), in its case-insensitive key order, each `KEY=VALUE` NUL-terminated,
-/// and the block terminated by one more NUL. A variable whose name or value is not valid Unicode cannot be
-/// read back out of `CommandBuilder` and is left out.
-fn environment_block(cmd: &CommandBuilder) -> Vec<u16> {
+/// and the block terminated by one more NUL. Rejects empty keys, interior NULs in keys or values,
+/// and `'='` after byte 0 of a key (preserving Windows per-drive `=C:` hidden variables).
+fn environment_block(cmd: &CommandBuilder) -> io::Result<Vec<u16>> {
     let mut block = Vec::new();
     for (key, value) in cmd.iter_full_env_as_str() {
+        if key.is_empty() || key == "=" || key.contains('\0') || key.as_bytes()[1..].contains(&b'=') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("environment variable name {key:?} is invalid"),
+            ));
+        }
+        if value.contains('\0') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("environment variable {key:?} value contains a NUL"),
+            ));
+        }
         block.extend(key.encode_utf16());
         block.push(u16::from(b'='));
         block.extend(value.encode_utf16());
@@ -642,7 +695,7 @@ fn environment_block(cmd: &CommandBuilder) -> Vec<u16> {
         block.push(0);
     }
     block.push(0);
-    block
+    Ok(block)
 }
 
 /// The child's working directory as `portable-pty` chose it: the configured one if it is a directory,
@@ -696,23 +749,86 @@ mod tests {
         cmd.arg("/C");
         cmd.arg("echo two words");
         let (exe, line) = command_line(&cmd).expect("command line");
+        let exe = exe.expect("cmd.exe resolves on PATH");
         let exe = String::from_utf16(&exe[..exe.len() - 1]).expect("exe");
         assert!(exe.to_ascii_lowercase().ends_with("cmd.exe"), "unexpected program: {exe}");
         let line = String::from_utf16(&line).expect("line");
         assert!(line.ends_with(" /C \"echo two words\"\0"), "unexpected command line: {line:?}");
 
+        let missing_prog = CommandBuilder::new("apack-no-such-program");
+        let (app, missing_line) = command_line(&missing_prog).expect("unresolved bare program");
+        assert!(app.is_none(), "unresolved bare program must pass null lpApplicationName");
+        assert_eq!(String::from_utf16(&missing_line).expect("line"), "apack-no-such-program\0");
+
+        // Default shell: ComSpec -> SystemRoot\System32\cmd.exe -> bare cmd.exe (application: None).
+        let system_root = std::env::var_os("SystemRoot").expect("SystemRoot");
+        let sys_cmd = PathBuf::from(&system_root).join("System32").join("cmd.exe");
+        let mut def_comspec = CommandBuilder::new_default_prog();
+        def_comspec.env_clear();
+        def_comspec.env("ComSpec", &sys_cmd);
+        let (app, _) = command_line(&def_comspec).expect("ComSpec");
+        assert_eq!(
+            String::from_utf16(&app.as_ref().expect("resolved ComSpec")[..app.as_ref().unwrap().len() - 1]).unwrap(),
+            sys_cmd.to_string_lossy()
+        );
+        let mut def_sysroot = CommandBuilder::new_default_prog();
+        def_sysroot.env_clear();
+        def_sysroot.env("SystemRoot", &system_root);
+        let (app, _) = command_line(&def_sysroot).expect("SystemRoot");
+        assert_eq!(
+            String::from_utf16(&app.as_ref().expect("resolved SystemRoot")[..app.as_ref().unwrap().len() - 1]).unwrap(),
+            sys_cmd.to_string_lossy()
+        );
+        let mut def_bare = CommandBuilder::new_default_prog();
+        def_bare.env_clear();
+        let cwd_decoy = tempfile::tempdir().expect("tempdir");
+        std::fs::write(cwd_decoy.path().join("cmd.exe"), b"decoy").expect("plant cwd cmd.exe");
+        std::env::set_current_dir(cwd_decoy.path()).expect("chdir");
+        let (app, bare_line) = command_line(&def_bare).expect("bare default");
+        assert!(app.is_none(), "bare fallback cmd.exe must leave application None even if ./cmd.exe exists");
+        assert_eq!(String::from_utf16(&bare_line).expect("bare"), "cmd.exe\0");
+
         let mut bad = CommandBuilder::new("cmd.exe");
         bad.arg("nul\0inside");
-        assert_eq!(command_line(&bad).map(|_| ()).expect_err("NUL").kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(command_line(&bad).map(|_| ()).expect_err("NUL arg").kind(), io::ErrorKind::InvalidInput);
+        let bad_exe = CommandBuilder::new("cmd\0.exe");
+        assert_eq!(command_line(&bad_exe).map(|_| ()).expect_err("NUL exe").kind(), io::ErrorKind::InvalidInput);
+        let bad_ext_exe = CommandBuilder::new("cmd.\0evil");
+        assert_eq!(
+            command_line(&bad_ext_exe).map(|_| ()).expect_err("NUL stripped by with_extension").kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let mut bad_comspec = CommandBuilder::new_default_prog();
+        bad_comspec.env_clear();
+        bad_comspec.env("ComSpec", "cmd\0.exe");
+        assert_eq!(
+            command_line(&bad_comspec).map(|_| ()).expect_err("NUL ComSpec").kind(),
+            io::ErrorKind::InvalidInput
+        );
 
         let mut env_cmd = CommandBuilder::new("cmd.exe");
         env_cmd.env_clear();
-        assert_eq!(environment_block(&env_cmd), vec![0, 0], "an empty block is two NULs");
+        assert_eq!(environment_block(&env_cmd).expect("empty"), vec![0, 0], "an empty block is two NULs");
         env_cmd.env("B_VAR", "2");
         env_cmd.env("a_var", "1");
         env_cmd.env("A_VAR", "one");
-        let block = String::from_utf16(&environment_block(&env_cmd)).expect("block");
-        assert_eq!(block, "A_VAR=one\0B_VAR=2\0\0", "case-insensitive keys, last write wins, sorted, double NUL");
+        env_cmd.env("=C:", r"C:\");
+        let block = String::from_utf16(&environment_block(&env_cmd).expect("block")).expect("utf-16");
+        assert_eq!(
+            block, "=C:=C:\\\0A_VAR=one\0B_VAR=2\0\0",
+            "case-insensitive keys, drive vars kept, last write wins, sorted, double NUL"
+        );
+
+        for (k, v) in [("", "v"), ("=", "v"), ("A\0B", "v"), ("A=B", "v"), ("OK", "v\0x")] {
+            let mut bad_env = CommandBuilder::new("cmd.exe");
+            bad_env.env_clear();
+            bad_env.env(k, v);
+            assert_eq!(
+                environment_block(&bad_env).expect_err("invalid env").kind(),
+                io::ErrorKind::InvalidInput,
+                "must reject ({k:?}, {v:?})"
+            );
+        }
 
         let dir = std::env::temp_dir();
         let mut cwd_cmd = CommandBuilder::new("cmd.exe");
@@ -736,20 +852,48 @@ mod tests {
     }
 
     #[test]
-    fn program_search_tries_pathext_and_falls_back_to_the_bare_name() {
+    fn program_search_tries_pathext_skips_directories_and_returns_none_when_missing() {
         let system =
             std::env::var_os("SystemRoot").map(|root| PathBuf::from(root).join("System32")).expect("SystemRoot");
         let mut cmd = CommandBuilder::new("cmd");
         cmd.env_clear();
         cmd.env("PATH", &system);
         cmd.env("PATHEXT", ".COM;.EXE");
-        let found = search_path(&cmd, OsStr::new("cmd"));
+        let found = search_path(&cmd, OsStr::new("cmd")).expect("cmd resolves through PATHEXT");
         // The extension is appended as `PATHEXT` spells it (the file system ignores its case).
         assert_eq!(PathBuf::from(&found), system.join("cmd.EXE"), "`cmd` must resolve through PATHEXT");
-        assert_eq!(search_path(&cmd, OsStr::new("apack-no-such-program")), OsStr::new("apack-no-such-program"));
+        assert_eq!(search_path(&cmd, OsStr::new("apack-no-such-program")), None);
+
+        // Absolute paths resolve only when they point to a regular file, even without PATH.
         let mut no_path = CommandBuilder::new("cmd");
         no_path.env_clear();
-        assert_eq!(search_path(&no_path, OsStr::new("cmd")), OsStr::new("cmd"), "no PATH, no search");
+        assert_eq!(search_path(&no_path, OsStr::new("cmd")), None, "no PATH, no search");
+        let abs_cmd = system.join("cmd.exe");
+        assert_eq!(search_path(&no_path, abs_cmd.as_os_str()), Some(abs_cmd.into_os_string()));
+        assert_eq!(search_path(&no_path, system.as_os_str()), None, "directory is not a runnable file");
+        assert_eq!(search_path(&no_path, OsStr::new(r"C:\apack-definitely-missing.exe")), None);
+
+        // Directories matching exact or PATHEXT names on PATH must be skipped in favor of real files,
+        // and empty PATH segments must not resolve from CWD.
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir_fake = root.path().join("fake");
+        let dir_real = root.path().join("real");
+        let dir_cwd = root.path().join("cwd");
+        std::fs::create_dir_all(dir_fake.join("tool")).expect("mkdir tool");
+        std::fs::create_dir_all(dir_fake.join("tool.EXE")).expect("mkdir tool.EXE");
+        std::fs::create_dir_all(&dir_real).expect("mkdir real");
+        std::fs::create_dir_all(&dir_cwd).expect("mkdir cwd");
+        let real_tool = dir_real.join("tool.EXE");
+        std::fs::write(&real_tool, b"stub").expect("write real tool");
+        std::fs::write(dir_cwd.join("cwdtool.EXE"), b"stub").expect("write cwd tool");
+        std::env::set_current_dir(&dir_cwd).expect("chdir");
+
+        let mut skip_cmd = CommandBuilder::new("tool");
+        skip_cmd.env_clear();
+        skip_cmd.env("PATH", format!(";{};{}", dir_fake.display(), dir_real.display()));
+        skip_cmd.env("PATHEXT", ".EXE");
+        assert_eq!(search_path(&skip_cmd, OsStr::new("tool")), Some(real_tool.into_os_string()));
+        assert_eq!(search_path(&skip_cmd, OsStr::new("cwdtool")), None, "empty PATH segment must not search CWD");
     }
 
     /// A relative working directory is made absolute against the broker's own, as before.

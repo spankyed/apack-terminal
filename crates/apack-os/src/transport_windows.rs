@@ -265,10 +265,13 @@ fn busy_timeout(path: &str, timeout: Duration) -> io::Error {
     )
 }
 
-/// Hands an opened client pipe handle to `interprocess`.
+/// Hands an opened client pipe handle to `interprocess`, calling `assume_flushed()` to clear
+/// `TryFrom<OwnedHandle>`'s initial `NeedsFlushVal::Once` (matching `PipeStream::connect()`) so
+/// dropping an unwritten client pipe does not leak into `interprocess`'s background linger pool.
 fn wrap_client_handle(handle: OwnedHandle) -> io::Result<Stream> {
     let pipe = interprocess::os::windows::named_pipe::local_socket::Stream::try_from(handle)
         .map_err(|err| io::Error::other(format!("wrapping client pipe handle: {err}")))?;
+    pipe.inner().assume_flushed();
     Ok(Stream::NamedPipe(pipe))
 }
 
@@ -935,6 +938,35 @@ mod tests {
         assert!(!let_go(&idle_server, || {}));
         assert!(hang_up(&idle_server));
         assert!(!hang_up(&idle_server));
+
+        // Audit-8 L6: `wrap_client_handle` calls `assume_flushed()` to clear `TryFrom<OwnedHandle>`'s
+        // initial `NeedsFlushVal::Once`. Verify by writing a byte directly to the raw client handle
+        // before wrapping, keeping the server silent for 500 ms, and confirming `pipe.inner().flush()`
+        // returns immediately instead of blocking in `FlushFileBuffers`.
+        let flush_name = format!(r"\\.\pipe\apack-v2-os-client-flush-{}", std::process::id());
+        let flush_listener = ListenerOptions::new()
+            .name(flush_name.clone().to_fs_name::<GenericFilePath>().expect("flush pipe name"))
+            .security_descriptor(crate::security::owner_only_security_descriptor().expect("owner descriptor"))
+            .create_sync()
+            .expect("create flush pipe");
+        let open_flush = flush_name.clone();
+        let raw_client_th = std::thread::spawn(move || {
+            std::fs::OpenOptions::new().read(true).write(true).open(&open_flush).expect("open raw client pipe")
+        });
+        let silent_server = flush_listener.accept().expect("accept silent server");
+        let mut raw_file = raw_client_th.join().expect("join raw client");
+        raw_file.write_all(b"x").expect("write raw byte before wrap");
+        let Stream::NamedPipe(wrapped) = wrap_client_handle(OwnedHandle::from(raw_file)).expect("wrap client");
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            drop(silent_server);
+        });
+        let flush_start = std::time::Instant::now();
+        wrapped.inner().flush().expect("assume_flushed skips FlushFileBuffers");
+        let elapsed = flush_start.elapsed();
+        drop(wrapped);
+        releaser.join().expect("join releaser");
+        assert!(elapsed < Duration::from_millis(250), "flush blocked for {elapsed:?}; assume_flushed missing?");
     }
 
     #[test]

@@ -147,6 +147,8 @@ pub struct WalWriter {
     config: WalConfig,
     registry: RecordingRegistry,
     closed: Vec<ClosedSegment>,
+    /// Total byte size of `closed` segments (maintained in $O(1)$ across open/seal/evict).
+    closed_bytes: u64,
     active: Option<ActiveSegment>,
     /// Blobs written since the latest keyframe and still on screen as the broker last said
     /// ([`Self::retain_live_blobs`]), protected from GC until the next rollover keyframe.
@@ -366,21 +368,27 @@ impl WalWriter {
             }
         }
 
+        let (blob_files, blob_bytes) = scan_blob_files(&dir)?;
+        if let Some(act) = active.as_mut() {
+            act.referenced_blobs =
+                cap_keyframe_blobs_with(&blob_files, config.live_blob_cap(), std::mem::take(&mut act.referenced_blobs));
+        }
         let mut keyframe_refs = HashMap::new();
         for refs in closed.iter().map(|s| &s.referenced_blobs).chain(active.as_ref().map(|a| &a.referenced_blobs)) {
             for &hash in refs {
                 *keyframe_refs.entry(hash).or_insert(0) += 1;
             }
         }
-        let (blob_files, blob_bytes) = scan_blob_files(&dir)?;
+        let closed_bytes = closed.iter().fold(0u64, |acc, s| acc.saturating_add(s.size_bytes));
 
-        Ok(Self {
+        let mut writer = Self {
             dir,
             meta,
             config,
             claim,
             registry,
             closed,
+            closed_bytes,
             active,
             pending_blobs: BTreeSet::new(),
             keyframe_refs,
@@ -393,7 +401,9 @@ impl WalWriter {
             overflow_dropped: 0,
             encode_buf: Vec::new(),
             _dir_lock: dir_lock,
-        })
+        };
+        writer.evict_to_budget()?;
+        Ok(writer)
     }
 
     /// Returns the recording directory path.
@@ -428,8 +438,7 @@ impl WalWriter {
 
     /// Returns aggregate byte size across all retained segments (closed + active).
     pub fn total_segment_bytes(&self) -> u64 {
-        let closed_bytes: u64 = self.closed.iter().map(|s| s.size_bytes).sum();
-        closed_bytes.saturating_add(self.active.as_ref().map_or(0, |a| a.size_bytes))
+        self.closed_bytes.saturating_add(self.active.as_ref().map_or(0, |a| a.size_bytes))
     }
 
     /// Persists an immutable image blob under `<dir>/blobs/` and pins its hash as live until
@@ -443,7 +452,12 @@ impl WalWriter {
         let hash = hash_blob(bytes);
         let len = bytes.len() as u64;
         let on_disk = self.blob_files.get(&hash).is_some_and(|files| files.iter().any(|&(e, _)| e == encoding));
-        let adds = if on_disk && self.is_unevictable(hash) { 0 } else { len };
+        let new_file_bytes = if on_disk { 0 } else { len };
+        let adds = if self.is_unevictable(hash) {
+            new_file_bytes
+        } else {
+            self.blob_hash_bytes(hash).saturating_add(new_file_bytes)
+        };
         if self.unevictable_blob_bytes().saturating_add(adds) > self.config.live_blob_cap() {
             return Err(WalError::LimitExceeded(LIVE_BLOB_REFUSAL));
         }
@@ -482,6 +496,17 @@ impl WalWriter {
     /// and still on screen, or referenced by the latest keyframe.
     fn is_unevictable(&self, hash: BlobHash) -> bool {
         self.pending_blobs.contains(&hash) || self.active.as_ref().is_some_and(|a| a.referenced_blobs.contains(&hash))
+    }
+
+    /// Total accounted on-disk bytes across all encodings of `hash`.
+    fn blob_hash_bytes(&self, hash: BlobHash) -> u64 {
+        blob_hash_bytes_in(&self.blob_files, hash)
+    }
+
+    /// Caps the blob hashes pinned by a new active keyframe so their accounted on-disk size never
+    /// exceeds [`WalConfig::live_blob_cap`].
+    fn cap_keyframe_blobs(&self, raw_refs: BTreeSet<BlobHash>) -> BTreeSet<BlobHash> {
+        cap_keyframe_blobs_with(&self.blob_files, self.config.live_blob_cap(), raw_refs)
     }
 
     /// Bytes of the blob files evicting history cannot free ([`Self::is_unevictable`]).
@@ -587,6 +612,10 @@ impl WalWriter {
         self.next_segment_id = next_id;
         let mut hasher = Sha256::new();
         hasher.update(&encoded_kf);
+        let referenced_blobs = self.cap_keyframe_blobs(keyframe.referenced_blobs());
+        for &hash in &referenced_blobs {
+            *self.keyframe_refs.entry(hash).or_insert(0) += 1;
+        }
         self.active = Some(ActiveSegment {
             id: seg_id,
             path,
@@ -596,11 +625,8 @@ impl WalWriter {
             last_ms: at_ms,
             record_count: 1,
             hasher,
-            referenced_blobs: keyframe.referenced_blobs(),
+            referenced_blobs,
         });
-        for &hash in &keyframe.referenced_blobs() {
-            *self.keyframe_refs.entry(hash).or_insert(0) += 1;
-        }
         // The newly captured keyframe now reflects the authoritative live image set; clear staged pins.
         self.pending_blobs.clear();
         self.non_ground_run = 0;
@@ -694,8 +720,10 @@ impl WalWriter {
             if hit_hard_cap {
                 self.overflow_dropped = self.overflow_dropped.saturating_add(shed_bytes);
                 let _ = self.flush_pending_gaps(at_ms, max_file_bytes)?;
+                self.evict_to_budget()?;
                 return Ok(RolloverHint::NeedKeyframe);
             }
+            self.evict_to_budget()?;
         }
 
         let needs_rollover = vt_at_ground
@@ -795,10 +823,12 @@ impl WalWriter {
         let _ = sync_dir(&self.dir);
 
         let sealed = self.active.take().expect("checked Some above");
+        let sealed_bytes = sealed.size_bytes.saturating_add(encoded_footer.len() as u64);
+        self.closed_bytes = self.closed_bytes.saturating_add(sealed_bytes);
         self.closed.push(ClosedSegment {
             id: sealed.id,
             path: sealed.path,
-            size_bytes: sealed.size_bytes.saturating_add(encoded_footer.len() as u64),
+            size_bytes: sealed_bytes,
             referenced_blobs: sealed.referenced_blobs,
         });
         Ok(())
@@ -809,20 +839,18 @@ impl WalWriter {
     /// large image blob immediately credits the budget without cascading through unrelated segments.
     /// Stops at the first pinned segment, so it never leaves a hole in the timeline.
     pub fn evict_to_budget(&mut self) -> Result<EvictionReport, WalError> {
-        let mut report = EvictionReport::default();
-        let canonical = self.claim.canonical_dir().to_path_buf();
-        report.swept_blobs = self.sweep_blobs();
-        let mut segment_bytes = self.total_segment_bytes();
-        while segment_bytes.saturating_add(self.blob_bytes) > self.config.budget_bytes {
+        let mut report = EvictionReport { swept_blobs: self.sweep_blobs(), ..EvictionReport::default() };
+        while self.total_segment_bytes().saturating_add(self.blob_bytes) > self.config.budget_bytes {
             let Some(seg) = self.closed.first() else {
                 break;
             };
-            if !self.registry.try_unlink_if_unpinned(&canonical, seg.id, || remove_file_if_present(&seg.path))? {
+            let canonical = self.claim.canonical_dir();
+            if !self.registry.try_unlink_if_unpinned(canonical, seg.id, || remove_file_if_present(&seg.path))? {
                 report.skipped_pinned += 1;
                 break;
             }
             let seg = self.closed.remove(0);
-            segment_bytes = segment_bytes.saturating_sub(seg.size_bytes);
+            self.closed_bytes = self.closed_bytes.saturating_sub(seg.size_bytes);
             report.evicted_segments += 1;
             report.swept_blobs += self.release_keyframe_refs(&seg.referenced_blobs);
         }
@@ -1554,4 +1582,21 @@ pub(crate) fn remove_file_if_present(path: &Path) -> Result<(), WalError> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(WalError::Io(err)),
     }
+}
+
+fn blob_hash_bytes_in(blob_files: &BlobFiles, hash: BlobHash) -> u64 {
+    blob_files.get(&hash).map_or(0, |files| files.iter().fold(0u64, |acc, &(_, len)| acc.saturating_add(len)))
+}
+
+fn cap_keyframe_blobs_with(blob_files: &BlobFiles, cap: u64, raw_refs: BTreeSet<BlobHash>) -> BTreeSet<BlobHash> {
+    let mut total = 0u64;
+    let mut kept = BTreeSet::new();
+    for hash in raw_refs {
+        let next = total.saturating_add(blob_hash_bytes_in(blob_files, hash));
+        if next <= cap {
+            total = next;
+            kept.insert(hash);
+        }
+    }
+    kept
 }
