@@ -694,10 +694,9 @@ pub(crate) fn run_control_reactor(
             Some(until) => wait_for.min(until.saturating_duration_since(Instant::now())),
             None => wait_for,
         };
-        #[cfg(unix)]
-        let wait_for = clamp_reactor_wait(wait_for, hit_shard_event_cap || hit_unix_accept_cap);
-        #[cfg(not(unix))]
         let wait_for = clamp_reactor_wait(wait_for, hit_shard_event_cap);
+        #[cfg(unix)]
+        let wait_for = clamp_reactor_wait(wait_for, hit_unix_accept_cap);
         #[cfg(windows)]
         let wait_for = clamp_win_wait(wait_for, hit_win_event_cap);
 

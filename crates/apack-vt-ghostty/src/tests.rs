@@ -4211,7 +4211,17 @@ fn audit10_vt_snapshot_kitty_caps_continuations_cmd_differentials_and_probe_quer
     assert_eq!(derive_continuation_kitty_state(b"\x98").0, ApcState::Opened);
     assert_eq!(derive_continuation_kitty_state(b"\x9e").0, ApcState::Opened);
     assert_eq!(derive_continuation_kitty_state(b"\x1b_\x9fG").0, ApcState::Kitty);
-    assert_eq!(derive_continuation_kitty_state(b"\x1b_Xother").0, ApcState::Other);
+    assert_eq!(derive_continuation_kitty_state(b"\x1b_XGa=t,i=7;").0, ApcState::Other);
+    let (other_apc, other_cmd) = derive_continuation_kitty_state(b"\x1b_Xa=t,i=7;");
+    assert_eq!(other_apc, ApcState::Other);
+    assert_eq!(other_cmd.encode(), KittyCmd::default().encode());
+    assert_eq!(ok_dst.continuation_buf_for_test(), Some(Vec::new()));
+    let mut mid_probe = mk_vt();
+    mid_probe.feed(b"\x1b_Ga=t;", &mut ev);
+    assert!(
+        mid_probe.continuation_buf_for_test().is_some_and(|b| !b.is_empty()),
+        "mid-APC terminal must return Some(non-empty) continuation bytes"
+    );
     assert_eq!(derive_continuation_kitty_state(b"\x1b_Ga=t,i=7;\x1b").0, ApcState::Outside);
     assert_eq!(derive_continuation_kitty_state(b"\x1b_Ga=t,i=7;\x18").0, ApcState::Outside);
     assert_eq!(derive_continuation_kitty_state(b"\x1b_Ga=t,i=7;\x1a").0, ApcState::Outside);

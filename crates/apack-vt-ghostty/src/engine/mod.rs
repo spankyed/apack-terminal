@@ -1029,6 +1029,11 @@ impl GhosttyEngine {
     }
 
     #[cfg(test)]
+    pub(crate) fn continuation_buf_for_test(&self) -> Option<Vec<u8>> {
+        ffi_queries::read_continuation_buf(self.handle, 4096)
+    }
+
+    #[cfg(test)]
     pub(crate) fn placement_total_scans(&self) -> u64 {
         self.placement_total_scans.get()
     }
