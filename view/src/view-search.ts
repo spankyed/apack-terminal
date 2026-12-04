@@ -22,8 +22,8 @@ export class SearchController {
   private currentMatch = -1
   private finding = 0
   private matchVersion = 0
-  /** The snapshot applied last, so `install` can tell whether its source already delivered the reply in order. */
-  private lastSnapshot: SearchSnapshot | null = null
+  /** Snapshots delivered via `onSearchMatches` during the current `install()`, so `install` never clobbers a newer push. */
+  private readonly sinkSnapshots = new Set<SearchSnapshot>()
 
   constructor(private readonly host: SearchHost) {}
 
@@ -68,10 +68,11 @@ export class SearchController {
       void this.host.source.setSearch('', this.matchCase).catch(() => {})
       return 0
     }
+    this.sinkSnapshots.clear()
     try {
       const snapshot = await this.host.source.setSearch(needle, this.matchCase)
       if (this.host.isDisposed() || asked !== this.finding) return this.matches.length
-      if (this.lastSnapshot !== snapshot) this.applySnapshot(snapshot)
+      if (!this.sinkSnapshots.has(snapshot)) this.commitSnapshot(snapshot)
       const epoch = this.host.epoch()
       if (epoch >= 0 && snapshot.epoch !== epoch) {
         // The broker's epoch is ahead of the frames shown: what is held belongs to the needle before this
@@ -88,6 +89,7 @@ export class SearchController {
   }
 
   private clear(): void {
+    this.sinkSnapshots.clear()
     this.matches = []
     this.moreMatches = false
     this.currentMatch = -1
@@ -114,7 +116,11 @@ export class SearchController {
   }
 
   applySnapshot(snapshot: SearchSnapshot): void {
-    this.lastSnapshot = snapshot
+    this.sinkSnapshots.add(snapshot)
+    this.commitSnapshot(snapshot)
+  }
+
+  private commitSnapshot(snapshot: SearchSnapshot): void {
     if (this.needle === '') return
     const epoch = this.host.epoch()
     if (epoch >= 0 && snapshot.epoch !== epoch) return

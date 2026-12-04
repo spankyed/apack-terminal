@@ -28,15 +28,15 @@ pub const MAX_IMAGE_PLACEMENTS: usize = apack_proto::MAX_IMAGES_REPLY;
 /// placement cap is checked between slices, and a paced feed reads its clock between them.
 pub const MAX_FEED_SLICE_BYTES: usize = 4096;
 
-/// Most `ESC` bytes one slice holds (`4`): a slice ends before the next one.
+/// Most `ESC` (`0x1b`) bytes one VT feed slice may contain.
 ///
-/// What a sequence costs can be far more than its bytes (`DECCOLM` reflows the whole scrollback
-/// from 5 bytes, about a millisecond over 10,000 lines), so a slice's bytes alone do not bound what
-/// it costs: 4 KiB of cheap output followed by 4 KiB of `DECCOLM` is hundreds of reflows in one
-/// slice. Every sequence leaves ground with an `ESC` (an 8-bit introducer at ground is UTF-8 text),
-/// so a slice of at most this many `ESC`s runs at most this many sequences, each bounded by its own
-/// cap. Where a slice is cut never changes the terminal: `libghostty-vt` parses it all the same.
-pub const MAX_FEED_SLICE_ESCAPES: usize = 4;
+/// Sizing a slice by its byte length alone cannot bound a single slice's work once cheap output grows
+/// it back to [`MAX_FEED_SLICE_BYTES`] — a single 4 KiB slice of `DECCOLM` sequences would trigger
+/// hundreds of scrollback reflows before the shard can check its clock. Capping slices at `2` `ESC`
+/// bytes limits a slice to at most one `DECCOLM` enable + resize pair (`\x1b[?40h\x1b[?3h`), cutting
+/// worst-case single-slice overrun in half while keeping normal ANSI output fast. Where a slice is
+/// cut never changes the terminal: `libghostty-vt` parses it all the same.
+pub const MAX_FEED_SLICE_ESCAPES: usize = 2;
 
 /// Length of the slice `window` begins with that holds at most [`MAX_FEED_SLICE_ESCAPES`] `ESC`
 /// bytes: up to the next one past that, or all of it (never `0` for a window that is not empty).

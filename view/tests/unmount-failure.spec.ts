@@ -72,4 +72,69 @@ describe('unmount, when a call on the way out throws', () => {
     expect(painter.scenes.length).toBe(painted)
     expect(view.element.isConnected).toBe(false)
   })
+
+  it('still unsubscribes and leaves the page when sendFocus(false) throws during unmount', () => {
+    const source = new FakeSource()
+    const { view, host } = mountedView({}, source)
+    view.setFocused(true)
+    source.sendFocus = () => {
+      throw new Error('focus failed')
+    }
+    expect(() => view.unmount()).toThrow('focus failed')
+    expect(source.sink).toBeNull()
+    expect(view.element.isConnected).toBe(false)
+
+    source.sendFocus = (focused) => {
+      source.focus_.push(focused)
+    }
+    const before = source.subscribed
+    view.mount(host)
+    expect(source.subscribed).toBe(before + 1)
+  })
+
+  it('ignores synchronous frames, events, and search pushes delivered during dispose() before listening turns false', () => {
+    const source = new FakeSource()
+    let onEventCalls = 0
+    let onFoundCalls = 0
+    let commandFetches = 0
+    const origCommands = source.commands.bind(source)
+    source.commands = () => {
+      commandFetches += 1
+      return origCommands()
+    }
+    const { view } = mountedView(
+      {
+        onEvent: () => { onEventCalls += 1 },
+        onFound: () => { onFoundCalls += 1 },
+      },
+      source,
+    )
+    source.send(frame({ seq: 1, epoch: 1, size: { cols: 20, rows: 2 }, rows: [row(0, 'hello')] }))
+    void view.find('hello')
+    const fetchesBeforeDispose = commandFetches
+    const foundBeforeDispose = onFoundCalls
+    // During dispose() -> unmount() -> pause() -> flushAck(), ackFrame synchronously feeds an
+    // epoch-resetting frame, an event, and search pushes while `this.listening` is still true.
+    source.ackFrame = () => {
+      source.send(frame({ seq: 2, epoch: 2, size: { cols: 20, rows: 2 }, rows: [row(0, 'late')] }))
+      source.pushEvent({ kind: 'title', title: 'late' })
+      source.sink?.onSearchMatches?.({
+        epoch: 1,
+        matches: [{ start: { line: 0, col: 0 }, end: { line: 0, col: 4 } }],
+        truncated: false,
+      })
+      source.sink?.onSearchDelta?.({
+        epoch: 1,
+        fromLine: 0,
+        toLine: 1,
+        added: [{ start: { line: 0, col: 0 }, end: { line: 0, col: 4 } }],
+        truncated: false,
+      })
+    }
+    view.dispose()
+    expect(onEventCalls).toBe(0)
+    expect(commandFetches).toBe(fetchesBeforeDispose)
+    expect(onFoundCalls).toBe(foundBeforeDispose)
+    expect(view.element.textContent).not.toContain('late')
+  })
 })

@@ -221,6 +221,7 @@ pub fn spawn_shard(
             running: true,
             tearing_down_all: false,
             detached_before_attach: HashSet::new(),
+            in_flight_spawn: None,
         };
         // A panic is a bug in handling one input. It fails this shard alone (`ShardRunner::fail`):
         // aborting the process would also end every other shard's sessions, kept ones included.
@@ -297,8 +298,9 @@ pub(crate) struct LiveSession {
     reaped_exit: Option<(Option<i32>, Option<String>)>,
     /// Post-exit ConPTY drain window (`ChildExited -> DrainingConPtyToEof(deadline)` on Windows).
     pub(crate) exit_drain: Option<ExitDrainState>,
-    /// Per registered `Wait` (by connection and request), the hold released with its answer.
-    pub(crate) wait_holds: HashMap<(ConnId, RequestId), Arc<ShardCmdPermit>>,
+    /// Per registered `Wait` (by connection and request), FIFO queue of holds released with each
+    /// answer (a queue avoids dropping an earlier hold if a connection reuses a `req_id`).
+    pub(crate) wait_holds: HashMap<(ConnId, RequestId), std::collections::VecDeque<Arc<ShardCmdPermit>>>,
     /// The session's VT time budget for the current turn ([`VtBudget`]).
     pub(crate) vt_budget: VtBudget,
     /// PTY output read but not yet fed to the VT engine because the session spent its VT budget: fed
@@ -344,6 +346,11 @@ impl WalStage {
 
     fn take(&mut self) -> WalStage {
         std::mem::take(self)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_chunks(&self) -> bool {
+        !self.chunks.is_empty()
     }
 }
 
@@ -499,6 +506,9 @@ pub(crate) struct ShardRunner {
     /// Attachments whose `Detach` (priority lane) overtook their still-queued `Attach` (client
     /// lane): the `Attach` is answered as usual and then detached at once.
     detached_before_attach: HashSet<(ConnId, StreamAttachmentId)>,
+    /// Tracks an in-flight `Spawn`/`Rewind` command so `fail()` can emit `SpawnOrRewindFailed`
+    /// and an error reply if `handle_spawn`/`handle_rewind` panics before completing.
+    in_flight_spawn: Option<(ConnId, RequestId, Option<Arc<ShardCmdPermit>>)>,
 }
 
 impl ShardRunner {
@@ -565,7 +575,10 @@ impl ShardRunner {
         }
     }
 
-    fn emit(&self, event: ReactorEvent) {
+    fn emit(&mut self, event: ReactorEvent) {
+        if matches!(event, ReactorEvent::SessionRegistered { .. } | ReactorEvent::SpawnOrRewindFailed) {
+            self.in_flight_spawn = None;
+        }
         let _ = self.reactor_tx.send(event);
         (self.wake_reactor)();
     }
@@ -657,10 +670,14 @@ impl ShardRunner {
     fn handle_cmd(&mut self, cmd: ShardCmd, permit: Option<Arc<ShardCmdPermit>>) {
         match cmd {
             ShardCmd::Spawn { session_id, conn, req_id, spec } => {
+                self.in_flight_spawn = Some((conn, req_id, permit.clone()));
                 self.handle_spawn(session_id, conn, req_id, *spec, permit);
+                self.in_flight_spawn = None;
             }
             ShardCmd::Rewind { session_id, conn, req_id, record_dir, at_ms } => {
+                self.in_flight_spawn = Some((conn, req_id, permit.clone()));
                 self.handle_rewind(session_id, conn, req_id, &record_dir, at_ms, permit);
+                self.in_flight_spawn = None;
             }
             ShardCmd::Seek { session_id, conn, req_id, at_ms } => {
                 self.handle_seek(session_id, conn, req_id, at_ms, permit);
@@ -699,7 +716,7 @@ impl ShardRunner {
                 let mut effects = Vec::new();
                 if let Some(sess) = self.sessions.get_mut(&session_id) {
                     if let Some(hold) = hold {
-                        sess.wait_holds.insert((conn, req_id), hold);
+                        sess.wait_holds.entry((conn, req_id)).or_default().push_back(hold);
                     }
                     sess.machine.register_wait(conn, req_id, condition, timeout_ms, now, &mut effects);
                     self.apply_effects_with_permit(session_id, effects, permit);
@@ -855,6 +872,10 @@ impl ShardRunner {
     /// command still routed to it is refused rather than left without an answer.
     fn fail(&mut self) {
         self.load.store(usize::MAX, Ordering::Relaxed);
+        if let Some((conn, req_id, permit)) = self.in_flight_spawn.take() {
+            self.emit(ReactorEvent::SpawnOrRewindFailed);
+            self.send_error(conn, StreamId::CONTROL, req_id, ErrorCode::Busy, "shard failed", permit);
+        }
         let ids: Vec<SessionId> = self.sessions.keys().copied().collect();
         for id in ids {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.force_drop_session(id)));
@@ -944,7 +965,7 @@ impl ShardRunner {
         }
     }
 
-    fn send_ok(&self, conn: ConnId, stream_id: StreamId, req_id: RequestId, permit: Option<Arc<ShardCmdPermit>>) {
+    fn send_ok(&mut self, conn: ConnId, stream_id: StreamId, req_id: RequestId, permit: Option<Arc<ShardCmdPermit>>) {
         self.emit(ReactorEvent::SendMsg {
             conn,
             stream_id,
@@ -956,12 +977,12 @@ impl ShardRunner {
         });
     }
 
-    fn send_no_such_session(&self, conn: ConnId, req_id: RequestId, permit: Option<Arc<ShardCmdPermit>>) {
+    fn send_no_such_session(&mut self, conn: ConnId, req_id: RequestId, permit: Option<Arc<ShardCmdPermit>>) {
         self.send_error(conn, StreamId::CONTROL, req_id, ErrorCode::NoSuchSession, "no such session", permit);
     }
 
     fn send_error(
-        &self,
+        &mut self,
         conn: ConnId,
         stream_id: StreamId,
         req_id: RequestId,
@@ -974,7 +995,7 @@ impl ShardRunner {
 
     #[allow(clippy::too_many_arguments)]
     fn send_stream_error(
-        &self,
+        &mut self,
         conn: ConnId,
         stream_id: StreamId,
         attachment: Option<StreamAttachmentId>,

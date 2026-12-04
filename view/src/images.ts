@@ -29,6 +29,8 @@ export interface ImageCacheOptions {
 
 const DEFAULT_MAX_BYTES = 64 * 1024 * 1024
 const MAX_FAILED_PER_SOURCE = 1024
+const MAX_DROPPED_FOR_SPACE = 4096
+const MAX_CONCURRENT_DECODES = 4
 
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
 const IHDR = [0x49, 0x48, 0x44, 0x52]
@@ -78,6 +80,8 @@ export class ImageCache {
   private readonly maxBytes: number
   private readonly decode: NonNullable<ImageCacheOptions['decode']>
   private usedBytes = 0
+  private activeDecodes = 0
+  private readonly decodeWaiters: Array<() => void> = []
   private disposed = false
 
   constructor(options: ImageCacheOptions = {}) {
@@ -121,8 +125,27 @@ export class ImageCache {
   private dropForSpace(key: string): void {
     this.droppedForSpace.delete(key)
     this.droppedForSpace.add(key)
-    if (this.droppedForSpace.size > MAX_FAILED_PER_SOURCE) {
+    if (this.droppedForSpace.size > MAX_DROPPED_FOR_SPACE) {
       this.droppedForSpace.delete(this.droppedForSpace.values().next().value!)
+    }
+  }
+
+  private async runBoundedDecode(
+    data: ImageBlobData,
+  ): Promise<{ readonly source: CanvasImageSource; readonly width: number; readonly height: number } | null> {
+    while (!this.disposed && this.activeDecodes >= MAX_CONCURRENT_DECODES) {
+      await new Promise<void>((resolve) => {
+        this.decodeWaiters.push(resolve)
+      })
+    }
+    if (this.disposed) return null
+    this.activeDecodes += 1
+    try {
+      return await this.decode(data)
+    } finally {
+      this.activeDecodes -= 1
+      const next = this.decodeWaiters.shift()
+      if (next) next()
     }
   }
 
@@ -232,7 +255,8 @@ export class ImageCache {
           this.recordFailed(source, key)
           return null
         }
-        const decoded = await this.decode(data)
+        const decoded = await this.runBoundedDecode(data)
+        if (!decoded) return null
         if (this.disposed) {
           closeIfBitmap(decoded.source)
           return null
@@ -305,9 +329,23 @@ export class ImageCache {
       this.notifyEvict(entry.key)
       closeIfBitmap(prev.source)
     }
+    const want = this.wantOf(entry.key)
+    // Check whether evictable entries can actually free enough space BEFORE evicting any `nearby`
+    // entry, so an oversized/unfit entry never needlessly drops cached nearby images.
+    if (this.usedBytes + entry.byteSize > this.maxBytes) {
+      let evictable = 0
+      for (const [k, existing] of this.entries) {
+        const w = this.wantOf(k)
+        if (w === null || (w === 'nearby' && want === 'visible')) evictable += existing.byteSize
+      }
+      if (this.usedBytes - evictable + entry.byteSize > this.maxBytes) {
+        closeIfBitmap(entry.source)
+        this.dropForSpace(entry.key)
+        return false
+      }
+    }
     this.entries.set(entry.key, entry)
     this.usedBytes += entry.byteSize
-    const want = this.wantOf(entry.key)
     while (this.usedBytes > this.maxBytes) {
       const victim = this.victimFor(entry.key, want)
       if (victim === undefined) {
@@ -342,6 +380,7 @@ export class ImageCache {
 
   dispose(): void {
     this.disposed = true
+    for (const wake of this.decodeWaiters.splice(0)) wake()
     const keys = [...this.entries.keys()]
     const sources = [...this.entries.values()].map((e) => e.source)
     this.entries.clear()

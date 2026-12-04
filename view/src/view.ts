@@ -127,7 +127,7 @@ export class TerminalView {
     this.commandFolds = new CommandFoldController(this.viewport, this.gutter, options.onCommands)
     this.search = new SearchController({
       source,
-      isDisposed: () => this.disposed,
+      isDisposed: () => this.disposed || this.disposing,
       epoch: () => this.store.epoch,
       columns: () => this.columns,
       onFound: (found) => this.options.onFound?.(found),
@@ -383,15 +383,15 @@ export class TerminalView {
   async copy(): Promise<boolean> { return copySelection(this.selection, this.options.onCopy) }
 
   mount(host: HTMLElement): void {
-    if (this.disposed) return
+    if (this.disposed || this.disposing) return
     if (this.display.mounted) {
       if (this.element.parentElement === host) return
       this.unmount()
-      if (this.disposed || this.display.mounted) return
+      if (this.disposed || this.disposing || this.display.mounted) return
     }
     host.appendChild(this.element)
     const sized = this.display.attach(host)
-    if (this.disposed || !this.display.mounted) return
+    if (this.disposed || this.disposing || !this.display.mounted) return
     try {
       this.resume()
     } catch (err) {
@@ -399,7 +399,7 @@ export class TerminalView {
       this.unmount()
       throw err
     }
-    if (sized && !this.disposed && this.listening) this.schedule()
+    if (sized && !this.disposed && !this.disposing && this.listening) this.schedule()
   }
 
   unmount(): void {
@@ -420,9 +420,7 @@ export class TerminalView {
     }
   }
 
-  fit(): void {
-    this.display.fit()
-  }
+  fit(): void { this.display.fit() }
 
   setFocused(focused: boolean): void {
     if (focused === this.focused) return
@@ -433,34 +431,13 @@ export class TerminalView {
     this.schedule()
   }
 
-  scrollBy(rows: number): void {
-    this.viewport.scrollBy(rows)
-    this.scrolled()
-  }
-
-  private scrollToPosition(position: number): void {
-    this.viewport.scrollToPosition(position)
-    this.scrolled()
-  }
-
-  scrollTo(line: number): void {
-    this.viewport.scrollTo(line)
-    this.scrolled()
-  }
-
-  follow(): void {
-    this.viewport.follow()
-    this.scrolled()
-  }
-
-  redraw(): void {
-    this.schedule()
-  }
-
+  scrollBy(rows: number): void { this.viewport.scrollBy(rows); this.scrolled() }
+  private scrollToPosition(position: number): void { this.viewport.scrollToPosition(position); this.scrolled() }
+  scrollTo(line: number): void { this.viewport.scrollTo(line); this.scrolled() }
+  follow(): void { this.viewport.follow(); this.scrolled() }
+  redraw(): void { this.schedule() }
   /** Synchronously flushes any pending lazy DOM mirror updates (useful for a11y/tests). */
-  flushMirror(): void {
-    this.renderer.flushMirror()
-  }
+  flushMirror(): void { this.renderer.flushMirror() }
 
   dispose(): void {
     if (this.disposed || this.disposing) return
@@ -477,9 +454,7 @@ export class TerminalView {
     }
   }
 
-  private isCurrent(gen: number): boolean {
-    return !this.disposed && this.listening && gen === this.listenGen
-  }
+  private isCurrent(gen: number): boolean { return !this.disposed && !this.disposing && this.listening && gen === this.listenGen }
 
   private emitIfCurrent(gen: number, fn: () => void): boolean {
     if (!this.isCurrent(gen)) return false
@@ -500,8 +475,8 @@ export class TerminalView {
     const unsub = this.source.subscribe(
       {
         onFrame: (frame) => this.take(frame),
-        onSearchMatches: (snapshot) => this.search.applySnapshot(snapshot),
-        onSearchDelta: (patch) => this.search.applyDelta(patch),
+        onSearchMatches: (snapshot) => { if (!this.disposed && !this.disposing && this.listening) this.search.applySnapshot(snapshot) },
+        onSearchDelta: (patch) => { if (!this.disposed && !this.disposing && this.listening) this.search.applyDelta(patch) },
         onEvent: (event) => this.handleEvent(event),
       },
       {
@@ -596,7 +571,7 @@ export class TerminalView {
   }
 
   private take(frame: FrameUpdate): void {
-    if (this.disposed || !this.listening) return
+    if (this.disposed || this.disposing || !this.listening) return
     const gen = this.listenGen
     // Phase 1: Pure internal state commit (zero synchronous host callbacks).
     const moved = frame.epoch !== this.store.epoch

@@ -260,15 +260,6 @@ pub(super) fn read_placement_u32(
     (res == sys::Result::SUCCESS).then_some(val)
 }
 
-/// Kitty image bytes each screen stores (`[primary, alternate]`; zero if they cannot be read).
-pub(super) fn image_bytes_per_screen(handle: sys::Terminal) -> [u64; 2] {
-    let mut usage =
-        sys::TerminalMemoryUsage { size: std::mem::size_of::<sys::TerminalMemoryUsage>(), ..Default::default() };
-    // SAFETY: `MEMORY_USAGE` writes a sized `GhosttyTerminalMemoryUsage`.
-    let res = unsafe { sys::ghostty_terminal_get(handle, sys::TerminalData::MEMORY_USAGE, (&raw mut usage).cast()) };
-    if res == sys::Result::SUCCESS { [usage.primary_image_bytes, usage.alternate_image_bytes] } else { [0, 0] }
-}
-
 /// Counts the active screen's Kitty placements per image ID (`None` if they cannot be read).
 pub(super) fn placement_counts(handle: sys::Terminal) -> Option<std::collections::HashMap<u32, usize>> {
     let mut counts = std::collections::HashMap::new();

@@ -123,7 +123,8 @@ unsafe extern "C" fn capped_alloc(ctx: *mut c_void, len: usize, alignment: u8, _
         else {
             return std::ptr::null_mut();
         };
-        let Some(live) = state.live.get().checked_add(len).filter(|&live| live <= state.cap.get()) else {
+        let alloc_bytes = layout.size();
+        let Some(live) = state.live.get().checked_add(alloc_bytes).filter(|&live| live <= state.cap.get()) else {
             state.refused.set(state.refused.get().saturating_add(1));
             return std::ptr::null_mut();
         };
@@ -154,6 +155,6 @@ unsafe extern "C" fn capped_free(ctx: *mut c_void, memory: *mut c_void, len: usi
         // SAFETY: the library frees a block it got from `capped_alloc` with the same length and
         // alignment, so `layout` is the one it was allocated with.
         unsafe { std::alloc::dealloc(memory.cast(), layout) };
-        state.live.set(state.live.get().saturating_sub(len));
+        state.live.set(state.live.get().saturating_sub(layout.size()));
     })
 }

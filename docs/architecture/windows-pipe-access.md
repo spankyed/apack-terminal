@@ -87,11 +87,10 @@ the first read on a thread that runs, for that moment, as the client.
 
 **The client end admits identification only.** The proxy and the Rust client open the pipe with
 `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`: whoever serves the name may learn who connected but cannot
-act as them. Without it a pipe is opened at `SecurityImpersonation`, and a squatter that read one message
-could open files under the user's token. Both clients check the owner before writing a byte, and Windows
-refuses impersonation until a message has been read (`ERROR_CANNOT_IMPERSONATE`), so this was not reachable
-before either; it is now refused by the kernel rather than by the order of two calls. Both facts are checked on
-Windows CI.
+act as them. Without it a pipe is opened at `SecurityImpersonation`, and a squatter with
+`SeImpersonatePrivilege` could impersonate the connecting user as soon as the pipe handle opens (verified on
+Windows CI). Opening at `SECURITY_IDENTIFICATION` lets the kernel refuse impersonation unconditionally before
+any ownership probe or byte exchange. Both the identification level and the server DACL are checked on Windows CI.
 
 ## A name someone else took first
 

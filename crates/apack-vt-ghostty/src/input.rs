@@ -273,6 +273,12 @@ pub(crate) fn query_mode(terminal: sys::Terminal, mode: u16) -> bool {
     res == sys::Result::SUCCESS && cfg.value
 }
 
+pub(crate) fn set_mode(terminal: sys::Terminal, mode: u16, value: bool) {
+    let cfg = sys::TerminalModeConfig { mode, value };
+    // SAFETY: `MODE` reads `cfg` (`*const TerminalModeConfig`) on a live terminal handle.
+    let _ = unsafe { sys::ghostty_terminal_set(terminal, sys::TerminalOption::MODE, (&raw const cfg).cast()) };
+}
+
 fn sized(
     call: &'static str,
     mut encode: impl FnMut(*mut u8, usize, *mut usize) -> sys::Result::Type,
