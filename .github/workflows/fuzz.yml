@@ -34,7 +34,7 @@ jobs:
     outputs:
       targets: ${{ steps.list.outputs.targets }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - id: list
         run: |
           targets="$(python3 -c 'import json, tomllib; d = tomllib.load(open("fuzz/Cargo.toml", "rb")); print(json.dumps([b["name"] for b in d.get("bin", [])]))')"
@@ -54,20 +54,12 @@ jobs:
       matrix:
         target: ${{ fromJson(needs.discover.outputs.targets) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Install nightly
-        uses: dtolnay/rust-toolchain@nightly
-
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/setup-nightly-fuzz
         with:
           workspaces: fuzz
           save-if: ${{ github.ref == 'refs/heads/master' }}
-
-      - name: Install cargo-fuzz
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-fuzz
 
       # **The corpus is carried from run to run as an artifact, not in the Actions cache.** A run starts from the
       # inputs earlier runs found interesting, which is what lets the deep targets reach further each night. The
@@ -98,27 +90,41 @@ jobs:
         id: fuzz
         working-directory: fuzz
         env:
-          SECONDS: ${{ github.event.inputs.seconds || '1200' }}
+          FUZZ_SECONDS: ${{ github.event.inputs.seconds || '1200' }}
+          ASAN_OPTIONS: quarantine_size_mb=16:max_redzone=64:allocator_release_to_os_interval_ms=50
         run: |
-          if ! [[ "$SECONDS" =~ ^[1-9][0-9]*$ ]]; then
-            echo "::error::seconds must be a positive integer, got: $SECONDS"
+          if ! [[ "$FUZZ_SECONDS" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::seconds must be a positive integer, got: $FUZZ_SECONDS"
             exit 1
           fi
+          cargo +nightly fetch --locked
           # The run grows corpus/; seeds/ is read as well (when present) and never written, so the seeds stay tracked.
           # Named explicitly: the prebuilt cargo-fuzz defaults to the musl target, which the sanitizer cannot use
           seed_args=()
           if [ -d "seeds/${{ matrix.target }}" ]; then
             seed_args+=("seeds/${{ matrix.target }}")
           fi
-          cargo +nightly fuzz run --target x86_64-unknown-linux-gnu ${{ matrix.target }} corpus/${{ matrix.target }} "${seed_args[@]}" -- \
-            -max_total_time="$SECONDS"
+          # `v2_snapshot` grows ASan shadow memory ~19 KiB/input on Linux (plain builds stay flat; see
+          # `xtask/src/fuzz_smoke.rs`). Run it in bounded per-process chunks sharing one corpus so ASan's
+          # shadow memory resets between chunks instead of hitting libFuzzer's 2 GiB RSS limit.
+          if [ "${{ matrix.target }}" = "v2_snapshot" ]; then
+            deadline=$((SECONDS + FUZZ_SECONDS))
+            while [ "$SECONDS" -lt "$deadline" ]; do
+              remaining=$((deadline - SECONDS))
+              cargo +nightly fuzz run --target x86_64-unknown-linux-gnu v2_snapshot corpus/v2_snapshot "${seed_args[@]}" -- \
+                -runs=20000 -max_total_time="$remaining"
+            done
+          else
+            cargo +nightly fuzz run --target x86_64-unknown-linux-gnu ${{ matrix.target }} corpus/${{ matrix.target }} "${seed_args[@]}" -- \
+              -max_total_time="$FUZZ_SECONDS"
+          fi
 
       # Also after a crash: the corpus holds the inputs that found new code, and the one that crashed is in
       # artifacts/, not here. Fourteen days covers a run of missed nights; past that a run starts from the seeds.
       # Skip if the corpus directory is empty (for instance, a build failure before fuzzing began)
       - name: Upload corpus
         if: ${{ !cancelled() && steps.fuzz.outcome != 'skipped' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: fuzz-corpus-${{ matrix.target }}
           path: fuzz/corpus/${{ matrix.target }}
@@ -127,7 +133,7 @@ jobs:
 
       - name: Upload crash
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: fuzz-crash-${{ matrix.target }}
           path: fuzz/artifacts/${{ matrix.target }}

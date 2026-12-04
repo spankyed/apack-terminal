@@ -1,0 +1,1562 @@
+/**
+ * Single-connection multiplexed v2 binary broker client (`TerminalClient`) and per-session
+ * `BrokerSessionSource` implementing `TerminalSource`.
+ *
+ * Features:
+ * - Mutual HMAC-SHA256 handshake (`apack-v2-client` / `apack-v2-server`) with strict downgrade rejection
+ * - Universal 4-byte `FIN_FRAME` clean close
+ * - Multiplexed `NonZeroStreamId` streams & correlated `RequestId` RPCs
+ * - Byte-bounded BDP `FrameCredit` pacing (`maxFrames`, `maxBytes`, dynamic EWMA `ackRttMs`,
+ *   `maxFrames = 0` when hidden)
+ * - Pipelined `64 KiB` `GetImageBlob` chunk assembly (`window = 8` chunks in flight)
+ */
+import { BULK_CHUNK_BYTES, PROTOCOL_VERSION, WireError } from '../wire/codec.ts'
+import { computeClientProof, ctEq32, randomNonce32, sha256, verifyServerProof } from '../wire/auth.ts'
+import { FrameDecoder, encodeFin, type FrameHeader } from '../wire/frame.ts'
+import {
+  decodeBrokerMsg,
+  encodeClientFrame,
+  type BrokerMsg,
+  type ClientMsg,
+  type FrameUpdate,
+  type SessionSummary,
+  type SpawnSpec,
+} from '../wire/messages.ts'
+import {
+  CONTROL_STREAM_ID,
+  DEFAULT_WORD_DELIMITERS,
+  PUSH_REQ_ID,
+  SubFlags,
+  type CellPos,
+  type CellPx,
+  type CellSpan,
+  type CommandRecord,
+  type CursorShape,
+  type ErrorCode,
+  type FrameCredit,
+  type GridSize,
+  type ImageBlobData,
+  type ImageEncoding,
+  type ImagePlacement,
+  type KeyInput,
+  type LeaseKind,
+  type MetricsSnapshot,
+  type PackedRow,
+  type PasteOutcome,
+  type PointerInput,
+  type SearchPatch,
+  type SearchSnapshot,
+  type SessionEvent,
+  type SignalKind,
+  type SignalScope,
+  type SourceSink,
+  type StatusRecord,
+  type TerminalSource,
+  type ViewportHint,
+  type WaitCondition,
+  type WaitOutcome,
+} from '../source.ts'
+
+/** Minimal byte-oriented transport connecting `TerminalClient` to a local socket, IPC bridge, or SSH proxy. */
+export interface ByteStream {
+  write(bytes: Uint8Array): void
+  onData(listener: (chunk: Uint8Array) => void): () => void
+  onClose(listener: () => void): () => void
+  close(): void
+}
+
+/** Structured error returned by the broker for a correlated request or fatal connection error. */
+export class BrokerError extends Error {
+  readonly code: ErrorCode
+  constructor(code: ErrorCode, message: string) {
+    super(`${code}: ${message}`)
+    this.name = 'BrokerError'
+    this.code = code
+  }
+}
+
+/** Thrown when an in-flight RPC fails because the connection closed or a stream detached. */
+export class DisconnectedError extends Error {
+  constructor(message = 'connection closed before broker answered') {
+    super(message)
+    this.name = 'DisconnectedError'
+  }
+}
+
+export interface ConnectOptions {
+  readonly clientName?: string
+  /** Optional 32-byte shared secret for mutual HMAC-SHA256 authentication. */
+  readonly authSecret?: Uint8Array
+  /** Optional deterministic nonce supplier (defaults to `crypto.getRandomValues`). */
+  readonly nonce?: () => Uint8Array
+  /** Optional monotonic millisecond clock for BDP RTT EWMA (defaults to `performance.now`). */
+  readonly nowMs?: () => number
+  /**
+   * Optional sink for synchronous exceptions thrown by subscriber callbacks during frame/event
+   * dispatch. Defaults to rethrowing asynchronously on a microtask so user exceptions never
+   * tear down the multiplexed transport or starve sibling streams.
+   */
+  readonly onCallbackError?: (error: unknown) => void
+}
+
+export interface AttachOptions {
+  readonly flags?: number
+  readonly initialViewport?: ViewportHint | null
+  readonly initialOutputCredit?: number
+  readonly initialFrameCredit?: FrameCredit
+  /**
+   * Maximum in-flight frames when visible. When set (here or as `initialFrameCredit.maxFrames`), every
+   * `FrameAck` advertises exactly this many, whatever the frame interval. When omitted, the client
+   * advertises `2` and scales up to `4` as the smoothed frame interval grows (`3` from 40 ms, `4` from
+   * 80 ms), as over a high-RTT SSH link.
+   */
+  readonly maxInFlightFrames?: number
+  /** Maximum in-flight frame payload bytes (default `262_144` = 256 KiB). */
+  readonly maxInFlightBytes?: number
+}
+
+interface PendingRpc {
+  readonly streamId: number
+  readonly resolve: (msg: BrokerMsg) => void
+  readonly reject: (err: Error) => void
+  /** Runs when the reply is dispatched, in wire order with every other frame, before the promise settles. */
+  readonly onReply?: (msg: BrokerMsg) => void
+}
+
+interface AttachedStream {
+  readonly hasRawOutput: boolean
+  onMessage(msg: BrokerMsg): void
+  onClosed(reason: string): void
+}
+
+/** One broker frame waiting in a client's dispatch queue: decoded, or framed but undecodable. */
+type InboxItem =
+  | { readonly kind: 'fin' }
+  | { readonly kind: 'msg'; readonly streamId: number; readonly reqId: number; readonly msg: BrokerMsg }
+  | { readonly kind: 'undecodable'; readonly streamId: number; readonly reqId: number; readonly error: Error }
+
+/** Dispatched entries a client's queue may hold before the consumed prefix is dropped. */
+const INBOX_COMPACT_AT = 1024
+
+const DEFAULT_MAX_FRAMES = 2
+/** The most frames the adaptive default (`maxInFlightFrames` omitted) ever advertises. */
+const ADAPTIVE_MAX_FRAMES = 4
+const DEFAULT_MAX_BYTES = 262_144
+const IMAGE_PIPELINE_WINDOW = 8
+const MAX_IMAGE_BLOB_BYTES = 65 * 1024 * 1024
+
+function defaultOnCallbackError(error: unknown): void {
+  queueMicrotask(() => {
+    throw error
+  })
+}
+
+function safeCloseTransport(stream: ByteStream): void {
+  try {
+    stream.close()
+  } catch {
+    // Transport may already be closed or broken.
+  }
+}
+
+/**
+ * Single-connection multiplexed client speaking the unified v2 binary protocol.
+ */
+export class TerminalClient {
+  readonly wordDelimiters: string
+  readonly capabilities: number
+  private readonly stream: ByteStream
+  private readonly decoder = new FrameDecoder()
+  private readonly pending = new Map<number, PendingRpc>()
+  private readonly streams = new Map<number, AttachedStream>()
+  private readonly unsubData: () => void
+  private readonly unsubClose: () => void
+  private readonly nowMs: () => number
+  private readonly onCallbackError: (error: unknown) => void
+  private nextReqId = 1
+  private nextStreamId = 1
+  private closed = false
+  /**
+   * Decoded frames in wire order, dispatched one at a time. A chunk that arrives while a frame is being
+   * dispatched (a synchronous transport answering a write made from a callback) is appended here and
+   * dispatched after everything before it, never in the middle of it.
+   */
+  private readonly inbox: Array<InboxItem | undefined> = []
+  private inboxHead = 0
+  private dispatching = false
+
+  private constructor(
+    stream: ByteStream,
+    wordDelimiters: string,
+    capabilities: number,
+    nowMs: () => number,
+    onCallbackError: (error: unknown) => void,
+    decoder: FrameDecoder,
+    unsubData: () => void,
+    unsubClose: () => void,
+  ) {
+    this.stream = stream
+    this.wordDelimiters = wordDelimiters
+    this.capabilities = capabilities
+    this.nowMs = nowMs
+    this.onCallbackError = onCallbackError
+    this.decoder = decoder
+    this.unsubData = unsubData
+    this.unsubClose = unsubClose
+  }
+
+  /** Connects over `stream`, completes `Hello`/`HelloOk` (+ mutual HMAC if required), and returns a live client. */
+  static async connect(stream: ByteStream, options: ConnectOptions = {}): Promise<TerminalClient> {
+    const clientName = options.clientName ?? 'terminal-view-v2'
+    const authSecret = options.authSecret
+    if (authSecret !== undefined && authSecret.length !== 32) {
+      throw new Error('authSecret must be exactly 32 bytes')
+    }
+    const clientNonce = (options.nonce ?? randomNonce32)()
+    if (clientNonce.length !== 32) throw new Error('clientNonce must be 32 bytes')
+    const nowMs = options.nowMs ?? (() => (typeof performance !== 'undefined' ? performance.now() : Date.now()))
+    const onCallbackError = options.onCallbackError ?? defaultOnCallbackError
+
+    const decoder = new FrameDecoder()
+    let instance: TerminalClient | null = null
+    type HandshakeItem =
+      | { readonly kind: 'msg'; readonly header: FrameHeader; readonly msg: BrokerMsg }
+      | { readonly kind: 'fin' }
+    const handshakeQueue: HandshakeItem[] = []
+    let handshakeWaiter: ((item: HandshakeItem) => void) | null = null
+    let handshakeReject: ((err: Error) => void) | null = null
+    let earlyError: Error | null = null
+
+    const failEarly = (err: Error) => {
+      if (earlyError !== null) return
+      earlyError = err
+      if (handshakeReject) {
+        const rej = handshakeReject
+        handshakeWaiter = null
+        handshakeReject = null
+        rej(err)
+      }
+    }
+
+    const pushHandshakeItem = (item: HandshakeItem) => {
+      if (handshakeWaiter) {
+        const w = handshakeWaiter
+        handshakeWaiter = null
+        handshakeReject = null
+        w(item)
+      } else {
+        handshakeQueue.push(item)
+      }
+    }
+
+    const unsubData = stream.onData((chunk) => {
+      if (instance !== null) {
+        instance.onBytes(chunk)
+        return
+      }
+      try {
+        const frames = decoder.push(chunk)
+        for (const f of frames) {
+          if (f.kind === 'fin') {
+            pushHandshakeItem({ kind: 'fin' })
+            return
+          }
+          const msg = decodeBrokerMsg(f.header.msgType, f.payload)
+          pushHandshakeItem({ kind: 'msg', header: f.header, msg })
+        }
+      } catch (err) {
+        failEarly(err instanceof Error ? err : new Error(String(err)))
+        safeCloseTransport(stream)
+      }
+    })
+
+    const unsubClose = stream.onClose(() => {
+      if (instance) {
+        instance.handleClosed('transport closed')
+      } else {
+        failEarly(new DisconnectedError('transport closed during handshake'))
+      }
+    })
+
+    const nextHandshakeMsg = (expectedReqId: number): Promise<BrokerMsg> => {
+      const consume = (item: HandshakeItem): BrokerMsg => {
+        if (item.kind === 'fin') {
+          throw new DisconnectedError('broker sent FIN during handshake')
+        }
+        if (item.header.streamId !== CONTROL_STREAM_ID || item.header.reqId !== expectedReqId) {
+          throw new WireError(
+            'InvalidValue',
+            `unexpected handshake header (stream=${item.header.streamId}, req=${item.header.reqId})`,
+          )
+        }
+        return item.msg
+      }
+      const queued = handshakeQueue.shift()
+      if (queued) {
+        try {
+          return Promise.resolve(consume(queued))
+        } catch (err) {
+          return Promise.reject(err)
+        }
+      }
+      if (earlyError !== null) return Promise.reject(earlyError)
+      return new Promise((resolve, reject) => {
+        handshakeWaiter = (item) => {
+          try {
+            resolve(consume(item))
+          } catch (err) {
+            reject(err instanceof Error ? err : new Error(String(err)))
+          }
+        }
+        handshakeReject = reject
+      })
+    }
+
+    try {
+      // 1. Send Hello (reqId = 1)
+      stream.write(
+        encodeClientFrame(CONTROL_STREAM_ID, 1, {
+          kind: 'hello',
+          protocolVersion: PROTOCOL_VERSION,
+          clientNonce,
+          clientName,
+        }),
+      )
+      const first = await nextHandshakeMsg(1)
+      if (first.kind === 'error') throw new BrokerError(first.code, first.message)
+      if (first.kind !== 'helloOk') {
+        throw new WireError('InvalidTag', `expected helloOk, got ${first.kind}`)
+      }
+      if (first.protocolVersion !== PROTOCOL_VERSION) {
+        throw new WireError('InvalidValue', `protocol version mismatch: ${first.protocolVersion}`)
+      }
+      // Reject auth downgrade: if caller configured a secret, broker MUST require auth.
+      if (authSecret !== undefined && !first.authRequired) {
+        throw new BrokerError('unauthorized', 'broker downgraded authentication to none')
+      }
+      if (first.authRequired) {
+        if (authSecret === undefined) {
+          throw new BrokerError('unauthorized', 'broker requires authentication but no authSecret was provided')
+        }
+        const proof = computeClientProof(authSecret, clientNonce, first.serverNonce)
+        stream.write(encodeClientFrame(CONTROL_STREAM_ID, 2, { kind: 'authProof', hmac: proof }))
+        const second = await nextHandshakeMsg(2)
+        if (second.kind === 'error') throw new BrokerError(second.code, second.message)
+        if (second.kind !== 'authOk') {
+          throw new WireError('InvalidTag', `expected authOk, got ${second.kind}`)
+        }
+        if (!verifyServerProof(authSecret, first.serverNonce, clientNonce, second.serverHmac)) {
+          throw new BrokerError('unauthorized', 'broker failed mutual HMAC verification')
+        }
+      }
+
+      if (earlyError !== null) throw earlyError
+
+      const client = new TerminalClient(
+        stream,
+        first.wordDelimiters || DEFAULT_WORD_DELIMITERS,
+        first.capabilities,
+        nowMs,
+        onCallbackError,
+        decoder,
+        unsubData,
+        unsubClose,
+      )
+      client.nextReqId = 3
+      // Frames or a FIN that arrived in the same read chunk right after HelloOk/AuthOk go through the
+      // same queue as every later chunk, ahead of anything that arrives while they are dispatched.
+      for (const extra of handshakeQueue.splice(0)) {
+        client.inbox.push(
+          extra.kind === 'fin'
+            ? extra
+            : { kind: 'msg', streamId: extra.header.streamId, reqId: extra.header.reqId, msg: extra.msg },
+        )
+      }
+      instance = client
+      client.pump()
+      return client
+    } catch (err) {
+      unsubData()
+      unsubClose()
+      safeCloseTransport(stream)
+      throw err
+    }
+  }
+
+  get isClosed(): boolean {
+    return this.closed
+  }
+
+  private allocReqId(): number {
+    for (let tries = 0; tries < 65_536; tries += 1) {
+      const id = this.nextReqId
+      this.nextReqId = id === 0xffff_ffff ? 1 : id + 1
+      if (!this.pending.has(id)) return id
+    }
+    throw new WireError('LimitExceeded', 'too many concurrent in-flight requests')
+  }
+
+  private allocStreamId(): number {
+    for (let tries = 0; tries < 65_536; tries += 1) {
+      const id = this.nextStreamId
+      this.nextStreamId = id === 0xffff_ffff ? 1 : id + 1
+      if (!this.streams.has(id)) return id
+    }
+    throw new WireError('LimitExceeded', 'too many concurrent attached streams')
+  }
+
+  private safeCloseStream(): void {
+    safeCloseTransport(this.stream)
+  }
+
+  private writeEncoded(bytes: Uint8Array): boolean {
+    if (this.closed) return false
+    try {
+      this.stream.write(bytes)
+      return true
+    } catch (err) {
+      this.handleClosed(err instanceof Error ? err.message : String(err))
+      this.safeCloseStream()
+      return false
+    }
+  }
+
+  /** Sends a fire-and-forget frame (`reqId = 0`). */
+  sendPush(streamId: number, msg: ClientMsg): void {
+    if (this.closed) return
+    // Encode outside the transport try/catch so caller WireErrors surface loudly.
+    const bytes = encodeClientFrame(streamId, PUSH_REQ_ID, msg)
+    this.writeEncoded(bytes)
+  }
+
+  /** Sends a correlated RPC and resolves with its reply `BrokerMsg` (rejecting on `BrokerError` or close). */
+  request(streamId: number, msg: ClientMsg): Promise<BrokerMsg> {
+    return this.requestOrdered(streamId, msg)
+  }
+
+  /**
+   * @internal Like `request`, and calls `onReply` with the reply when it is dispatched: synchronously, in
+   * wire order, before any frame that followed it. The promise settles a microtask later, after such frames.
+   */
+  requestOrdered(
+    streamId: number,
+    msg: ClientMsg,
+    onReply?: (msg: BrokerMsg) => void,
+    hooks?: { readonly onRegister?: () => void; readonly onWriteError?: () => void },
+  ): Promise<BrokerMsg> {
+    if (this.closed) return Promise.reject(new DisconnectedError())
+    let reqId: number
+    let bytes: Uint8Array
+    try {
+      reqId = this.allocReqId()
+      bytes = encodeClientFrame(streamId, reqId, msg)
+    } catch (err) {
+      return Promise.reject(err instanceof Error ? err : new Error(String(err)))
+    }
+    return new Promise<BrokerMsg>((resolve, reject) => {
+      this.pending.set(reqId, { streamId, resolve, reject, onReply })
+      hooks?.onRegister?.()
+      try {
+        this.stream.write(bytes)
+      } catch (err) {
+        if (this.pending.delete(reqId)) hooks?.onWriteError?.()
+        const error = err instanceof Error ? err : new Error(String(err))
+        this.handleClosed(error.message)
+        this.safeCloseStream()
+        reject(error)
+      }
+    })
+  }
+
+  private onBytes(chunk: Uint8Array): void {
+    if (this.closed) return
+    // Phase 1: wire framing & decode. A framing error is fatal protocol corruption: a chunk is framed whole
+    // before any of it is queued, so a corrupt chunk closes the connection without delivering part of it.
+    // A frame that is framed but whose payload does not decode is queued in its place, and fails only the
+    // stream (or RPC) it belongs to when it is dispatched: the frames around it are still in step.
+    const decoded: InboxItem[] = []
+    try {
+      const frames = this.decoder.push(chunk)
+      for (const f of frames) {
+        if (f.kind === 'fin') {
+          decoded.push({ kind: 'fin' })
+          break
+        }
+        const { streamId, reqId } = f.header
+        let msg: BrokerMsg
+        try {
+          msg = decodeBrokerMsg(f.header.msgType, f.payload)
+        } catch (err) {
+          decoded.push({ kind: 'undecodable', streamId, reqId, error: err instanceof Error ? err : new Error(String(err)) })
+          continue
+        }
+        decoded.push({ kind: 'msg', streamId, reqId, msg })
+      }
+    } catch (err) {
+      this.handleClosed(err instanceof Error ? err.message : String(err))
+      this.safeCloseStream()
+      return
+    }
+    for (const item of decoded) this.inbox.push(item)
+    this.pump()
+  }
+
+  /**
+   * Phase 2: dispatches queued frames in wire order, one at a time, fault-isolated so a throwing
+   * subscriber on one stream never tears down the connection or drops the frames after it. Re-entered
+   * from a callback (directly, or by a synchronous transport answering a write such as a `FrameAck`),
+   * it returns at once and the outer call dispatches what was queued, so the stack never grows with
+   * the number of frames.
+   */
+  private pump(): void {
+    if (this.dispatching) return
+    this.dispatching = true
+    try {
+      while (!this.closed && this.inboxHead < this.inbox.length) {
+        const item = this.inbox[this.inboxHead]!
+        this.inbox[this.inboxHead] = undefined
+        this.inboxHead += 1
+        if (this.inboxHead >= INBOX_COMPACT_AT) {
+          this.inbox.splice(0, this.inboxHead)
+          this.inboxHead = 0
+        }
+        if (item.kind === 'fin') {
+          this.handleClosed('broker sent FIN')
+          break
+        }
+        try {
+          if (item.kind === 'undecodable') this.dispatchUndecodable(item.streamId, item.reqId, item.error)
+          else this.dispatchFrame(item.streamId, item.reqId, item.msg)
+        } catch (err) {
+          this.onCallbackError(err)
+        }
+      }
+    } finally {
+      this.dispatching = false
+      if (this.closed || this.inboxHead >= this.inbox.length) {
+        this.inbox.length = 0
+        this.inboxHead = 0
+      }
+    }
+  }
+
+  private dispatchFrame(streamId: number, reqId: number, msg: BrokerMsg): void {
+    if (reqId !== PUSH_REQ_ID) {
+      const entry = this.pending.get(reqId)
+      if (entry) {
+        if (entry.streamId !== streamId) {
+          this.handleClosed(`protocol error: reply reqId ${reqId} arrived on stream ${streamId}, expected ${entry.streamId}`)
+          this.safeCloseStream()
+          return
+        }
+        this.pending.delete(reqId)
+        try {
+          entry.onReply?.(msg)
+        } finally {
+          if (msg.kind === 'error') {
+            entry.reject(new BrokerError(msg.code, msg.message))
+          } else {
+            entry.resolve(msg)
+          }
+        }
+        return
+      }
+    }
+    if (streamId !== CONTROL_STREAM_ID) {
+      const st = this.streams.get(streamId)
+      if (st) {
+        // Commit stream teardown before invoking user callbacks so a throwing callback
+        // can never leak `streamId` or hang pending stream RPCs.
+        if (msg.kind === 'streamClosed') {
+          this.streams.delete(streamId)
+          this.rejectPendingForStream(streamId, new DisconnectedError(msg.reason))
+        } else if (msg.kind === 'exited' && !st.hasRawOutput) {
+          this.streams.delete(streamId)
+          const reason = msg.signal ?? (msg.exitCode !== null ? `exited (${msg.exitCode})` : 'session ended')
+          this.rejectPendingForStream(streamId, new DisconnectedError(reason))
+        }
+        st.onMessage(msg)
+      }
+      return
+    }
+    if (msg.kind === 'error') {
+      this.handleClosed(`${msg.code}: ${msg.message}`)
+      this.safeCloseStream()
+    }
+  }
+
+  /**
+   * A frame whose payload did not decode: the RPC it answers is rejected with the decode error, and
+   * the stream it was on fails as if the broker had closed it. One on a stream already gone is dropped
+   * like any frame for it. One that belongs to no stream (an unsolicited control frame) leaves the
+   * connection in a state the client cannot know, so it ends the connection.
+   */
+  private dispatchUndecodable(streamId: number, reqId: number, error: Error): void {
+    const reason = `undecodable frame: ${error.message}`
+    let answered = false
+    if (reqId !== PUSH_REQ_ID) {
+      const entry = this.pending.get(reqId)
+      if (entry) {
+        if (entry.streamId !== streamId) {
+          this.handleClosed(`protocol error: reply reqId ${reqId} arrived on stream ${streamId}, expected ${entry.streamId}`)
+          this.safeCloseStream()
+          return
+        }
+        this.pending.delete(reqId)
+        entry.reject(error)
+        answered = true
+      }
+    }
+    if (streamId !== CONTROL_STREAM_ID) {
+      this.failStream(streamId, reason)
+      return
+    }
+    if (!answered) {
+      this.handleClosed(reason)
+      this.safeCloseStream()
+    }
+  }
+
+  /** Ends one stream from this side: its RPCs are rejected, the broker is told, and its subscribers get `streamClosed`. */
+  private failStream(streamId: number, reason: string): void {
+    const st = this.streams.get(streamId)
+    if (st === undefined) return
+    this.streams.delete(streamId)
+    this.rejectPendingForStream(streamId, new DisconnectedError(reason))
+    if (!this.closed) {
+      void this.request(CONTROL_STREAM_ID, { kind: 'detach', streamId }).catch(() => {})
+    }
+    st.onMessage({ kind: 'streamClosed', reason })
+  }
+
+  private rejectPendingForStream(streamId: number, err: Error): void {
+    for (const [reqId, entry] of this.pending) {
+      if (entry.streamId === streamId) {
+        this.pending.delete(reqId)
+        entry.reject(err)
+      }
+    }
+  }
+
+  /**
+   * Commits the close before anything that can throw, then always rejects every pending RPC and tells
+   * every stream, whatever the transport's unsubscribe functions or a stream's callbacks do.
+   */
+  private handleClosed(reason: string): void {
+    if (this.closed) return
+    this.closed = true
+    this.inbox.length = 0
+    this.inboxHead = 0
+    const pending = [...this.pending.values()]
+    this.pending.clear()
+    const streams = [...this.streams.values()]
+    this.streams.clear()
+    for (const unsubscribe of [this.unsubData, this.unsubClose]) {
+      try {
+        unsubscribe()
+      } catch (err) {
+        this.onCallbackError(err)
+      }
+    }
+    const err = new DisconnectedError(reason)
+    for (const entry of pending) entry.reject(err)
+    for (const st of streams) {
+      try {
+        st.onClosed(reason)
+      } catch (callbackErr) {
+        this.onCallbackError(callbackErr)
+      }
+    }
+  }
+
+  /** Cleanly ends the connection by writing the universal 4-byte `FIN_FRAME` before closing. */
+  close(): void {
+    if (this.closed) return
+    try {
+      this.stream.write(encodeFin())
+    } catch {
+      // Transport may already be closed
+    }
+    this.handleClosed('client closed')
+    this.safeCloseStream()
+  }
+
+  // --- Control-plane RPCs (Stream 0) ---
+
+  async acquireLease(lease: LeaseKind): Promise<{ readonly leaseId: number; readonly resumed: boolean }> {
+    const reply = await this.request(CONTROL_STREAM_ID, { kind: 'acquireLease', lease })
+    if (reply.kind !== 'leaseAck') throw new WireError('InvalidTag', `expected leaseAck, got ${reply.kind}`)
+    return { leaseId: reply.leaseId, resumed: reply.resumed }
+  }
+
+  async releaseLease(leaseId: number): Promise<void> {
+    const reply = await this.request(CONTROL_STREAM_ID, { kind: 'releaseLease', leaseId })
+    if (reply.kind !== 'ok') throw new WireError('InvalidTag', `expected ok, got ${reply.kind}`)
+  }
+
+  async spawn(spec: SpawnSpec): Promise<{ readonly session: number; readonly pid: number | null }> {
+    const reply = await this.request(CONTROL_STREAM_ID, { kind: 'spawn', spec })
+    if (reply.kind !== 'spawned') throw new WireError('InvalidTag', `expected spawned, got ${reply.kind}`)
+    return { session: reply.session, pid: reply.pid }
+  }
+
+  async kill(session: number): Promise<void> {
+    const reply = await this.request(CONTROL_STREAM_ID, { kind: 'kill', session })
+    if (reply.kind !== 'ok') throw new WireError('InvalidTag', `expected ok, got ${reply.kind}`)
+  }
+
+  async signal(session: number, signal: SignalKind, scope: SignalScope): Promise<void> {
+    const reply = await this.request(CONTROL_STREAM_ID, { kind: 'signal', session, signal, scope })
+    if (reply.kind !== 'ok') throw new WireError('InvalidTag', `expected ok, got ${reply.kind}`)
+  }
+
+  async owns(session: number, pid: number): Promise<boolean> {
+    const reply = await this.request(CONTROL_STREAM_ID, { kind: 'owns', session, pid })
+    if (reply.kind !== 'ownsReply') throw new WireError('InvalidTag', `expected ownsReply, got ${reply.kind}`)
+    return reply.owned
+  }
+
+  async listSessions(): Promise<readonly SessionSummary[]> {
+    const reply = await this.request(CONTROL_STREAM_ID, { kind: 'listSessions' })
+    if (reply.kind !== 'sessionsList') throw new WireError('InvalidTag', `expected sessionsList, got ${reply.kind}`)
+    return reply.sessions
+  }
+
+  async rewind(recordDir: string, atMs: number | null = null): Promise<{ readonly session: number; readonly durationMs: number; readonly atMs: number }> {
+    const reply = await this.request(CONTROL_STREAM_ID, { kind: 'rewind', recordDir, atMs })
+    if (reply.kind !== 'rewound') throw new WireError('InvalidTag', `expected rewound, got ${reply.kind}`)
+    return { session: reply.session, durationMs: reply.durationMs, atMs: reply.atMs }
+  }
+
+  async seek(session: number, atMs: number): Promise<number> {
+    const reply = await this.request(CONTROL_STREAM_ID, { kind: 'seek', session, atMs })
+    if (reply.kind !== 'sought') throw new WireError('InvalidTag', `expected sought, got ${reply.kind}`)
+    return reply.atMs
+  }
+
+  async metrics(): Promise<MetricsSnapshot> {
+    const reply = await this.request(CONTROL_STREAM_ID, { kind: 'metrics' })
+    if (reply.kind !== 'metricsReply') throw new WireError('InvalidTag', `expected metricsReply, got ${reply.kind}`)
+    return reply.metrics
+  }
+
+  async keep(session: number, kept: boolean): Promise<void> {
+    const reply = await this.request(CONTROL_STREAM_ID, { kind: 'keep', session, kept })
+    if (reply.kind !== 'ok') throw new WireError('InvalidTag', `expected ok, got ${reply.kind}`)
+  }
+
+  async wait(session: number, condition: WaitCondition, timeoutMs: number): Promise<WaitOutcome> {
+    const reply = await this.request(CONTROL_STREAM_ID, { kind: 'wait', session, condition, timeoutMs })
+    if (reply.kind !== 'waited') throw new WireError('InvalidTag', `expected waited, got ${reply.kind}`)
+    return reply.outcome
+  }
+
+  /** Attaches a multiplexed stream to `session` and returns a v2 `BrokerSessionSource`. */
+  async attachSession(session: number, options: AttachOptions = {}): Promise<BrokerSessionSource> {
+    const streamId = this.allocStreamId()
+    const flags = options.flags ?? (SubFlags.VIEW | SubFlags.EVENTS)
+    const configuredFrames = options.maxInFlightFrames ?? options.initialFrameCredit?.maxFrames
+    const rawMaxFrames = configuredFrames ?? DEFAULT_MAX_FRAMES
+    const maxFrames = Number.isFinite(rawMaxFrames)
+      ? Math.min(0xffff, Math.max(0, Math.floor(rawMaxFrames)))
+      : DEFAULT_MAX_FRAMES
+    const maxBytes = options.maxInFlightBytes ?? options.initialFrameCredit?.maxBytes ?? DEFAULT_MAX_BYTES
+    const visible = options.initialViewport?.visible ?? true
+    const initialMaxFrames = visible ? Math.min(maxFrames, MAX_BUFFERED_FRAMES) : 0
+    const initialFrameCredit: FrameCredit = { maxFrames: initialMaxFrames, maxBytes }
+
+    const source = new BrokerSessionSource(
+      this,
+      session,
+      streamId,
+      maxFrames,
+      maxBytes,
+      visible,
+      this.nowMs,
+      this.onCallbackError,
+      configuredFrames === undefined,
+    )
+    this.streams.set(streamId, source.handler((flags & SubFlags.RAW_OUTPUT) !== 0))
+
+    try {
+      const reply = await this.request(CONTROL_STREAM_ID, {
+        kind: 'attach',
+        session,
+        streamId,
+        flags,
+        initialViewport: options.initialViewport ?? null,
+        initialOutputCredit: options.initialOutputCredit ?? 0,
+        initialFrameCredit,
+      })
+      if (reply.kind !== 'attached') throw new WireError('InvalidTag', `expected attached, got ${reply.kind}`)
+      source.setInitialStatuses(reply.statuses)
+      return source
+    } catch (err) {
+      this.streams.delete(streamId)
+      throw err
+    }
+  }
+
+  /** Internal helper called by `BrokerSessionSource.dispose()`. */
+  detachStream(streamId: number): void {
+    if (!this.streams.delete(streamId)) return
+    this.rejectPendingForStream(streamId, new DisconnectedError('stream detached'))
+    if (!this.closed) {
+      void this.request(CONTROL_STREAM_ID, { kind: 'detach', streamId }).catch(() => {})
+    }
+  }
+}
+
+const MAX_BUFFERED_FRAMES = 8
+
+/**
+ * Losslessly coalesces two `FrameUpdate`s into one bounded active-screen frame so unsubscribed
+ * buffering never silently drops delta rows or palette overrides.
+ */
+function coalesceFrameUpdate(prev: FrameUpdate, next: FrameUpdate): FrameUpdate {
+  if (next.fullSync || next.epoch !== prev.epoch) return next
+  const minLine = Math.max(0, next.firstActiveLine)
+  const maxLine = minLine + Math.max(0, next.size.rows)
+  const byLine = new Map<number, FrameUpdate['rows'][number]>()
+  for (const row of prev.rows) {
+    if (row.line >= minLine && row.line < maxLine) byLine.set(row.line, row)
+  }
+  for (const row of next.rows) {
+    if (row.line >= minLine && row.line < maxLine) byLine.set(row.line, row)
+  }
+  const rows = [...byLine.values()].sort((a, b) => a.line - b.line)
+  let scrollDelta = 0
+  if (!prev.fullSync) {
+    const summed = prev.scrollDelta + next.scrollDelta
+    let floored = summed
+    if (next.firstActiveLine > prev.firstActiveLine) {
+      floored = Math.max(floored, next.firstActiveLine - prev.firstActiveLine)
+    }
+    // Preserve positive scrollDelta once any forward scroll occurred so opposing-sign deltas
+    // never cancel out RowStore.apply's stale-scrollback doubting across coalesced frames.
+    if (prev.scrollDelta > 0 && next.firstActiveLine >= prev.firstActiveLine) {
+      floored = Math.max(floored, 1)
+    }
+    scrollDelta = Math.max(-0x80000000, Math.min(0x7fffffff, floored))
+  }
+  return {
+    seq: next.seq,
+    epoch: next.epoch,
+    size: next.size,
+    firstActiveLine: next.firstActiveLine,
+    scrollbackLines: next.scrollbackLines,
+    scrollDelta,
+    cursor: next.cursor,
+    modes: next.modes,
+    palette: next.palette ?? prev.palette,
+    rows,
+    imagesGen: next.imagesGen,
+    fullSync: prev.fullSync,
+  }
+}
+
+interface Subscription {
+  readonly sink: SourceSink
+  readonly manualAck: boolean
+  active: boolean
+  owedAckSeq: number
+  pendingEnded: SessionEvent | null
+}
+
+type QueuedDelivery =
+  | { readonly kind: 'frame'; readonly frame: FrameUpdate }
+  | { readonly kind: 'searchMatches'; readonly snapshot: SearchSnapshot }
+  | { readonly kind: 'searchDelta'; readonly patch: SearchPatch }
+  | { readonly kind: 'event'; readonly event: SessionEvent }
+  | { readonly kind: 'exited'; readonly event: SessionEvent; readonly terminal: boolean }
+  | { readonly kind: 'closed'; readonly reason: string }
+
+/**
+ * One multiplexed session attachment implementing `TerminalSource` with byte-bounded BDP
+ * `FrameCredit` pacing and pipelined `64 KiB` `GetImageBlob` chunk assembly.
+ */
+export class BrokerSessionSource implements TerminalSource {
+  private readonly subs = new Set<Subscription>()
+  private readonly bufferedFrames: FrameUpdate[] = []
+  private readonly liveQueue: QueuedDelivery[] = []
+  private draining = false
+  private lastSeq = 0
+  private lastAckedSeq = 0
+  private lastFrameAtMs: number | null = null
+  private ewmaIntervalMs = 16
+  private visible: boolean
+  private everGrantedCredit: boolean
+  private disposed = false
+  /**
+   * `SetSearch` requests sent and not yet answered. While any is, search pushes belong to a watch being
+   * replaced and are dropped: subscribers see exactly the reply of the latest request and the pushes after it.
+   */
+  private searchesInFlight = 0
+  private endedEvent: SessionEvent | null = null
+  private _initialStatuses: readonly StatusRecord[] = []
+
+  constructor(
+    private readonly client: TerminalClient,
+    readonly sessionId: number,
+    readonly streamId: number,
+    private readonly maxFrames: number,
+    private readonly maxBytes: number,
+    visible: boolean,
+    private readonly nowMs: () => number,
+    private readonly onCallbackError: (error: unknown) => void = defaultOnCallbackError,
+    /** Whether `maxFrames` was left to the default, so the credit may scale with the frame interval. */
+    private readonly adaptiveFrames = false,
+  ) {
+    this.visible = visible
+    this.everGrantedCredit = visible && maxFrames > 0
+  }
+
+  get wordDelimiters(): string {
+    return this.client.wordDelimiters
+  }
+
+  /** Active OSC 7501 program status records present on the session at attach time. */
+  get initialStatuses(): readonly StatusRecord[] {
+    return this._initialStatuses
+  }
+
+  /** @internal Populated by `TerminalClient.attachSession` from the `Attached` reply. */
+  setInitialStatuses(statuses: readonly StatusRecord[]): void {
+    this._initialStatuses = statuses
+  }
+
+  /** Smoothed frame inter-arrival / ack interval estimate in milliseconds. */
+  get estimatedFrameIntervalMs(): number {
+    return this.ewmaIntervalMs
+  }
+
+  /** Current byte-bounded BDP credit advertised in `FrameAck` (`maxFrames = 0` when hidden). */
+  currentCredit(): FrameCredit {
+    if (!this.visible) return { maxFrames: 0, maxBytes: this.maxBytes }
+    // A configured maximum is advertised exactly; only the default scales, from 2 locally up to 4 when
+    // frames arrive slowly (high-RTT SSH).
+    const desiredFrames = !this.adaptiveFrames
+      ? this.maxFrames
+      : this.ewmaIntervalMs >= 80
+        ? ADAPTIVE_MAX_FRAMES
+        : this.ewmaIntervalMs >= 40
+          ? ADAPTIVE_MAX_FRAMES - 1
+          : DEFAULT_MAX_FRAMES
+    const boundedFrames = this.subs.size === 0 ? Math.min(desiredFrames, MAX_BUFFERED_FRAMES) : desiredFrames
+    return { maxFrames: boundedFrames, maxBytes: this.maxBytes }
+  }
+
+  private forEachActiveSub(fn: (sub: Subscription) => void): void {
+    for (const sub of [...this.subs]) {
+      if (this.disposed || !sub.active) continue
+      try {
+        fn(sub)
+      } catch (err) {
+        this.onCallbackError(err)
+      }
+    }
+  }
+
+  private fanOutTerminalEvent(event: SessionEvent): void {
+    if (this.disposed) return
+    this.disposed = true
+    this.liveQueue.length = 0
+    const currentSubs = [...this.subs]
+    try {
+      for (const sub of currentSubs) {
+        if (!sub.active) continue
+        sub.pendingEnded = null
+        try {
+          sub.sink.onEvent?.(event)
+        } catch (err) {
+          this.onCallbackError(err)
+        }
+      }
+    } finally {
+      for (const sub of this.subs) sub.active = false
+      this.subs.clear()
+    }
+  }
+
+  private markClosed(reason: string, wireOrdered = false): void {
+    if (this.disposed) return
+    if (wireOrdered && this.draining) {
+      this.liveQueue.push({ kind: 'closed', reason })
+      return
+    }
+    const event: SessionEvent = { kind: 'streamClosed', reason }
+    if (this.endedEvent === null) this.endedEvent = event
+    this.fanOutTerminalEvent(event)
+  }
+
+  handler(hasRawOutput: boolean): AttachedStream {
+    return {
+      hasRawOutput,
+      onMessage: (msg) => this.handleStreamMessage(msg, hasRawOutput),
+      onClosed: (reason) => this.markClosed(reason),
+    }
+  }
+
+  private pushBufferedFrame(frame: FrameUpdate): void {
+    const last = this.bufferedFrames.at(-1)
+    if (frame.fullSync || (last !== undefined && last.epoch !== frame.epoch)) {
+      this.bufferedFrames.length = 0
+      this.bufferedFrames.push(frame)
+    } else if (this.bufferedFrames.length >= MAX_BUFFERED_FRAMES) {
+      let merged = this.bufferedFrames[0]!
+      for (let i = 1; i < this.bufferedFrames.length; i += 1) {
+        merged = coalesceFrameUpdate(merged, this.bufferedFrames[i]!)
+      }
+      merged = coalesceFrameUpdate(merged, frame)
+      this.bufferedFrames.length = 0
+      this.bufferedFrames.push(merged)
+    } else {
+      this.bufferedFrames.push(frame)
+    }
+  }
+
+  /**
+   * Single serialized FIFO delivery pump. Guarantees strict wire ordering across buffered frames,
+   * re-entrant `subscribe()`/`unsub()`, and live frames/events/search/terminal messages arriving
+   * during callbacks (including on synchronous loopback `ByteStream`s).
+   */
+  private drainBuffered(): void {
+    if (this.draining || this.disposed) return
+    this.draining = true
+    try {
+      while (!this.disposed) {
+        if (this.subs.size > 0 && this.bufferedFrames.length > 0) {
+          const frame = this.bufferedFrames.shift()!
+          this.forEachActiveSub((sub) => this.deliverFrame(sub, frame))
+          continue
+        }
+        if (this.subs.size > 0) {
+          let deliveredPendingEnded = false
+          for (const sub of [...this.subs]) {
+            if (this.disposed || !sub.active || sub.pendingEnded === null) continue
+            const ended = sub.pendingEnded
+            sub.pendingEnded = null
+            deliveredPendingEnded = true
+            try {
+              sub.sink.onEvent?.(ended)
+            } catch (err) {
+              this.onCallbackError(err)
+            }
+            if (this.bufferedFrames.length > 0) break
+          }
+          if (deliveredPendingEnded) continue
+        }
+        if (this.liveQueue.length === 0) break
+        const item = this.liveQueue.shift()!
+        switch (item.kind) {
+          case 'frame':
+            if (this.subs.size > 0) {
+              this.forEachActiveSub((sub) => this.deliverFrame(sub, item.frame))
+            } else {
+              this.pushBufferedFrame(item.frame)
+            }
+            break
+          case 'searchMatches':
+            this.forEachActiveSub((sub) => sub.sink.onSearchMatches(item.snapshot))
+            break
+          case 'searchDelta':
+            this.forEachActiveSub((sub) => sub.sink.onSearchDelta(item.patch))
+            break
+          case 'event':
+            this.forEachActiveSub((sub) => sub.sink.onEvent?.(item.event))
+            break
+          case 'exited':
+            this.endedEvent = item.event
+            if (item.terminal) {
+              this.fanOutTerminalEvent(item.event)
+            } else {
+              this.forEachActiveSub((sub) => {
+                sub.pendingEnded = null
+                sub.sink.onEvent?.(item.event)
+              })
+            }
+            break
+          case 'closed': {
+            const event: SessionEvent = { kind: 'streamClosed', reason: item.reason }
+            if (this.endedEvent === null) this.endedEvent = event
+            this.fanOutTerminalEvent(event)
+            break
+          }
+        }
+      }
+    } finally {
+      this.draining = false
+    }
+    this.reconcileFrameCredit()
+  }
+
+  /**
+   * Hands `frame` to one subscriber. A `manualAck` subscriber owes an ack for it only once `onFrame`
+   * has returned: one that threw did not take the frame and will not ack it, so recording the debt
+   * first would hold the stream's credit forever.
+   */
+  private deliverFrame(sub: Subscription, frame: FrameUpdate): void {
+    sub.sink.onFrame(frame)
+    if (sub.manualAck) sub.owedAckSeq = Math.max(sub.owedAckSeq, frame.seq)
+  }
+
+  /**
+   * Single-owner credit reconciliation: auto-acks `lastSeq` only when idle, fully drained,
+   * subscribed, and no active `manualAck` subscription still owes an ack beyond `lastAckedSeq`.
+   */
+  private reconcileFrameCredit(): void {
+    if (
+      this.disposed
+      || this.draining
+      || this.bufferedFrames.length > 0
+      || this.liveQueue.length > 0
+      || this.subs.size === 0
+      || this.lastSeq <= this.lastAckedSeq
+    ) {
+      return
+    }
+    for (const sub of this.subs) {
+      if (sub.active && sub.manualAck && sub.owedAckSeq > this.lastAckedSeq) return
+    }
+    this.ackFrame(this.lastSeq)
+  }
+
+  private handleStreamMessage(msg: BrokerMsg, hasRawOutput: boolean): void {
+    if (this.disposed) return
+    switch (msg.kind) {
+      case 'frame': {
+        const now = this.nowMs()
+        if (this.lastFrameAtMs !== null) {
+          const dt = Math.max(1, now - this.lastFrameAtMs)
+          this.ewmaIntervalMs = this.ewmaIntervalMs * 0.75 + dt * 0.25
+        }
+        this.lastFrameAtMs = now
+        this.lastSeq = msg.frame.seq
+        if (this.draining) {
+          this.liveQueue.push({ kind: 'frame', frame: msg.frame })
+        } else {
+          this.pushBufferedFrame(msg.frame)
+          if (this.subs.size > 0) this.drainBuffered()
+        }
+        break
+      }
+      case 'searchMatches':
+        if (this.searchesInFlight === 0) {
+          this.deliverSearch({
+            kind: 'searchMatches',
+            snapshot: { epoch: msg.epoch, matches: msg.matches, truncated: msg.truncated },
+          })
+        }
+        break
+      case 'searchDelta':
+        if (this.searchesInFlight === 0) {
+          this.deliverSearch({
+            kind: 'searchDelta',
+            patch: {
+              epoch: msg.epoch,
+              fromLine: msg.fromLine,
+              toLine: msg.toLine,
+              added: msg.added,
+              truncated: msg.truncated,
+            },
+          })
+        }
+        break
+      case 'title':
+      case 'bell':
+      case 'clipboard':
+      case 'notification':
+      case 'progress':
+      case 'programStatus':
+      case 'programStatusCleared':
+      case 'commandStarted':
+      case 'commandFinished':
+      case 'cwdChanged':
+        if (this.subs.size > 0 || this.draining) {
+          this.liveQueue.push({ kind: 'event', event: msg as SessionEvent })
+          if (!this.draining) this.drainBuffered()
+        }
+        break
+      case 'exited': {
+        // Without SUB_RAW_OUTPUT, `exited` is the final frame on this stream (no trailing
+        // `streamClosed` follows): dispose locally while retaining any unconsumed final frame
+        // and `endedEvent` for late `subscribe()` callers, without emitting a synthetic `streamClosed`.
+        const event = msg as SessionEvent
+        const terminal = !hasRawOutput
+        if (this.draining) {
+          this.liveQueue.push({ kind: 'exited', event, terminal })
+        } else if (this.subs.size === 0) {
+          this.endedEvent = event
+          if (terminal) this.disposed = true
+        } else {
+          this.liveQueue.push({ kind: 'exited', event, terminal })
+          this.drainBuffered()
+        }
+        break
+      }
+      case 'streamClosed':
+        this.markClosed(msg.reason, true)
+        break
+      case 'error':
+        // Unsolicited stream-scoped errors (reqId === 0, e.g., fire-and-forget Key/Text/Pointer
+        // writes rejected on an exited/rewound session or transient PTY stdin backpressure) are
+        // non-fatal: the broker keeps the stream attached until an explicit `streamClosed`.
+        break
+      default:
+        break
+    }
+  }
+
+  /** Queues a search update for subscribers in wire order; with none, there is no one to keep it for. */
+  private deliverSearch(item: Extract<QueuedDelivery, { kind: 'searchMatches' | 'searchDelta' }>): void {
+    if (this.disposed || (this.subs.size === 0 && !this.draining)) return
+    this.liveQueue.push(item)
+    if (!this.draining) this.drainBuffered()
+  }
+
+  subscribe(
+    sink: SourceSink,
+    options?: { readonly manualAck?: boolean; readonly onSubscribed?: (unsubscribe: () => void) => void },
+  ): () => void {
+    const pendingEnded = this.endedEvent
+    if (this.disposed) {
+      let active = true
+      const unsubDisposed = () => {
+        active = false
+      }
+      options?.onSubscribed?.(unsubDisposed)
+      while (active && this.bufferedFrames.length > 0) {
+        sink.onFrame(this.bufferedFrames.shift()!)
+      }
+      if (pendingEnded !== null && active) sink.onEvent?.(pendingEnded)
+      return unsubDisposed
+    }
+    const sub: Subscription = {
+      sink,
+      manualAck: Boolean(options?.manualAck),
+      active: true,
+      owedAckSeq: 0,
+      pendingEnded,
+    }
+    const unsub = () => {
+      if (!sub.active) return
+      sub.active = false
+      sub.pendingEnded = null
+      this.subs.delete(sub)
+      this.reconcileFrameCredit()
+    }
+    this.subs.add(sub)
+    try {
+      options?.onSubscribed?.(unsub)
+    } catch (err) {
+      unsub()
+      throw err
+    }
+    this.drainBuffered()
+    return unsub
+  }
+
+  ackFrame(seq: number): void {
+    if (this.disposed) return
+    const nextSeq = Math.max(this.lastAckedSeq, seq)
+    this.lastAckedSeq = nextSeq
+    for (const sub of this.subs) {
+      if (sub.owedAckSeq <= nextSeq) sub.owedAckSeq = 0
+    }
+    const credit = this.currentCredit()
+    if (credit.maxFrames > 0) this.everGrantedCredit = true
+    this.client.sendPush(this.streamId, {
+      kind: 'frameAck',
+      seq: nextSeq,
+      credit,
+    })
+    // Reconcile any newer frames whose subscriber threw after an earlier unacked frame succeeded.
+    this.reconcileFrameCredit()
+  }
+
+  sendViewportHint(hint: ViewportHint): void {
+    if (this.disposed) return
+    const visibilityChanged = this.visible !== hint.visible
+    this.visible = hint.visible
+    this.client.sendPush(this.streamId, { kind: 'viewportHint', hint })
+    // Send an out-of-band FrameAck when visibility changes if either:
+    // - at least one frame has been observed (`lastSeq > 0`), or
+    // - we attached hidden (`!everGrantedCredit`, so the broker cannot have sent frame 1 yet)
+    //   and just became visible for the first time, granting initial credit safely with `seq = 0`.
+    if (visibilityChanged && (this.lastSeq > 0 || (hint.visible && !this.everGrantedCredit))) {
+      this.ackFrame(this.lastSeq)
+    }
+  }
+
+  private ensureActive(): void {
+    if (this.disposed) throw new DisconnectedError('stream disposed')
+  }
+
+  async explicitResize(size: GridSize, cellPx: CellPx): Promise<void> {
+    this.ensureActive()
+    const reply = await this.client.request(this.streamId, { kind: 'explicitResize', size, cellPx })
+    if (reply.kind !== 'ok') throw new WireError('InvalidTag', `expected ok, got ${reply.kind}`)
+  }
+
+  setCursorDefaults(shape: CursorShape, blinking: boolean): void {
+    if (this.disposed) return
+    this.client.sendPush(this.streamId, { kind: 'setCursorDefaults', shape, blinking })
+  }
+
+  sendKey(input: KeyInput): void {
+    if (this.disposed) return
+    this.client.sendPush(this.streamId, { kind: 'key', input })
+  }
+
+  sendText(text: string): void {
+    if (this.disposed) return
+    this.client.sendPush(this.streamId, { kind: 'text', text })
+  }
+
+  sendPointer(input: PointerInput): void {
+    if (this.disposed) return
+    this.client.sendPush(this.streamId, { kind: 'pointer', input })
+  }
+
+  sendFocus(focused: boolean): void {
+    if (this.disposed) return
+    this.client.sendPush(this.streamId, { kind: 'focus', focused })
+  }
+
+  async paste(text: string, allowUnsafe = false): Promise<PasteOutcome> {
+    this.ensureActive()
+    const reply = await this.client.request(this.streamId, { kind: 'paste', text, allowUnsafe })
+    if (reply.kind !== 'pasted') throw new WireError('InvalidTag', `expected pasted, got ${reply.kind}`)
+    return reply.outcome
+  }
+
+  /**
+   * Fetches the rows of `[fromLine, fromLine + count)` that exist. A reply the broker cut short to fit its
+   * frame budget (`truncated`) is followed by a request for the rest, from after the last row it sent, so
+   * a line missing from the answer does not exist.
+   */
+  async fetchRows(epoch: number, fromLine: number, count: number): Promise<readonly PackedRow[]> {
+    this.ensureActive()
+    const end = fromLine + count
+    const rows: PackedRow[] = []
+    let from = fromLine
+    while (from < end) {
+      const reply = await this.client.request(this.streamId, { kind: 'fetchRows', epoch, fromLine: from, count: end - from })
+      if (reply.kind !== 'rows') throw new WireError('InvalidTag', `expected rows, got ${reply.kind}`)
+      rows.push(...reply.rows)
+      if (!reply.truncated) break
+      const next = (reply.rows.at(-1)?.line ?? from - 1) + 1
+      if (next <= from) throw new WireError('InvalidValue', 'truncated rows reply made no progress')
+      from = next
+    }
+    return rows
+  }
+
+  async wordAt(epoch: number, pos: CellPos): Promise<CellSpan | null> {
+    this.ensureActive()
+    const reply = await this.client.request(this.streamId, { kind: 'wordAt', epoch, pos })
+    if (reply.kind !== 'spanReply') throw new WireError('InvalidTag', `expected spanReply, got ${reply.kind}`)
+    return reply.span
+  }
+
+  async lineAt(epoch: number, line: number): Promise<CellSpan | null> {
+    this.ensureActive()
+    const reply = await this.client.request(this.streamId, { kind: 'lineAt', epoch, line })
+    if (reply.kind !== 'spanReply') throw new WireError('InvalidTag', `expected spanReply, got ${reply.kind}`)
+    return reply.span
+  }
+
+  async textOf(epoch: number, span: CellSpan): Promise<string> {
+    this.ensureActive()
+    const reply = await this.client.request(this.streamId, { kind: 'textOf', epoch, span })
+    if (reply.kind !== 'textReply') throw new WireError('InvalidTag', `expected textReply, got ${reply.kind}`)
+    return reply.text
+  }
+
+  async textOfRect(epoch: number, span: CellSpan): Promise<string> {
+    this.ensureActive()
+    const reply = await this.client.request(this.streamId, { kind: 'textOfRect', epoch, span })
+    if (reply.kind !== 'textReply') throw new WireError('InvalidTag', `expected textReply, got ${reply.kind}`)
+    return reply.text
+  }
+
+  /**
+   * Installs (or clears, with `''`) the stream's `SearchWatch`. The reply is also delivered to subscribers'
+   * `onSearchMatches`, in wire order, before any push that follows it, and the promise resolves with that
+   * same snapshot object. Pushes that arrive while a request is unanswered belong to the watch it replaces
+   * and are dropped, as is the reply to a request a later one has already superseded.
+   */
+  async setSearch(query: string, caseSensitive: boolean): Promise<SearchSnapshot> {
+    this.ensureActive()
+    let installed: SearchSnapshot | null = null
+    let tracked = false
+    const release = () => {
+      if (!tracked) return
+      tracked = false
+      this.searchesInFlight -= 1
+    }
+    try {
+      const reply = await this.client.requestOrdered(
+        this.streamId,
+        { kind: 'setSearch', query, caseSensitive },
+        (msg) => {
+          release()
+          if (msg.kind !== 'searchMatches') return
+          installed = { epoch: msg.epoch, matches: msg.matches, truncated: msg.truncated }
+          if (this.searchesInFlight === 0) this.deliverSearch({ kind: 'searchMatches', snapshot: installed })
+        },
+        {
+          onRegister: () => {
+            tracked = true
+            this.searchesInFlight += 1
+          },
+          onWriteError: release,
+        },
+      )
+      if (reply.kind !== 'searchMatches') throw new WireError('InvalidTag', `expected searchMatches, got ${reply.kind}`)
+      // `onReply` ran before the promise settled, so `installed` is the snapshot subscribers were given.
+      return installed as unknown as SearchSnapshot
+    } finally {
+      release()
+    }
+  }
+
+  async commands(): Promise<readonly CommandRecord[]> {
+    this.ensureActive()
+    const reply = await this.client.request(this.streamId, { kind: 'commands' })
+    if (reply.kind !== 'commandsReply') throw new WireError('InvalidTag', `expected commandsReply, got ${reply.kind}`)
+    return reply.commands
+  }
+
+  async commandOutput(commandId: number): Promise<string | null> {
+    this.ensureActive()
+    const reply = await this.client.request(this.streamId, { kind: 'commandOutput', commandId })
+    if (reply.kind !== 'commandOutputReply') {
+      throw new WireError('InvalidTag', `expected commandOutputReply, got ${reply.kind}`)
+    }
+    return reply.text
+  }
+
+  async images(): Promise<{ readonly imagesGen: number; readonly placements: readonly ImagePlacement[] }> {
+    this.ensureActive()
+    const reply = await this.client.request(this.streamId, { kind: 'images' })
+    if (reply.kind !== 'imagesReply') throw new WireError('InvalidTag', `expected imagesReply, got ${reply.kind}`)
+    return { imagesGen: reply.imagesGen, placements: reply.placements }
+  }
+
+  /**
+   * Downloads a content-addressed image blob in pipelined `64 KiB` chunks (up to 8 requests in
+   * flight simultaneously so high-RTT SSH links stream images in 1–2 RTTs!).
+   */
+  async getImageBlob(blob: Uint8Array): Promise<ImageBlobData> {
+    this.ensureActive()
+    if (blob.length !== 32) throw new WireError('InvalidValue', 'image blob hash must be 32 bytes')
+    const first = await this.requestImageChunk(blob, 0, BULK_CHUNK_BYTES)
+    if (!ctEq32(first.blob, blob)) {
+      throw new WireError('InvalidValue', 'image blob chunk hash mismatch')
+    }
+    const total = first.totalBytes
+    if (total > MAX_IMAGE_BLOB_BYTES) {
+      throw new WireError('LimitExceeded', `image blob ${total} bytes exceeds safety cap`)
+    }
+    const encoding: ImageEncoding = first.encoding
+    if (first.offset !== 0) {
+      throw new WireError('InvalidValue', `unexpected initial image chunk offset ${first.offset}`)
+    }
+    if (total === 0) {
+      const empty = new Uint8Array(0)
+      if (!ctEq32(sha256(empty), blob)) {
+        throw new WireError('InvalidValue', 'image blob SHA-256 mismatch')
+      }
+      return { blob, encoding, bytes: empty }
+    }
+    const expectedFirst = Math.min(BULK_CHUNK_BYTES, total)
+    if (first.data.length !== expectedFirst) {
+      throw new WireError(
+        'UnexpectedEof',
+        `short initial image blob chunk: got ${first.data.length}, expected ${expectedFirst}`,
+      )
+    }
+    if (first.data.length === total) {
+      const single = first.data.slice()
+      if (!ctEq32(sha256(single), blob)) {
+        throw new WireError('InvalidValue', 'image blob SHA-256 mismatch')
+      }
+      return { blob, encoding, bytes: single }
+    }
+
+    const out = new Uint8Array(total)
+    out.set(first.data, 0)
+
+    const offsets: number[] = []
+    for (let off = first.data.length; off < total; off += BULK_CHUNK_BYTES) {
+      offsets.push(off)
+    }
+
+    let cursor = 0
+    let aborted = false
+    const worker = async (): Promise<void> => {
+      try {
+        while (!aborted && cursor < offsets.length) {
+          const off = offsets[cursor++]!
+          const expectedLen = Math.min(BULK_CHUNK_BYTES, total - off)
+          const chunk = await this.requestImageChunk(blob, off, expectedLen)
+          if (aborted) return
+          if (
+            !ctEq32(chunk.blob, blob)
+            || chunk.encoding !== encoding
+            || chunk.totalBytes !== total
+            || chunk.offset !== off
+          ) {
+            throw new WireError('InvalidValue', 'inconsistent image blob chunk metadata')
+          }
+          if (chunk.data.length !== expectedLen) {
+            throw new WireError(
+              'UnexpectedEof',
+              `short image blob chunk at ${off}: got ${chunk.data.length}, expected ${expectedLen}`,
+            )
+          }
+          out.set(chunk.data, off)
+        }
+      } catch (err) {
+        aborted = true
+        throw err
+      }
+    }
+
+    const workers: Promise<void>[] = []
+    const concurrency = Math.min(IMAGE_PIPELINE_WINDOW, offsets.length)
+    for (let i = 0; i < concurrency; i += 1) workers.push(worker())
+    await Promise.all(workers)
+    if (!ctEq32(sha256(out), blob)) {
+      throw new WireError('InvalidValue', 'image blob SHA-256 mismatch')
+    }
+    return { blob, encoding, bytes: out }
+  }
+
+  private async requestImageChunk(blob: Uint8Array, offset: number, maxBytes: number) {
+    const reply = await this.client.request(this.streamId, {
+      kind: 'getImageBlob',
+      blob,
+      offset,
+      maxBytes,
+    })
+    if (reply.kind !== 'imageBlobChunk') {
+      throw new WireError('InvalidTag', `expected imageBlobChunk, got ${reply.kind}`)
+    }
+    return reply
+  }
+
+  dispose(): void {
+    this.bufferedFrames.length = 0
+    this.liveQueue.length = 0
+    if (this.endedEvent === null) {
+      this.endedEvent = { kind: 'streamClosed', reason: 'stream disposed' }
+    }
+    if (this.disposed) return
+    this.disposed = true
+    for (const sub of this.subs) sub.active = false
+    this.subs.clear()
+    this.client.detachStream(this.streamId)
+  }
+}
