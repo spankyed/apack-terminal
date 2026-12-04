@@ -162,29 +162,32 @@ impl ShardRunner {
         };
 
         // Register PTY with shard multiplexer; kill & reap child if registration fails.
+        // Keep `master` alive until the child is terminated on Windows (so `ClosePseudoConsole`
+        // never blocks on a live child), and drop `master` BEFORE `child.wait()` on all platforms
+        // so macOS/BSD `ttydrain()` releases any child waiting for unread master bytes (`L5`).
         #[cfg(unix)]
-        let live_pty: Result<LivePty, (ErrorCode, String)> = {
+        let live_pty: Result<LivePty, (apack_os::pty::PtyMaster, ErrorCode, String)> = {
             let token = PollToken(session_id.get());
-            self.poller
-                .register(token, spawned.master.fd(), Interest::READ)
-                .map_err(|err| (ErrorCode::Pty, err.to_string()))
-                .map(|()| {
+            match self.poller.register(token, spawned.master.fd(), Interest::READ) {
+                Ok(()) => {
                     self.token_to_session.insert(token, session_id);
-                    LivePty::Unix { master: spawned.master, token, eof: false, write_broken: false }
-                })
+                    Ok(LivePty::Unix { master: spawned.master, token, eof: false, write_broken: false })
+                }
+                Err(err) => Err((spawned.master, ErrorCode::Pty, err.to_string())),
+            }
         };
 
         #[cfg(windows)]
-        let live_pty: Result<LivePty, (ErrorCode, String)> = {
+        let live_pty: Result<LivePty, (apack_os::pty::PtyMaster, ErrorCode, String)> = {
             let wake = self.self_wake.clone();
-            ConPtyBridge::start(spawned.master, move || wake.wake())
+            ConPtyBridge::start_returning_master(spawned.master, move || wake.wake())
                 .map(|bridge| LivePty::Windows { bridge, eof: false, write_broken: false })
-                .map_err(|err| (err.error_code(), err.to_string()))
+                .map_err(|(master, err)| (master, err.error_code(), err.to_string()))
         };
 
         let live_pty = match live_pty {
             Ok(pty) => pty,
-            Err((code, msg)) => {
+            Err((master, code, msg)) => {
                 if let Some(w) = wal {
                     self.shared.wal_reaper.close_async(w);
                 }
@@ -193,6 +196,7 @@ impl ShardRunner {
                 #[cfg(unix)]
                 let _ = deliver_signal(spawned.pid, SignalKind::Kill, SignalScope::Group);
                 let _ = spawned.killer.kill();
+                drop(master);
                 let _ = spawned.child.wait();
                 self.emit(ReactorEvent::SpawnOrRewindFailed);
                 self.send_error(conn, StreamId::CONTROL, req_id, code, &msg, permit);
@@ -241,6 +245,7 @@ impl ShardRunner {
             pending_image_feed: None,
             pending_image_tail: Vec::new(),
             reaped_exit: None,
+            tail_drained: false,
             exit_drain: None,
             wait_holds: std::collections::HashMap::new(),
             vt_budget: super::VtBudget::default(),
@@ -408,6 +413,7 @@ impl ShardRunner {
                 pending_image_feed: None,
                 pending_image_tail: Vec::new(),
                 reaped_exit: None,
+                tail_drained: false,
                 exit_drain: None,
                 wait_holds: std::collections::HashMap::new(),
                 vt_budget: super::VtBudget::default(),

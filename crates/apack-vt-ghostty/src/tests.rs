@@ -915,20 +915,21 @@ fn image_store_o1_lru_eviction_recovery_placeholder_dirtying_and_hostile_rejecti
     assert_eq!(png_rgba_pixel_count(4, 4, 63), None);
     assert_eq!(png_rgba_pixel_count(u32::MAX, u32::MAX, u64::MAX), None);
 
-    // 2. O(1) ImageStore LRU: touch(), dedup, get_chunk, queue compaction
-    let mut store = ImageStore::new(15);
+    // 2. O(1) ImageStore LRU: touch(), dedup, get_chunk, queue compaction (including ENTRY_OVERHEAD)
+    let ov = crate::image_store::IMAGE_STORE_ENTRY_OVERHEAD;
+    let mut store = ImageStore::new(3 * (5 + ov));
     assert!(store.is_empty());
     assert_eq!(store.len(), 0);
     assert_eq!(store.used_bytes(), 0);
     assert!(store.insert_encoded(ImageEncoding::Png, Vec::new()).is_none());
-    assert!(store.insert_encoded(ImageEncoding::Png, vec![1; 16]).is_none());
+    assert!(store.insert_encoded(ImageEncoding::Png, vec![1; 3 * (5 + ov) - ov + 1]).is_none());
 
     let h1 = store.insert_encoded(ImageEncoding::Png, vec![1; 5]).unwrap();
     let h2 = store.insert_encoded(ImageEncoding::Png, vec![2; 5]).unwrap();
     let h3 = store.insert_encoded(ImageEncoding::Png, vec![3; 5]).unwrap();
     assert!(!store.is_empty());
     assert_eq!(store.len(), 3);
-    assert_eq!(store.used_bytes(), 15);
+    assert_eq!(store.used_bytes(), 3 * (5 + ov));
     assert!(store.touch(h1));
     assert!(!store.touch(apack_proto::types::BlobHash([0xFF; 32])));
 
@@ -954,7 +955,7 @@ fn image_store_o1_lru_eviction_recovery_placeholder_dirtying_and_hostile_rejecti
     assert!(store.get_chunk(h5, 0, 5).is_some());
 
     // Pure `get_chunk()`-only LRU promotion (kills `clock += 1` -> `-=` / `*=` in `get_chunk`) & `insert_pixels`!
-    let mut s_chunk = ImageStore::new(10);
+    let mut s_chunk = ImageStore::new(2 * (5 + ov));
     let ga = s_chunk.insert_encoded(ImageEncoding::Png, vec![41; 5]).unwrap();
     let gb = s_chunk.insert_encoded(ImageEncoding::Png, vec![42; 5]).unwrap();
     assert!(s_chunk.get_chunk(ga, 0, 5).is_some());
@@ -966,14 +967,14 @@ fn image_store_o1_lru_eviction_recovery_placeholder_dirtying_and_hostile_rejecti
     assert!(s_px.get_chunk(px_hash, 0, 1024).is_some());
 
     // Pure `touch()`-only LRU promotion (kills `clock += 1` -> `*= 1` in `touch`) & exact `push_lru` compaction threshold!
-    let mut s_touch = ImageStore::new(10);
+    let mut s_touch = ImageStore::new(2 * (5 + ov));
     let ta = s_touch.insert_encoded(ImageEncoding::Png, vec![11; 5]).unwrap();
     let tb = s_touch.insert_encoded(ImageEncoding::Png, vec![22; 5]).unwrap();
     assert!(s_touch.touch(ta));
     let _tc = s_touch.insert_encoded(ImageEncoding::Png, vec![33; 5]).unwrap();
     assert!(s_touch.get_chunk(ta, 0, 5).is_some() && s_touch.get_chunk(tb, 0, 5).is_none());
 
-    let mut s_cmp = ImageStore::new(10);
+    let mut s_cmp = ImageStore::new(2 * (5 + ov));
     let cm = s_cmp.insert_encoded(ImageEncoding::Png, vec![7; 5]).unwrap(); // blobs=1 -> threshold = 1*4 + 64 = 68
     for _ in 0..67 {
         assert!(s_cmp.touch(cm));
@@ -983,17 +984,18 @@ fn image_store_o1_lru_eviction_recovery_placeholder_dirtying_and_hostile_rejecti
     assert_eq!(s_cmp.lru_len(), 1, "69th entry > threshold must compact stale LRU duplicates");
 
     // Pure insert-only LRU promotion in both orders
-    let mut s_ab = ImageStore::new(10);
+    let mut s_ab = ImageStore::new(2 * (5 + ov));
     let ka = s_ab.insert_encoded(ImageEncoding::Png, vec![10; 5]).unwrap();
     let kb = s_ab.insert_encoded(ImageEncoding::Png, vec![20; 5]).unwrap();
     assert_eq!(s_ab.insert_encoded(ImageEncoding::Png, vec![10; 5]), Some(ka));
     let _kc = s_ab.insert_encoded(ImageEncoding::Png, vec![30; 5]).unwrap();
     assert!(s_ab.get_chunk(ka, 0, 5).is_some() && s_ab.get_chunk(kb, 0, 5).is_none());
 
-    let h6 = store.insert_encoded(ImageEncoding::Png, vec![6; 15]).unwrap();
+    let single_max = 3 * (5 + ov) - ov;
+    let h6 = store.insert_encoded(ImageEncoding::Png, vec![6; single_max]).unwrap();
     assert_eq!(store.len(), 1);
-    assert_eq!(store.used_bytes(), 15);
-    assert!(store.get_chunk(h6, 0, 15).is_some());
+    assert_eq!(store.used_bytes(), 3 * (5 + ov));
+    assert!(store.get_chunk(h6, 0, single_max as u32).is_some());
 
     // 3. GhosttyEngine: hostile t=f rejected, raw RGB + replacement, post-eviction recovery, AND placeholder dirtying!
     let shared = Arc::new(Mutex::new(ImageStore::new(4096)));
@@ -1020,7 +1022,7 @@ fn image_store_o1_lru_eviction_recovery_placeholder_dirtying_and_hostile_rejecti
     // 2. On cache miss in `FetchImageBlob`, `vt.rehydrate_image_blob(blob1)` re-encodes and restores it!
     {
         let mut s = shared.lock().unwrap();
-        let _ = s.insert_encoded(ImageEncoding::Png, vec![0xAA; 4096]).unwrap();
+        let _ = s.insert_encoded(ImageEncoding::Png, vec![0xAA; 4096 - ov]).unwrap();
         assert!(s.get_chunk(blob1, 0, 64).is_none());
         // Holding `shared` lock while calling `&self` read paths proves zero mutex contention!
         let imgs_lockfree = vt.images();
@@ -1702,7 +1704,8 @@ fn vt_ghostty_seams_placement_geometry_bounded_batch_ffi_guard_poison_and_sealed
     let b1_raw = crate::encode_png_rgba(2, 2, &[10u8; 16]).unwrap();
     let b2_raw = crate::encode_png_rgba(2, 2, &[20u8; 16]).unwrap();
     let b3_raw = crate::encode_png_rgba(2, 2, &[30u8; 16]).unwrap();
-    let cap = b1_raw.len() + b2_raw.len();
+    let ov = crate::image_store::IMAGE_STORE_ENTRY_OVERHEAD;
+    let cap = (b1_raw.len() + ov) + (b2_raw.len() + ov);
     let mut store = ImageStore::new(cap);
     let h1 = store.insert_encoded(ImageEncoding::Png, b1_raw.clone()).expect("insert h1");
     let h2 = store.insert_encoded(ImageEncoding::Png, b2_raw).expect("insert h2");
@@ -3429,4 +3432,199 @@ fn audit8_slice1_vt_kitty_zlib_passed_over_deccolm_hysteresis_and_restore_modes(
     assert!(r_l2.meta().cursor.blinking, "restored mode 12=true must be preserved off-ground");
     r_l2.feed(b"0m\x1b[0 q", &mut Vec::new()); // finish CSI, then DECSCUSR 0 (reset to default)
     assert!(!r_l2.meta().cursor.blinking, "CSI 0 q must restore DEFAULT_CURSOR_BLINK=false after off-ground restore");
+}
+
+#[test]
+fn audit9_vt_png_dim_image_store_unplaced_prune_placement_stride_osc52_and_probe_abandon() {
+    use crate::image_store::{IMAGE_STORE_ENTRY_OVERHEAD, MAX_PNG_DIMENSION, png_rgba_pixel_count};
+
+    // B1: Per-axis PNG dimension cap rejects 10_001×1 and 1×10_001 before `UnfilteringBuffer` runs.
+    assert_eq!(
+        png_rgba_pixel_count(MAX_PNG_DIMENSION, 1, crate::SESSION_IMAGE_STORAGE_BYTES),
+        Some(MAX_PNG_DIMENSION as usize)
+    );
+    assert_eq!(
+        png_rgba_pixel_count(1, MAX_PNG_DIMENSION, crate::SESSION_IMAGE_STORAGE_BYTES),
+        Some(MAX_PNG_DIMENSION as usize)
+    );
+    assert_eq!(png_rgba_pixel_count(MAX_PNG_DIMENSION + 1, 1, crate::SESSION_IMAGE_STORAGE_BYTES), None);
+    assert_eq!(png_rgba_pixel_count(1, MAX_PNG_DIMENSION + 1, crate::SESSION_IMAGE_STORAGE_BYTES), None);
+
+    // H2: ImageStore charges `IMAGE_STORE_ENTRY_OVERHEAD` and shrinks `lru` capacity after compaction.
+    let mut big_store = ImageStore::new(1000 * (4 + IMAGE_STORE_ENTRY_OVERHEAD));
+    let mut hashes = Vec::new();
+    for i in 0u32..500 {
+        hashes.push(big_store.insert_encoded(ImageEncoding::Png, i.to_le_bytes().to_vec()).unwrap());
+    }
+    assert_eq!(big_store.used_bytes(), 500 * (4 + IMAGE_STORE_ENTRY_OVERHEAD));
+    // Insert one big blob occupying the entire cap -> evicts all 500 tiny blobs; next touch compacts & shrinks.
+    let huge = big_store
+        .insert_encoded(
+            ImageEncoding::Png,
+            vec![0xAA; 1000 * (4 + IMAGE_STORE_ENTRY_OVERHEAD) - IMAGE_STORE_ENTRY_OVERHEAD],
+        )
+        .unwrap();
+    assert_eq!(big_store.len(), 1);
+    for _ in 0..70 {
+        assert!(big_store.touch(huge));
+    }
+    assert!(big_store.lru_capacity() <= 256, "lru capacity must shrink after compaction: {}", big_store.lru_capacity());
+
+    // H1: `IMAGE_PRUNE_LIVE_BYTES` is 3/4 of `LIVE_TERMINAL_MAX_BYTES`, exact boundary does NOT
+    // prune, mid-APC defers pruning until ground, and unplaced 1×1 `a=t` floods prune stored images!
+    assert_eq!(crate::engine::IMAGE_PRUNE_LIVE_BYTES, crate::engine::LIVE_TERMINAL_MAX_BYTES * 3 / 4);
+    let img_store = Arc::new(Mutex::new(ImageStore::default()));
+    let mk_vt = || {
+        let mut cfg = GhosttyConfig::new(grid(40, 6));
+        cfg.cell_px = CellPx { width: 8, height: 16 };
+        cfg.image_store = Some(Arc::clone(&img_store));
+        GhosttyEngine::new(cfg).unwrap()
+    };
+    let mut vt_h1 = mk_vt();
+    let baseline = vt_h1.alloc_live_bytes();
+    assert!(baseline > 1, "live terminal must report real live allocator bytes (got {baseline})");
+    let px = kitty_px([1, 2, 3, 255]);
+    let mut ev = Vec::new();
+    // Exact boundary (`live_bytes == image_prune_live_bytes`) must NOT prune existing image i=1.
+    vt_h1.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=1,q=2;{px}\x1b\\").as_bytes(), &mut ev);
+    vt_h1.feed(b"\x1b_Ga=p,i=1,p=1,q=2,C=1\x1b\\", &mut ev);
+    let after_one = vt_h1.alloc_live_bytes();
+    assert!(after_one > baseline, "storing an image must increase live_bytes");
+    vt_h1.set_image_prune_live_bytes(after_one);
+    // Updating p=1 in place bumps images generation without allocating -> live_bytes == after_one!
+    vt_h1.feed(b"\x1b_Ga=p,i=1,p=1,q=2,C=1\x1b\\", &mut ev);
+    assert_eq!(vt_h1.alloc_live_bytes(), after_one);
+    assert_eq!(vt_h1.images().len(), 1, "live_bytes == image_prune_live_bytes must NOT prune");
+
+    // Mid-APC (`!handle_at_ground`) with live_bytes > image_prune_live_bytes defers pruning until ground!
+    // Must not execute `delete_all` while in `escape` state between `\x1b` and `\\` (which would leave
+    // the trailing `\\` printed as a literal backslash on screen!).
+    vt_h1.set_image_prune_live_bytes(after_one.saturating_sub(1));
+    vt_h1.feed(b"\x1b_Ga=p,i=1,p=2,q=2,C=1\x1b\\\x1b_Gopen_apc", &mut ev);
+    assert!(!vt_h1.at_ground(), "deferred mid-APC prune must not corrupt an open APC");
+    vt_h1.feed(b"\x1b\\", &mut ev);
+    assert!(vt_h1.at_ground());
+    assert!(vt_h1.images().is_empty(), "deferred prune must execute once parser returns to ground");
+    let full_h1 = CellSpan { start: CellPos { line: 0, col: 0 }, end: CellPos { line: 5, col: 39 } };
+    assert!(
+        !vt_h1.text_of(full_h1, 256).contains('\\'),
+        "deferred prune must wait for ground and never leak a stray ST backslash: {:?}",
+        vt_h1.text_of(full_h1, 256)
+    );
+
+    // Unplaced 1×1 `a=t` flood past `image_prune_live_bytes` prunes stored images instead of OOM-bricking.
+    vt_h1.set_image_prune_live_bytes(baseline + 32_768);
+    for id in 1u32..=512 {
+        let cmd = format!("\x1b_Ga=t,f=32,s=1,v=1,i={id},q=2;{px}\x1b\\");
+        vt_h1.feed(cmd.as_bytes(), &mut ev);
+    }
+    assert!(
+        vt_h1.alloc_live_bytes() <= baseline + 65_536,
+        "unplaced a=t flood must prune before allocator OOM (live={}, baseline={baseline})",
+        vt_h1.alloc_live_bytes()
+    );
+    assert_eq!(vt_h1.alloc_usage().1, 0, "pruning must prevent allocator OOM refusals");
+    // Prove image i=1 was actually pruned (attempting to place it creates 0 placements).
+    vt_h1.feed(b"\x1b_Ga=p,i=1,p=99,q=2,C=1\x1b\\", &mut ev);
+    assert!(vt_h1.images().is_empty(), "pruned unplaced image i=1 must no longer exist");
+
+    // M1: At exact `MAX_IMAGE_PLACEMENTS - 256` (3840), repeated updates do NOT trigger near-cap
+    // eviction; at `MAX_IMAGE_PLACEMENTS` (4096), 3 near-cap scans keep 4096 and the 4th scan evicts
+    // down to `<= 3072` with hysteresis, amortizing 500 subsequent updates!
+    let mut vt_m1 = mk_vt();
+    vt_m1.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=1,q=2;{px}\x1b\\").as_bytes(), &mut ev);
+    let mut batch = String::new();
+    for p in 1..=(crate::MAX_IMAGE_PLACEMENTS - 256) {
+        batch.push_str(&format!("\x1b_Ga=p,i=1,p={p},q=2,C=1\x1b\\"));
+    }
+    vt_m1.feed(batch.as_bytes(), &mut ev);
+    // Drive > 4 * 256 updates so `placement_check_budget` (256) expires and hits the near-cap check
+    // >= 4 times at exact `MAX_IMAGE_PLACEMENTS - 256` (3840): must NEVER evict below 3840!
+    let mut boundary_spam = String::new();
+    for _ in 0..1_100 {
+        boundary_spam.push_str("\x1b_Ga=p,i=1,p=1,q=2,C=1\x1b\\");
+    }
+    vt_m1.feed(boundary_spam.as_bytes(), &mut ev);
+    assert_eq!(
+        vt_m1.images().len(),
+        crate::MAX_IMAGE_PLACEMENTS - 256,
+        "exact MAX_IMAGE_PLACEMENTS - 256 boundary must NOT trigger near-cap eviction"
+    );
+
+    // Fill to exact 4096: initial check is near-cap scan #1; 2 more updates = scans #2 and #3
+    // (still keeping 4096); 3rd update = scan #4 (evicts down to `<= 3072`!).
+    let mut fill = String::new();
+    for p in (crate::MAX_IMAGE_PLACEMENTS - 255)..=crate::MAX_IMAGE_PLACEMENTS {
+        fill.push_str(&format!("\x1b_Ga=p,i=1,p={p},q=2,C=1\x1b\\"));
+    }
+    vt_m1.feed(fill.as_bytes(), &mut ev);
+    // Drive in-place updates until just before scan #4, then assert exact eviction on scan #4.
+    let mut vt_m1_exact = mk_vt();
+    vt_m1_exact.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=1,q=2;{px}\x1b\\").as_bytes(), &mut ev);
+    let mut fill_all = String::new();
+    for p in 1..=crate::MAX_IMAGE_PLACEMENTS {
+        fill_all.push_str(&format!("\x1b_Ga=p,i=1,p={p},q=2,C=1\x1b\\"));
+    }
+    vt_m1_exact.feed(fill_all.as_bytes(), &mut ev);
+    let mut updates_until_evict = 0usize;
+    while vt_m1_exact.images().len() == crate::MAX_IMAGE_PLACEMENTS && updates_until_evict < 10 {
+        vt_m1_exact.feed(b"\x1b_Ga=p,i=1,p=1,q=2,C=1\x1b\\", &mut ev);
+        updates_until_evict += 1;
+    }
+    assert_eq!(updates_until_evict, 4, "at exact cap, near-cap scans #1..#3 keep 4096 and scan #4 (4th update) evicts");
+    assert!(vt_m1_exact.images().len() <= crate::MAX_IMAGE_PLACEMENTS * 3 / 4);
+
+    let scans_before = vt_m1_exact.placement_total_scans();
+    let mut spam = String::new();
+    for _ in 0..500 {
+        spam.push_str("\x1b_Ga=p,i=1,p=1,q=2,C=1\x1b\\");
+    }
+    vt_m1_exact.feed(spam.as_bytes(), &mut ev);
+    let scans_delta = vt_m1_exact.placement_total_scans() - scans_before;
+    assert!(
+        scans_delta <= 8,
+        "500 in-place updates after hysteresis eviction must amortize placement scans (got {scans_delta} scans)"
+    );
+
+    // M2: `copy_ghostty_string_capped` bounds oversized/invalid-UTF-8 inputs to `max_bytes`, and
+    // `coalesce_feed_events` coalesces multiple `VtEvent::Clipboard` writes in one feed to latest-wins.
+    let bad_utf8 = [0xFFu8; 64];
+    let gs = ghostty_vt_rs_sys::String { ptr: bad_utf8.as_ptr(), len: bad_utf8.len() };
+    // SAFETY: `bad_utf8` is live for this call.
+    let capped = unsafe { crate::engine::copy_ghostty_string_capped(&gs, 10) }.unwrap();
+    assert!(capped.len() <= 10, "capped clipboard string must stay <= max_bytes (got {})", capped.len());
+    let mut coalesced = Vec::new();
+    coalesce_feed_events(
+        vec![
+            VtEvent::Clipboard { selection: String::from("c"), data: String::from("first") },
+            VtEvent::Clipboard { selection: String::from("c"), data: String::from("second") },
+        ],
+        &mut coalesced,
+    );
+    assert_eq!(coalesced, vec![VtEvent::Clipboard { selection: String::from("c"), data: String::from("second") }]);
+
+    // L1: `feed_named_probe` abandons an in-flight `m=1` `t=d` transfer so it cannot hijack the probe.
+    let mut vt_l1 = GhosttyEngine::new(GhosttyConfig::new(grid(40, 6))).unwrap();
+    let mut l1_ev = Vec::new();
+    // Start an incomplete m=1 direct transfer for i=1, then enter an APC for i=2 probe.
+    vt_l1.feed(b"\x1b_Ga=t,f=32,s=1,v=1,i=1,t=d,m=1;AQID\x1b\\", &mut l1_ev);
+    let (consumed, entered) = vt_l1.feed_until_apc(b"\x1b_", &mut l1_ev);
+    assert_eq!(consumed, 2);
+    assert!(entered);
+    l1_ev.clear();
+    let probe = crate::NamedImageProbe::parse(b"Ga=116,f=32,i=2,s=1,t=102,v=1;AA==\x1b\\\x1b_".to_vec()).unwrap();
+    vt_l1.feed_named_probe(&probe, &mut l1_ev);
+    // Reply must be for i=2 (NOT i=1 OK from hijacked m=1 transfer!).
+    let replies: Vec<String> = l1_ev
+        .iter()
+        .filter_map(|e| match e {
+            VtEvent::DeviceResponse(b) => Some(String::from_utf8_lossy(b).into_owned()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        replies.iter().all(|r| !r.contains("i=1;OK")),
+        "in-flight m=1 transfer for i=1 must be abandoned before probing i=2: {replies:?}"
+    );
+    assert!(replies.iter().any(|r| r.contains("i=2;")), "probe must produce native reply for i=2: {replies:?}");
 }

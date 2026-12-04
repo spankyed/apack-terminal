@@ -322,12 +322,12 @@ fn strip_leading_attrs(mut s: &str) -> Option<&str> {
 /// section in that block's doc comment. A comment inside a multiline string or block comment, one that only
 /// mentions `SAFETY:`, one with nothing after the marker, and one separated from the site by code or an earlier
 /// `unsafe` do not count.
-fn first_word_pos(text: &str, word: &str) -> Option<usize> {
+fn any_word_pos(text: &str, word: &str, mut pred: impl FnMut(usize) -> bool) -> bool {
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
-    text.match_indices(word).find_map(|(at, _)| {
+    text.match_indices(word).any(|(at, _)| {
         let before = text[..at].chars().next_back();
         let after = text[at + word.len()..].chars().next();
-        (!before.is_some_and(is_word) && !after.is_some_and(is_word)).then_some(at)
+        !before.is_some_and(is_word) && !after.is_some_and(is_word) && pred(at)
     })
 }
 
@@ -336,13 +336,12 @@ fn justified(stripped: &[StrippedLine<'_>], index: usize) -> bool {
         return true;
     }
     // If line `index` opened inside a multiline string/block comment, or another statement ended
-    // with `;` before `unsafe` on the same line, a comment above line `index` cannot justify it.
+    // with `;` before ANY `unsafe` on the same line (e.g. `unsafe { a() }; unsafe { b() };`),
+    // a comment above line `index` cannot justify every `unsafe` on that line (`M8`).
     if !stripped[index].starts_in_code {
         return false;
     }
-    if let Some(pos) = first_word_pos(&stripped[index].code, "unsafe")
-        && stripped[index].code[..pos].contains(';')
-    {
+    if any_word_pos(&stripped[index].code, "unsafe", |pos| stripped[index].code[..pos].contains([';', '}'])) {
         return false;
     }
     let fn_decl = is_only_unsafe_fn_decl(&stripped[index].code);
@@ -550,6 +549,13 @@ mod tests {
         assert!(!is_justified(&multiline_semi_same_line, 2));
         let same_line_semi = ["// SAFETY: covers first only", "safe_stmt(); unsafe { boom() }"];
         assert!(!is_justified(&same_line_semi, 1));
+        // Audit-9 M8: second `unsafe` after `;` or `}` on the same line must NOT inherit comment above line.
+        let double_unsafe_same_line = ["// SAFETY: covers first only", "unsafe { a() }; unsafe { b() }"];
+        assert!(!is_justified(&double_unsafe_same_line, 1));
+        let brace_separated_unsafes = ["// SAFETY: covers first only", "if cond { unsafe { a() } } unsafe { b() }"];
+        assert!(!is_justified(&brace_separated_unsafes, 1));
+        let block_then_unsafe = ["// SAFETY: covers block only", "{ safe() } unsafe { boom() }"];
+        assert!(!is_justified(&block_then_unsafe, 1));
         let rust2024_unsafe_attr = ["/// # Safety", "/// Valid.", "#[unsafe(no_mangle)] pub fn exported() {}"];
         assert!(!is_justified(&rust2024_unsafe_attr, 2));
         let attr_above_unsafe_fn = ["/// # Safety", "/// Valid.", "#[inline] pub unsafe fn ok_fn() {}"];

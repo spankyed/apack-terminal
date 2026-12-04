@@ -4,6 +4,7 @@ mod alloc;
 mod callbacks;
 mod ffi_queries;
 mod render;
+pub use render::NAMED_PROBE_ABANDON;
 mod snapshot;
 mod vt_impl;
 
@@ -21,7 +22,11 @@ use crate::image_store::{ImageStore, install_png_decoder};
 use crate::input::InputEncoders;
 
 #[cfg(test)]
+pub(crate) use alloc::IMAGE_PRUNE_LIVE_BYTES;
+#[cfg(test)]
 pub(crate) use alloc::{LIVE_TERMINAL_MAX_BYTES, SNAPSHOT_DECODE_MAX_BYTES, live_allocators};
+#[cfg(test)]
+pub(crate) use callbacks::copy_ghostty_string_capped;
 #[cfg(test)]
 pub(crate) use callbacks::{escape_osc633_field, ffi_guard, sanitize_osc633_body};
 #[cfg(test)]
@@ -593,6 +598,15 @@ pub struct GhosttyEngine {
     /// cap and the parser was not at ground to delete them: the next write stops at ground or APC
     /// start so they can be deleted.
     placement_cap_pending: [bool; 2],
+    /// Remaining Kitty generation bumps before re-scanning `placement_total` (`M1`).
+    placement_check_budget: [u16; 2],
+    /// Consecutive near-cap (`> MAX_IMAGE_PLACEMENTS - 256`) scans without eviction (`M1`).
+    placement_near_cap_scans: [u8; 2],
+    /// Live allocator threshold above which Kitty images are pruned via `a=d,d=A` (`H1`).
+    image_prune_live_bytes: usize,
+    /// Placement scan counter for testing amortized scan bounds (`M1`).
+    #[cfg(test)]
+    placement_total_scans: Cell<u64>,
     /// Kitty transfers in flight, per screen ([`KittyTransfers`]).
     kitty: KittyTransfers,
     callbacks: CallbackBox,
@@ -715,6 +729,11 @@ impl GhosttyEngine {
             extract_uri_reads: Cell::new(0),
             placement_cap_gen: 0,
             placement_cap_pending: [false; 2],
+            placement_check_budget: [0; 2],
+            placement_near_cap_scans: [0; 2],
+            image_prune_live_bytes: alloc::IMAGE_PRUNE_LIVE_BYTES,
+            #[cfg(test)]
+            placement_total_scans: Cell::new(0),
             kitty: KittyTransfers::default(),
             callbacks,
         };
@@ -832,6 +851,21 @@ impl GhosttyEngine {
     #[cfg(test)]
     pub(crate) fn alloc_usage(&self) -> (usize, u64) {
         self.alloc.usage()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn alloc_live_bytes(&self) -> usize {
+        self.alloc.live_bytes()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_image_prune_live_bytes(&mut self, bytes: usize) {
+        self.image_prune_live_bytes = bytes;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn placement_total_scans(&self) -> u64 {
+        self.placement_total_scans.get()
     }
 
     /// Kitty transfers ended for going past [`crate::KITTY_TRANSFER_MAX_BYTES`].

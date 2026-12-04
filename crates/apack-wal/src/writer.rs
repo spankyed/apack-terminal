@@ -941,19 +941,31 @@ impl WalWorker {
         let failed = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
         let rollover_needed = Arc::new(AtomicBool::new(false));
+        let live_blob_refused = Arc::new(AtomicBool::new(false));
 
         let worker_shared = Arc::clone(&shared);
         let worker_failed = Arc::clone(&failed);
         let worker_done = Arc::clone(&done);
         let worker_rollover = Arc::clone(&rollover_needed);
+        let worker_refused = Arc::clone(&live_blob_refused);
         let thread = thread::spawn(move || {
             // RAII guard ensures `done` is set even if the worker panics, so `flush_barrier_timeout`
             // unblocks immediately with `WorkerClosed` instead of waiting for the full 30s deadline.
             let _done_guard = DoneGuard(worker_done);
-            run_worker_loop(writer, worker_shared, worker_failed, worker_rollover);
+            run_worker_loop(writer, worker_shared, worker_failed, worker_rollover, worker_refused);
         });
 
-        WalHandle { shared, failed, done, rollover_needed, max_backlog, max_blob, writer_state, thread: Some(thread) }
+        WalHandle {
+            shared,
+            failed,
+            done,
+            rollover_needed,
+            live_blob_refused,
+            max_backlog,
+            max_blob,
+            writer_state,
+            thread: Some(thread),
+        }
     }
 }
 
@@ -994,6 +1006,7 @@ fn run_worker_loop(
     shared: Arc<(Mutex<QueueState>, Condvar)>,
     failed: Arc<AtomicBool>,
     rollover_needed: Arc<AtomicBool>,
+    live_blob_refused: Arc<AtomicBool>,
 ) {
     let mut sticky_error: Option<String> = None;
 
@@ -1057,9 +1070,14 @@ fn run_worker_loop(
                         }
                     }
                     // A blob refused for taking the images on screen past their share of the budget
-                    // is not kept; the recording goes on.
+                    // is not kept; signal the caller so it clears its persisted-blob cache and
+                    // retries once space frees up, while keeping the recording alive.
                     WorkerCmd::Blob(blob) => match writer.write_blob(blob.encoding(), blob.bytes()) {
-                        Ok(_) | Err(WalError::LimitExceeded(LIVE_BLOB_REFUSAL)) => Ok(()),
+                        Ok(_) => Ok(()),
+                        Err(WalError::LimitExceeded(LIVE_BLOB_REFUSAL)) => {
+                            live_blob_refused.store(true, Ordering::Release);
+                            Ok(())
+                        }
                         Err(err) => Err(err),
                     },
                     WorkerCmd::LiveBlobs(live) => {
@@ -1084,6 +1102,7 @@ pub struct WalHandle {
     failed: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
     rollover_needed: Arc<AtomicBool>,
+    live_blob_refused: Arc<AtomicBool>,
     max_backlog: usize,
     max_blob: u64,
     writer_state: Option<Arc<WriterState>>,
@@ -1161,6 +1180,13 @@ impl WalHandle {
     /// atomically clearing the flag so the caller can capture and submit a fresh keyframe.
     pub fn take_rollover_needed(&self) -> bool {
         self.rollover_needed.swap(false, Ordering::AcqRel)
+    }
+
+    /// Returns `true` once if the background writer asynchronously refused a blob under
+    /// `LIVE_BLOB_REFUSAL`, atomically clearing the flag so the caller can invalidate its local
+    /// persisted-blob cache and retry once live-blob headroom frees up.
+    pub fn take_live_blob_refused(&self) -> bool {
+        self.live_blob_refused.swap(false, Ordering::AcqRel)
     }
 
     /// Lightweight O(1) preflight matching [`Self::start_segment`] admission rules 1:1 so callers
@@ -1511,6 +1537,7 @@ impl WalHandle {
             failed,
             done,
             rollover_needed,
+            live_blob_refused: Arc::new(AtomicBool::new(false)),
             max_backlog: 1024,
             max_blob: MAX_BLOB_FILE_BYTES,
             writer_state: None,
@@ -1537,6 +1564,7 @@ impl WalHandle {
             failed,
             done,
             rollover_needed,
+            live_blob_refused: Arc::new(AtomicBool::new(false)),
             max_backlog: 1024,
             max_blob: MAX_BLOB_FILE_BYTES,
             writer_state: None,

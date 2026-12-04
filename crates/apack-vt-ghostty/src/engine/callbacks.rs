@@ -174,8 +174,13 @@ pub(super) unsafe extern "C" fn cb_clipboard_write(
                 let text = contents.iter().find_map(|c| {
                     // SAFETY: each `GhosttyString` is valid for this callback and copied out.
                     let mime = unsafe { copy_ghostty_string(&c.mime) }?;
-                    // SAFETY: `c.data` has the same callback lifetime.
-                    mime.starts_with("text/").then(|| unsafe { copy_ghostty_string(&c.data) }.unwrap_or_default())
+                    // SAFETY: `c.data` has the same callback lifetime; cap to `MAX_STRING_BYTES`
+                    // BEFORE copying/UTF-8 lossy expansion so huge OSC 52 payloads cannot spike heap.
+                    mime.starts_with("text/").then(|| {
+                        // SAFETY: `c.data` is valid for this callback.
+                        unsafe { copy_ghostty_string_capped(&c.data, apack_proto::MAX_STRING_BYTES) }
+                            .unwrap_or_default()
+                    })
                 });
                 if let Some(data) = text {
                     state.events.push(VtEvent::Clipboard { selection: String::from("c"), data });
@@ -376,6 +381,30 @@ unsafe fn copy_ghostty_string(text: &sys::String) -> Option<String> {
     // SAFETY: caller guarantees `ptr` is readable for `len` bytes.
     let bytes = unsafe { std::slice::from_raw_parts(text.ptr, text.len) };
     Some(String::from_utf8_lossy(bytes).into_owned())
+}
+
+/// Copies at most `max_bytes` from a `libghostty-vt` string into a UTF-8 `String` bounded to
+/// `max_bytes` bytes (preventing unbounded OSC 52 allocations and 3× U+FFFD expansion).
+///
+/// # Safety
+///
+/// `text` must point to live memory owned by `libghostty-vt` for `text.len` bytes when non-null.
+pub(crate) unsafe fn copy_ghostty_string_capped(text: &sys::String, max_bytes: usize) -> Option<String> {
+    if text.ptr.is_null() || text.len == 0 {
+        return None;
+    }
+    let slice_len = text.len.min(max_bytes);
+    // SAFETY: caller guarantees `ptr` is readable for `text.len >= slice_len` bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(text.ptr, slice_len) };
+    let mut s = String::from_utf8_lossy(bytes).into_owned();
+    if s.len() > max_bytes {
+        let mut cut = max_bytes;
+        while cut > 0 && !s.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        s.truncate(cut);
+    }
+    Some(s)
 }
 
 pub(super) fn percent_decode(text: &str) -> String {

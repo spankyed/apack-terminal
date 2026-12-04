@@ -118,10 +118,26 @@ fn sanitize_display_field(raw: &str) -> String {
     out
 }
 
+/// Escapes DEL (`U+007F`) and C1 control characters (`U+0080..=U+009F`) as RFC 8259 `\u00xx`
+/// escapes so `inspect --json` cannot emit raw terminal escape sequences while remaining lossless.
+fn escape_json_controls(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ('\u{007f}'..='\u{009f}').contains(&ch) {
+            use std::fmt::Write as _;
+            let _ = write!(out, "\\u{:04x}", ch as u32);
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Formats an [`InspectReport`] as either pretty JSON (with trailing newline) or human-readable plain text.
 pub fn format_report(report: &InspectReport, json: bool) -> String {
     if json {
-        let mut s = serde_json::to_string_pretty(report).expect("InspectReport is serializable");
+        let raw = serde_json::to_string_pretty(report).expect("InspectReport is serializable");
+        let mut s = escape_json_controls(&raw);
         s.push('\n');
         return s;
     }
@@ -212,5 +228,34 @@ mod tests {
         assert!(!rendered.contains('\u{009b}'), "raw C1 CSI must not appear in formatted report: {rendered:?}");
         assert!(!rendered.contains('\r'), "raw CR must not appear in formatted report: {rendered:?}");
         assert!(rendered.contains("fg=zsh "), "normal fg names remain unquoted: {rendered}");
+
+        // Audit-9 M3: `inspect --json` escapes DEL (0x7f) and C1 controls (0x80..=0x9f) as `\u00xx`
+        // so untrusted titles/cwds/fg cannot inject terminal escapes while remaining valid lossless JSON.
+        let json_report = InspectReport {
+            sessions: vec![InspectSession {
+                id: 3,
+                cols: 80,
+                rows: 24,
+                alive: true,
+                kept: false,
+                rewound: false,
+                title: String::from("t\u{007f}\u{009b}2J\u{009d}52;c;AAAA\u{009c}"),
+                cwd: Some(String::from("/tmp/\u{0085}dir")),
+                pid: Some(99),
+                foreground: Some(String::from("fg\u{009b}31m")),
+                created_ms: 0,
+                dropped_events: 0,
+            }],
+            metrics: report.metrics,
+        };
+        let rendered_json = format_report(&json_report, true);
+        assert!(!rendered_json.chars().any(|c| ('\u{007f}'..='\u{009f}').contains(&c)));
+        assert!(rendered_json.contains("\\u007f"));
+        assert!(rendered_json.contains("\\u009b"));
+        assert!(rendered_json.contains("\\u009d"));
+        assert!(rendered_json.contains("\\u009c"));
+        let parsed: serde_json::Value = serde_json::from_str(&rendered_json).expect("valid JSON");
+        assert_eq!(parsed["sessions"][0]["title"].as_str(), Some(json_report.sessions[0].title.as_str()));
+        assert_eq!(parsed["sessions"][0]["cwd"].as_str(), json_report.sessions[0].cwd.as_deref());
     }
 }

@@ -305,7 +305,7 @@ fn raw_output_flow_utf8_splits_chunking_debt_backpressure_and_best_effort() {
     assert_eq!(bp_debt.credit_debt(), 3);
     assert!(d_em.pty_paused);
     assert_eq!(bp_debt.pending_bytes(), 1);
-    assert_eq!(budget.used_bytes(), 1);
+    assert_eq!(budget.used_bytes(), crate::flow::pending_budget_bytes(1, 16));
     // Grant 3 bytes: only pays debt -> stays paused, emits nothing
     let d_pay = bp_debt.grant_credit(3, ts(25), &mut budget);
     assert!(d_pay.emit_chunks.is_empty());
@@ -344,20 +344,20 @@ fn raw_output_flow_utf8_splits_chunking_debt_backpressure_and_best_effort() {
     assert_eq!(d1.emit_chunks, vec!["hel"]);
     assert_eq!(d1.dropped_bytes, 0);
     assert!(d1.pty_paused);
-    assert_eq!(budget.used_bytes(), 2);
+    assert_eq!(budget.used_bytes(), crate::flow::pending_budget_bytes(2, 4));
 
     // Second ingest while throttled does not overwrite throttled_since, and enforces max_pending=6
     let d_cap = bp.ingest(b"123456", ts(110), &mut budget);
     assert!(d_cap.emit_chunks.is_empty());
     assert_eq!(d_cap.dropped_bytes, 2); // pending had "lo" (2), kept "1234", dropped "56"
-    assert_eq!(budget.used_bytes(), 6);
+    assert_eq!(budget.used_bytes(), crate::flow::pending_budget_bytes(6, 4));
 
     assert!(bp.grant_credit(0, ts(112), &mut budget).emit_chunks.is_empty());
     let d2 = bp.grant_credit(1, ts(115), &mut budget);
     assert_eq!(d2.emit_chunks, vec!["l"]);
     assert_eq!(d2.throttled_us, None);
     assert!(d2.pty_paused);
-    assert_eq!(budget.used_bytes(), 5);
+    assert_eq!(budget.used_bytes(), crate::flow::pending_budget_bytes(5, 4));
 
     // Remaining credit drains "o123" + "4" in 4-byte chunks and unpauses with waited_us = 25_000
     let d3 = bp.grant_credit(10, ts(125), &mut budget);
@@ -2072,17 +2072,22 @@ fn pr4_stream_attachment_phase_decoders_unified_budget_and_exited_suppression() 
     broker.feed_bytes(conn(1), &attach_raw(21, sid(3), 2), ts(31), &mut actions);
     let att_raw_2 = broker.stream_attachment(conn(1), nz_stream(2)).unwrap();
     assert!(broker.confirm_attach(conn(1), nz_stream(2), att_raw_2));
-    // With 400B cap, pending_raw_room reserves 100B headroom (cap = 300B for pending_utf8).
-    // Buffer 200B on stream 1 and 150B on stream 2 -> stream 2 keeps 100B and drops 50B without SlowReader!
+    // With 400B cap, pending_raw_room reserves 100B headroom (cap = 300B for pending_utf8 + chunk
+    // framing overhead `RAW_CHUNK_OVERHEAD_BYTES` per chunk).
+    // Buffer 200B on stream 1 (200 + OH) and 150B on stream 2 -> stream 2 keeps `300 - (200 + OH) - OH`
+    // bytes and drops the remainder without SlowReader!
+    const OH: usize = crate::flow::RAW_CHUNK_OVERHEAD_BYTES;
+    let s2_kept = 300 - (200 + OH) - OH;
+    let s2_dropped = (150 - s2_kept) as u64;
     actions.clear();
     broker.publish_raw_output(sid(2), &[b'a'; 200], ts(32), &mut actions);
     broker.publish_raw_output(sid(3), &[b'b'; 150], ts(33), &mut actions);
     assert_eq!(broker.connection_count(), 1);
     let dropped_msg = broker.pop_outbound(conn(1)).unwrap();
-    assert_eq!(dropped_msg.msg, BrokerMsg::OutputDropped { bytes: 50 });
+    assert_eq!(dropped_msg.msg, BrokerMsg::OutputDropped { bytes: s2_dropped });
     assert_eq!(broker.connection_budget_used(conn(1)), Some(300));
-    // Draining full pending_utf8 via OutputCredit (releasing 200B, enqueuing Output + Throttled with framing
-    // overhead) MUST succeed using the reserved headroom without tripping CloseReason::SlowReader!
+    // Draining full pending_utf8 via OutputCredit (releasing 200B + OH, enqueuing Output + Throttled
+    // with framing overhead) MUST succeed without tripping CloseReason::SlowReader!
     actions.clear();
     broker.feed_bytes(
         conn(1),
@@ -2093,8 +2098,8 @@ fn pr4_stream_attachment_phase_decoders_unified_budget_and_exited_suppression() 
     assert_eq!(broker.connection_count(), 1);
     assert_eq!(broker.pop_outbound(conn(1)).unwrap().msg, BrokerMsg::Output { text: "a".repeat(200) });
     assert!(matches!(broker.pop_outbound(conn(1)).unwrap().msg, BrokerMsg::Throttled { .. }));
-    assert_eq!(broker.connection_budget_used(conn(1)), Some(100));
-    // Detaching stream 2 releases its 100B pending_utf8 immediately!
+    assert_eq!(broker.connection_budget_used(conn(1)), Some(s2_kept + OH));
+    // Detaching stream 2 releases its buffered pending_utf8 + OH immediately!
     broker.feed_bytes(
         conn(1),
         &encode_client(StreamId::CONTROL, 23, &ClientMsg::Detach { stream_id: nz_stream(2) }),
@@ -2104,8 +2109,9 @@ fn pr4_stream_attachment_phase_decoders_unified_budget_and_exited_suppression() 
     assert_eq!(broker.pop_outbound(conn(1)).unwrap().msg, BrokerMsg::Ok);
     assert_eq!(broker.connection_budget_used(conn(1)), Some(0));
     // Re-attach stream 2 with initial_output_credit = 200 and publish 500B in a single call:
-    // ingest emits 200B directly (`offset = 200`), caps pending_utf8 to `pending_raw_room() - 200 = 100B`,
-    // drops 200B, and enqueues Output(200B) + OutputDropped(200B) WITHOUT tripping SlowReader!
+    // ingest emits 200B directly (`offset = 200`, wire `200 + OH`), caps pending_utf8 to
+    // `300 - (200 + OH) - OH` bytes, drops the rest, and enqueues Output(200B) + OutputDropped
+    // WITHOUT tripping SlowReader!
     actions.clear();
     broker.feed_bytes(
         conn(1),
@@ -2129,10 +2135,10 @@ fn pr4_stream_attachment_phase_decoders_unified_budget_and_exited_suppression() 
     broker.publish_raw_output(sid(3), &[b'd'; 500], ts(37), &mut actions);
     assert_eq!(broker.connection_count(), 1);
     assert_eq!(broker.pop_outbound(conn(1)).unwrap().msg, BrokerMsg::Output { text: "d".repeat(200) });
-    assert_eq!(broker.pop_outbound(conn(1)).unwrap().msg, BrokerMsg::OutputDropped { bytes: 200 });
-    assert_eq!(broker.connection_budget_used(conn(1)), Some(100));
+    assert_eq!(broker.pop_outbound(conn(1)).unwrap().msg, BrokerMsg::OutputDropped { bytes: (300 - s2_kept) as u64 });
+    assert_eq!(broker.connection_budget_used(conn(1)), Some(s2_kept + OH));
     // Refill remaining pending_utf8 room (+200B -> 300B total), then push a 120B outbound message -> SlowReader!
-    broker.publish_raw_output(sid(3), &[b'c'; 200], ts(38), &mut actions);
+    broker.publish_raw_output(sid(3), &[b'c'; 200 + OH], ts(38), &mut actions);
     assert_eq!(broker.connection_budget_used(conn(1)), Some(300));
     actions.clear();
     broker.enqueue_message(
@@ -2356,7 +2362,7 @@ fn pr2_unauth_conn_does_not_pin_attached_unpin_survives_and_backpressure_flushes
     let mut budget = MemoryBudget::new(1024);
     let mut flow = RawOutputFlow::with_limits(0, true, 64, 4);
     let _ = flow.ingest(b"abcdefghij", ts(1), &mut budget);
-    assert_eq!(budget.used_bytes(), 10);
+    assert_eq!(budget.used_bytes(), crate::flow::pending_budget_bytes(10, 4));
     let flushed = flow.flush_on_exit(&mut budget);
     assert_eq!(flushed, vec!["abcd", "efgh", "ij"]);
     assert_eq!(budget.used_bytes(), 0);
@@ -3033,4 +3039,36 @@ fn audit_m2_detach_removes_its_control_replies_without_walking_other_streams() {
             out.msg
         );
     }
+}
+
+#[test]
+fn audit9_l2_pending_budget_accounts_for_chunk_framing_overhead() {
+    assert_eq!(crate::flow::RAW_CHUNK_OVERHEAD_BYTES, apack_proto::FRAME_HEADER_LEN + 4);
+    // Tight budget with small chunk size: flushing `pending_utf8` into `BrokerMsg::Output` frames
+    // MUST release enough budget (raw + per-chunk framing overhead) to enqueue every emitted chunk!
+    let mut budget = MemoryBudget::new(256);
+    let mut flow = RawOutputFlow::with_limits(0, true, 1024, 8);
+    let delta = flow.ingest(&[b'x'; 200], ts(1), &mut budget);
+    assert!(delta.dropped_bytes > 0, "pending budget must cap raw + chunk framing overhead");
+    let before_flush_used = budget.used_bytes();
+    assert!(before_flush_used <= budget.max_bytes() - MemoryBudget::control_reserve(budget.max_bytes()));
+
+    let chunks = flow.flush_on_exit(&mut budget);
+    assert_eq!(budget.used_bytes(), 0);
+    let total_wire: usize =
+        chunks.iter().map(|c| crate::broker::estimate_encoded_bytes(&BrokerMsg::Output { text: c.clone() })).sum();
+    assert!(
+        total_wire <= before_flush_used,
+        "emitted Output wire bytes ({total_wire}) must fit within released pending budget ({before_flush_used})"
+    );
+
+    // Single >=128B chunk (2-byte varint len -> 17B overhead): released pending budget must dominate wire size.
+    let mut b2 = MemoryBudget::new(512);
+    let mut f2 = RawOutputFlow::with_limits(0, true, 1024, 256);
+    let _ = f2.ingest(&[b'y'; 200], ts(2), &mut b2);
+    let charged2 = b2.used_bytes();
+    let chunks2 = f2.flush_on_exit(&mut b2);
+    let wire2: usize =
+        chunks2.iter().map(|c| crate::broker::estimate_encoded_bytes(&BrokerMsg::Output { text: c.clone() })).sum();
+    assert!(wire2 <= charged2, "200B chunk wire ({wire2}) must fit released budget ({charged2})");
 }

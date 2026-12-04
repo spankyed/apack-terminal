@@ -171,7 +171,20 @@ export function localWordAt(store: RowStore, pos: CellPos, wordDelimiters: strin
   }
 }
 
-function sliceRowText(row: PackedRow, fromCol: number, toColInclusive: number, trimTrailingSpaces: boolean): string {
+function firstCellWidthAtZero(row: PackedRow | undefined): number {
+  if (!row || row.runs.length < 4) return 0
+  if ((row.runs[0]! & 0xffff) !== 0) return 0
+  const cells = cellsOfRow(row)
+  return cells[0]?.col === 0 ? cells[0]!.width : 0
+}
+
+function sliceRowText(
+  row: PackedRow,
+  fromCol: number,
+  toColInclusive: number,
+  trimTrailingSpaces: boolean,
+  wideWrapSpacer = false,
+): string {
   const cells = cellsOfRow(row)
   let out = ''
   let col = fromCol
@@ -184,6 +197,12 @@ function sliceRowText(row: PackedRow, fromCol: number, toColInclusive: number, t
     }
     out += c.text
     col = c.col + c.width
+  }
+  if (!trimTrailingSpaces && col <= toColInclusive) {
+    const missing = toColInclusive - col + 1
+    if (!(wideWrapSpacer && missing === 1)) {
+      out += ' '.repeat(missing)
+    }
   }
   return trimTrailingSpaces ? out.replace(/[ ]+$/, '') : out
 }
@@ -203,7 +222,9 @@ export function localTextOf(store: RowStore, span: CellSpan): string | null {
     const fromCol = line === span.start.line ? span.start.col : 0
     const toCol = line === span.end.line ? span.end.col : maxCol
     const wrapped = (row.flags & RowFlag.WRAPPED) !== 0 && line < span.end.line
-    parts.push(sliceRowText(row, fromCol, toCol, !wrapped))
+    const wideWrapSpacer =
+      wrapped && toCol === maxCol && firstCellWidthAtZero(resolveLocalRow(store, line + 1)) === 2
+    parts.push(sliceRowText(row, fromCol, toCol, !wrapped, wideWrapSpacer))
     if (line < span.end.line && !wrapped) {
       parts.push('\n')
     }

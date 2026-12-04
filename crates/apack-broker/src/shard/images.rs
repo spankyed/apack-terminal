@@ -116,7 +116,7 @@ impl ShardRunner {
                     // whole or not at all, with the String Terminator that closes the command
                     // (the tail's first bytes), which is fed with it in Tier 1 under `vt_budget`.
                     sess.begin_whole_wal_batch();
-                    let st_len = if is_query { 0 } else { leading_st_len(&sess.pending_image_tail) };
+                    let st_len = leading_st_len(&sess.pending_image_tail);
                     let st: Vec<u8> = sess.pending_image_tail.drain(..st_len).collect();
                     sess.pending_image_feed =
                         Some(PendingImageFeed { body, pending_chunks: VecDeque::new(), offset: 0, st, is_query });
@@ -281,12 +281,12 @@ impl ShardRunner {
     }
 }
 
-/// Returns the byte length of a leading APC String Terminator (`\x1b\\` or C1 `\x9c`) at the
-/// start of `bytes`, or `0` if none is present.
+/// Returns the byte length of a leading APC terminator (`\x1b\\`, C1 `\x9c`, or a split/escaping
+/// leading `\x1b` which triggers `apc_end` in `libghostty-vt`), or `0` if none is present.
 pub(crate) fn leading_st_len(bytes: &[u8]) -> usize {
     if bytes.starts_with(b"\x1b\\") {
         2
-    } else if bytes.starts_with(b"\x9c") {
+    } else if bytes.starts_with(b"\x9c") || bytes.starts_with(b"\x1b") {
         1
     } else {
         0
@@ -319,7 +319,13 @@ fn feed_probe(
     effects: &mut Vec<SessionEffect>,
     mut forward: impl FnMut(&str) -> bool,
 ) -> Option<String> {
-    let (_, events) = sess.feed_vt(probe.as_bytes(), |machine, _, input| {
+    // Record the same in-flight `m=1` abandon prefix into the WAL that `feed_named_probe` feeds
+    // to the live VT so WAL replay/rewind/restore cannot diverge by absorbing `probe`'s `AA==`
+    // into an earlier incomplete `m=1` transfer (`L1`).
+    let mut recorded = Vec::with_capacity(apack_vt_ghostty::NAMED_PROBE_ABANDON.len() + probe.as_bytes().len());
+    recorded.extend_from_slice(apack_vt_ghostty::NAMED_PROBE_ABANDON);
+    recorded.extend_from_slice(probe.as_bytes());
+    let (_, events) = sess.feed_vt(&recorded, |machine, _, input| {
         let mut events = Vec::new();
         machine.vt_mut().feed_named_probe(probe, &mut events);
         (input.len(), events)

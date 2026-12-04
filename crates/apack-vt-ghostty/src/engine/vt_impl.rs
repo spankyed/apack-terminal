@@ -405,15 +405,16 @@ pub(super) fn apply_cursor_defaults(handle: sys::Terminal, shape: CursorShape, b
     }
 }
 
-/// Coalesces flood-prone stateless/latest-wins events (`Bell`, `Title`, `Progress`) across the
-/// entire `feed()` batch while strictly preserving ordering of marks, epochs, and replies.
+/// Coalesces flood-prone stateless/latest-wins events (`Bell`, `Title`, `Progress`, `Clipboard`)
+/// across the entire `feed()` batch while strictly preserving ordering of marks, epochs, and replies.
 pub(crate) fn coalesce_feed_events(raw: Vec<VtEvent>, out: &mut Vec<VtEvent>) {
-    let (mut first_bell, mut last_title, mut last_progress) = (None, None, None);
+    let (mut first_bell, mut last_title, mut last_progress, mut last_clipboard) = (None, None, None, None);
     for (idx, ev) in raw.iter().enumerate() {
         match ev {
             VtEvent::Bell if first_bell.is_none() => first_bell = Some(idx),
             VtEvent::Title(_) => last_title = Some(idx),
             VtEvent::Progress { .. } => last_progress = Some(idx),
+            VtEvent::Clipboard { .. } => last_clipboard = Some(idx),
             _ => {}
         }
     }
@@ -422,6 +423,7 @@ pub(crate) fn coalesce_feed_events(raw: Vec<VtEvent>, out: &mut Vec<VtEvent>) {
             VtEvent::Bell if first_bell != Some(idx) => {}
             VtEvent::Title(_) if last_title != Some(idx) => {}
             VtEvent::Progress { .. } if last_progress != Some(idx) => {}
+            VtEvent::Clipboard { .. } if last_clipboard != Some(idx) => {}
             other => out.push(other),
         }
     }

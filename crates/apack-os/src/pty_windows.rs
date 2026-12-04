@@ -177,13 +177,35 @@ impl ConPtyBridge {
     /// Wraps a spawned [`PtyMaster`] in bounded reader/writer threads, invoking `on_ready`
     /// whenever a new [`ConPtyOutput`] item is pushed or input queue space frees up.
     pub fn start(master: PtyMaster, on_ready: impl Fn() + Send + Sync + 'static) -> Result<Self, OsError> {
+        Self::start_returning_master(master, on_ready).map_err(|(_, err)| err)
+    }
+
+    /// Same as [`Self::start`], returning `master` back on failure so callers can terminate the
+    /// child process tree before dropping `master` (preventing synchronous `ClosePseudoConsole`
+    /// deadlocks when no reader thread is draining the ConPTY pipe).
+    pub fn start_returning_master(
+        master: PtyMaster,
+        on_ready: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self, (PtyMaster, OsError)> {
         let raw_master = master.master;
-        let mut reader = raw_master
-            .try_clone_reader()
-            .map_err(|err| OsError::io("cloning conpty reader", io::Error::other(err.to_string())))?;
-        let mut writer = raw_master
-            .take_writer()
-            .map_err(|err| OsError::io("taking conpty writer", io::Error::other(err.to_string())))?;
+        let mut reader = match raw_master.try_clone_reader() {
+            Ok(r) => r,
+            Err(err) => {
+                return Err((
+                    PtyMaster { master: raw_master },
+                    OsError::io("cloning conpty reader", io::Error::other(err.to_string())),
+                ));
+            }
+        };
+        let mut writer = match raw_master.take_writer() {
+            Ok(w) => w,
+            Err(err) => {
+                return Err((
+                    PtyMaster { master: raw_master },
+                    OsError::io("taking conpty writer", io::Error::other(err.to_string())),
+                ));
+            }
+        };
 
         let (output_tx, output_rx) = mpsc::sync_channel::<ConPtyOutput>(OUTPUT_CHANNEL_DEPTH);
         let pause = Arc::new(PauseGate::default());
@@ -192,41 +214,51 @@ impl ConPtyBridge {
 
         let reader_pause = Arc::clone(&pause);
         let reader_wake = Arc::clone(&wake);
-        std::thread::Builder::new()
-            .name("conpty-reader".to_owned())
-            .spawn(move || {
-                let mut buf = vec![0u8; READ_CHUNK_BYTES];
-                loop {
+        if let Err(err) = std::thread::Builder::new().name("conpty-reader".to_owned()).spawn(move || {
+            let mut buf = vec![0u8; READ_CHUNK_BYTES];
+            let mut consumer_alive = true;
+            loop {
+                if consumer_alive {
                     reader_pause.wait_unpaused();
-                    match reader.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
+                }
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        // Once the shard drops `output_rx` (teardown / failed spawn), keep draining
+                        // the ConPTY output pipe until EOF without allocating or waking so
+                        // `ClosePseudoConsole` can never deadlock on a full kernel pipe buffer.
+                        if consumer_alive {
                             if output_tx.send(ConPtyOutput::Data(buf[..n].to_vec())).is_err() {
-                                return;
+                                consumer_alive = false;
+                            } else {
+                                reader_wake();
                             }
-                            reader_wake();
                         }
                     }
                 }
+            }
+            if consumer_alive {
                 let _ = output_tx.send(ConPtyOutput::Eof);
                 reader_wake();
-            })
-            .map_err(|err| OsError::io("spawning conpty reader thread", err))?;
+            }
+        }) {
+            return Err((PtyMaster { master: raw_master }, OsError::io("spawning conpty reader thread", err)));
+        }
 
         let writer_input = Arc::clone(&input);
         let writer_wake = Arc::clone(&wake);
-        std::thread::Builder::new()
-            .name("conpty-writer".to_owned())
-            .spawn(move || {
-                while let Some(chunk) = writer_input.pop() {
-                    writer_wake();
-                    if writer.write_all(&chunk).is_err() {
-                        writer_input.mark_broken();
-                        break;
-                    }
+        if let Err(err) = std::thread::Builder::new().name("conpty-writer".to_owned()).spawn(move || {
+            while let Some(chunk) = writer_input.pop() {
+                writer_wake();
+                if writer.write_all(&chunk).is_err() {
+                    writer_input.mark_broken();
+                    break;
                 }
-            })
-            .map_err(|err| OsError::io("spawning conpty writer thread", err))?;
+            }
+        }) {
+            pause.begin_drain();
+            return Err((PtyMaster { master: raw_master }, OsError::io("spawning conpty writer thread", err)));
+        }
 
         Ok(Self { master: Mutex::new(Some(raw_master)), input, pause, output_rx, closed: AtomicBool::new(false) })
     }

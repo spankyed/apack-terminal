@@ -32,7 +32,7 @@ const AUTOSTART_STDERR_CAP: usize = 4_096;
 const AUTOSTART_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Maximum autostart spawn attempts within [`AUTOSTART_TIMEOUT`] on `HELD_EXIT` or clean exit `0`.
-const MAX_AUTOSTART_SPAWNS: usize = 5;
+const MAX_AUTOSTART_SPAWNS: usize = 8;
 
 /// Number of quick `connect_verified` polls after `HELD_EXIT` before re-spawning (in case the
 /// concurrent winner exited cleanly before we connected).
@@ -212,10 +212,11 @@ where
                 {
                     child = None;
                     if status.code() == Some(HELD_EXIT) {
-                        // Another concurrent proxy won the bind race; try connecting to the winner
-                        // briefly, and re-spawn if the winner exited before we connected.
+                        // Another concurrent proxy won the bind race (or an exiting broker is
+                        // finishing teardown); poll with linear backoff before re-spawning so
+                        // retries span seconds rather than exhausting the spawn cap immediately.
                         needs_respawn = true;
-                        held_polls_left = HELD_CONNECT_POLLS;
+                        held_polls_left = HELD_CONNECT_POLLS.saturating_mul(spawns);
                         continue;
                     }
                     if status.success() {

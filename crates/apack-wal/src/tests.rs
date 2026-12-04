@@ -3018,9 +3018,12 @@ fn audit_h2_live_blob_sets_through_the_worker() {
     let first = numbered_blob(1, 20 * 1024);
     assert!(h.write_blob(ImageEncoding::Png, first.clone()));
     // Within the largest blob, but past half the budget with the first on screen: not kept.
+    assert!(!h.take_live_blob_refused(), "no refusal yet");
     assert!(h.write_blob(ImageEncoding::Png, numbered_blob(2, 20 * 1024)));
     h.flush_barrier().unwrap();
     assert!(!h.is_failed(), "a refused blob does not fail the recording");
+    assert!(h.take_live_blob_refused(), "LIVE_BLOB_REFUSAL must set take_live_blob_refused()");
+    assert!(!h.take_live_blob_refused(), "take_live_blob_refused() must clear atomically");
     assert_eq!(blob_file_count(&dir), 1);
     assert!(h.set_live_blobs([]));
     assert!(h.write_blob(ImageEncoding::Png, numbered_blob(3, 20 * 1024)));

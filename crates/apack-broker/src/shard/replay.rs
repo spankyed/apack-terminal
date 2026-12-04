@@ -117,8 +117,16 @@ pub(crate) fn sync_wal_image_blobs_with(
     let blobs = sess.machine.vt().active_image_blobs();
     // Notify the writer of the new live set BEFORE writing replacement blobs so departing blobs
     // are evicted from `pending_blobs` first and do not crowd out incoming blobs near `live_blob_cap`.
-    if let Some(wal) = &sess.wal {
-        let _ = wal.set_live_blobs(blobs.iter().copied());
+    if let Some(wal) = &sess.wal
+        && !wal.set_live_blobs(blobs.iter().copied())
+    {
+        return;
+    }
+    // Only consume `take_live_blob_refused()` after `cur_gen` changed AND `set_live_blobs`
+    // succeeded so ordinary PTY reads never spin-clone blobs while over-cap images remain on
+    // screen, and a full control queue never drops the retry flag (`L4`).
+    if sess.wal.as_ref().is_some_and(WalHandle::take_live_blob_refused) {
+        sess.wal_written_blobs.clear();
     }
     let all_persisted = persist_wal_blob_set(sess, &blobs, image_store, max_blob_bytes, &mut write_blob);
     let active: HashSet<_> = blobs.into_iter().collect();
@@ -681,6 +689,11 @@ fn finish_replay(sess: &mut LiveSession, pending: PendingReplay, effects: &mut V
     if let Some((size, cell_px)) = pending.trailing_resize {
         sess.machine.replay_record(&ReplayRecord::Resize { size, cell_px });
     }
+    if pending.then_live.is_some() && !sess.machine.vt().at_ground() {
+        // Return the restored VT to ground before attaching the live shell so an unclosed APC/OSC
+        // at the end of a recording cannot swallow live shell output or stall segment 0 (`M5`).
+        sess.machine.vt_mut().feed(&[0x18], &mut Vec::new());
+    }
     sess.machine.finish_replay(pending.progress, effects);
     if let Some(mode) = pending.then_live {
         sess.machine.prepare_for_live_after_restore(mode, now_wall_ms());
@@ -806,6 +819,7 @@ mod tests {
             pending_image_feed: None,
             pending_image_tail: Vec::new(),
             reaped_exit: None,
+            tail_drained: false,
             exit_drain: None,
             wait_holds: std::collections::HashMap::new(),
             vt_budget: crate::shard::VtBudget::default(),
@@ -901,6 +915,7 @@ mod tests {
             pending_image_feed: None,
             pending_image_tail: Vec::new(),
             reaped_exit: None,
+            tail_drained: false,
             exit_drain: None,
             wait_holds: std::collections::HashMap::new(),
             vt_budget: crate::shard::VtBudget::default(),
@@ -1068,6 +1083,7 @@ mod tests {
             pending_image_feed: None,
             pending_image_tail: Vec::new(),
             reaped_exit: None,
+            tail_drained: false,
             exit_drain: None,
             wait_holds: std::collections::HashMap::new(),
             vt_budget: crate::shard::VtBudget::default(),

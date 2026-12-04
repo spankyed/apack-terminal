@@ -133,6 +133,7 @@ mod win_shard_tests {
                 pending_image_feed: None,
                 pending_image_tail: Vec::new(),
                 reaped_exit: None,
+                tail_drained: false,
                 exit_drain: None,
                 wait_holds: HashMap::new(),
                 vt_budget: VtBudget::default(),
@@ -404,6 +405,7 @@ mod image_source_shard_tests {
                 pending_image_feed: None,
                 pending_image_tail: Vec::new(),
                 reaped_exit: None,
+                tail_drained: false,
                 exit_drain: None,
                 wait_holds: HashMap::new(),
                 vt_budget: VtBudget::default(),
@@ -4057,14 +4059,19 @@ mod image_source_shard_tests {
         );
         assert!(runner.sessions.contains_key(&sid));
 
+        let read_pid =
+            |path: &std::path::Path| -> Option<u32> { std::fs::read_to_string(path).ok()?.trim().parse::<u32>().ok() };
         let wait_dl = Instant::now() + Duration::from_secs(5);
-        while (!bg_ready.exists() || !sid_pid_file.exists()) && Instant::now() < wait_dl {
-            std::thread::sleep(Duration::from_millis(15));
+        let (mut bg_pid, mut sid_pid) = (None, None);
+        while (bg_pid.is_none() || sid_pid.is_none()) && Instant::now() < wait_dl {
+            bg_pid = bg_pid.or_else(|| read_pid(&bg_ready));
+            sid_pid = sid_pid.or_else(|| read_pid(&sid_pid_file));
+            if bg_pid.is_none() || sid_pid.is_none() {
+                std::thread::sleep(Duration::from_millis(15));
+            }
         }
-        assert!(bg_ready.exists() && sid_pid_file.exists(), "helper children must start before force_drop_session");
-
-        let bg_pid: u32 = std::fs::read_to_string(&bg_ready).unwrap().trim().parse().unwrap();
-        let sid_pid: u32 = std::fs::read_to_string(&sid_pid_file).unwrap().trim().parse().unwrap();
+        let bg_pid = bg_pid.expect("bg helper child must write PID before force_drop_session");
+        let sid_pid = sid_pid.expect("setsid helper child must write PID before force_drop_session");
 
         runner.force_drop_session(sid);
 
@@ -4089,5 +4096,325 @@ mod image_source_shard_tests {
 
         assert!(bg_got_hup, "force_drop_session must SIGHUP background process group in the same PTY session");
         assert!(!sid_got_hup, "force_drop_session HangUp must NOT SIGHUP setsid() descendants outside the PTY session");
+    }
+
+    #[test]
+    fn audit9_b3_m4_m5_m6_l4_exit_tail_query_split_st_restore_ground_rewound_ro_and_wal_retry() {
+        use apack_core::session::{SessionMachine, StreamAttachmentId};
+        use apack_core::time::{TimestampMs, WallMs};
+        use apack_proto::messages::ClientMsg;
+        use apack_proto::types::{
+            CellPos, CellSpan, ImageEncoding, KeyAction, KeyInput, NonZeroStreamId, PointerAction, PointerInput,
+        };
+        use apack_wal::WalWorker;
+
+        // 1. M4: `leading_st_len` handles full 7-bit ST, C1 ST, and split leading ESC.
+        assert_eq!(super::super::images::leading_st_len(b"\x1b\\rest"), 2);
+        assert_eq!(super::super::images::leading_st_len(b"\x9crest"), 1);
+        assert_eq!(super::super::images::leading_st_len(b"\x1b"), 1);
+        assert_eq!(super::super::images::leading_st_len(b"\x1b[31m"), 1);
+        assert_eq!(super::super::images::leading_st_len(b"plain"), 0);
+
+        // M4 end-to-end: `a=q` with split `\x1b` / `\\` closes APC inside `feed_pending_images`
+        // and emits `OK` reply cleanly.
+        let tmp = tempfile::tempdir().unwrap();
+        let ok_file = tmp.path().join("q.rgba");
+        std::fs::write(&ok_file, [255u8; 16]).unwrap();
+        let b64_ok = String::from_utf8(encoded(ok_file.to_string_lossy().as_bytes())).unwrap();
+        let (mut runner, _rx) = make_test_runner();
+        let sid_q = SessionId::new(201).unwrap();
+        insert_image_session(&mut runner, sid_q, true);
+        let first_half = format!("\x1b_Ga=q,f=32,s=2,v=2,i=42,t=f;{b64_ok}\x1b");
+        runner.ingest_pty_bytes(sid_q, first_half.as_bytes());
+        wait_and_drain_image(&mut runner, sid_q);
+        // Feed the trailing `\\` in the next read: VT returns cleanly to ground!
+        runner.ingest_pty_bytes(sid_q, b"\\AFTER_Q");
+        assert!(runner.sessions[&sid_q].machine.vt().at_ground(), "split ST query must return to ground");
+        assert!(cursor_text(&runner, sid_q).contains("AFTER_Q"));
+        let mut reply_buf = Vec::new();
+        runner.sessions[&sid_q].machine.peek_pty_write(4096, &mut reply_buf);
+        assert!(
+            String::from_utf8_lossy(&reply_buf).contains(";OK\x1b\\"),
+            "split ST a=q must emit OK reply: {:?}",
+            String::from_utf8_lossy(&reply_buf)
+        );
+
+        // 2. M5: Restoring from a recording ending inside an unclosed APC into a live session
+        //    injects CAN so the new live shell starts at ground and renders output normally.
+        let rec_dir = tmp.path().join("unclosed_apc");
+        let sid_rec = SessionId::new(202).unwrap();
+        insert_image_session(&mut runner, sid_rec, false);
+        record_session(&mut runner, sid_rec, &rec_dir, WalConfig::default());
+        runner.ingest_pty_bytes(sid_rec, b"BEFORE\r\n\x1b_Gunclosed_apc_body");
+        assert!(!runner.sessions[&sid_rec].machine.vt().at_ground());
+        runner.finish_and_remove_session(sid_rec, Some(0), None);
+        assert!(runner.shared.wal_reaper.drain_bounded(Duration::from_secs(5)));
+
+        let sid_live = SessionId::new(203).unwrap();
+        let size = GridSize::new(80, 24).unwrap();
+        let mut cfg = apack_vt_ghostty::GhosttyConfig::new(size);
+        cfg.image_store = Some(Arc::clone(&runner.shared.image_store));
+        let engine = apack_vt_ghostty::GhosttyEngine::new(cfg).unwrap();
+        let mut machine =
+            SessionMachine::new(sid_live, engine, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
+        let pending = super::super::replay::restore_machine_from_dir(
+            &mut machine,
+            &rec_dir,
+            &runner.shared.wal_registry,
+            &runner.shared.engine_abi_hash,
+            &runner.shared.image_store,
+            100,
+            None,
+            size,
+            CellPx::default(),
+        )
+        .expect("restore_machine_from_dir")
+        .expect("pending replay");
+        let mut fx = Vec::new();
+        let mut sess_live = LiveSession {
+            machine,
+            pty: None,
+            child: None,
+            killer: None,
+            tree: None,
+            pid: None,
+            kept: false,
+            rewound: false,
+            created_ms: 0,
+            wal: None,
+            wal_has_segment: false,
+            wal_stage: Default::default(),
+            pending_wal_rollover: false,
+            wal_images_gen: 0,
+            wal_written_blobs: HashSet::new(),
+            rewind_reader: None,
+            rewind_at_ms: 0,
+            last_activity: Instant::now(),
+            compressed_idle: false,
+            paused_by_stream: false,
+            paused_by_raw_flow: false,
+            paused_by_pty_inflight: false,
+            pty_inflight: Arc::new(AtomicUsize::new(0)),
+            ending: None,
+            view_slot_free: HashSet::new(),
+            raw_output_subs: HashSet::new(),
+            image_scanner: None,
+            image_worker: None,
+            image_ticket: 0,
+            pending_image: None,
+            pending_image_feed: None,
+            pending_image_tail: Vec::new(),
+            reaped_exit: None,
+            tail_drained: false,
+            exit_drain: None,
+            wait_holds: HashMap::new(),
+            vt_budget: super::super::VtBudget::default(),
+            vt_backlog: Vec::new(),
+            replay: Some(pending),
+        };
+        let mut turn = 1u64;
+        while !super::super::replay::feed_replay(&mut sess_live, turn, &mut fx) {
+            turn += 1;
+        }
+        assert!(
+            sess_live.machine.vt().at_ground(),
+            "restored live session must be returned to ground even if recording ended inside APC"
+        );
+        sess_live.machine.on_pty_output(
+            b"LIVE_SHELL_OK",
+            TimestampMs::from_millis(10),
+            WallMs::from_millis(10),
+            &mut fx,
+        );
+        let span = CellSpan { start: CellPos { line: 0, col: 0 }, end: CellPos { line: 23, col: 79 } };
+        assert!(sess_live.machine.vt().text_of(span, 4096).contains("LIVE_SHELL_OK"));
+
+        // 3. M6: `is_mutating_stream_msg` classifies all 9 mutating commands and rejects them on rewound sessions.
+        let mutating = [
+            ClientMsg::ExplicitResize { size: GridSize::new(40, 10).unwrap(), cell_px: CellPx::default() },
+            ClientMsg::Key(KeyInput {
+                code: String::from("Enter"),
+                action: KeyAction::Press,
+                modifiers: 0,
+                text: String::new(),
+                unshifted_codepoint: 0,
+                composed: false,
+            }),
+            ClientMsg::Text { text: String::from("hi") },
+            ClientMsg::Pointer(PointerInput {
+                action: PointerAction::Motion,
+                button: 255,
+                modifiers: 0,
+                x_px: 0,
+                y_px: 0,
+                cell_px: CellPx::default(),
+            }),
+            ClientMsg::Focus { focused: true },
+            ClientMsg::Paste { text: String::from("p"), allow_unsafe: false },
+            ClientMsg::Write { data: vec![b'a'] },
+            ClientMsg::Pause,
+            ClientMsg::Resume,
+        ];
+        for m in &mutating {
+            assert!(super::super::is_mutating_stream_msg(m), "expected mutating: {m:?}");
+        }
+        assert!(!super::super::is_mutating_stream_msg(&ClientMsg::Images));
+        assert!(!super::super::is_mutating_stream_msg(&ClientMsg::Commands));
+
+        let (mut r_ro, rx_ro) = make_test_runner();
+        let sid_ro = SessionId::new(204).unwrap();
+        insert_image_session(&mut r_ro, sid_ro, false);
+        r_ro.sessions.get_mut(&sid_ro).unwrap().rewound = true;
+        let conn_ro = ConnId::new(1).unwrap();
+        let stream_ro = NonZeroStreamId::new(1).unwrap();
+        let att_ro = StreamAttachmentId::new(1).unwrap();
+        r_ro.handle_cmd(
+            ShardCmd::StreamMsg {
+                session_id: sid_ro,
+                conn: conn_ro,
+                stream_id: stream_ro,
+                attachment_id: att_ro,
+                req_id: RequestId::from_raw(77),
+                msg: ClientMsg::ExplicitResize { size: GridSize::new(20, 5).unwrap(), cell_px: CellPx::default() },
+            },
+            None,
+        );
+        let mut saw_malformed = false;
+        while let Ok(ev) = rx_ro.try_recv() {
+            if let ReactorEvent::SendMsg { req_id, msg: BrokerMsg::Error { code: ErrorCode::Malformed, .. }, .. } = ev
+                && req_id == RequestId::from_raw(77)
+            {
+                saw_malformed = true;
+            }
+        }
+        assert!(saw_malformed, "rewound session must reject ExplicitResize with ErrorCode::Malformed");
+        assert_eq!(r_ro.sessions[&sid_ro].machine.vt().meta().size, GridSize::new(80, 24).unwrap());
+
+        // 4. B3: `may_read_pty` returns `false` once `reaped_exit` or `tail_drained` is set.
+        let s_b3 = r_ro.sessions.get_mut(&sid_ro).unwrap();
+        assert!(s_b3.may_read_pty(1));
+        s_b3.reaped_exit = Some((Some(0), None));
+        assert!(!s_b3.may_read_pty(1), "may_read_pty must be false when reaped_exit is latched");
+        s_b3.reaped_exit = None;
+        s_b3.tail_drained = true;
+        assert!(!s_b3.may_read_pty(1), "may_read_pty must be false after tail_drained");
+
+        // 5. L4: `WalHandle::take_live_blob_refused` is set on `LIVE_BLOB_REFUSAL` and cleared on read.
+        let wal_dir = tmp.path().join("l4_wal");
+        let cfg = WalConfig {
+            segment_target_bytes: 4096,
+            budget_bytes: 64 * 1024, // live_blob_cap = 32 KiB
+            max_backlog_bytes: 1 << 20,
+            max_non_ground_bytes: 1 << 20,
+        };
+        let writer = apack_wal::WalWriter::open_or_create(&wal_dir, [9; 16], 1, cfg, RecordingRegistry::new()).unwrap();
+        let handle = WalWorker::spawn(writer);
+        assert!(!handle.take_live_blob_refused());
+        // Write two 24 KiB blobs (second exceeds 32 KiB live_blob_cap -> LIVE_BLOB_REFUSAL!).
+        let _ = handle.write_blob(ImageEncoding::Png, vec![1u8; 24 * 1024]);
+        let _ = handle.write_blob(ImageEncoding::Png, vec![2u8; 24 * 1024]);
+        handle.flush_barrier().unwrap();
+        assert!(handle.take_live_blob_refused(), "LIVE_BLOB_REFUSAL must set take_live_blob_refused()");
+        assert!(!handle.take_live_blob_refused(), "take_live_blob_refused() must clear atomically");
+        drop(handle);
+
+        // 6. Mutant kill for `replay.rs:692`: rewound recording (`then_live: None`) ending inside
+        //    an unclosed APC must NOT inject CAN (only live restore does).
+        let sid_rew_unclosed = SessionId::new(205).unwrap();
+        runner.handle_rewind(sid_rew_unclosed, conn_ro, RequestId::from_raw(88), rec_dir.to_str().unwrap(), None, None);
+        let mut t_rew = 1u64;
+        while runner.sessions[&sid_rew_unclosed].replay.is_some() {
+            t_rew += 1;
+            runner.turn = t_rew;
+            runner.feed_replays();
+        }
+        assert!(
+            !runner.sessions[&sid_rew_unclosed].machine.vt().at_ground(),
+            "rewound recording must preserve unclosed APC state without injecting CAN"
+        );
+
+        // 7. Mutant kill for `lifecycle.rs:305` (`close_session_pty`) and `B3` end-to-end:
+        //    with a live process still holding the PTY slave open (simulating a surviving
+        //    descendant) and `vt_budget` spent so tail bytes land in `vt_backlog`,
+        //    `try_reap_session` drains tail once, sets `tail_drained`, AND immediately closes +
+        //    deregisters the PTY master BEFORE deferring exit on `vt_backlog`.
+        #[cfg(unix)]
+        {
+            let sid_pty = SessionId::new(206).unwrap();
+            let pty_cfg = apack_os::pty::PtySpawnConfig {
+                size,
+                cell_px: CellPx::default(),
+                shell: Some(String::from("/bin/sh")),
+                args: vec![String::from("-c"), String::from("printf 'TAIL_BYTES'; sleep 30")],
+                env: Vec::new(),
+                unset: Vec::new(),
+                cwd: None,
+            };
+            let mut spawned = apack_os::pty::spawn_pty(&pty_cfg).unwrap();
+            let tok = apack_os::pty_poller::PollToken(sid_pty.get());
+            runner.poller.register(tok, spawned.master.fd(), apack_os::pty_poller::Interest::READ).unwrap();
+            runner.token_to_session.insert(tok, sid_pty);
+            insert_image_session(&mut runner, sid_pty, false);
+            {
+                let s = runner.sessions.get_mut(&sid_pty).unwrap();
+                s.pty = Some(super::super::LivePty::Unix {
+                    master: spawned.master,
+                    token: tok,
+                    eof: false,
+                    write_broken: false,
+                });
+                s.reaped_exit = Some((Some(0), None));
+            }
+            // Wait until the PTY master becomes readable so `drain_tail_pty_bytes` reads
+            // non-empty bytes into `vt_backlog` when `vt_budget` is exhausted.
+            let mut poll_evs: Vec<apack_os::pty_poller::PollEvent> = Vec::new();
+            let poll_dl = Instant::now() + Duration::from_secs(2);
+            while !poll_evs.iter().any(|e| e.token == tok) && Instant::now() < poll_dl {
+                poll_evs.clear();
+                let _ = runner.poller.poll(&mut poll_evs, Some(Duration::from_millis(50)));
+            }
+            runner.turn += 1;
+            {
+                let s = runner.sessions.get_mut(&sid_pty).unwrap();
+                s.vt_budget.enter(runner.turn);
+                s.vt_budget.charge(Duration::from_secs(1));
+            }
+            runner.try_reap_session(sid_pty);
+            let s = runner.sessions.get(&sid_pty).expect("deferred on vt_backlog");
+            assert!(s.tail_drained);
+            assert!(!s.vt_backlog.is_empty(), "spent vt_budget must defer tail into vt_backlog");
+            assert!(s.pty.is_none(), "close_session_pty must drop PTY master immediately after tail drain");
+            assert!(!runner.token_to_session.contains_key(&tok), "close_session_pty must deregister poll token");
+            runner.finish_and_remove_session(sid_pty, Some(0), None);
+            let _ = spawned.killer.kill();
+            let _ = spawned.child.wait();
+        }
+
+        // 8. Review #3 (`L1`): WAL replay of an incomplete `m=1` transfer followed by a failing `t=f`
+        //    probe records `NAMED_PROBE_ABANDON`, so replay matches live VT (zero phantom image)!
+        let l1_rec = tmp.path().join("l1_probe_wal");
+        let sid_l1 = SessionId::new(207).unwrap();
+        insert_image_session(&mut runner, sid_l1, true);
+        record_session(&mut runner, sid_l1, &l1_rec, WalConfig::default());
+        let missing_b64 =
+            String::from_utf8(encoded(tmp.path().join("nope.rgba").to_string_lossy().as_bytes())).unwrap();
+        runner.ingest_pty_bytes(sid_l1, b"\x1b_Ga=T,f=32,s=1,v=1,i=1,t=d,m=1;AQID\x1b\\");
+        runner.ingest_pty_bytes(sid_l1, format!("\x1b_Ga=t,f=32,s=1,v=1,i=2,t=f;{missing_b64}\x1b\\").as_bytes());
+        wait_and_drain_image(&mut runner, sid_l1);
+        assert!(runner.sessions[&sid_l1].machine.vt().images().is_empty(), "live VT must have 0 images");
+        runner.finish_and_remove_session(sid_l1, Some(0), None);
+        assert!(runner.shared.wal_reaper.drain_bounded(Duration::from_secs(5)));
+
+        let sid_l1_rew = SessionId::new(208).unwrap();
+        runner.handle_rewind(sid_l1_rew, conn_ro, RequestId::from_raw(89), l1_rec.to_str().unwrap(), None, None);
+        while runner.sessions[&sid_l1_rew].replay.is_some() {
+            t_rew += 1;
+            runner.turn = t_rew;
+            runner.feed_replays();
+        }
+        assert!(
+            runner.sessions[&sid_l1_rew].machine.vt().images().is_empty(),
+            "replayed WAL must also abandon i=1 and show 0 phantom images"
+        );
     }
 }

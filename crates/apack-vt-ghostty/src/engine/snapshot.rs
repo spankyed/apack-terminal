@@ -223,6 +223,8 @@ impl GhosttyEngine {
                 // The restored placements are checked against the cap on the next feed.
                 self.placement_cap_gen = 0;
                 self.placement_cap_pending = [false; 2];
+                self.placement_check_budget = [0; 2];
+                self.placement_near_cap_scans = [0; 2];
                 self.refresh_render_state(true, 0);
                 (Ok(()), usage)
             }

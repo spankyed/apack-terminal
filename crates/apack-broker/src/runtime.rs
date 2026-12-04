@@ -48,13 +48,11 @@ impl BrokerServer {
         let shutdown = Arc::new(AtomicBool::new(false));
         let sig_shutdown = Arc::clone(&shutdown);
         let mut sig_guard: Option<ShutdownSignalGuard> = None;
-        let res = run_control_reactor(self.config, self.listener, shutdown, |wake| {
+        let res = run_control_reactor(self.config, self.listener, self._hold, shutdown, |wake| {
             sig_guard = install_shutdown_signals(sig_shutdown, move || wake.wake()).ok();
         })
         .map_err(|err| OsError::io("running control reactor", err));
         drop(sig_guard);
-        #[allow(clippy::drop_non_drop)]
-        drop(self._hold);
         res
     }
 
@@ -72,12 +70,9 @@ impl BrokerServer {
         let thread = thread::Builder::new()
             .name(String::from("apack-reactor"))
             .spawn(move || {
-                let res = run_control_reactor(config, listener, thread_shutdown, |wake| {
+                run_control_reactor(config, listener, hold, thread_shutdown, |wake| {
                     let _ = wake_tx.send(wake);
-                });
-                #[allow(clippy::drop_non_drop)]
-                drop(hold);
-                res
+                })
             })
             .map_err(|err| OsError::io("spawning reactor thread", err))?;
 

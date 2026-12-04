@@ -614,31 +614,62 @@ fn command_line(cmd: &CommandBuilder) -> io::Result<(Vec<u16>, Vec<u16>)> {
     Ok((to_wide_nul(&exe), line))
 }
 
+/// Returns `true` when `path_os` has a non-empty, non-dot final raw path segment (rejecting
+/// trailing separators like `C:\dir\tool\` and dot segments like `C:\dir\tool\.` / `..`).
+fn has_normal_final_segment(path_os: &OsStr) -> bool {
+    let units: Vec<u16> = path_os.encode_wide().collect();
+    let sep = |u: u16| u == u16::from(b'\\') || u == u16::from(b'/') || u == u16::from(b':');
+    let start = units.iter().rposition(|&u| sep(u)).map_or(0, |idx| idx + 1);
+    let tail = &units[start..];
+    !tail.is_empty() && tail != [u16::from(b'.')] && tail != [u16::from(b'.'), u16::from(b'.')]
+}
+
+/// Checks `base` as a regular file, then tries appending each `.ext` entry in `extensions`
+/// (preserving any dots already in `base`, e.g. `python3.12` -> `python3.12.EXE`).
+fn probe_with_pathext(base: &Path, extensions: &OsStr) -> Option<std::ffi::OsString> {
+    let base_os = base.as_os_str();
+    if !has_normal_final_segment(base_os) {
+        return None;
+    }
+    if base.is_file() {
+        return Some(base_os.to_owned());
+    }
+    for ext in std::env::split_paths(extensions) {
+        let ext_os = ext.as_os_str();
+        let Some(ext_str) = ext_os.to_str() else {
+            continue;
+        };
+        if !ext_str.starts_with('.') || ext_str.len() < 2 {
+            continue;
+        }
+        let mut with_ext = base_os.to_owned();
+        with_ext.push(ext_os);
+        if Path::new(&with_ext).is_file() {
+            return Some(with_ext);
+        }
+    }
+    None
+}
+
 /// Program search across `PATH` + `PATHEXT`: paths with separators/prefixes are checked directly as
-/// files (never joined onto `PATH`), while bare names search non-empty `PATH` entries with `PATHEXT`
-/// extensions (regular files only, never directories or CWD).
+/// files (with `PATHEXT` fallback if extensionless, never joined onto `PATH`), while bare names
+/// search non-empty `PATH` entries with `PATHEXT` extensions (regular files only, never directories
+/// or CWD). Empty, `.`, and `..` names are rejected outright.
 fn search_path(cmd: &CommandBuilder, exe: &OsStr) -> Option<std::ffi::OsString> {
+    if exe.is_empty() || exe == OsStr::new(".") || exe == OsStr::new("..") {
+        return None;
+    }
+    let extensions = cmd.get_env("PATHEXT").unwrap_or(OsStr::new(".EXE"));
     if has_path_structure(exe) {
-        return Path::new(exe).is_file().then(|| exe.to_owned());
+        return probe_with_pathext(Path::new(exe), extensions);
     }
     let path = cmd.get_env("PATH")?;
-    let extensions = cmd.get_env("PATHEXT").unwrap_or(OsStr::new(".EXE"));
     for dir in std::env::split_paths(path) {
         if dir.as_os_str().is_empty() {
             continue;
         }
-        let candidate = dir.join(exe);
-        if candidate.is_file() {
-            return Some(candidate.into_os_string());
-        }
-        for ext in std::env::split_paths(extensions) {
-            let Some(ext) = ext.to_str().and_then(|e| e.strip_prefix('.')) else {
-                continue;
-            };
-            let with_ext = dir.join(exe).with_extension(ext);
-            if with_ext.is_file() {
-                return Some(with_ext.into_os_string());
-            }
+        if let Some(found) = probe_with_pathext(&dir.join(exe), extensions) {
+            return Some(found);
         }
     }
     None
@@ -1229,5 +1260,40 @@ mod tests {
         drop(writer);
         assert!(spawned.child.try_wait().expect("try_wait").is_some());
         assert!(ConPtyKiller { process: None }.kill().is_err());
+    }
+
+    #[test]
+    fn audit9_m7_search_path_dotted_names_explicit_pathext_and_dot_rejection() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dotted = tmp.path().join("python3.12.EXE");
+        let wrong = tmp.path().join("python3.EXE");
+        let explicit = tmp.path().join("mytool.CMD");
+        std::fs::write(&dotted, b"ok").expect("write dotted");
+        std::fs::write(&wrong, b"wrong").expect("write wrong");
+        std::fs::write(&explicit, b"ok").expect("write explicit");
+
+        let mut cmd = CommandBuilder::new("python3.12");
+        cmd.env("PATH", tmp.path().as_os_str());
+        cmd.env("PATHEXT", ".EXE;.CMD");
+
+        // Dotted bare name must append `.EXE` -> `python3.12.EXE`, NEVER `python3.EXE`!
+        let found = search_path(&cmd, OsStr::new("python3.12")).expect("python3.12.EXE");
+        assert_eq!(Path::new(&found), dotted.as_path());
+
+        // Explicit path without extension must append `PATHEXT` directly without searching `PATH`.
+        let explicit_no_ext = tmp.path().join("mytool");
+        let found_explicit = search_path(&cmd, explicit_no_ext.as_os_str()).expect("mytool.CMD");
+        assert_eq!(Path::new(&found_explicit), explicit.as_path());
+
+        // Empty, `.`, `..`, trailing separators, and `\.` directory paths must be rejected outright.
+        assert!(search_path(&cmd, OsStr::new("")).is_none());
+        assert!(search_path(&cmd, OsStr::new(".")).is_none());
+        assert!(search_path(&cmd, OsStr::new("..")).is_none());
+        let dir_slash = format!("{}\\", tmp.path().display());
+        let dir_dot = format!("{}\\.", tmp.path().display());
+        std::fs::write(tmp.path().join(".EXE"), b"trap").expect("write .EXE");
+        std::fs::write(tmp.path().join("..EXE"), b"trap").expect("write ..EXE");
+        assert!(search_path(&cmd, OsStr::new(&dir_slash)).is_none());
+        assert!(search_path(&cmd, OsStr::new(&dir_dot)).is_none());
     }
 }

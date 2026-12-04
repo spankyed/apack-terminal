@@ -27,6 +27,11 @@ const BRACKETED_PASTE_MODE: u16 = 2004;
 /// A Kitty image as the cache keys it: `(image_id, image_generation)`.
 type ImageKey = (u32, u64);
 
+/// Silent `q=2` APC prefix prepended before a [`NamedImageProbe`] to abandon any in-flight `m=1`
+/// direct transfer so it cannot hijack the probe's `AA==` payload (shared with WAL recording so
+/// live VT and replay stay bit-for-bit identical).
+pub const NAMED_PROBE_ABANDON: &[u8] = b"Ga=t,t=116,q=2\x1b\\\x1b_";
+
 impl GhosttyEngine {
     pub(super) fn update_scroll_and_screen(
         &mut self,
@@ -599,6 +604,10 @@ impl GhosttyEngine {
                 }
             }
         }
+        // L1: abandon any in-flight `m=1` direct transfer before probing so the probe's `AA==`
+        // payload cannot be absorbed into an unrelated chunked transfer.
+        let _ = self.feed_inner(NAMED_PROBE_ABANDON, false, &mut Vec::new());
+
         let enabled = true;
         let ptr = (&raw const enabled).cast::<std::ffi::c_void>();
         // SAFETY: `self.handle` is live for `&mut self`; `DisableNamedMediums` restores `false` on exit.
@@ -656,10 +665,9 @@ impl GhosttyEngine {
         }
     }
 
-    /// Keeps the active screen's Kitty placements within [`MAX_IMAGE_PLACEMENTS`], read from the
-    /// library's own storage after each slice: past it, the placements of the image with the most
-    /// are deleted (a Kitty delete command written at ground), then the next most, until under it.
-    /// Off ground the deletion waits for the next slice, which stops at ground or the next APC start.
+    /// Keeps the active screen's Kitty placements within [`MAX_IMAGE_PLACEMENTS`] and prunes
+    /// stored images if unplaced 1×1 `a=t` floods push `CappedAllocator::live_bytes` past
+    /// `image_prune_live_bytes` (`H1`), while amortizing `placement_total` scans (`M1`).
     fn enforce_placement_cap(&mut self) {
         if !self.allow_images {
             return;
@@ -670,13 +678,54 @@ impl GhosttyEngine {
             return;
         }
         self.placement_cap_gen = generation;
+
+        // H1: unplaced 1×1 `a=t` floods never raise `placement_total`, yet their per-image metadata
+        // can exhaust `LIVE_TERMINAL_MAX_BYTES` (512 MiB) while pixel storage stays << 64 MiB.
+        // Prune all images on the active screen before hitting allocator OOM.
+        if self.alloc.live_bytes() > self.image_prune_live_bytes {
+            if !handle_at_ground(self.handle) {
+                self.placement_cap_pending[screen] = true;
+                return;
+            }
+            let delete_all = b"\x1b_Ga=d,d=R,x=1,y=4294967295,q=2\x1b\\";
+            // SAFETY: `self.handle` is live for `&mut self` and the parser is at ground.
+            unsafe { sys::ghostty_terminal_vt_write(self.handle, delete_all.as_ptr(), delete_all.len()) };
+            self.callbacks.with_mut(|cb| cb.events.clear());
+            self.placement_cap_pending[screen] = false;
+            self.placement_check_budget[screen] = 0;
+            self.placement_near_cap_scans[screen] = 0;
+            self.placement_cap_gen = query_images_generation(self.handle);
+            return;
+        }
+
+        // M1: skip scanning `placement_total` while we still have guaranteed headroom below the cap.
+        if !self.placement_cap_pending[screen] && self.placement_check_budget[screen] > 0 {
+            self.placement_check_budget[screen] -= 1;
+            return;
+        }
+
         // Counted first without reading any placement: under the cap, as almost always, that is all.
+        #[cfg(test)]
+        self.placement_total_scans.set(self.placement_total_scans.get().saturating_add(1));
         let Some(total) = placement_total(self.handle) else {
             return;
         };
+        const NEAR_CAP_MARGIN: usize = 256;
+        const MAX_NEAR_CAP_SCANS: u8 = 4;
         if total <= MAX_IMAGE_PLACEMENTS {
-            self.placement_cap_pending[screen] = false;
-            return;
+            if total > MAX_IMAGE_PLACEMENTS - NEAR_CAP_MARGIN {
+                self.placement_near_cap_scans[screen] = self.placement_near_cap_scans[screen].saturating_add(1);
+                if self.placement_near_cap_scans[screen] < MAX_NEAR_CAP_SCANS {
+                    self.placement_cap_pending[screen] = false;
+                    self.placement_check_budget[screen] = (MAX_IMAGE_PLACEMENTS - total) as u16;
+                    return;
+                }
+            } else {
+                self.placement_near_cap_scans[screen] = 0;
+                self.placement_cap_pending[screen] = false;
+                self.placement_check_budget[screen] = (MAX_IMAGE_PLACEMENTS - total) as u16;
+                return;
+            }
         }
         if !handle_at_ground(self.handle) {
             self.placement_cap_pending[screen] = true;
@@ -695,7 +744,8 @@ impl GhosttyEngine {
             if total <= target {
                 break;
             }
-            let delete = format!("\x1b_Ga=d,d=i,i={image_id},q=2\x1b\\");
+            // H1: uppercase `d=I` frees unreferenced stored image data along with its placements.
+            let delete = format!("\x1b_Ga=d,d=I,i={image_id},q=2\x1b\\");
             // SAFETY: `self.handle` is live for `&mut self` and the parser is at ground, so this
             // whole command is parsed on its own and cannot split a sequence from the PTY.
             unsafe { sys::ghostty_terminal_vt_write(self.handle, delete.as_ptr(), delete.len()) };
@@ -704,6 +754,8 @@ impl GhosttyEngine {
         // Nothing a delete raises is the program's: drop it.
         self.callbacks.with_mut(|cb| cb.events.clear());
         self.placement_cap_pending[screen] = false;
+        self.placement_near_cap_scans[screen] = 0;
+        self.placement_check_budget[screen] = MAX_IMAGE_PLACEMENTS.saturating_sub(total) as u16;
         self.placement_cap_gen = query_images_generation(self.handle);
     }
 

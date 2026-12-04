@@ -519,9 +519,10 @@ export class PointerController {
     const row = at ? rows?.get(at.line) : undefined
     if (!at || !rows || !row) return null
     const rowAt = (line: number) => rows.get(line)
-    const link = linkAt(row, at.col, this.host.detectors, rowAt)
+    const cols = this.host.columns()
+    const link = linkAt(row, at.col, this.host.detectors, rowAt, cols)
     if (!link) return null
-    const runs = linkRuns(link, row, at.col, rowAt)
+    const runs = linkRuns(link, row, at.col, rowAt, cols)
     return { key: linkKey(link, runs), link, runs }
   }
 

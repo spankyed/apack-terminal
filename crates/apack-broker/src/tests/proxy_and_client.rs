@@ -1077,7 +1077,7 @@ fn pr3_proxy_autostart_retries_held_exit_clean_exit_timeout_stderr_and_stdin_err
         Ok(Some(cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?))
     })
     .expect_err("exhausting retries must fail on timeout");
-    assert_eq!(cap_spawns.load(Ordering::Acquire), 5, "autostart retries must stop at MAX_AUTOSTART_SPAWNS (5)");
+    assert_eq!(cap_spawns.load(Ordering::Acquire), 8, "autostart retries must stop at MAX_AUTOSTART_SPAWNS (8)");
 
     // 1c. Pure proxy helpers: `should_send_replay_fin` & `mark_broker_byte_and_clear_replay`.
     assert!(crate::proxy::should_send_replay_fin(true, true, false));
