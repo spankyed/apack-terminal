@@ -1,6 +1,6 @@
 //! Session creation, rewind/seek, kill/signal/owns, and stream attachment commands.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -236,7 +236,7 @@ impl ShardRunner {
             wal_stage: Default::default(),
             pending_wal_rollover: false,
             wal_images_gen: 0,
-            wal_written_blobs: HashSet::new(),
+            wal_written_blobs: HashMap::new(),
             wal_blob_retry_needed: false,
             rewind_reader: None,
             rewind_at_ms: 0,
@@ -405,7 +405,7 @@ impl ShardRunner {
                 wal_stage: Default::default(),
                 pending_wal_rollover: false,
                 wal_images_gen: 0,
-                wal_written_blobs: HashSet::new(),
+                wal_written_blobs: HashMap::new(),
                 wal_blob_retry_needed: false,
                 rewind_reader: Some(reader),
                 rewind_at_ms: actual_offset_ms,

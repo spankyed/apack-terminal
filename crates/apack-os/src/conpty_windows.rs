@@ -604,11 +604,25 @@ fn has_path_structure(exe: &OsStr) -> bool {
 /// Returns `true` when `exe` resolves to a Windows batch script (`.bat` / `.cmd`), which
 /// `CreateProcessW` cannot run directly and would otherwise forward through `cmd.exe /c` under
 /// MSVC quoting (CVE-2024-24576 / BatBadBut).
+///
+/// Uses a raw 4-UTF-16-unit suffix match (after stripping any Win32-ignored trailing dots/spaces)
+/// instead of `Path::extension()`, so stemless dotfiles like `C:\dir\.bat` and `.cmd` (where
+/// `Path::extension()` returns `None` yet `CreateProcessInternalW` still launches `cmd.exe`) are
+/// caught identically to Rust stdlib's `has_bat_extension`.
 fn is_batch_file(exe: &OsStr) -> bool {
-    Path::new(exe)
-        .extension()
-        .and_then(OsStr::to_str)
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"))
+    let units: Vec<u16> = exe.encode_wide().collect();
+    let mut end = units.len();
+    while end > 0 && (units[end - 1] == u16::from(b'.') || units[end - 1] == u16::from(b' ')) {
+        end -= 1;
+    }
+    let Some(start) = end.checked_sub(4) else {
+        return false;
+    };
+    let tail = &units[start..end];
+    let eq_ascii_ci = |target: &[u8; 4]| {
+        tail.iter().zip(target).all(|(&u, &b)| u8::try_from(u).is_ok_and(|c| c.eq_ignore_ascii_case(&b)))
+    };
+    eq_ascii_ci(b".bat") || eq_ascii_ci(b".cmd")
 }
 
 /// Appends one argument for `cmd.exe /d /v:off /c "..."` wrapped in double quotes, rejecting
@@ -730,10 +744,15 @@ fn anchor_to_cwd(path: &Path, child_cwd: Option<&Path>) -> Option<PathBuf> {
     let units: Vec<u16> = path.as_os_str().encode_wide().collect();
     let cwd_units: Vec<u16> = cwd.as_os_str().encode_wide().collect();
     let cwd_drive_slice = strip_verbatim_prefix(&cwd_units);
-    // Drive-relative (`C:tool`): only resolve when `child_cwd` is on the same drive.
+    // Drive-relative (`C:tool`): only resolve when `child_cwd` is on the same drive and the
+    // remainder carries no nested drive colon (`C:D:tool.exe`) that would override `cwd` in `Path::join`.
     if let Some(path_drive) = drive_letter(&units) {
+        let rest = &units[2..];
+        if rest.contains(&u16::from(b':')) {
+            return None;
+        }
         return (drive_letter(cwd_drive_slice) == Some(path_drive))
-            .then(|| cwd.join(std::ffi::OsString::from_wide(&units[2..])));
+            .then(|| cwd.join(std::ffi::OsString::from_wide(rest)));
     }
     // Single leading separator (`\tool` or `/tool`): anchor to `child_cwd`'s drive (`C:\tool`).
     // Double leading separators (`\\foo`, `//foo`, `\/foo`, `/\foo`) are malformed UNC paths and
@@ -1511,11 +1530,33 @@ mod tests {
             assert!(resolved.is_absolute(), "resolved_child_cwd must return an absolute path, got {resolved:?}");
         }
 
-        // Round-2 #5: BatBadBut (CVE-2024-24576) batch detection, escaping, and rejection.
-        for bat in ["C:\\a\\run.bat", "C:\\a\\run.BAT", "C:\\a\\run.cmd", "C:\\a\\run.CMD"] {
+        // Round-3 #14: nested drive prefixes (`C:D:tool.exe`, `C:D:\tool.exe`) must fail closed
+        // instead of letting `Path::join` discard `child_cwd` and probe the broker's drive `D:`.
+        for nested in ["C:D:tool.exe", "C:D:\\tool.exe", "C:sub\\D:tool.exe"] {
+            assert_eq!(
+                anchor_to_cwd(Path::new(nested), Some(Path::new("C:\\proj"))),
+                None,
+                "nested drive prefix {nested:?} must return None"
+            );
+        }
+
+        // Round-2 #5 & Round-3 #2: BatBadBut (CVE-2024-24576) batch detection (including stemless
+        // `.bat`/`.cmd` dotfiles and trailing dots/spaces), escaping, and rejection.
+        for bat in [
+            "C:\\a\\run.bat",
+            "C:\\a\\run.BAT",
+            "C:\\a\\run.cmd",
+            "C:\\a\\run.CMD",
+            "C:\\a\\.bat",
+            "C:\\a\\.CMD",
+            ".bat",
+            ".cmd",
+            "C:\\a\\run.bat.",
+            "C:\\a\\run.cmd ",
+        ] {
             assert!(is_batch_file(OsStr::new(bat)), "must detect batch {bat:?}");
         }
-        for non_bat in ["C:\\a\\run.exe", "C:\\a\\run", "C:\\a\\run.cmd.exe"] {
+        for non_bat in ["C:\\a\\run.exe", "C:\\a\\run", "C:\\a\\run.cmd.exe", "bat", "...", ""] {
             assert!(!is_batch_file(OsStr::new(non_bat)), "must not treat {non_bat:?} as batch");
         }
         for bad_bat_arg in ["a\0b", "a\nb", "a\rb", "a\"&whoami", "%COMSPEC%"] {

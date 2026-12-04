@@ -139,52 +139,22 @@ pub(crate) fn wait_for_win_wake(win_cond: &(Mutex<bool>, Condvar), wait_for: Dur
     *woken = false;
 }
 
-/// Handle to the Windows named-pipe accept thread paired with its exit notification latch.
-pub(crate) struct WinAcceptHandle {
-    handle: JoinHandle<()>,
-    done: Arc<(Mutex<bool>, Condvar)>,
-}
-
-/// Signals `done` unconditionally when the Windows accept thread exits.
-struct SignalDone(Arc<(Mutex<bool>, Condvar)>);
-
-impl Drop for SignalDone {
-    fn drop(&mut self) {
-        let (lock, cvar) = &*self.0;
-        *lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
-        cvar.notify_all();
-    }
-}
-
-/// Drops the broker's `Arc<Listener>`, wakes the parked accept thread with a probe connect kept
-/// open until the accept thread exits (preventing `interprocess`'s `ERROR_NO_DATA` retry loop
-/// from deadlocking `ConnectNamedPipe` when the probe fires before `accept()` enters the kernel),
-/// and joins the accept thread cleanly. Idempotent.
+/// Drops the broker's `Arc<Listener>`, wakes the parked accept thread with a single probe connect
+/// kept open across `handle.join()` (preventing `interprocess`'s `ERROR_NO_DATA` retry loop when
+/// the probe connects before `ConnectNamedPipe`, without re-connecting into `ERROR_PIPE_BUSY` or
+/// sleeping on a condvar), and joins the accept thread cleanly. Idempotent.
 pub(crate) fn release_win_listener(
     win_listener: &mut Option<Arc<Listener>>,
-    win_accept_thread: &mut Option<WinAcceptHandle>,
+    win_accept_thread: &mut Option<JoinHandle<()>>,
     socket_path: &str,
 ) {
     drop(win_listener.take());
-    let Some(accept) = win_accept_thread.take() else {
+    let Some(handle) = win_accept_thread.take() else {
         return;
     };
-    let (lock, cvar) = &*accept.done;
-    let mut probe: Option<Stream> = None;
-    let mut guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    while !*guard {
-        drop(guard);
-        // Hold `probe` open across the condvar wait so `ConnectNamedPipe` observes
-        // `ERROR_PIPE_CONNECTED` -> `Ok` rather than `ERROR_NO_DATA` (which loops forever).
-        probe = apack_os::transport::connect_local_stream(socket_path).ok();
-        let (next, _) = cvar
-            .wait_timeout(lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner), Duration::from_millis(25))
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard = next;
-    }
-    drop(guard);
+    let probe = (!handle.is_finished()).then(|| apack_os::transport::connect_local_stream(socket_path).ok()).flatten();
+    let _ = handle.join();
     drop(probe);
-    let _ = accept.handle.join();
 }
 
 /// Spawns the Windows named-pipe accept thread bridging connections to `ev_tx`.
@@ -193,11 +163,8 @@ pub(crate) fn spawn_win_accept_thread(
     shutdown: Arc<AtomicBool>,
     ev_tx: mpsc::SyncSender<WinTransportEvent>,
     wake: Arc<dyn Fn() + Send + Sync>,
-) -> io::Result<WinAcceptHandle> {
-    let done = Arc::new((Mutex::new(false), Condvar::new()));
-    let done_signal = Arc::clone(&done);
-    let handle = std::thread::Builder::new().name(String::from("apack-win-accept")).spawn(move || {
-        let _signal = SignalDone(done_signal);
+) -> io::Result<JoinHandle<()>> {
+    std::thread::Builder::new().name(String::from("apack-win-accept")).spawn(move || {
         while !shutdown.load(Ordering::Acquire) {
             match listener.accept() {
                 Ok(stream) => {
@@ -241,8 +208,7 @@ pub(crate) fn spawn_win_accept_thread(
                 }
             }
         }
-    })?;
-    Ok(WinAcceptHandle { handle, done })
+    })
 }
 
 /// Spawns paired reader and writer threads for an accepted Windows named-pipe client stream.

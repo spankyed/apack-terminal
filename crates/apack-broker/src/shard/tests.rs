@@ -114,7 +114,7 @@ mod win_shard_tests {
                 wal_stage: Default::default(),
                 pending_wal_rollover: false,
                 wal_images_gen: 0,
-                wal_written_blobs: HashSet::new(),
+                wal_written_blobs: HashMap::new(),
                 wal_blob_retry_needed: false,
                 rewind_reader: None,
                 rewind_at_ms: 0,
@@ -387,7 +387,7 @@ mod image_source_shard_tests {
                 wal_stage: Default::default(),
                 pending_wal_rollover: false,
                 wal_images_gen: 0,
-                wal_written_blobs: HashSet::new(),
+                wal_written_blobs: HashMap::new(),
                 wal_blob_retry_needed: false,
                 rewind_reader: None,
                 rewind_at_ms: 0,
@@ -1420,7 +1420,7 @@ mod image_source_shard_tests {
             *runner.shared.image_store.lock().unwrap() = ImageStore::default();
             assert!(runner.shared.image_store.lock().unwrap().get_blob(blobs[0]).is_none());
             crate::shard::replay::sync_wal_image_blobs(sess, &runner.shared.image_store, &runner.shared.wal_reaper);
-            assert!(sess.wal_written_blobs.contains(&blobs[0]));
+            assert!(sess.wal_written_blobs.contains_key(&blobs[0]));
             assert_eq!(sess.wal_images_gen, sess.machine.vt().generations().images);
             let kf2 = crate::shard::replay::capture_keyframe(&sess.machine, &runner.shared.engine_abi_hash);
             assert!(kf2.referenced_blobs().contains(&blobs[0]), "keyframe referenced_blobs must include virtual piece");
@@ -1609,7 +1609,7 @@ mod image_source_shard_tests {
             sess.wal = Some(handle);
             sess.wal_has_segment = true;
             sess.pending_wal_rollover = true;
-            sess.wal_written_blobs.insert(apack_proto::types::BlobHash([0xAA; 32]));
+            sess.wal_written_blobs.insert(apack_proto::types::BlobHash([0xAA; 32]), 1);
             crate::shard::replay::sync_wal_image_blobs(sess, &runner.shared.image_store, &runner.shared.wal_reaper);
             assert!(sess.wal.is_none(), "failed WAL handle must be detached on sync_wal_image_blobs");
             assert!(!sess.wal_has_segment);
@@ -1968,8 +1968,9 @@ mod image_source_shard_tests {
         runner.finish_and_remove_session(sid_m5, Some(0), None);
         assert!(runner.shared.wal_reaper.drain_bounded(Duration::from_secs(3)));
 
-        // 2b. Verify `close_session_wal` commits no final keyframe when its blobs remain unpersisted,
-        //     and still seals the segment it was recording (audit finding 26).
+        // 2b. Verify `close_session_wal_with` bundles unsent blobs via `start_segment_on_close_with_blobs`
+        //     even when `write_blob` hits transient backlog (`Round-3 #12`), persisting the blob and
+        //     sealing both segments cleanly.
         let sid_unsealed = SessionId::new(74).unwrap();
         insert_image_session(&mut runner, sid_unsealed, false);
         let unsealed_dir = tmp.path().join("unsealed-blob-gate");
@@ -1982,7 +1983,7 @@ mod image_source_shard_tests {
         )
         .unwrap();
         let uh = WalWorker::spawn(uw);
-        {
+        let bundled_blob = {
             let sess = runner.sessions.get_mut(&sid_unsealed).unwrap();
             let kf0 = crate::shard::replay::capture_keyframe(&sess.machine, &runner.shared.engine_abi_hash);
             assert!(uh.start_segment(100, kf0));
@@ -1990,13 +1991,14 @@ mod image_source_shard_tests {
             sess.wal = Some(uh);
             sess.wal_has_segment = true;
             let b64_px = String::from_utf8(encoded(&[0x00u8, 0xff, 0x00, 0xff])).unwrap();
-            let seq = format!("\x1b_Ga=T,f=32,s=1,v=1,i=74,q=2;{b64_px}\x1b\\");
+            let seq = format!("\x1b_Ga=T,f=32,s=1,v=1,i=74,c=1,r=1,q=2;{b64_px}\x1b\\");
             sess.machine.on_pty_output(
                 seq.as_bytes(),
                 TimestampMs::from_millis(10),
                 apack_core::time::WallMs::from_millis(10),
                 &mut Vec::new(),
             );
+            let blob = sess.machine.vt().active_image_blobs()[0];
             sess.pending_wal_rollover = true;
             crate::shard::replay::close_session_wal_with(
                 sess,
@@ -2005,15 +2007,20 @@ mod image_source_shard_tests {
                 &runner.shared.wal_reaper,
                 |_wal, _enc, _bytes| false,
             );
-        }
+            blob
+        };
         assert!(runner.shared.wal_reaper.drain_bounded(Duration::from_secs(3)));
         let unsealed_reader = WalReader::open(&unsealed_dir, &runner.shared.wal_registry).unwrap();
         assert_eq!(
             unsealed_reader.segments().len(),
-            1,
-            "must not start a new segment when active blobs did not persist"
+            2,
+            "close must commit terminal segment bundling unsent blobs under write_blob backlog"
         );
-        assert!(unsealed_reader.segments()[0].sealed, "the segment being recorded is sealed");
+        assert!(unsealed_reader.segments().iter().all(|s| s.sealed), "every segment is sealed on close");
+        assert!(
+            unsealed_reader.read_blob(bundled_blob, apack_proto::types::ImageEncoding::Png).is_ok(),
+            "terminal close must persist unsent blob via start_segment_on_close_with_blobs"
+        );
         drop(unsealed_reader);
 
         // 2c. Verify a resolved `t=f` load while `wal_has_segment == false` never writes to WAL or bricks it.
@@ -4208,7 +4215,7 @@ mod image_source_shard_tests {
             wal_stage: Default::default(),
             pending_wal_rollover: false,
             wal_images_gen: 0,
-            wal_written_blobs: HashSet::new(),
+            wal_written_blobs: HashMap::new(),
             wal_blob_retry_needed: false,
             rewind_reader: None,
             rewind_at_ms: 0,

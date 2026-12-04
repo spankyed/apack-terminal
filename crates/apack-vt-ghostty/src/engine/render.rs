@@ -665,11 +665,12 @@ impl GhosttyEngine {
                 // Always consume and reset in-flight `m=1` metadata on ANY `m=0` command (even if
                 // `libghostty-vt` rejects the transfer without advancing `images_generation`) so a
                 // failed `m=0` or `NAMED_PROBE_ABANDON` can never leak a stale `i=` onto a later
-                // auto-assigned `a=t` commit (`H1`).
-                let eff_id = if self.kitty.in_chunked_transmit[cmd_screen] {
-                    self.kitty.active_transmit_id[cmd_screen]
-                } else if is_frame {
+                // auto-assigned `a=t` commit (`H1`). Explicit single-chunk `a=f` frames always
+                // resolve to `0` (`stored_images_auto`) even if `in_chunked_transmit` was poisoned.
+                let eff_id = if is_frame {
                     0
+                } else if self.kitty.in_chunked_transmit[cmd_screen] {
+                    self.kitty.active_transmit_id[cmd_screen]
                 } else {
                     id
                 };
@@ -677,13 +678,22 @@ impl GhosttyEngine {
                 self.kitty.active_transmit_id[cmd_screen] = 0;
                 final_transmit = Some((cmd_screen, eff_id));
             }
+            Some((cmd_screen, super::KittyCmdOutcome::Delete)) => {
+                // `libghostty-vt` unconditionally aborts `storage.loading` on valid `a=d` commands;
+                // clear chunked-transmit ID tracking (fail-closed if `a=d` was malformed) while
+                // keeping `kitty.bytes` monotonic until a real commit or internal abort/delete so
+                // malformed `a=d` cannot reset `KITTY_TRANSFER_MAX_BYTES`.
+                self.kitty.in_chunked_transmit[cmd_screen] = false;
+                self.kitty.active_transmit_id[cmd_screen] = 0;
+            }
             Some((_, super::KittyCmdOutcome::Refused)) => {
                 refused_cmd = true;
             }
             Some((_, super::KittyCmdOutcome::Other)) | None => {}
         }
+        let prev_gen = self.kitty.generation[screen];
         let generation = query_images_generation(self.handle);
-        if generation != self.kitty.generation[screen] {
+        if generation != prev_gen {
             self.kitty.generation[screen] = generation;
             match final_transmit {
                 Some((cmd_screen, eff_id)) => {
@@ -691,10 +701,12 @@ impl GhosttyEngine {
                     self.kitty.abort_pending[cmd_screen] = false;
                     // Ground-truth explicit `i=` deduplication against `libghostty-vt`'s
                     // `KittyGraphicsImageData::GENERATION` (`H1`): only deduplicate when `eff_id`
-                    // actually exists and its generation changed; otherwise (auto-assigned commit,
-                    // `a=f`, or poisoned/spoofed `i=`) charge `stored_images_auto`.
+                    // actually exists AND its generation was bumped by THIS commit (`img_gen > prev_gen`,
+                    // preventing prior `a=a` animation mutations from disguising an auto-assigned image
+                    // behind a poisoned `active_transmit_id`).
                     let dedup_gen = (eff_id != 0).then(|| query_image_generation_by_id(self.handle, eff_id)).flatten();
                     if let Some(img_gen) = dedup_gen
+                        && img_gen > prev_gen
                         && self.stored_image_gens[cmd_screen].get(&eff_id).copied().flatten() != Some(img_gen)
                     {
                         self.stored_image_gens[cmd_screen].insert(eff_id, Some(img_gen));
@@ -752,6 +764,10 @@ impl GhosttyEngine {
             // SAFETY: `self.handle` is live for `&mut self` and the parser is at ground.
             unsafe { sys::ghostty_terminal_vt_write(self.handle, delete_all.as_ptr(), delete_all.len()) };
             self.callbacks.with_mut(|cb| cb.events.clear());
+            self.kitty.in_chunked_transmit[screen] = false;
+            self.kitty.active_transmit_id[screen] = 0;
+            self.kitty.bytes[screen] = 0;
+            self.kitty.abort_pending[screen] = false;
             self.stored_image_gens[screen].clear();
             self.stored_images_auto[screen] = 0;
             self.placement_cap_pending[screen] = false;
@@ -805,6 +821,7 @@ impl GhosttyEngine {
         let target = MAX_IMAGE_PLACEMENTS * 3 / 4;
         let mut by_count: Vec<(u32, usize)> = counts.into_iter().collect();
         by_count.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let mut deleted_any = false;
         for (image_id, placements) in by_count {
             if total <= target {
                 break;
@@ -814,8 +831,15 @@ impl GhosttyEngine {
             // SAFETY: `self.handle` is live for `&mut self` and the parser is at ground, so this
             // whole command is parsed on its own and cannot split a sequence from the PTY.
             unsafe { sys::ghostty_terminal_vt_write(self.handle, delete.as_ptr(), delete.len()) };
+            deleted_any = true;
             self.stored_image_gens[screen].remove(&image_id);
             total = total.saturating_sub(placements);
+        }
+        if deleted_any {
+            self.kitty.in_chunked_transmit[screen] = false;
+            self.kitty.active_transmit_id[screen] = 0;
+            self.kitty.bytes[screen] = 0;
+            self.kitty.abort_pending[screen] = false;
         }
         // Nothing a delete raises is the program's: drop it.
         self.callbacks.with_mut(|cb| cb.events.clear());

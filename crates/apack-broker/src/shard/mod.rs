@@ -269,8 +269,9 @@ pub(crate) struct LiveSession {
     pending_wal_rollover: bool,
     /// Last `VtGenerations::images` observed when syncing image blobs to `wal`.
     wal_images_gen: u64,
-    /// Content hashes already persisted to `<record_dir>/blobs/` during this session.
-    wal_written_blobs: HashSet<BlobHash>,
+    /// Content hashes persisted (or queued for persistence) to `<record_dir>/blobs/` during this
+    /// session, mapped to the `WalHandle::blob_write_seq()` at enqueue (`0` = permanently skipped).
+    wal_written_blobs: HashMap<BlobHash, u64>,
     /// Set when `sync_wal_image_blobs_with` saw transient WAL backlog backpressure so it retries
     /// on subsequent turns even if `cur_gen == wal_images_gen` and `headroom_freed` was consumed.
     wal_blob_retry_needed: bool,

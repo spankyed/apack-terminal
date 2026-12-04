@@ -27,11 +27,15 @@ const KITTY_TRAILER_MAGIC: [u8; 8] = *b"APKKTX3\0";
 /// round-trip bit-for-bit deterministically across `KeyframeV2` snapshot/restore.
 ///
 /// Footer layout: `bytes` (`2 × u64` LE), 4-bit flags (`abort_pending[0..2]` in bits `0..=1`,
-/// `in_chunked_transmit[0..2]` in bits `2..=3`; valid `0..=15`), `apc` (`0..=3`), `KittyCmd` (`10`
+/// `in_chunked_transmit[0..2]` in bits `2..=3`; valid `0..=15`), `apc` (`0..=3`), `KittyCmd` (`11`
 /// bytes), `active_transmit_id` (`2 × u32` LE), `stored_images_auto` (`2 × u32` LE),
 /// `stored_id_lens` (`2 × u16` LE), then [`KITTY_TRAILER_MAGIC`] (`8` bytes).
-pub(crate) const KITTY_TRAILER_LEN: usize =
-    8 + 8 + 1 + 1 + super::KittyCmd::ENCODED_LEN + 8 + 8 + 4 + KITTY_TRAILER_MAGIC.len();
+const CMD_START: usize = 18;
+const CMD_END: usize = CMD_START + super::KittyCmd::ENCODED_LEN;
+const ACTIVE_ID_END: usize = CMD_END + 8;
+const STORED_AUTO_END: usize = ACTIVE_ID_END + 8;
+const STORED_LENS_END: usize = STORED_AUTO_END + 4;
+pub(crate) const KITTY_TRAILER_LEN: usize = STORED_LENS_END + KITTY_TRAILER_MAGIC.len();
 
 /// Maximum explicit stored-image IDs accepted per screen in [`KittyTrailer`] (includes small
 /// headroom above [`super::MAX_STORED_IMAGES_PER_SCREEN`] for a mid-escape deferred prune).
@@ -81,16 +85,16 @@ impl KittyTrailer {
             ApcState::Kitty => 2,
             ApcState::Other => 3,
         };
-        footer[18..28].copy_from_slice(&self.cmd.encode());
-        footer[28..32].copy_from_slice(&self.active_transmit_id[0].to_le_bytes());
-        footer[32..36].copy_from_slice(&self.active_transmit_id[1].to_le_bytes());
-        footer[36..40].copy_from_slice(&self.stored_images_auto[0].to_le_bytes());
-        footer[40..44].copy_from_slice(&self.stored_images_auto[1].to_le_bytes());
+        footer[CMD_START..CMD_END].copy_from_slice(&self.cmd.encode());
+        footer[CMD_END..CMD_END + 4].copy_from_slice(&self.active_transmit_id[0].to_le_bytes());
+        footer[CMD_END + 4..ACTIVE_ID_END].copy_from_slice(&self.active_transmit_id[1].to_le_bytes());
+        footer[ACTIVE_ID_END..ACTIVE_ID_END + 4].copy_from_slice(&self.stored_images_auto[0].to_le_bytes());
+        footer[ACTIVE_ID_END + 4..STORED_AUTO_END].copy_from_slice(&self.stored_images_auto[1].to_le_bytes());
         let len0 = u16::try_from(self.stored_image_ids[0].len()).unwrap_or(u16::MAX);
         let len1 = u16::try_from(self.stored_image_ids[1].len()).unwrap_or(u16::MAX);
-        footer[44..46].copy_from_slice(&len0.to_le_bytes());
-        footer[46..48].copy_from_slice(&len1.to_le_bytes());
-        footer[48..].copy_from_slice(&KITTY_TRAILER_MAGIC);
+        footer[STORED_AUTO_END..STORED_AUTO_END + 2].copy_from_slice(&len0.to_le_bytes());
+        footer[STORED_AUTO_END + 2..STORED_LENS_END].copy_from_slice(&len1.to_le_bytes());
+        footer[STORED_LENS_END..].copy_from_slice(&KITTY_TRAILER_MAGIC);
         out.extend_from_slice(&footer);
         out
     }
@@ -103,7 +107,7 @@ impl KittyTrailer {
             return (snapshot, Self::default());
         };
         let (before_footer, footer) = snapshot.split_at(footer_at);
-        if footer[48..] != KITTY_TRAILER_MAGIC {
+        if footer[STORED_LENS_END..] != KITTY_TRAILER_MAGIC {
             return (snapshot, Self::default());
         }
         if footer[16] > 15 {
@@ -119,12 +123,12 @@ impl KittyTrailer {
             _ => return (snapshot, Self::default()),
         };
         let cmd_raw: [u8; super::KittyCmd::ENCODED_LEN] =
-            footer[18..28].try_into().expect("KittyCmd::ENCODED_LEN bytes");
+            footer[CMD_START..CMD_END].try_into().expect("KittyCmd::ENCODED_LEN bytes");
         let Some(cmd) = super::KittyCmd::decode(cmd_raw) else {
             return (snapshot, Self::default());
         };
-        let len0 = usize::from(u16::from_le_bytes([footer[44], footer[45]]));
-        let len1 = usize::from(u16::from_le_bytes([footer[46], footer[47]]));
+        let len0 = usize::from(u16::from_le_bytes([footer[STORED_AUTO_END], footer[STORED_AUTO_END + 1]]));
+        let len1 = usize::from(u16::from_le_bytes([footer[STORED_AUTO_END + 2], footer[STORED_AUTO_END + 3]]));
         if len0 > MAX_TRAILER_STORED_IDS || len1 > MAX_TRAILER_STORED_IDS {
             return (snapshot, Self::default());
         }
@@ -146,8 +150,14 @@ impl KittyTrailer {
                 in_chunked_transmit,
                 apc,
                 cmd,
-                active_transmit_id: [count_u32(&footer[28..32]), count_u32(&footer[32..36])],
-                stored_images_auto: [count_u32(&footer[36..40]), count_u32(&footer[40..44])],
+                active_transmit_id: [
+                    count_u32(&footer[CMD_END..CMD_END + 4]),
+                    count_u32(&footer[CMD_END + 4..ACTIVE_ID_END]),
+                ],
+                stored_images_auto: [
+                    count_u32(&footer[ACTIVE_ID_END..ACTIVE_ID_END + 4]),
+                    count_u32(&footer[ACTIVE_ID_END + 4..STORED_AUTO_END]),
+                ],
                 stored_image_ids: [ids0, ids1],
             },
         )

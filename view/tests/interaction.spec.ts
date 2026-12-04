@@ -638,4 +638,138 @@ describe('hovering a detected link', () => {
     point('pointerup', 2, 1, { button: 0, metaKey: true, at: 14 })
     expect(opened).toEqual(['https://row1.example'])
   })
+
+  it('Round-3 #9: pointerdown jumping to a link without an intervening pointermove enforces LINK_DWELL_MS', () => {
+    const clock = new TestClock()
+    const opened: string[] = []
+    const { source, painted, point } = mountedView({ mac: true, clock, onLink: (l) => opened.push(l.target) })
+    // Frame 1: plain text at (0, 0) sets non-null `lastClientPos` over no link.
+    source.send(frame({
+      seq: 1,
+      size: { cols: 40, rows: 4 },
+      rows: [row(0, 'plain text'), row(1, ''), row(2, '')],
+    }))
+    painted()
+    point('pointermove', 0, 0, { at: 10 })
+
+    // Frame 2: hostile output paints a link at row 2; tap/click jumps straight to (5, 2) without pointermove.
+    source.send(frame({
+      seq: 2,
+      size: { cols: 40, rows: 4 },
+      rows: [row(0, 'plain text'), row(1, ''), row(2, '     https://evil.example')],
+    }))
+    painted()
+    point('pointerdown', 6, 2, { button: 0, metaKey: true, at: 12 })
+    point('pointerup', 6, 2, { button: 0, metaKey: true, at: 14 })
+    expect(opened).toEqual([])
+
+    // After LINK_DWELL_MS elapses, clicking the same link succeeds.
+    clock.advance(LINK_DWELL_MS)
+    point('pointerdown', 6, 2, { button: 0, metaKey: true, at: 12 + LINK_DWELL_MS })
+    point('pointerup', 6, 2, { button: 0, metaKey: true, at: 14 + LINK_DWELL_MS })
+    expect(opened).toEqual(['https://evil.example'])
+
+    // DOM layout shift (canvas moves up by 2 rows = 40px without resizing or pointermove):
+    // pointer is still at (6, 0) where plain text was, so hovering was null; shifting canvas
+    // moves row 2 (`https://shifted.example`) under the stationary pointer — must STILL dwell!
+    const { painter: pa2, source: s2, painted: p2, point: pt2 } = mountedView({
+      mac: true,
+      clock,
+      onLink: (l) => opened.push(l.target),
+    })
+    s2.send(frame({
+      seq: 1,
+      size: { cols: 40, rows: 4 },
+      rows: [row(0, 'plain text'), row(1, ''), row(2, '     https://shifted.example')],
+    }))
+    p2()
+    pt2('pointermove', 6, 0, { at: 500 })
+    // Shift canvas top from 0 to -40px so clientY=10 (old row 0) now lands on row 2!
+    const origRect = pa2.canvas.getBoundingClientRect.bind(pa2.canvas)
+    pa2.canvas.getBoundingClientRect = () => {
+      const r = origRect()
+      return { ...r, top: r.top - 40, y: r.y - 40, bottom: r.bottom - 40 }
+    }
+    pt2('pointerdown', 6, 0, { button: 0, metaKey: true, at: 502 })
+    pt2('pointerup', 6, 0, { button: 0, metaKey: true, at: 504 })
+    expect(opened).toEqual(['https://evil.example'])
+  })
+
+  it('Round-3 #17 & #18: anchored placements skip fold headers and cull by pixelSize when cellSpan[1] === 0', async () => {
+    const clock = new TestClock()
+    const blobA = new Uint8Array(32).fill(0xa1)
+    const blobB = new Uint8Array(32).fill(0xb2)
+    const { source, painter, view, painted } = mountedView({ clock })
+    const rows = Array.from({ length: 12 }, (_, i) => row(i, `line ${i}`))
+    source.imagesGen = 1
+    source.imagePlacements = [
+      // Placement A: pixel-sized (`cellSpan: [0, 0]`, `pixelSize: [100, 100]` -> 5 rows at cellHeight=20) on line 0
+      {
+        imageId: 1,
+        placementId: 1,
+        blob: blobA,
+        line: 0,
+        col: 0,
+        cellSpan: [0, 0],
+        cellOffset: [0, 0],
+        sourceRect: [0, 0, 1, 1],
+        pixelSize: [100, 100],
+        zIndex: 0,
+      },
+      // Placement B: anchored directly on fold header line 6 (folded 6..9)
+      {
+        imageId: 2,
+        placementId: 1,
+        blob: blobB,
+        line: 6,
+        col: 0,
+        cellSpan: [2, 2],
+        cellOffset: [0, 0],
+        sourceRect: [0, 0, 1, 1],
+        pixelSize: [20, 40],
+        zIndex: 0,
+      },
+    ]
+    source.send(frame({
+      seq: 1,
+      size: { cols: 40, rows: 4 },
+      firstActiveLine: 8,
+      scrollbackLines: 8,
+      rows,
+      fullSync: true,
+      imagesGen: 1,
+    }))
+    // Let `source.images()` microtask resolve into `render.placements`.
+    await Promise.resolve()
+    await Promise.resolve()
+    // Directly inject decoded entries in the cache so we test `imagesIn` culling without browser ImageBitmap.
+    const cache = (view as unknown as { imageCache: { entries: Map<string, unknown> } }).imageCache
+    const hex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('')
+    cache.entries.set(hex(blobA), {
+      key: 'imgA',
+      source: {} as ImageBitmap,
+      width: 1,
+      height: 1,
+      bytes: 4,
+      lastUsed: 1,
+    })
+    cache.entries.set(hex(blobB), {
+      key: 'imgB',
+      source: {} as ImageBitmap,
+      width: 1,
+      height: 1,
+      bytes: 4,
+      lastUsed: 1,
+    })
+    // Scroll to line 2: Placement A (line 0, 100px = 5 rows -> covers lines 0..5) MUST remain visible!
+    view.scrollTo(2)
+    view.setFolds([{ first: 6, last: 9 }])
+    const keysAtLine2 = (painted().images ?? []).map((i) => i.key)
+    expect(keysAtLine2).toContain('imgA')
+
+    // Scroll to line 6 (fold header): Placement B anchored on fold header `fold.first = 6` MUST be suppressed!
+    view.scrollTo(6)
+    const keysAtFoldHeader = (painted().images ?? []).map((i) => i.key)
+    expect(keysAtFoldHeader).not.toContain('imgB')
+  })
 })

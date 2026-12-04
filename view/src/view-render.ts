@@ -243,18 +243,33 @@ export class ViewRenderer {
     return { visible: lines, nearby, all }
   }
 
+  /** Row span of an anchored placement, accounting for pixel-sized (`cellSpan[1] === 0`) placements. */
+  private placementRowSpan(placement: ImagePlacement, cellHeight: number): number {
+    const spanRows = placement.cellSpan[1]
+    if (spanRows > 0) return spanRows
+    const rawPxH = placement.pixelSize[1]
+    if (Number.isFinite(rawPxH) && rawPxH > 0 && cellHeight > 0) {
+      const rawOffY = placement.cellOffset[1]
+      const maxOffY = Math.max(0, cellHeight - 1)
+      const offY = Number.isFinite(rawOffY) ? Math.min(Math.max(0, rawOffY), maxOffY) : 0
+      return Math.max(1, Math.ceil((rawPxH + offY) / cellHeight))
+    }
+    return 1
+  }
+
   /**
    * Asks the cache for the images on `visible` lines and on up to a screen's worth of non-hidden
    * `nearby` rows either side, skipping folded interiors so a huge fold never triggers an O(fold) scan.
    */
   private wantPictures(visible: readonly number[], nearby: readonly number[]): void {
     if (this.host.isEnded() || !this.host.isListening() || visible.length === 0) return
+    const { cellHeight } = this.host.painter.metrics
     const visibleBlobs: Uint8Array[] = []
     const nearbyBlobs: Uint8Array[] = []
     for (const placement of this.placements) {
       if (!Number.isFinite(placement.line) || !Number.isFinite(placement.cellSpan[1])) continue
-      if (this.host.commands.hiddenIn(placement.line)) continue
-      const pRows = Math.max(1, placement.cellSpan[1])
+      if (this.host.commands.hiddenIn(placement.line) || this.host.commands.foldStartingAt(placement.line)) continue
+      const pRows = this.placementRowSpan(placement, cellHeight)
       const end = placement.line + pRows
       if (hasLineInRange(visible, placement.line, end)) {
         visibleBlobs.push(placement.blob)
@@ -334,9 +349,9 @@ export class ViewRenderer {
       const [spanCols, spanRows] = placement.cellSpan
       if (!Number.isFinite(spanCols) || !Number.isFinite(spanRows)) continue
       if (!Number.isFinite(placement.zIndex)) continue
-      const pRows = Math.max(1, spanRows)
+      const pRows = this.placementRowSpan(placement, cellHeight)
       if (placement.line + pRows <= first || placement.line >= first + span) continue
-      if (this.host.commands.hiddenIn(placement.line)) continue
+      if (this.host.commands.hiddenIn(placement.line) || this.host.commands.foldStartingAt(placement.line)) continue
       const decoded = this.host.imageCache.get(placement.blob)
       if (!decoded) continue
       const [rawSx, rawSy, rawSw, rawSh] = placement.sourceRect

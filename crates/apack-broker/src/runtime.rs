@@ -63,14 +63,13 @@ impl BrokerServer {
         let shutdown = Arc::new(AtomicBool::new(false));
         let (wake_tx, wake_rx) = mpsc::sync_channel::<ReactorWake>(1);
         let thread_shutdown = Arc::clone(&shutdown);
-        let hold = self._hold;
-        let config = self.config;
-        let listener = self.listener;
-
         let thread = thread::Builder::new()
             .name(String::from("apack-reactor"))
             .spawn(move || {
-                run_control_reactor(config, hold, listener, thread_shutdown, |wake| {
+                // Move `self` as a single struct so if thread creation fails, `BrokerServer`'s
+                // field drop order guarantees `listener` (`unlink`) drops before `_hold` (`flock`).
+                let BrokerServer { config, listener, _hold } = self;
+                run_control_reactor(config, _hold, listener, thread_shutdown, |wake| {
                     let _ = wake_tx.send(wake);
                 })
             })

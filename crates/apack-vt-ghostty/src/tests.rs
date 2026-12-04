@@ -2846,9 +2846,9 @@ fn audit_m28_a_restored_terminal_ends_a_transfer_where_the_live_one_did() {
     assert_eq!(trailer.bytes, [counted, 0]);
     // The second chunk took the count past the limit; the ending waits for ground.
     assert_eq!((trailer.abort_pending, trailer.apc), ([true, false], ApcState::Kitty));
-    assert_eq!(KITTY_TRAILER_LEN, 56);
+    assert_eq!(KITTY_TRAILER_LEN, 57);
     for (at, byte) in
-        [(16, 16u8), (17, 4), (18, 12), (18, 12 << 4), (19, 64), (48, b'X'), (KITTY_TRAILER_LEN - 1, 0xFF)]
+        [(16, 16u8), (17, 4), (18, 14), (18, 12 << 4), (19, 5), (20, 64), (49, b'X'), (KITTY_TRAILER_LEN - 1, 0xFF)]
     {
         let mut bad = snap.clone();
         bad[footer_at + at] = byte;
@@ -2896,12 +2896,12 @@ fn audit_m28_a_restored_terminal_ends_a_transfer_where_the_live_one_did() {
     assert_eq!(split_rich, rich_trailer);
     let mut bad_len_ids = with_ids.clone();
     let footer_start = bad_len_ids.len() - KITTY_TRAILER_LEN;
-    bad_len_ids[footer_start + 44..footer_start + 46]
+    bad_len_ids[footer_start + 45..footer_start + 47]
         .copy_from_slice(&((MAX_TRAILER_STORED_IDS as u16) + 1).to_le_bytes());
     assert_eq!(KittyTrailer::split(&bad_len_ids).1, KittyTrailer::default());
     // Also reject oversized len1 and truncated id tables, while accepting exact `MAX_TRAILER_STORED_IDS`!
     let mut bad_len1 = with_ids.clone();
-    bad_len1[footer_start + 46..footer_start + 48]
+    bad_len1[footer_start + 47..footer_start + 49]
         .copy_from_slice(&((MAX_TRAILER_STORED_IDS as u16) + 1).to_le_bytes());
     assert_eq!(KittyTrailer::split(&bad_len1).1, KittyTrailer::default());
     assert_eq!(MAX_TRAILER_STORED_IDS, crate::engine::MAX_STORED_IMAGES_PER_SCREEN + 16);
@@ -3235,27 +3235,33 @@ fn audit7_kitty_offground_chains_alt_toggle_bitmask_delete_and_deccolm_disarm() 
     assert!(!cmd.is_final_transmit(), "reset restores Key0 (refused without `;`)");
     cmd.feed(b";");
     assert!(cmd.is_final_transmit(), "reset + `;` restores default final-transmit state");
-    for hdr in 0u8..=11 {
+    for hdr in 0u8..=13 {
         for piece_len in [0u8, 1, 11] {
-            for flags in [0u8, 1, 2, 3, 4, 8, 16, 31, 32, 63] {
-                let mut raw = [0u8; crate::engine::KittyCmd::ENCODED_LEN];
-                raw[0] = hdr + piece_len * 16;
-                raw[1] = flags;
-                raw[2..6].copy_from_slice(&116u32.to_le_bytes());
-                raw[6..10].copy_from_slice(&42u32.to_le_bytes());
-                let decoded = crate::engine::KittyCmd::decode(raw).expect("valid KittyCmd must decode");
-                assert_eq!(decoded.encode(), raw, "KittyCmd round-trip failed for {raw:?}");
+            for vs in 0u8..=4 {
+                for flags in [0u8, 1, 2, 4, 8, 16, 32, 63] {
+                    let mut raw = [0u8; crate::engine::KittyCmd::ENCODED_LEN];
+                    raw[0] = hdr + piece_len * 16;
+                    raw[1] = vs;
+                    raw[2] = flags;
+                    raw[3..7].copy_from_slice(&116u32.to_le_bytes());
+                    raw[7..11].copy_from_slice(&42u32.to_le_bytes());
+                    let decoded = crate::engine::KittyCmd::decode(raw).expect("valid KittyCmd must decode");
+                    assert_eq!(decoded.encode(), raw, "KittyCmd round-trip failed for {raw:?}");
+                }
             }
         }
     }
     let mut bad_hdr = [0u8; crate::engine::KittyCmd::ENCODED_LEN];
-    bad_hdr[0] = 12;
+    bad_hdr[0] = 14;
     assert!(crate::engine::KittyCmd::decode(bad_hdr).is_none());
     let mut bad_len = [0u8; crate::engine::KittyCmd::ENCODED_LEN];
     bad_len[0] = 12 << 4;
     assert!(crate::engine::KittyCmd::decode(bad_len).is_none());
+    let mut bad_vs = [0u8; crate::engine::KittyCmd::ENCODED_LEN];
+    bad_vs[1] = 5;
+    assert!(crate::engine::KittyCmd::decode(bad_vs).is_none());
     let mut bad_flags = [0u8; crate::engine::KittyCmd::ENCODED_LEN];
-    bad_flags[1] = 64;
+    bad_flags[2] = 64;
     assert!(crate::engine::KittyCmd::decode(bad_flags).is_none());
 
     // 5. `0x18` (CAN) under `wait_ground` returns `APC_END | GROUND` and must clear `ApcState::Kitty`,
@@ -3860,8 +3866,8 @@ fn audit9_r2_vt_h1_bypasses_and_b4_wrapped_tail_blank() {
     // alt-screen Kitty images alive across screen switches, unlike `?1049h` which clears alt!).
     vt_s.feed(b"\x1b[?47h", &mut ev);
     vt_s.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=7,q=2;{px}\x1b\\").as_bytes(), &mut ev);
-    // Export snapshot while ALT screen is active (tests active_screen == 1 hydration in restore,
-    // AND lazy hydration of the inactive PRIMARY screen's live i=1 on switching back via ?47l).
+    // Export snapshot while ALT screen is active (tests active_screen == 1 hydration in restore;
+    // `libghostty-vt` snapshots only the active screen's Kitty graphics storage).
     let snap_alt_active = vt_s.export_snapshot(4 << 20).expect("export alt-active");
     let mut vt_alt_r = mk_vt(40);
     vt_alt_r.set_max_stored_images(10);
@@ -3877,10 +3883,10 @@ fn audit9_r2_vt_h1_bypasses_and_b4_wrapped_tail_blank() {
     assert_eq!(
         vt_alt_r.stored_images_tracked(),
         7,
-        "switching from alt-active restore to inactive primary via ?47l must hydrate primary i=1 gen"
+        "switching from alt-active restore to inactive primary via ?47l must still count poisoned auto a=t"
     );
-    // Verifier #4: DECCOLM (`?40h`) + `?47l` in the same slice triggers `reconcile_pty_size_divergence`
-    // and returns early before `update_scroll_and_screen` — MUST still hydrate primary screen's i=1!
+    // DECCOLM (`?40h`) + `?47l` in the same slice triggers `reconcile_pty_size_divergence`
+    // and returns early before `update_scroll_and_screen` — poisoned auto a=t must still count!
     let mut vt_deccolm = mk_vt(40);
     vt_deccolm.set_max_stored_images(10);
     vt_deccolm.restore_snapshot(&snap_alt_active).expect("restore alt-active for DECCOLM switch");
@@ -3891,7 +3897,7 @@ fn audit9_r2_vt_h1_bypasses_and_b4_wrapped_tail_blank() {
     assert_eq!(
         vt_deccolm.stored_images_tracked(),
         7,
-        "DECCOLM + ?47l switch through reconcile_pty_size_divergence must hydrate primary i=1 gen"
+        "DECCOLM + ?47l switch through reconcile_pty_size_divergence must still count poisoned auto a=t"
     );
     // Also verify primary-active restore hydrates primary i=1 immediately.
     vt_s.feed(b"\x1b[?47l", &mut ev);
@@ -3932,4 +3938,142 @@ fn audit9_r2_vt_h1_bypasses_and_b4_wrapped_tail_blank() {
         (rows[0].flags & PackedRow::FLAG_WRAPPED) == 0 || ech_end == 20,
         "ECH 1 at cols-1 must not leave an omitted wrapped tail cell"
     );
+}
+
+/// Round-3 adversarial fixes:
+/// 1. BLOCKER: `a=a` animation frame switch bumping `image[1].generation` + poisoned `active_transmit_id = 1`
+///    MUST NOT bypass `H1` (`img_gen > prev_gen` required for explicit `i=` deduplication).
+/// 2. HIGH: PTY-sent `a=d` and internal `enforce_placement_cap` `a=d` reset `in_chunked_transmit`,
+///    `active_transmit_id`, `kitty.bytes`, and `abort_pending`.
+/// 3. MEDIUM: Explicit single-chunk `a=f` resolves `eff_id = 0` even when `in_chunked_transmit` is set.
+/// 4. MEDIUM: `KittyCmd` parser matches `libghostty-vt` on `m=2`/`m=x`, `t=f`/`t=d`, trailing/double `_`,
+///    and checked `u32` overflow.
+#[test]
+fn audit9_r3_vt_kitty_anim_delete_frame_and_parser_fixes() {
+    use crate::engine::{KittyCmd, KittyCmdOutcome};
+
+    let px = "AQIDBA=="; // 4-byte 1x1 RGBA
+    let mk_vt = || {
+        let mut cfg = GhosttyConfig::new(grid(40, 10));
+        cfg.allow_images = true;
+        GhosttyEngine::new(cfg).unwrap()
+    };
+
+    // 1. BLOCKER: `a=a` generation mutation + poisoned `active_transmit_id` must NOT freeze tracked count!
+    let mut vt = mk_vt();
+    vt.set_max_stored_images(8);
+    let mut ev = Vec::new();
+    vt.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=1,q=2;{px}\x1b\\").as_bytes(), &mut ev);
+    vt.feed(format!("\x1b_Ga=f,f=32,s=1,v=1,i=1,q=2;{px}\x1b\\").as_bytes(), &mut ev);
+    assert_eq!(vt.stored_images_tracked(), 2);
+    for round in 0..5u32 {
+        let frame = if round % 2 == 0 { 2 } else { 1 };
+        // Use `a=t,i=1,x=bad,m=1` to poison `in_chunked_transmit = true, active_transmit_id = 1`
+        // while keeping stored image `i=1` alive so `query_image_generation_by_id(1)` returns
+        // `Some(G_anim) == Some(prev_gen)` (directly exercising `img_gen > prev_gen`!).
+        let attack = format!(
+            "\x1b_Ga=a,i=1,c={frame},q=2\x1b\\\x1b_Ga=t,i=1,x=bad,m=1,q=2;\x1b\\\x1b_Ga=t,f=32,s=1,v=1,q=2;{px}\x1b\\"
+        );
+        vt.feed(attack.as_bytes(), &mut ev);
+    }
+    assert_eq!(
+        vt.stored_images_tracked(),
+        7,
+        "a=a + poisoned active_transmit_id must charge every auto-assigned a=t commit"
+    );
+    // Genuine explicit overwrite of `i=1` (even after `a=a`) still deduplicates!
+    vt.feed(format!("\x1b_Ga=a,i=1,c=2,q=2\x1b\\\x1b_Ga=t,f=32,s=1,v=1,i=1,q=2;{px}\x1b\\").as_bytes(), &mut ev);
+    assert_eq!(vt.stored_images_tracked(), 7, "legitimate i=1 overwrite must still deduplicate");
+
+    // 2a. HIGH: PTY-sent `a=d` aborts `storage.loading` in libghostty-vt -> clears chunk ID state
+    // while keeping `kitty_transfer_bytes` monotonic (fail-closed against malformed `a=d`!).
+    let mut vt_del = mk_vt();
+    vt_del.set_max_stored_images(20);
+    vt_del.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=2,q=2;{px}\x1b\\").as_bytes(), &mut ev);
+    assert_eq!(vt_del.stored_images_tracked(), 1);
+    vt_del.feed(b"\x1b_Ga=t,f=32,s=1,v=1,i=1,q=2,m=1;AQ==\x1b\\", &mut ev);
+    let mid_del = vt_del.kitty_transfer_bytes();
+    assert!(mid_del > 0);
+    vt_del.feed(b"\x1b_Ga=d,d=i,i=999,q=2\x1b\\", &mut ev);
+    assert!(vt_del.kitty_transfer_bytes() >= mid_del, "PTY a=d must not reset KITTY_TRANSFER_MAX_BYTES");
+    // Now a legitimate chunked overwrite of `i=2` must capture `active_transmit_id = 2` and deduplicate!
+    vt_del.feed(b"\x1b_Ga=t,f=32,s=1,v=1,i=2,q=2,m=1;AQ==\x1b\\\x1b_Gm=0,q=2;AgME\x1b\\", &mut ev);
+    assert_eq!(vt_del.stored_images_tracked(), 1, "chunked overwrite of i=2 after a=d must deduplicate");
+    assert_eq!(vt_del.kitty_transfer_bytes(), 0, "committing i=2 resets kitty_transfer_bytes");
+
+    // 2b. HIGH: Internal `enforce_placement_cap` `delete_all` and `d=I` clear chunk transfer state & bytes!
+    let mut vt_cap = mk_vt();
+    vt_cap.set_max_stored_images(4);
+    vt_cap.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=1,q=2;{px}\x1b\\").as_bytes(), &mut ev);
+    vt_cap.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=2,q=2;{px}\x1b\\").as_bytes(), &mut ev);
+    vt_cap.feed(b"\x1b_Ga=t,f=32,s=1,v=1,i=9,q=2,m=1;AQ==\x1b\\", &mut ev);
+    assert!(vt_cap.kitty_transfer_bytes() > 0);
+    vt_cap.set_max_stored_images(1);
+    vt_cap.feed(b" ", &mut ev);
+    assert_eq!(vt_cap.kitty_transfer_bytes(), 0, "enforce_placement_cap delete_all must reset kitty_transfer_bytes");
+    assert_eq!(vt_cap.stored_images_tracked(), 0);
+    // Also verify `d=I` placement-cap eviction clears `kitty_transfer_bytes`.
+    let mut vt_pcap = mk_vt();
+    vt_pcap.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=1,q=2;{px}\x1b\\").as_bytes(), &mut ev);
+    let mut flood = String::new();
+    for p in 1..=(crate::MAX_IMAGE_PLACEMENTS as u32) {
+        use std::fmt::Write;
+        let _ = write!(flood, "\x1b_Ga=p,i=1,p={p},q=2\x1b\\");
+    }
+    vt_pcap.feed(flood.as_bytes(), &mut ev);
+    // Open an `m=1` transfer (`kitty_transfer_bytes > 0`), then add 1 more placement -> triggers `d=I`!
+    vt_pcap.feed(b"\x1b_Ga=t,f=32,s=1,v=1,i=9,q=2,m=1;AQ==\x1b\\", &mut ev);
+    assert!(vt_pcap.kitty_transfer_bytes() > 0);
+    vt_pcap.feed(b"\x1b_Ga=p,i=1,p=99999,q=2\x1b\\", &mut ev);
+    assert_eq!(vt_pcap.kitty_transfer_bytes(), 0, "enforce_placement_cap d=I must reset kitty_transfer_bytes");
+
+    // 3. MEDIUM: Explicit single-chunk `a=f` must resolve `eff_id = 0` even when `in_chunked_transmit` is set!
+    // Use `a=t,i=1,x=bad,m=1` to poison `in_chunked_transmit = true, active_transmit_id = 1`
+    // without touching stored image `i=1`, then send single-chunk `a=f` targeting `i=1` (which
+    // bumps `image[1].generation` via frame addition and MUST charge `stored_images_auto`).
+    let mut vt_f = mk_vt();
+    vt_f.set_max_stored_images(20);
+    vt_f.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=1,q=2;{px}\x1b\\").as_bytes(), &mut ev);
+    assert_eq!(vt_f.stored_images_tracked(), 1);
+    vt_f.feed(b"\x1b_Ga=t,i=1,x=bad,m=1,q=2;\x1b\\", &mut ev);
+    vt_f.feed(format!("\x1b_Ga=f,f=32,s=1,v=1,i=1,q=2;{px}\x1b\\").as_bytes(), &mut ev);
+    assert_eq!(vt_f.stored_images_tracked(), 2, "explicit single-chunk a=f must always charge stored_images_auto");
+
+    // 4. MEDIUM: `KittyCmd` parser differentials (`m=2`/`m=x`, `t=f`/`t=d`, `_` rules, checked `u32` overflow, `a=d`).
+    let parse = |hdr: &[u8]| {
+        let mut c = KittyCmd::default();
+        c.feed(hdr);
+        c.outcome()
+    };
+    assert_eq!(parse(b"a=t,i=1,m=2;"), KittyCmdOutcome::MoreTransmit { id: 1, is_frame: false });
+    assert_eq!(parse(b"a=t,i=1,m=x;"), KittyCmdOutcome::MoreTransmit { id: 1, is_frame: false });
+    assert_eq!(parse(b"a=t,i=1,m=0;"), KittyCmdOutcome::FinalTransmit { id: 1, is_frame: false });
+    assert_eq!(parse(b"a=t,t=f,i=1,m=1;"), KittyCmdOutcome::FinalTransmit { id: 1, is_frame: false });
+    assert_eq!(parse(b"a=t,t=f,t=d,i=1,m=1;"), KittyCmdOutcome::MoreTransmit { id: 1, is_frame: false });
+    assert_eq!(parse(b"a=t,t=100,i=1,m=1;"), KittyCmdOutcome::MoreTransmit { id: 1, is_frame: false });
+    assert_eq!(parse(b"a=d,d=i,i=1"), KittyCmdOutcome::Delete);
+    assert_eq!(parse(b"a=100,d=i,i=1"), KittyCmdOutcome::Delete);
+    assert_eq!(parse(b"a=d,a=t,i=3;"), KittyCmdOutcome::FinalTransmit { id: 3, is_frame: false });
+    assert_eq!(parse(b"a=t,i=1_0;"), KittyCmdOutcome::FinalTransmit { id: 10, is_frame: false });
+    assert_eq!(parse(b"a=t,i=1_;"), KittyCmdOutcome::Refused);
+    assert_eq!(parse(b"a=t,i=1__0;"), KittyCmdOutcome::Refused);
+    assert_eq!(parse(b"a=t,i=9999999999;"), KittyCmdOutcome::Refused);
+    assert_eq!(parse(b"a=t,m=1_;"), KittyCmdOutcome::Refused);
+    assert_eq!(parse(b"a=t,t=;"), KittyCmdOutcome::Refused);
+    assert_eq!(parse(b"a=t,t=1_;"), KittyCmdOutcome::Refused);
+    assert_eq!(parse(b"t"), KittyCmdOutcome::Refused);
+    // Live `m=2` chunked overwrite of `i=1` must deduplicate instead of charging `stored_images_auto`!
+    let mut vt_m2 = mk_vt();
+    vt_m2.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=1,q=2;{px}\x1b\\").as_bytes(), &mut ev);
+    assert_eq!(vt_m2.stored_images_tracked(), 1);
+    vt_m2.feed(b"\x1b_Ga=t,f=32,s=1,v=1,i=1,q=2,m=2;AQ==\x1b\\\x1b_Gm=0,q=2;AgME\x1b\\", &mut ev);
+    assert_eq!(vt_m2.stored_images_tracked(), 1, "m=2 chunked overwrite of i=1 must deduplicate");
+    // `t=f,m=1` must NOT poison `in_chunked_transmit`!
+    vt_m2.feed(
+        format!("\x1b_Ga=t,t=f,i=99,m=1,q=2;AA==\x1b\\\x1b_Ga=t,f=32,s=1,v=1,i=2,q=2;{px}\x1b\\").as_bytes(),
+        &mut ev,
+    );
+    assert_eq!(vt_m2.stored_images_tracked(), 2);
+    vt_m2.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=2,q=2;{px}\x1b\\").as_bytes(), &mut ev);
+    assert_eq!(vt_m2.stored_images_tracked(), 2, "t=f,m=1 must not poison subsequent i=2 overwrite");
 }

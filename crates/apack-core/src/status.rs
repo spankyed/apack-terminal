@@ -397,10 +397,12 @@ impl StatusTable {
         };
 
         // Identical-report deduplication: a program repeating the exact same record emits nothing.
-        // If an idle unconfirmed/mismatched entry carries an `app`, re-verify in place without
-        // resetting `confirmed` or emitting a redundant `Updated` wire event (preventing flapping).
+        // Never deduplicate against a `frozen` terminal record retained from a prior command:
+        // unfreezing must fall through to reset `confirmed = Unknown`, re-verify the current
+        // foreground process, refresh `since_ms`, and refresh descendants if `own_app` is set.
         let effective_app = own_app.clone().or_else(|| self.ancestor_app_of(&id));
         if let Some(prev) = self.records.get_mut(&id)
+            && !prev.frozen
             && prev.record.state == state
             && prev.record.kind == kind
             && prev.record.progress == progress
@@ -409,15 +411,6 @@ impl StatusTable {
             && prev.record.title == title
             && prev.record.message == message
         {
-            // Explicit re-emission in a subsequent command unfreezes a retained terminal record so
-            // it can inherit later ancestor `app=` updates — and if this record itself declares
-            // `own_app`, queue a descendant refresh so unfrozen children inherit it (`Verifier #3`).
-            if prev.frozen {
-                prev.frozen = false;
-                if prev.own_app.is_some() {
-                    self.needs_descendant_refresh = true;
-                }
-            }
             if prev.record.confirmed != Confirmed::Matched
                 && !prev.pending_verify
                 && let Some(app_name) = effective_app
@@ -432,7 +425,7 @@ impl StatusTable {
         let since_ms = self
             .records
             .get(&id)
-            .filter(|prev| prev.record.state == state)
+            .filter(|prev| !prev.frozen && prev.record.state == state)
             .map_or(now.as_millis(), |prev| prev.record.since_ms);
 
         let mut evicted_had_app = false;
@@ -1224,5 +1217,95 @@ mod tests {
                 "re-emitting root app=codex ({reemit_state:?}) after freeze must refresh child sub"
             );
         }
+
+        // Round-3 #8: Cross-command unfreeze MUST NOT inherit Command 1's `Confirmed::Matched` or
+        // stale `since_ms` (both on identical dedup re-emission AND on changed-title overwrite).
+        let mut t9 = StatusTable::new();
+        fx.clear();
+        t9.ingest_update_deferred(
+            ProgramStatusUpdate::Set {
+                id: String::new(),
+                state: StatusState::Working,
+                kind: None,
+                progress: None,
+                app: Some(String::from("codex")),
+                title: None,
+                message: None,
+            },
+            WallMs::from_millis(10),
+            &mut fx,
+        );
+        t9.ingest_update_deferred(
+            ProgramStatusUpdate::Set {
+                id: String::from("sub"),
+                state: StatusState::Done,
+                kind: None,
+                progress: None,
+                app: None,
+                title: Some(String::from("ok")),
+                message: None,
+            },
+            WallMs::from_millis(10),
+            &mut fx,
+        );
+        let sub_changed = t9.get("sub").unwrap().changed;
+        t9.apply_confirmation("sub", sub_changed, Confirmed::Matched, &mut fx);
+        assert_eq!(t9.get("sub").unwrap().confirmed, Confirmed::Matched);
+        t9.clear_active_on_command_finished(&mut fx);
+        // Command 2 (untrusted `cat`) spoofs root `app=codex`, fails verification, then re-emits `sub`.
+        fx.clear();
+        t9.ingest_update_deferred(
+            ProgramStatusUpdate::Set {
+                id: String::new(),
+                state: StatusState::Working,
+                kind: None,
+                progress: None,
+                app: Some(String::from("codex")),
+                title: None,
+                message: None,
+            },
+            WallMs::from_millis(200),
+            &mut fx,
+        );
+        let root_changed = t9.get("").unwrap().changed;
+        t9.apply_confirmation("", root_changed, Confirmed::Mismatched, &mut fx);
+        fx.clear();
+        t9.ingest_update_deferred(
+            ProgramStatusUpdate::Set {
+                id: String::from("sub"),
+                state: StatusState::Done,
+                kind: None,
+                progress: None,
+                app: None,
+                title: Some(String::from("ok")),
+                message: None,
+            },
+            WallMs::from_millis(250),
+            &mut fx,
+        );
+        let sub2 = t9.get("sub").unwrap();
+        assert_eq!(sub2.confirmed, Confirmed::Unknown, "unfrozen sub must reset Confirmed::Matched");
+        assert_eq!(sub2.since_ms, 250, "unfrozen sub must refresh since_ms");
+        assert!(
+            fx.iter()
+                .any(|e| matches!(e, StatusEffect::VerifyForeground { id, app, .. } if id == "sub" && app == "codex")),
+            "unfrozen sub must re-request foreground verification: {fx:?}"
+        );
+        // Also verify non-dedup overwrite (different title, same Done state) refreshes `since_ms`.
+        t9.clear_active_on_command_finished(&mut fx);
+        t9.ingest_update_deferred(
+            ProgramStatusUpdate::Set {
+                id: String::from("sub"),
+                state: StatusState::Done,
+                kind: None,
+                progress: None,
+                app: None,
+                title: Some(String::from("different")),
+                message: None,
+            },
+            WallMs::from_millis(500),
+            &mut fx,
+        );
+        assert_eq!(t9.get("sub").unwrap().since_ms, 500, "overwriting frozen Done record must refresh since_ms");
     }
 }

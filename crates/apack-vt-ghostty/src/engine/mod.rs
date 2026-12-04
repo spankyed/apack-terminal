@@ -261,11 +261,13 @@ enum KittyHdr {
     KeyA,
     KeyM,
     KeyI,
+    KeyT,
     KeyOther,
     KeyIgnored,
     ValA,
     ValM,
     ValI,
+    ValT,
     ValOther,
     ValIgnored,
     Payload,
@@ -277,6 +279,7 @@ enum KittyValState {
     Empty,
     Char,
     Num,
+    NumUnderscore,
     Bad,
 }
 
@@ -284,15 +287,16 @@ enum KittyValState {
 pub(crate) enum KittyCmdOutcome {
     FinalTransmit { id: u32, is_frame: bool },
     MoreTransmit { id: u32, is_frame: bool },
+    Delete,
     Refused,
     Other,
 }
 
-/// Zero-allocation streaming parser for the current Kitty APC's `a=` (action), `m=` (more), and
-/// `i=` (image ID) control keys, mirroring `libghostty-vt`'s `apc_string` passed-over bytes
-/// (`0x98 | 0x9e..=0xff`), `PIECE_BYTES = 11` token limit, sticky `KeyIgnored`/`ValIgnored`
-/// transitions, numeric/character values (`a=t|T|f|116|84|102`, `m=0|1`), and fail-closed handling
-/// on malformed headers.
+/// Zero-allocation streaming parser for the current Kitty APC's `a=` (action), `m=` (more),
+/// `i=` (image ID), and `t=` (medium) control keys, mirroring `libghostty-vt`'s `apc_string`
+/// passed-over bytes (`0x98 | 0x9e..=0xff`), `PIECE_BYTES = 11` token limit, sticky
+/// `KeyIgnored`/`ValIgnored` transitions, checked `u32` numeric/character values, and fail-closed
+/// handling on malformed headers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct KittyCmd {
     hdr: KittyHdr,
@@ -304,6 +308,8 @@ pub(crate) struct KittyCmd {
     more: bool,
     refused: bool,
     is_frame: bool,
+    is_delete: bool,
+    non_direct: bool,
 }
 
 impl Default for KittyCmd {
@@ -318,12 +324,14 @@ impl Default for KittyCmd {
             more: false,
             refused: false,
             is_frame: false,
+            is_delete: false,
+            non_direct: false,
         }
     }
 }
 
 impl KittyCmd {
-    pub(crate) const ENCODED_LEN: usize = 10;
+    pub(crate) const ENCODED_LEN: usize = 11;
 
     pub(crate) fn reset(&mut self) {
         *self = Self::default();
@@ -358,6 +366,10 @@ impl KittyCmd {
                         self.piece_len = 1;
                         self.hdr = KittyHdr::KeyI;
                     }
+                    b't' => {
+                        self.piece_len = 1;
+                        self.hdr = KittyHdr::KeyT;
+                    }
                     // Mirror `libghostty-vt` `Parser.feed`: any other byte in key position
                     // (including `,`) stays in key state and advances `piece_len` so `,,;` / `,k,;`
                     // still transitions cleanly to `Payload` on `;`.
@@ -366,7 +378,7 @@ impl KittyCmd {
                         self.hdr = KittyHdr::KeyOther;
                     }
                 },
-                KittyHdr::KeyA | KittyHdr::KeyM | KittyHdr::KeyI | KittyHdr::KeyOther => match b {
+                KittyHdr::KeyA | KittyHdr::KeyM | KittyHdr::KeyI | KittyHdr::KeyT | KittyHdr::KeyOther => match b {
                     b'=' => {
                         let key_len = self.piece_len;
                         self.piece_len = 0;
@@ -376,6 +388,7 @@ impl KittyCmd {
                             KittyHdr::KeyA => KittyHdr::ValA,
                             KittyHdr::KeyM => KittyHdr::ValM,
                             KittyHdr::KeyI => KittyHdr::ValI,
+                            KittyHdr::KeyT => KittyHdr::ValT,
                             _ if key_len > 1 => KittyHdr::ValIgnored,
                             _ => KittyHdr::ValOther,
                         };
@@ -398,7 +411,7 @@ impl KittyCmd {
                         self.hdr = KittyHdr::ValIgnored;
                     }
                 }
-                KittyHdr::ValA | KittyHdr::ValM | KittyHdr::ValI => match b {
+                KittyHdr::ValA | KittyHdr::ValM | KittyHdr::ValI | KittyHdr::ValT => match b {
                     b',' => {
                         self.finish_current_val();
                         self.piece_len = 0;
@@ -458,11 +471,19 @@ impl KittyCmd {
                 self.val_state = KittyValState::Num;
                 self.val_acc = u32::from(b - b'0');
             }
-            KittyValState::Num if b.is_ascii_digit() => {
-                self.val_acc = self.val_acc.saturating_mul(10).saturating_add(u32::from(b - b'0'));
+            KittyValState::Num | KittyValState::NumUnderscore if b.is_ascii_digit() => {
+                match self.val_acc.checked_mul(10).and_then(|v| v.checked_add(u32::from(b - b'0'))) {
+                    Some(next) => {
+                        self.val_acc = next;
+                        self.val_state = KittyValState::Num;
+                    }
+                    None => self.val_state = KittyValState::Bad,
+                }
             }
-            KittyValState::Num if b == b'_' => {}
-            KittyValState::Char | KittyValState::Num | KittyValState::Bad => {
+            KittyValState::Num if b == b'_' => {
+                self.val_state = KittyValState::NumUnderscore;
+            }
+            KittyValState::Char | KittyValState::Num | KittyValState::NumUnderscore | KittyValState::Bad => {
                 self.val_state = KittyValState::Bad;
             }
         }
@@ -472,28 +493,38 @@ impl KittyCmd {
         match self.hdr {
             KittyHdr::ValA => match self.val_state {
                 KittyValState::Char | KittyValState::Num => {
-                    // 'T' (84), 'f' (102), 't' (116)
+                    // 'T' (84), 'd' (100), 'f' (102), 't' (116)
                     self.transmit = matches!(self.val_acc, 84 | 102 | 116);
                     self.is_frame = self.val_acc == 102;
+                    self.is_delete = self.val_acc == 100;
                 }
-                KittyValState::Empty | KittyValState::Bad => self.refused = true,
+                KittyValState::Empty | KittyValState::NumUnderscore | KittyValState::Bad => self.refused = true,
             },
             KittyHdr::ValM => match self.val_state {
-                KittyValState::Num if self.val_acc <= 1 => {
-                    self.more = self.val_acc == 1;
+                // Mirror `libghostty-vt` `Transmission.parse`: any non-zero parsed `m=` opens chunking.
+                KittyValState::Char | KittyValState::Num => {
+                    self.more = self.val_acc != 0;
                 }
-                KittyValState::Empty | KittyValState::Char | KittyValState::Num | KittyValState::Bad => {
-                    self.refused = true;
-                }
+                KittyValState::Empty | KittyValState::NumUnderscore | KittyValState::Bad => self.refused = true,
             },
             KittyHdr::ValI => match self.val_state {
                 KittyValState::Num => self.image_id = self.val_acc,
-                KittyValState::Empty | KittyValState::Char | KittyValState::Bad => self.refused = true,
+                KittyValState::Empty | KittyValState::Char | KittyValState::NumUnderscore | KittyValState::Bad => {
+                    self.refused = true;
+                }
+            },
+            KittyHdr::ValT => match self.val_state {
+                // Only direct medium (`t=d` / `100`) supports multi-chunk `m=1` transfers.
+                KittyValState::Char | KittyValState::Num => {
+                    self.non_direct = self.val_acc != u32::from(b'd');
+                }
+                KittyValState::Empty | KittyValState::NumUnderscore | KittyValState::Bad => self.refused = true,
             },
             KittyHdr::Key0
             | KittyHdr::KeyA
             | KittyHdr::KeyM
             | KittyHdr::KeyI
+            | KittyHdr::KeyT
             | KittyHdr::KeyOther
             | KittyHdr::KeyIgnored => {
                 self.refused = true;
@@ -507,10 +538,13 @@ impl KittyCmd {
         if self.refused {
             return KittyCmdOutcome::Refused;
         }
+        if self.is_delete {
+            return KittyCmdOutcome::Delete;
+        }
         if !self.transmit {
             return KittyCmdOutcome::Other;
         }
-        if self.more {
+        if self.more && !self.non_direct {
             KittyCmdOutcome::MoreTransmit { id: self.image_id, is_frame: self.is_frame }
         } else {
             KittyCmdOutcome::FinalTransmit { id: self.image_id, is_frame: self.is_frame }
@@ -528,32 +562,37 @@ impl KittyCmd {
             KittyHdr::KeyA => 1,
             KittyHdr::KeyM => 2,
             KittyHdr::KeyI => 3,
-            KittyHdr::KeyOther => 4,
-            KittyHdr::KeyIgnored => 5,
-            KittyHdr::ValA => 6,
-            KittyHdr::ValM => 7,
-            KittyHdr::ValI => 8,
-            KittyHdr::ValOther => 9,
-            KittyHdr::ValIgnored => 10,
-            KittyHdr::Payload => 11,
+            KittyHdr::KeyT => 4,
+            KittyHdr::KeyOther => 5,
+            KittyHdr::KeyIgnored => 6,
+            KittyHdr::ValA => 7,
+            KittyHdr::ValM => 8,
+            KittyHdr::ValI => 9,
+            KittyHdr::ValT => 10,
+            KittyHdr::ValOther => 11,
+            KittyHdr::ValIgnored => 12,
+            KittyHdr::Payload => 13,
         };
         let vs: u8 = match self.val_state {
             KittyValState::Empty => 0,
             KittyValState::Char => 1,
             KittyValState::Num => 2,
-            KittyValState::Bad => 3,
+            KittyValState::NumUnderscore => 3,
+            KittyValState::Bad => 4,
         };
         let state_byte = hdr + self.piece_len * 16;
-        let flags = vs
-            + u8::from(self.transmit) * 4
-            + u8::from(self.more) * 8
-            + u8::from(self.refused) * 16
-            + u8::from(self.is_frame) * 32;
+        let flags = u8::from(self.transmit)
+            + u8::from(self.more) * 2
+            + u8::from(self.refused) * 4
+            + u8::from(self.is_frame) * 8
+            + u8::from(self.is_delete) * 16
+            + u8::from(self.non_direct) * 32;
         let mut out = [0u8; Self::ENCODED_LEN];
         out[0] = state_byte;
-        out[1] = flags;
-        out[2..6].copy_from_slice(&self.val_acc.to_le_bytes());
-        out[6..10].copy_from_slice(&self.image_id.to_le_bytes());
+        out[1] = vs;
+        out[2] = flags;
+        out[3..7].copy_from_slice(&self.val_acc.to_le_bytes());
+        out[7..11].copy_from_slice(&self.image_id.to_le_bytes());
         out
     }
 
@@ -563,41 +602,47 @@ impl KittyCmd {
             1 => KittyHdr::KeyA,
             2 => KittyHdr::KeyM,
             3 => KittyHdr::KeyI,
-            4 => KittyHdr::KeyOther,
-            5 => KittyHdr::KeyIgnored,
-            6 => KittyHdr::ValA,
-            7 => KittyHdr::ValM,
-            8 => KittyHdr::ValI,
-            9 => KittyHdr::ValOther,
-            10 => KittyHdr::ValIgnored,
-            11 => KittyHdr::Payload,
+            4 => KittyHdr::KeyT,
+            5 => KittyHdr::KeyOther,
+            6 => KittyHdr::KeyIgnored,
+            7 => KittyHdr::ValA,
+            8 => KittyHdr::ValM,
+            9 => KittyHdr::ValI,
+            10 => KittyHdr::ValT,
+            11 => KittyHdr::ValOther,
+            12 => KittyHdr::ValIgnored,
+            13 => KittyHdr::Payload,
             _ => return None,
         };
         let piece_len = raw[0] >> 4;
         if piece_len > KITTY_PIECE_MAX {
             return None;
         }
-        if raw[1] > 63 {
-            return None;
-        }
-        let val_state = match raw[1] & 3 {
+        let val_state = match raw[1] {
             0 => KittyValState::Empty,
             1 => KittyValState::Char,
             2 => KittyValState::Num,
-            _ => KittyValState::Bad,
+            3 => KittyValState::NumUnderscore,
+            4 => KittyValState::Bad,
+            _ => return None,
         };
-        let val_acc = u32::from_le_bytes([raw[2], raw[3], raw[4], raw[5]]);
-        let image_id = u32::from_le_bytes([raw[6], raw[7], raw[8], raw[9]]);
+        if raw[2] > 63 {
+            return None;
+        }
+        let val_acc = u32::from_le_bytes([raw[3], raw[4], raw[5], raw[6]]);
+        let image_id = u32::from_le_bytes([raw[7], raw[8], raw[9], raw[10]]);
         Some(Self {
             hdr,
             piece_len,
             val_state,
             val_acc,
             image_id,
-            transmit: (raw[1] & 4) != 0,
-            more: (raw[1] & 8) != 0,
-            refused: (raw[1] & 16) != 0,
-            is_frame: (raw[1] & 32) != 0,
+            transmit: (raw[2] & 1) != 0,
+            more: (raw[2] & 2) != 0,
+            refused: (raw[2] & 4) != 0,
+            is_frame: (raw[2] & 8) != 0,
+            is_delete: (raw[2] & 16) != 0,
+            non_direct: (raw[2] & 32) != 0,
         })
     }
 }

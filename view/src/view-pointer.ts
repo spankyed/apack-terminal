@@ -350,14 +350,14 @@ export class PointerController {
     this.refreshBox()
     this.host.focus()
     event.preventDefault()
-    if (this.lastClientPos === null) {
-      // Nothing said where the pointer was (no move since it entered, or since a remount), so what is
-      // under it may have just been put there by output: the same rule as a change under a still pointer.
-      this.lastClientPos = { clientX: event.clientX, clientY: event.clientY }
+    const downHover = this.paintedHoverAt(event)
+    this.lastClientPos = { clientX: event.clientX, clientY: event.clientY }
+    if (downHover !== null && downHover.key !== (this.hovered?.key ?? null)) {
+      // Either no pointer move was recorded yet, pointerdown jumped to a different link without an
+      // intervening `pointermove` (e.g. touch tap / unfocused window), or the container shifted in
+      // the DOM without resizing: dwell it like any link appearing under the pointer.
       this.refreshHover(true)
       if (this.hovered) this.dwell(this.hovered.key)
-    } else {
-      this.lastClientPos = { clientX: event.clientX, clientY: event.clientY }
     }
     const at = this.positionOf(event)
     const validButton = event.button >= 0 && event.button <= 2

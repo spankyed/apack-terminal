@@ -3076,25 +3076,49 @@ fn audit_h2_live_blob_sets_through_the_worker() {
         "start_segment_with_blobs must persist replacement blob after sealing previous active segment"
     );
     assert_eq!(h.take_refused_live_blobs(), crate::RefusedLiveBlobs::Hashes(Vec::new()));
-    // Same check for `start_segment_on_close_with_blobs` + refusal when segment blobs alone exceed cap.
+    // Round-3 #3/#4: verify monotonic `blob_write_seq` / `completed_blob_seq`, cumulative
+    // `live_blob_cap` truncation in `filter_segment_blobs`, and worker refusal reporting when an
+    // already-on-disk pinned blob (`20 KiB`) + bundled blob (`20 KiB`) exceed `live_blob_cap` (`32 KiB`).
+    assert!(h.blob_write_seq() > 0 && h.completed_blob_seq() == h.blob_write_seq());
     let overflow_blob_a = numbered_blob(41, 20 * 1024);
     let overflow_blob_b = numbered_blob(42, 20 * 1024);
+    let small_blob_c = numbered_blob(43, 12 * 1024); // 20 KiB + 12 KiB == exact 32 KiB cap
     let overflow_hash_a = hash_blob(&overflow_blob_a);
     let overflow_hash_b = hash_blob(&overflow_blob_b);
+    let small_hash_c = hash_blob(&small_blob_c);
+    let seq_before = h.blob_write_seq();
     assert!(h.start_segment_with_blobs(
         6,
-        sample_keyframe(Some(overflow_hash_a), None, None),
+        sample_keyframe(Some(overflow_hash_a), Some(small_hash_c), None),
         vec![
-            (ImageEncoding::Png, overflow_blob_a),
-            (ImageEncoding::Png, overflow_blob_b),
+            (ImageEncoding::Png, overflow_blob_a.clone()),
+            (ImageEncoding::Png, overflow_blob_b.clone()), // dropped by cumulative cap (`20+20 > 32 KiB`)
+            (ImageEncoding::Png, small_blob_c),            // still fits (`20+12 == 32 KiB`)
             (ImageEncoding::Png, vec![7; 32 * 1024 + 1]),
         ],
+    ));
+    assert!(h.blob_write_seq() > seq_before);
+    h.flush_barrier().unwrap();
+    assert_eq!(h.completed_blob_seq(), h.blob_write_seq());
+    assert!(dir.join("blobs").join(blob_filename(overflow_hash_a, ImageEncoding::Png)).exists());
+    assert!(dir.join("blobs").join(blob_filename(small_hash_c, ImageEncoding::Png)).exists());
+    assert!(
+        !dir.join("blobs").join(blob_filename(overflow_hash_b, ImageEncoding::Png)).exists(),
+        "filter_segment_blobs must enforce cumulative live_blob_cap before queuing"
+    );
+    assert_eq!(h.take_refused_live_blobs(), crate::RefusedLiveBlobs::Hashes(Vec::new()));
+    // Now with `overflow_hash_a` already on disk and pinned by the incoming keyframe, bundling
+    // `overflow_blob_b` (`20 KiB <= 32 KiB`) triggers worker-side `LIVE_BLOB_REFUSAL` (`20+20 > 32 KiB`).
+    assert!(h.start_segment_with_blobs(
+        7,
+        sample_keyframe(Some(overflow_hash_a), Some(overflow_hash_b), None),
+        vec![(ImageEncoding::Png, overflow_blob_b)],
     ));
     h.flush_barrier().unwrap();
     assert_eq!(
         h.take_refused_live_blobs(),
         crate::RefusedLiveBlobs::Hashes(vec![overflow_hash_b]),
-        "second segment blob exceeding live_blob_cap must be recorded as refused"
+        "bundled blob exceeding live_blob_cap alongside already-on-disk pinned blob must be recorded as refused"
     );
     // Verifier #2: already-on-disk blob `A` (in `pending_blobs` only, NOT in `keyframe_refs`)
     // referenced alongside missing blob `B` by the incoming keyframe MUST remain pinned across
