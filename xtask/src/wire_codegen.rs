@@ -147,6 +147,9 @@ fn render_constants_ts() -> String {
     writeln!(out, "export const MAX_EXIT_SURVIVORS = {}", apack_proto::MAX_EXIT_SURVIVORS).unwrap();
     writeln!(out, "export const AUTH_TOKEN_LEN = {}", apack_proto::AUTH_TOKEN_LEN).unwrap();
     writeln!(out, "export const MAX_CLIENT_NAME_BYTES = {}", apack_proto::MAX_CLIENT_NAME_BYTES).unwrap();
+    writeln!(out, "export const MAX_WIRE_U64 = {}", apack_proto::MAX_WIRE_U64).unwrap();
+    writeln!(out, "export const MAX_HELLO_FRAME_PAYLOAD = {}", apack_proto::MAX_HELLO_FRAME_PAYLOAD).unwrap();
+    writeln!(out, "export const MAX_AUTH_FRAME_PAYLOAD = {}", apack_proto::MAX_AUTH_FRAME_PAYLOAD).unwrap();
     out
 }
 

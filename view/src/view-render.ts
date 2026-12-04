@@ -54,6 +54,17 @@ export interface RenderHost {
   schedule(): void
 }
 
+function hasLineInRange(sorted: readonly number[], start: number, end: number): boolean {
+  let lo = 0
+  let hi = sorted.length
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if (sorted[mid]! < start) lo = mid + 1
+    else hi = mid
+  }
+  return lo < sorted.length && sorted[lo]! < end
+}
+
 /**
  * Owns the dirty-checked `RowDrawing` cache, paged history prefetching, Kitty image texture
  * demand/compositing, lazy DOM mirror coalescing, and per-frame `Scene` assembly.
@@ -110,9 +121,10 @@ export class ViewRenderer {
   }
 
   wantPicturesInView(): void {
-    const { first, lines } = this.host.commands.layout()
+    const { lines } = this.host.commands.layout()
     if (lines.length === 0) return
-    this.wantPictures(first, lines[lines.length - 1]! - first + 1)
+    const { visible, nearby } = this.windowLines(lines)
+    this.wantPictures(visible, nearby)
   }
 
   paint(frame: FrameUpdate): void {
@@ -142,12 +154,14 @@ export class ViewRenderer {
       return fold ? this.host.commands.foldDrawing(fold, theme) : this.drawingOf(line)
     })
 
-    if (span > 0) {
+    if (lines.length > 0) {
+      const { visible, nearby, all } = this.windowLines(lines)
+      const keep = new Set(all)
       for (const line of this.drawings.keys()) {
-        if (line < first - span || line >= first + span * 2) this.drawings.delete(line)
+        if (!keep.has(line)) this.drawings.delete(line)
       }
-      this.ask(first, span)
-      this.wantPictures(first, span)
+      this.ask(all)
+      this.wantPictures(visible, nearby)
     }
 
     const cursor = this.cursorIn(frame, lines)
@@ -186,27 +200,73 @@ export class ViewRenderer {
   }
 
   /**
-   * Asks the cache for the images on `count` lines from `first` and on a screen's worth either side,
-   * after telling it which are in view so that neither set is evicted to make room for the other's.
+   * Collects the drawn `lines` plus up to `lines.length` non-hidden rows above and below via
+   * `viewport.stepRows`, bounding prefetch/cache retention to `O(screenRows)` even across huge folds.
    */
-  private wantPictures(first: number, count: number): void {
-    if (this.host.isEnded() || !this.host.isListening() || count <= 0) return
-    const end = first + count
-    const visible: Uint8Array[] = []
-    const nearby: Uint8Array[] = []
+  private windowLines(lines: readonly number[]): {
+    readonly visible: readonly number[]
+    readonly nearby: readonly number[]
+    readonly all: readonly number[]
+  } {
+    const count = lines.length
+    if (count === 0) return { visible: [], nearby: [], all: [] }
+    const oldest = this.host.store.oldest
+    const newest = this.host.store.firstActive + this.host.store.screenRows - 1
+    const above: number[] = []
+    let cur = lines[0]!
+    for (let i = 0; i < count; i += 1) {
+      const prev = Math.floor(this.host.viewport.stepRows(cur, -1))
+      if (prev >= cur || prev < oldest) break
+      above.push(prev)
+      cur = prev
+    }
+    above.reverse()
+    const below: number[] = []
+    cur = lines[count - 1]!
+    for (let i = 0; i < count; i += 1) {
+      const next = Math.floor(this.host.viewport.stepRows(cur, 1))
+      if (next <= cur || next > newest) break
+      below.push(next)
+      cur = next
+    }
+    const nearby = [...above, ...below]
+    const all = [...above, ...lines, ...below]
+    return { visible: lines, nearby, all }
+  }
+
+  /**
+   * Asks the cache for the images on `visible` lines and on up to a screen's worth of non-hidden
+   * `nearby` rows either side, skipping folded interiors so a huge fold never triggers an O(fold) scan.
+   */
+  private wantPictures(visible: readonly number[], nearby: readonly number[]): void {
+    if (this.host.isEnded() || !this.host.isListening() || visible.length === 0) return
+    const visibleBlobs: Uint8Array[] = []
+    const nearbyBlobs: Uint8Array[] = []
     for (const placement of this.placements) {
       if (!Number.isFinite(placement.line) || !Number.isFinite(placement.cellSpan[1])) continue
+      if (this.host.commands.hiddenIn(placement.line)) continue
       const pRows = Math.max(1, placement.cellSpan[1])
-      if (placement.line + pRows <= first - count || placement.line >= first + count * 2) continue
-      ;(placement.line + pRows > first && placement.line < end ? visible : nearby).push(placement.blob)
+      const end = placement.line + pRows
+      if (hasLineInRange(visible, placement.line, end)) {
+        visibleBlobs.push(placement.blob)
+      } else if (hasLineInRange(nearby, placement.line, end)) {
+        nearbyBlobs.push(placement.blob)
+      }
     }
-    for (let line = first - count; line < first + count * 2; line += 1) {
+    for (const line of visible) {
+      if (this.host.commands.foldStartingAt(line)) continue
       const pieces = this.host.store.row(line)?.pieces
       if (!pieces) continue
-      for (const piece of pieces) (line >= first && line < end ? visible : nearby).push(piece.blob)
+      for (const piece of pieces) visibleBlobs.push(piece.blob)
     }
-    this.host.imageCache.retain(this, visible, nearby)
-    for (const blob of [...visible, ...nearby]) {
+    for (const line of nearby) {
+      if (this.host.commands.foldStartingAt(line)) continue
+      const pieces = this.host.store.row(line)?.pieces
+      if (!pieces) continue
+      for (const piece of pieces) nearbyBlobs.push(piece.blob)
+    }
+    this.host.imageCache.retain(this, visibleBlobs, nearbyBlobs)
+    for (const blob of [...visibleBlobs, ...nearbyBlobs]) {
       void this.host.imageCache.ensure(this.host.source, blob, this.schedulePaint)
     }
   }
@@ -387,13 +447,33 @@ export class ViewRenderer {
     return drawing
   }
 
-  private ask(first: number, count: number): void {
-    if (this.host.isEnded()) return
-    for (const span of this.host.store.missing(first - count, count * 3)) {
-      for (let page = Math.floor(span.from / PAGE_LINES); page * PAGE_LINES < span.from + span.count; page += 1) {
-        this.askPage(page)
+  private ask(lines: readonly number[]): void {
+    if (this.host.isEnded() || lines.length === 0) return
+    // Group sorted visible + nearby non-fold lines into contiguous runs so folded interiors never
+    // trigger `fetchRows` RPCs.
+    let runStart = -1
+    let runEnd = -1
+    const askRun = (from: number, count: number) => {
+      for (const span of this.host.store.missing(from, count)) {
+        for (let page = Math.floor(span.from / PAGE_LINES); page * PAGE_LINES < span.from + span.count; page += 1) {
+          this.askPage(page)
+        }
       }
     }
+    for (const line of lines) {
+      if (this.host.commands.foldStartingAt(line)) continue
+      if (runStart === -1) {
+        runStart = line
+        runEnd = line + 1
+      } else if (line === runEnd) {
+        runEnd += 1
+      } else {
+        askRun(runStart, runEnd - runStart)
+        runStart = line
+        runEnd = line + 1
+      }
+    }
+    if (runStart !== -1) askRun(runStart, runEnd - runStart)
   }
 
   private askPage(page: number): void {

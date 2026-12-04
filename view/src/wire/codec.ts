@@ -2,7 +2,7 @@
  * Total, bounds-checked binary wire reader and writer matching `crates/apack-proto/src/codec.rs`
  * byte-for-byte. Zero runtime dependencies, strict DOM-compatible ES2022.
  */
-import { MAX_BLOB_BYTES, MAX_STRING_BYTES, MAX_VEC_ITEMS } from './constants.ts'
+import { MAX_BLOB_BYTES, MAX_STRING_BYTES, MAX_VEC_ITEMS, MAX_WIRE_U64 } from './constants.ts'
 
 export {
   BULK_CHUNK_BYTES,
@@ -10,12 +10,14 @@ export {
   FIN_FRAME,
   FRAME_HEADER_LEN,
   INNER_HEADER_LEN,
+  MAX_AUTH_FRAME_PAYLOAD,
   MAX_BLOB_BYTES,
   MAX_BODY_LEN,
   MAX_COMMANDS,
   MAX_FRAME_PAYLOAD,
   MAX_GRID_COLS,
   MAX_GRID_ROWS,
+  MAX_HELLO_FRAME_PAYLOAD,
   MAX_LEASE_GRACE_MS,
   MAX_PACKED_ROW_TEXT_BYTES,
   MAX_ROWS_PER_FETCH,
@@ -24,8 +26,11 @@ export {
   MAX_STATUSES,
   MAX_STRING_BYTES,
   MAX_VEC_ITEMS,
+  MAX_WIRE_U64,
   PROTOCOL_VERSION,
 } from './constants.ts'
+
+const MAX_WIRE_U64_BIGINT = BigInt(MAX_WIRE_U64)
 
 export type WireErrorKind =
   | 'UnexpectedEof'
@@ -149,12 +154,12 @@ export class WireWriter {
   varU64(value: number | bigint): void {
     let v: bigint
     if (typeof value === 'bigint') {
-      if (value < 0n || value > 0xffff_ffff_ffff_ffffn) {
+      if (value < 0n || value > MAX_WIRE_U64_BIGINT) {
         throw new WireError('InvalidValue', `varU64 out of range: ${value}`)
       }
       v = value
     } else {
-      if (!Number.isInteger(value) || value < 0 || !Number.isSafeInteger(value)) {
+      if (!Number.isInteger(value) || value < 0 || value > MAX_WIRE_U64) {
         throw new WireError('InvalidValue', `varU64 out of safe range: ${value}`)
       }
       v = BigInt(value)
@@ -322,10 +327,10 @@ export class WireReader {
     throw new WireError('VarintOverflow', 'LEB128 u64 varint overflow')
   }
 
-  /** Reads a `var_u64` into a JS safe integer (`<= Number.MAX_SAFE_INTEGER`). */
+  /** Reads a `var_u64` into a JS safe integer (`<= MAX_WIRE_U64`). */
   varU64(): number {
     const v = this.varU64Big()
-    if (v > BigInt(Number.MAX_SAFE_INTEGER)) {
+    if (v > MAX_WIRE_U64_BIGINT) {
       throw new WireError('LimitExceeded', 'u64 exceeds JS safe integer range')
     }
     return Number(v)

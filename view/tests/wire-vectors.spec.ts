@@ -455,15 +455,19 @@ describe('v2 golden wire vectors (Rust <-> TypeScript parity)', () => {
       'LimitExceeded',
     )
 
-    // 3. varU64 exact Number.MAX_SAFE_INTEGER boundary pass + MAX_SAFE_INTEGER + 1 reject.
+    // 3. varU64 exact MAX_WIRE_U64 boundary pass + MAX_WIRE_U64 + 1 reject (both number & bigint).
     const wSafe = new WireWriter()
     wSafe.varU64(Number.MAX_SAFE_INTEGER)
     expect(new WireReader(wSafe.toBytes()).varU64()).toBe(Number.MAX_SAFE_INTEGER)
+    const wSafeBig = new WireWriter()
+    wSafeBig.varU64(BigInt(Number.MAX_SAFE_INTEGER))
+    expect(new WireReader(wSafeBig.toBytes()).varU64()).toBe(Number.MAX_SAFE_INTEGER)
     expectWireErr(() => new WireWriter().varU64(Number.MAX_SAFE_INTEGER + 1), 'InvalidValue')
-    const wBig = new WireWriter()
-    wBig.varU64(BigInt(Number.MAX_SAFE_INTEGER) + 1n)
-    expect(new WireReader(wBig.toBytes()).varU64Big()).toBe(BigInt(Number.MAX_SAFE_INTEGER) + 1n)
-    expectWireErr(() => new WireReader(wBig.toBytes()).varU64(), 'LimitExceeded')
+    expectWireErr(() => new WireWriter().varU64(BigInt(Number.MAX_SAFE_INTEGER) + 1n), 'InvalidValue')
+    // Raw LEB128 encoding of 2^53 = Number.MAX_SAFE_INTEGER + 1 (7 continuation 0x80 bytes + 0x10).
+    const rawOverSafe = new Uint8Array([0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x10])
+    expect(new WireReader(rawOverSafe).varU64Big()).toBe(BigInt(Number.MAX_SAFE_INTEGER) + 1n)
+    expectWireErr(() => new WireReader(rawOverSafe).varU64(), 'LimitExceeded')
 
     // 4. Symmetric TS encoder validation matches Rust decode constraints without partial writes.
     const blob = new Uint8Array(32).fill(0x42)

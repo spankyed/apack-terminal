@@ -239,18 +239,20 @@ export class TerminalView {
   setVisible(visible: boolean): void {
     if (this.visible === visible) return
     this.visible = visible
-    if (!visible && this.scheduled !== null) {
-      cancelAnimationFrame(this.scheduled)
-      this.scheduled = null
-    }
-    this.blink.syncActive()
-    this.display.pushViewportHint()
     if (!visible) {
+      if (this.scheduled !== null) {
+        cancelAnimationFrame(this.scheduled)
+        this.scheduled = null
+      }
       this.pointer.stopDragScroll()
       this.renderer.cancelMirrorTimer()
-      this.flushAck()
-    } else {
-      this.schedule()
+    }
+    this.blink.syncActive()
+    try {
+      this.display.pushViewportHint()
+    } finally {
+      if (!visible) this.flushAck()
+      else this.schedule()
     }
   }
 
@@ -389,13 +391,13 @@ export class TerminalView {
       this.unmount()
       if (this.disposed || this.disposing || this.display.mounted) return
     }
-    host.appendChild(this.element)
-    const sized = this.display.attach(host)
-    if (this.disposed || this.disposing || !this.display.mounted) return
+    let sized = false
     try {
+      host.appendChild(this.element)
+      sized = this.display.attach(host)
+      if (this.disposed || this.disposing || !this.display.mounted) return
       this.resume()
     } catch (err) {
-      // Subscribing threw: leave the view unmounted and not listening, so mounting it again subscribes.
       this.unmount()
       throw err
     }
@@ -493,15 +495,14 @@ export class TerminalView {
       return
     }
     this.unsubscribe = unsub
-    if (!this.ended) {
-      this.display.pushViewportHint()
-      if (this.focused) this.source.sendFocus(true)
-      this.fetchCommands()
-      if (this.frame) this.renderer.syncFrameImages(this.frame)
-      this.renderer.wantPicturesInView()
-      // Search pushes sent while nothing was subscribed were dropped: ask for the watch's state again.
-      this.search.resync()
-    }
+    const live = () => this.isCurrent(gen) && !this.ended
+    if (live()) this.display.pushViewportHint()
+    if (live() && this.focused) this.source.sendFocus(true)
+    if (live()) this.fetchCommands()
+    if (live() && this.frame) this.renderer.syncFrameImages(this.frame)
+    if (live()) this.renderer.wantPicturesInView()
+    if (live()) this.search.resync()
+    if (!this.isCurrent(gen)) return
     if (!this.emitIfCurrent(gen, () => this.followingMayHaveChanged())) return
     this.blink.resetCursor()
     this.schedule()
@@ -616,11 +617,13 @@ export class TerminalView {
       }
       if (!this.emitIfCurrent(gen, () => this.options.onCommands?.(this.commandFolds.commands))) return
       if (searchCleared && !this.emitIfCurrent(gen, () => this.options.onFound?.(this.search.found))) return
-      this.fetchCommands()
-      // The broker's pushes for this epoch may have arrived before its frame and been dropped.
-      this.search.resync()
+      if (!this.ended) this.fetchCommands()
+      if (!this.isCurrent(gen)) return
+      if (!this.ended) this.search.resync()
+      if (!this.isCurrent(gen)) return
     }
-    this.renderer.syncFrameImages(frame)
+    if (!this.ended) this.renderer.syncFrameImages(frame)
+    if (!this.isCurrent(gen)) return
     if (resized) {
       if (metricsChanged && !this.emitIfCurrent(gen, () => this.fit())) return
       this.pointer.refreshBox()

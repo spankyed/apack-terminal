@@ -40,3 +40,6 @@ export const MAX_WAIT_STATUSES = 8
 export const MAX_EXIT_SURVIVORS = 64
 export const AUTH_TOKEN_LEN = 32
 export const MAX_CLIENT_NAME_BYTES = 256
+export const MAX_WIRE_U64 = 9007199254740991
+export const MAX_HELLO_FRAME_PAYLOAD = 4096
+export const MAX_AUTH_FRAME_PAYLOAD = 64

@@ -132,9 +132,13 @@ export class SearchController {
     if (this.needle === '') return
     const epoch = this.host.epoch()
     if (epoch >= 0 && patch.epoch !== epoch) return
-    const kept = this.matches.filter(
-      (m) => m.end.line < patch.fromLine || m.start.line >= patch.toLine,
-    )
+    if (patch.fromLine >= patch.toLine && patch.added.length === 0) {
+      if (patch.truncated !== this.moreMatches) this.replace(this.matches, patch.truncated)
+      return
+    }
+    const kept = patch.fromLine >= patch.toLine
+      ? this.matches
+      : this.matches.filter((m) => m.end.line < patch.fromLine || m.start.line >= patch.toLine)
     const merged = sortMatchesNewestFirst([...kept, ...patch.added])
     this.replace(merged.slice(0, MATCH_HIGHLIGHTS), patch.truncated || merged.length > MATCH_HIGHLIGHTS)
   }

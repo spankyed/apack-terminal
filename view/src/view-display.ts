@@ -131,7 +131,12 @@ export class DisplayController {
       return
     }
     this.lastHintSent = hint
-    this.host.source.sendViewportHint(hint)
+    try {
+      this.host.source.sendViewportHint(hint)
+    } catch (err) {
+      if (this.lastHintSent === hint) this.lastHintSent = prev
+      throw err
+    }
   }
 
   size(): boolean {
