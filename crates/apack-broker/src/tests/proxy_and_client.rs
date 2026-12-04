@@ -1077,7 +1077,15 @@ fn pr3_proxy_autostart_retries_held_exit_clean_exit_timeout_stderr_and_stdin_err
         Ok(Some(cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?))
     })
     .expect_err("exhausting retries must fail on timeout");
-    assert_eq!(cap_spawns.load(Ordering::Acquire), 5, "autostart retries must stop at MAX_AUTOSTART_SPAWNS (5)");
+    assert_eq!(cap_spawns.load(Ordering::Acquire), 10, "autostart retries must stop at MAX_AUTOSTART_SPAWNS (10)");
+    // Verify HELD_EXIT exponential backoff spans > AUTOSTART_TIMEOUT (5 s) across 10 spawns (`H4`).
+    let schedule: Vec<usize> = (1..=9).map(crate::proxy::held_polls_for_spawn).collect();
+    assert_eq!(schedule, vec![4, 8, 16, 32, 64, 64, 64, 64, 64]);
+    let total_backoff_ms: usize = schedule.iter().sum::<usize>() * 15;
+    assert!(
+        total_backoff_ms >= 5_000,
+        "HELD_EXIT backoff must cover full 5s autostart timeout (got {total_backoff_ms}ms)"
+    );
 
     // 1c. Pure proxy helpers: `should_send_replay_fin` & `mark_broker_byte_and_clear_replay`.
     assert!(crate::proxy::should_send_replay_fin(true, true, false));

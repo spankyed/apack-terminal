@@ -15,6 +15,20 @@ use sha2::{Digest, Sha256};
 
 use crate::{GLOBAL_IMAGE_STORE_BYTES, SESSION_IMAGE_STORAGE_BYTES};
 
+/// Per-entry metadata overhead charged against `ImageStore::cap_bytes` (covering `BlobHash` key,
+/// `StoredBlob`, hash table buckets, lazy-LRU queue entries, and allocator rounding) so millions of
+/// tiny 1×1 PNGs cannot push real broker RSS far above [`GLOBAL_IMAGE_STORE_BYTES`].
+pub const IMAGE_STORE_ENTRY_OVERHEAD: usize = 320;
+
+/// Maximum pixel width or height accepted by [`decode_png_rgba`] / `ghostty_decode_png`, preventing
+/// ultra-wide 16-bit RGBA PNGs from inflating a multi-hundred-MiB `UnfilteringBuffer` scanline on
+/// Rust's global heap outside [`crate::engine::alloc::CappedAllocator`].
+pub const MAX_PNG_DIMENSION: u32 = 10_000;
+
+fn entry_cost(bytes_len: usize) -> usize {
+    bytes_len.saturating_add(IMAGE_STORE_ENTRY_OVERHEAD)
+}
+
 /// One served chunk of a content-addressed image blob.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlobChunk {
@@ -92,7 +106,8 @@ impl ImageStore {
     /// in $O(1)$ amortized time to stay within `cap_bytes`. Returns `None` if `bytes` alone exceeds
     /// `cap_bytes` or `u32::MAX`.
     pub fn insert_encoded(&mut self, encoding: ImageEncoding, bytes: Vec<u8>) -> Option<BlobHash> {
-        if bytes.is_empty() || bytes.len() > self.cap_bytes || u32::try_from(bytes.len()).is_err() {
+        let cost = entry_cost(bytes.len());
+        if bytes.is_empty() || cost > self.cap_bytes || u32::try_from(bytes.len()).is_err() {
             return None;
         }
         let hash = hash_bytes(&bytes);
@@ -103,17 +118,17 @@ impl ImageStore {
             self.push_lru(hash, tick);
             return Some(hash);
         }
-        while self.used_bytes.saturating_add(bytes.len()) > self.cap_bytes {
+        while self.used_bytes.saturating_add(cost) > self.cap_bytes {
             let Some((victim, stamp)) = self.lru.pop_front() else {
                 break;
             };
             if self.blobs.get(&victim).is_some_and(|b| b.last_used == stamp)
                 && let Some(removed) = self.blobs.remove(&victim)
             {
-                self.used_bytes -= removed.bytes.len();
+                self.used_bytes = self.used_bytes.saturating_sub(entry_cost(removed.bytes.len()));
             }
         }
-        self.used_bytes += bytes.len();
+        self.used_bytes = self.used_bytes.saturating_add(cost);
         self.blobs.insert(hash, StoredBlob { encoding, bytes, last_used: tick });
         self.push_lru(hash, tick);
         Some(hash)
@@ -162,10 +177,17 @@ impl ImageStore {
         self.lru.len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn lru_capacity(&self) -> usize {
+        self.lru.capacity()
+    }
+
     fn push_lru(&mut self, hash: BlobHash, tick: u64) {
         self.lru.push_back((hash, tick));
-        if self.lru.len() > self.blobs.len().saturating_mul(4).saturating_add(64) {
+        let limit = self.blobs.len().saturating_mul(4).saturating_add(64);
+        if self.lru.len() > limit {
             self.lru.retain(|(h, stamp)| self.blobs.get(h).is_some_and(|b| b.last_used == *stamp));
+            self.lru.shrink_to(limit);
         }
     }
 }
@@ -222,6 +244,9 @@ pub fn decode_png_rgba(encoded: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
 }
 
 pub(crate) fn png_rgba_pixel_count(width: u32, height: u32, max_bytes: u64) -> Option<usize> {
+    if width > MAX_PNG_DIMENSION || height > MAX_PNG_DIMENSION {
+        return None;
+    }
     let pixels = u64::from(width).checked_mul(u64::from(height))?;
     if pixels == 0 || pixels.checked_mul(4)? > max_bytes {
         return None;

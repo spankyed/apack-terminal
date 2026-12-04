@@ -276,10 +276,17 @@ impl ShardRunner {
             self.sync_pty_interest(session_id);
             return;
         }
-        // Drain tail PTY bytes BEFORE finalizing exit so both ordinary tail output and short-lived
-        // commands that print a `t=f` / `t=s` APC and exit immediately are ingested before `Exited`.
-        // Explicit termination clears `image_scanner` upfront so it never starts a new image load.
-        self.drain_tail_pty_bytes(session_id);
+        // Drain tail PTY bytes ONCE BEFORE finalizing exit so both ordinary tail output and
+        // short-lived commands that print a `t=f` / `t=s` APC and exit immediately are ingested
+        // before `Exited`, then detach and drop the PTY master immediately so a surviving
+        // background descendant holding the slave open can never keep feeding bytes and pin exit.
+        if !self.sessions.get(&session_id).is_some_and(|s| s.tail_drained) {
+            self.drain_tail_pty_bytes(session_id);
+            if let Some(sess) = self.sessions.get_mut(&session_id) {
+                sess.tail_drained = true;
+            }
+            self.close_session_pty(session_id);
+        }
         if let Some(sess) = self.sessions.get_mut(&session_id)
             && (sess.pending_image.is_some() || !sess.vt_backlog.is_empty())
         {
@@ -292,6 +299,26 @@ impl ShardRunner {
         }
 
         self.finish_and_remove_session(session_id, code, signal);
+    }
+
+    pub(super) fn close_session_pty(&mut self, session_id: SessionId) {
+        let Some(sess) = self.sessions.get_mut(&session_id) else {
+            return;
+        };
+        if let Some(pty) = sess.pty.take() {
+            #[cfg(unix)]
+            {
+                let LivePty::Unix { token, .. } = pty;
+                let _ = self.poller.deregister(token);
+                self.token_to_session.remove(&token);
+            }
+            #[cfg(windows)]
+            {
+                let LivePty::Windows { bridge, .. } = pty;
+                bridge.close_master_async();
+                drop(bridge);
+            }
+        }
     }
 
     pub(super) fn drain_tail_pty_bytes(&mut self, session_id: SessionId) {
@@ -486,11 +513,12 @@ impl ShardRunner {
             }
             self.apply_effects(id, effects);
 
-            // 3. Process async WAL rollover hints or retry deferred rollover while the session is idle.
+            // 3. Process async WAL blob headroom retries and pending rollover while idle.
             if let Some(sess) = self.sessions.get_mut(&id)
                 && sess.wal.is_some()
                 && sess.pending_image_feed.is_none()
             {
+                super::replay::sync_wal_image_blobs(sess, &self.shared.image_store, &self.shared.wal_reaper);
                 let at_ground = sess.machine.vt().at_ground();
                 super::replay::maybe_rollover_wal(
                     sess,

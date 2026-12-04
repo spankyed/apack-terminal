@@ -20,76 +20,147 @@ use super::{ApcState, CURSOR_BLINK_MODE, CallbackState, GhosttyEngine};
 const CONTINUATION_MAX_BYTES: usize = 4096;
 
 /// Ends the engine's trailer on a snapshot ([`KittyTrailer`]).
-const KITTY_TRAILER_MAGIC: [u8; 8] = *b"APKKTX2\0";
+const KITTY_TRAILER_MAGIC: [u8; 8] = *b"APKKTX3\0";
 
-/// Bytes of the engine's trailer: each screen's transfer count (`u64` LE), a 2-bit mask of screens
-/// whose transfer is to be ended (`bit 0` primary, `bit 1` alternate, valid values `0..=3`), where
-/// the parser is relative to APC strings (`0` outside, `1` just opened, `2` in a Kitty command, `3`
-/// in another), 4 bytes for the in-flight Kitty control-header parser ([`super::KittyCmd`]), then
-/// [`KITTY_TRAILER_MAGIC`].
-pub(crate) const KITTY_TRAILER_LEN: usize = 8 + 8 + 1 + 1 + 4 + KITTY_TRAILER_MAGIC.len();
+/// Fixed footer bytes of [`KittyTrailer`]: preceded by `stored_id_lens[0] + stored_id_lens[1]`
+/// little-endian `u32` explicit stored-image IDs so both screens' exact `stored_image_ids` sets
+/// round-trip bit-for-bit deterministically across `KeyframeV2` snapshot/restore.
+///
+/// Footer layout: `bytes` (`2 × u64` LE), 4-bit flags (`abort_pending[0..2]` in bits `0..=1`,
+/// `in_chunked_transmit[0..2]` in bits `2..=3`; valid `0..=15`), `apc` (`0..=3`), `KittyCmd` (`11`
+/// bytes), `active_transmit_id` (`2 × u32` LE), `stored_images_auto` (`2 × u32` LE),
+/// `stored_id_lens` (`2 × u16` LE), then [`KITTY_TRAILER_MAGIC`] (`8` bytes).
+const CMD_START: usize = 18;
+const CMD_END: usize = CMD_START + super::KittyCmd::ENCODED_LEN;
+const ACTIVE_ID_END: usize = CMD_END + 8;
+const STORED_AUTO_END: usize = ACTIVE_ID_END + 8;
+const STORED_LENS_END: usize = STORED_AUTO_END + 4;
+pub(crate) const KITTY_TRAILER_LEN: usize = STORED_LENS_END + KITTY_TRAILER_MAGIC.len();
 
-/// What the engine counts of the Kitty transfers in flight ([`super::KittyTransfers`]), appended to
-/// the library's snapshot so a terminal restored from it ends a transfer where the one it was
-/// taken from would: a recording replayed from a keyframe then shows what the live session did.
-/// The library's snapshot keeps the transfer itself (`RETAIN_CONTINUATION`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Maximum explicit stored-image IDs accepted per screen in [`KittyTrailer`] (includes small
+/// headroom above [`super::MAX_STORED_IMAGES_PER_SCREEN`] for a mid-escape deferred prune).
+pub(crate) const MAX_TRAILER_STORED_IDS: usize = super::MAX_STORED_IMAGES_PER_SCREEN + 16;
+
+/// What the engine counts of the Kitty transfers and stored images in flight
+/// ([`super::KittyTransfers`]), appended to the library's snapshot so a terminal restored from it
+/// enforces identical transfer and stored-image caps: a recording replayed from a keyframe then
+/// matches the live session bit-for-bit. The library's snapshot keeps the transfer itself
+/// (`RETAIN_CONTINUATION`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct KittyTrailer {
     pub(crate) bytes: [u64; 2],
     pub(crate) abort_pending: [bool; 2],
+    pub(crate) in_chunked_transmit: [bool; 2],
     pub(crate) apc: ApcState,
     pub(crate) cmd: super::KittyCmd,
+    pub(crate) active_transmit_id: [u32; 2],
+    pub(crate) stored_images_auto: [u32; 2],
+    pub(crate) stored_image_ids: [Vec<u32>; 2],
 }
 
 impl KittyTrailer {
-    fn encode(self) -> [u8; KITTY_TRAILER_LEN] {
-        let mut out = [0u8; KITTY_TRAILER_LEN];
-        out[0..8].copy_from_slice(&self.bytes[0].to_le_bytes());
-        out[8..16].copy_from_slice(&self.bytes[1].to_le_bytes());
-        out[16] = match self.abort_pending {
-            [false, false] => 0,
-            [true, false] => 1,
-            [false, true] => 2,
-            [true, true] => 3,
-        };
-        out[17] = match self.apc {
+    pub(crate) fn encoded_len(&self) -> usize {
+        KITTY_TRAILER_LEN
+            .saturating_add(self.stored_image_ids[0].len().saturating_mul(4))
+            .saturating_add(self.stored_image_ids[1].len().saturating_mul(4))
+    }
+
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.encoded_len());
+        for ids in &self.stored_image_ids {
+            for &id in ids {
+                out.extend_from_slice(&id.to_le_bytes());
+            }
+        }
+        let mut footer = [0u8; KITTY_TRAILER_LEN];
+        footer[0..8].copy_from_slice(&self.bytes[0].to_le_bytes());
+        footer[8..16].copy_from_slice(&self.bytes[1].to_le_bytes());
+        footer[16] = u8::from(self.abort_pending[0])
+            + u8::from(self.abort_pending[1]) * 2
+            + u8::from(self.in_chunked_transmit[0]) * 4
+            + u8::from(self.in_chunked_transmit[1]) * 8;
+        footer[17] = match self.apc {
             ApcState::Outside => 0,
             ApcState::Opened => 1,
             ApcState::Kitty => 2,
             ApcState::Other => 3,
         };
-        out[18..22].copy_from_slice(&self.cmd.encode());
-        out[22..].copy_from_slice(&KITTY_TRAILER_MAGIC);
+        footer[CMD_START..CMD_END].copy_from_slice(&self.cmd.encode());
+        footer[CMD_END..CMD_END + 4].copy_from_slice(&self.active_transmit_id[0].to_le_bytes());
+        footer[CMD_END + 4..ACTIVE_ID_END].copy_from_slice(&self.active_transmit_id[1].to_le_bytes());
+        footer[ACTIVE_ID_END..ACTIVE_ID_END + 4].copy_from_slice(&self.stored_images_auto[0].to_le_bytes());
+        footer[ACTIVE_ID_END + 4..STORED_AUTO_END].copy_from_slice(&self.stored_images_auto[1].to_le_bytes());
+        let len0 = u16::try_from(self.stored_image_ids[0].len()).unwrap_or(u16::MAX);
+        let len1 = u16::try_from(self.stored_image_ids[1].len()).unwrap_or(u16::MAX);
+        footer[STORED_AUTO_END..STORED_AUTO_END + 2].copy_from_slice(&len0.to_le_bytes());
+        footer[STORED_AUTO_END + 2..STORED_LENS_END].copy_from_slice(&len1.to_le_bytes());
+        footer[STORED_LENS_END..].copy_from_slice(&KITTY_TRAILER_MAGIC);
+        out.extend_from_slice(&footer);
         out
     }
 
     /// Splits `snapshot` into the library's snapshot and the engine's trailer; one without a
-    /// trailer (or with a screen, APC, or cmd byte out of range) is all the library's, with nothing
-    /// counted.
+    /// trailer (or with a screen, APC, ID-list length, or cmd byte out of range) is all the
+    /// library's, with nothing counted.
     pub(crate) fn split(snapshot: &[u8]) -> (&[u8], Self) {
-        let Some(at) = snapshot.len().checked_sub(KITTY_TRAILER_LEN) else {
+        let Some(footer_at) = snapshot.len().checked_sub(KITTY_TRAILER_LEN) else {
             return (snapshot, Self::default());
         };
-        let (library, trailer) = snapshot.split_at(at);
-        if trailer[22..] != KITTY_TRAILER_MAGIC {
+        let (before_footer, footer) = snapshot.split_at(footer_at);
+        if footer[STORED_LENS_END..] != KITTY_TRAILER_MAGIC {
             return (snapshot, Self::default());
         }
-        if trailer[16] > 3 {
+        if footer[16] > 15 {
             return (snapshot, Self::default());
         }
-        let abort_pending = [(trailer[16] & 1) != 0, (trailer[16] & 2) != 0];
-        let apc = match trailer[17] {
+        let abort_pending = [(footer[16] & 1) != 0, (footer[16] & 2) != 0];
+        let in_chunked_transmit = [(footer[16] & 4) != 0, (footer[16] & 8) != 0];
+        let apc = match footer[17] {
             0 => ApcState::Outside,
             1 => ApcState::Opened,
             2 => ApcState::Kitty,
             3 => ApcState::Other,
             _ => return (snapshot, Self::default()),
         };
-        let Some(cmd) = super::KittyCmd::decode([trailer[18], trailer[19], trailer[20], trailer[21]]) else {
+        let cmd_raw: [u8; super::KittyCmd::ENCODED_LEN] =
+            footer[CMD_START..CMD_END].try_into().expect("KittyCmd::ENCODED_LEN bytes");
+        let Some(cmd) = super::KittyCmd::decode(cmd_raw) else {
             return (snapshot, Self::default());
         };
-        let count = |b: &[u8]| u64::from_le_bytes(b.try_into().expect("8 bytes"));
-        (library, Self { bytes: [count(&trailer[0..8]), count(&trailer[8..16])], abort_pending, apc, cmd })
+        let len0 = usize::from(u16::from_le_bytes([footer[STORED_AUTO_END], footer[STORED_AUTO_END + 1]]));
+        let len1 = usize::from(u16::from_le_bytes([footer[STORED_AUTO_END + 2], footer[STORED_AUTO_END + 3]]));
+        if len0 > MAX_TRAILER_STORED_IDS || len1 > MAX_TRAILER_STORED_IDS {
+            return (snapshot, Self::default());
+        }
+        let ids_bytes = (len0 + len1) * 4;
+        let Some(ids_at) = before_footer.len().checked_sub(ids_bytes) else {
+            return (snapshot, Self::default());
+        };
+        let (library, ids_raw) = before_footer.split_at(ids_at);
+        let count_u64 = |b: &[u8]| u64::from_le_bytes(b.try_into().expect("8 bytes"));
+        let count_u32 = |b: &[u8]| u32::from_le_bytes(b.try_into().expect("4 bytes"));
+        let (raw0, raw1) = ids_raw.split_at(len0 * 4);
+        let ids0: Vec<u32> = raw0.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect();
+        let ids1: Vec<u32> = raw1.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect();
+        (
+            library,
+            Self {
+                bytes: [count_u64(&footer[0..8]), count_u64(&footer[8..16])],
+                abort_pending,
+                in_chunked_transmit,
+                apc,
+                cmd,
+                active_transmit_id: [
+                    count_u32(&footer[CMD_END..CMD_END + 4]),
+                    count_u32(&footer[CMD_END + 4..ACTIVE_ID_END]),
+                ],
+                stored_images_auto: [
+                    count_u32(&footer[ACTIVE_ID_END..ACTIVE_ID_END + 4]),
+                    count_u32(&footer[ACTIVE_ID_END + 4..STORED_AUTO_END]),
+                ],
+                stored_image_ids: [ids0, ids1],
+            },
+        )
     }
 }
 
@@ -128,16 +199,24 @@ impl GhosttyEngine {
         let writer = sys::Writer { write: Some(write_cb), userdata: (&raw mut cap).cast() };
         // SAFETY: `handle` is live for `&self` and `cap` outlives the synchronous encode call.
         let res = unsafe { sys::ghostty_snapshot_encode(self.handle, writer) };
-        if cap.cut || cap.out.len().saturating_add(KITTY_TRAILER_LEN) > max_bytes {
-            return Err(GhosttyError { call: "export_snapshot", code: sys::Result::OUT_OF_SPACE });
-        }
-        GhosttyError::check("ghostty_snapshot_encode", res)?;
+        let mut ids0: Vec<u32> = self.stored_image_gens[0].keys().copied().collect();
+        let mut ids1: Vec<u32> = self.stored_image_gens[1].keys().copied().collect();
+        ids0.sort_unstable();
+        ids1.sort_unstable();
         let trailer = KittyTrailer {
             bytes: self.kitty.bytes,
             abort_pending: self.kitty.abort_pending,
+            in_chunked_transmit: self.kitty.in_chunked_transmit,
             apc: self.kitty.apc,
             cmd: self.kitty.cmd,
+            active_transmit_id: self.kitty.active_transmit_id,
+            stored_images_auto: self.stored_images_auto,
+            stored_image_ids: [ids0, ids1],
         };
+        if cap.cut || cap.out.len().saturating_add(trailer.encoded_len()) > max_bytes {
+            return Err(GhosttyError { call: "export_snapshot", code: sys::Result::OUT_OF_SPACE });
+        }
+        GhosttyError::check("ghostty_snapshot_encode", res)?;
         cap.out.extend_from_slice(&trailer.encode());
         Ok(cap.out)
     }
@@ -212,17 +291,35 @@ impl GhosttyEngine {
                 cache.virtual_lowest.clear();
                 self.gens.images = self.gens.images.saturating_add(1);
                 self.raw_images_gen = super::ffi_queries::query_images_generation(self.handle);
+                let active_screen = usize::from(self.alt_screen);
+                let mut kitty_gen = [0u64; 2];
+                kitty_gen[active_screen] = self.raw_images_gen;
                 self.kitty = super::KittyTransfers {
                     apc: if handle_at_ground(self.handle) { ApcState::Outside } else { trailer.apc },
                     cmd: trailer.cmd,
                     bytes: trailer.bytes,
-                    generation: self.raw_images_gen,
+                    generation: kitty_gen,
                     abort_pending: trailer.abort_pending,
+                    in_chunked_transmit: trailer.in_chunked_transmit,
+                    active_transmit_id: trailer.active_transmit_id,
                     aborted: 0,
                 };
+                // `libghostty-vt` snapshots only the active screen's Kitty storage, so hydrating
+                // `maps[active_screen]` covers every restored image (`maps[1 - active_screen]` has
+                // no stored images in `libghostty-vt`, so `None` is already exact ground truth).
+                let [ids0, ids1] = trailer.stored_image_ids;
+                let mut maps: [std::collections::HashMap<u32, Option<u64>>; 2] =
+                    [ids0.into_iter().map(|id| (id, None)).collect(), ids1.into_iter().map(|id| (id, None)).collect()];
+                for (&id, slot) in &mut maps[active_screen] {
+                    *slot = super::ffi_queries::query_image_generation_by_id(self.handle, id);
+                }
+                self.stored_image_gens = maps;
+                self.stored_images_auto = trailer.stored_images_auto;
                 // The restored placements are checked against the cap on the next feed.
-                self.placement_cap_gen = 0;
+                self.placement_cap_gen = [0; 2];
                 self.placement_cap_pending = [false; 2];
+                self.placement_check_budget = [0; 2];
+                self.placement_near_cap_scans = [0; 2];
                 self.refresh_render_state(true, 0);
                 (Ok(()), usage)
             }

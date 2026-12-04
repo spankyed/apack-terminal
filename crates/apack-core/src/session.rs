@@ -119,6 +119,7 @@ pub enum SessionEffect {
 enum SessionTimer {
     SyncHold,
     SearchFlush,
+    TextWaitFlush,
     WaitTimeout,
 }
 
@@ -409,6 +410,7 @@ pub struct SessionMachine<V: VtEngine> {
     sync_hold: Option<TimerId>,
     sync_hold_started: Option<TimestampMs>,
     search_flush_timer: Option<TimerId>,
+    text_wait_flush_timer: Option<TimerId>,
     viewport_seq: u64,
     viewports: BTreeMap<StreamKey, (ViewportHint, u64)>,
     subscribers: BTreeMap<StreamKey, (StreamAttachmentId, SubFlags)>,
@@ -589,6 +591,7 @@ impl<V: VtEngine> SessionMachine<V> {
             sync_hold: None,
             sync_hold_started: None,
             search_flush_timer: None,
+            text_wait_flush_timer: None,
             viewport_seq: 0,
             viewports: BTreeMap::new(),
             subscribers: BTreeMap::new(),
@@ -765,6 +768,9 @@ impl<V: VtEngine> SessionMachine<V> {
         if let Some(tid) = self.sync_hold.take() {
             self.timers.cancel(tid);
         }
+        if let Some(tid) = self.text_wait_flush_timer.take() {
+            self.timers.cancel(tid);
+        }
         self.sync_hold_started = None;
 
         self.begin_replay(keyframe, min_epoch, emit_status_events, effects)
@@ -870,7 +876,7 @@ impl<V: VtEngine> SessionMachine<V> {
                 }
                 VtEvent::ProgramStatus(update) => {
                     status_effects.clear();
-                    self.statuses.ingest_update(update, at_ms, &mut status_effects);
+                    self.statuses.ingest_update_deferred(update, at_ms, &mut status_effects);
                 }
                 VtEvent::Bell
                 | VtEvent::Clipboard { .. }
@@ -880,6 +886,8 @@ impl<V: VtEngine> SessionMachine<V> {
                 | VtEvent::DeviceResponse(_) => {}
             }
         }
+        status_effects.clear();
+        self.statuses.flush_descendant_apps(&mut status_effects);
         if !saw_epoch_event && self.vt.meta().epoch != before_epoch {
             self.marks.on_epoch_change();
         }
@@ -1018,6 +1026,15 @@ impl<V: VtEngine> SessionMachine<V> {
             }
         }
         self.waiters = kept;
+        self.cancel_orphaned_text_wait_flush();
+    }
+
+    fn cancel_orphaned_text_wait_flush(&mut self) {
+        if !self.waiters.iter().any(|w| matches!(w.condition, WaitCondition::Text(_)))
+            && let Some(tid) = self.text_wait_flush_timer.take()
+        {
+            self.timers.cancel(tid);
+        }
     }
 
     /// Registers a reactive, event-driven `Wait` request (zero polling).
@@ -1176,7 +1193,7 @@ impl<V: VtEngine> SessionMachine<V> {
                 }
                 VtEvent::ProgramStatus(update) => {
                     let mut status_effects = Vec::new();
-                    self.statuses.ingest_update(update, wall, &mut status_effects);
+                    self.statuses.ingest_update_deferred(update, wall, &mut status_effects);
                     self.apply_status_effects(status_effects, Some(&mut pending_verify), None, effects);
                 }
                 VtEvent::DeviceResponse(reply) => {
@@ -1184,6 +1201,9 @@ impl<V: VtEngine> SessionMachine<V> {
                 }
             }
         }
+        let mut deferred_status = Vec::new();
+        self.statuses.flush_descendant_apps(&mut deferred_status);
+        self.apply_status_effects(deferred_status, Some(&mut pending_verify), None, effects);
         if let Some(turn) = self.turn_events.take() {
             for msg in turn.into_messages() {
                 if self.admit_event_bytes(crate::broker::estimate_encoded_bytes(&msg), now) {
@@ -1238,12 +1258,42 @@ impl<V: VtEngine> SessionMachine<V> {
             }
         }
 
-        // Evaluate reactive WaitCondition::Text waiters over the enclosing logical lines (or full on epoch change).
-        if epoch_changed {
-            self.check_text_waiters(oldest_line, total_lines, true, effects);
-        } else if let Some((from, to)) = dirty_abs_range {
-            let (from, to) = self.expand_to_logical_lines(from, to, oldest_line, total_lines);
-            self.check_text_waiters(from, to, false, effects);
+        // Evaluate reactive WaitCondition::Text waiters with bounded row margins so a single
+        // giant soft-wrapped logical line or rapid epoch toggles cannot trigger O(scrollback) scans
+        // on every PTY read.
+        if let Some((max_needle_bytes, max_needle_newlines)) = self.text_waiter_bounds() {
+            let cols = u64::from(after_meta.size.cols.get()).max(1);
+            let wrap_margin = (max_needle_bytes as u64).saturating_mul(2).div_ceil(cols).saturating_add(1);
+            let total_margin = wrap_margin.saturating_add(max_needle_newlines);
+            if epoch_changed {
+                if total_lines.saturating_sub(oldest_line) > TEXT_SCAN_CHUNK_LINES {
+                    let active_from = after_meta.first_active_line.saturating_sub(total_margin).max(oldest_line);
+                    self.check_text_waiters(active_from, total_lines, false, effects);
+                    if self.text_waiter_bounds().is_some() && self.text_wait_flush_timer.is_none() {
+                        let tid =
+                            self.timers.schedule(now.saturating_add(SEARCH_COALESCE_MS), SessionTimer::TextWaitFlush);
+                        self.text_wait_flush_timer = Some(tid);
+                    }
+                } else {
+                    if let Some(tid) = self.text_wait_flush_timer.take() {
+                        self.timers.cancel(tid);
+                    }
+                    self.check_text_waiters(oldest_line, total_lines, true, effects);
+                }
+            } else if let Some((from, to)) = dirty_abs_range {
+                let (scan_from, scan_to) = if max_needle_newlines > 0 {
+                    // A multi-line needle can span soft-wrapped rows on BOTH sides of its hard
+                    // newlines, so expand directly by `wrap_margin + max_needle_newlines` rows.
+                    (
+                        from.saturating_sub(total_margin).max(oldest_line),
+                        to.saturating_add(total_margin).min(total_lines),
+                    )
+                } else {
+                    let (exp_from, exp_to) = self.expand_to_logical_lines(from, to, oldest_line, total_lines);
+                    (exp_from.max(from.saturating_sub(wrap_margin)), exp_to.min(to.saturating_add(wrap_margin)))
+                };
+                self.check_text_waiters(scan_from, scan_to, false, effects);
+            }
         }
 
         self.notify_views_dirty(effects);
@@ -1296,6 +1346,12 @@ impl<V: VtEngine> SessionMachine<V> {
         if let Some(tid) = self.sync_hold.take() {
             self.timers.cancel(tid);
         }
+        if let Some(tid) = self.text_wait_flush_timer.take() {
+            self.timers.cancel(tid);
+            // Flush any deferred epoch-change Text waiter scan before resolving waiters as Exited.
+            let meta = self.vt.meta();
+            self.check_text_waiters(meta.oldest_line(), meta.total_lines(), true, effects);
+        }
         self.sync_hold_started = None;
 
         let mut mark_effects = Vec::new();
@@ -1323,6 +1379,9 @@ impl<V: VtEngine> SessionMachine<V> {
         self.alive = false;
         self.pty_write_queue.clear();
         if let Some(tid) = self.sync_hold.take() {
+            self.timers.cancel(tid);
+        }
+        if let Some(tid) = self.text_wait_flush_timer.take() {
             self.timers.cancel(tid);
         }
         self.sync_hold_started = None;
@@ -1365,7 +1424,24 @@ impl<V: VtEngine> SessionMachine<V> {
                         self.flush_searches(effects);
                     }
                 }
+                SessionTimer::TextWaitFlush => {
+                    if self.text_wait_flush_timer == Some(tid) {
+                        self.text_wait_flush_timer = None;
+                        let meta = self.vt.meta();
+                        self.check_text_waiters(meta.oldest_line(), meta.total_lines(), true, effects);
+                    }
+                }
                 SessionTimer::WaitTimeout => {
+                    // Flush any deferred epoch-change Text waiter scan before declaring a Text
+                    // waiter timed out (handles both earlier WaitTimeout deadlines and same-tick
+                    // ties where WaitTimeout has a lower TimerId than TextWaitFlush).
+                    if self.waiters.iter().any(|w| w.timer == tid && matches!(w.condition, WaitCondition::Text(_)))
+                        && let Some(flush_tid) = self.text_wait_flush_timer.take()
+                    {
+                        self.timers.cancel(flush_tid);
+                        let meta = self.vt.meta();
+                        self.check_text_waiters(meta.oldest_line(), meta.total_lines(), true, effects);
+                    }
                     if let Some(pos) = self.waiters.iter().position(|w| w.timer == tid) {
                         let w = self.waiters.remove(pos);
                         effects.push(SessionEffect::Send {
@@ -1376,6 +1452,7 @@ impl<V: VtEngine> SessionMachine<V> {
                             priority: OutboundPriority::Control,
                             msg: BrokerMsg::Waited { outcome: WaitOutcome::Timeout },
                         });
+                        self.cancel_orphaned_text_wait_flush();
                     }
                 }
             }
@@ -2273,9 +2350,24 @@ impl<V: VtEngine> SessionMachine<V> {
         }
     }
 
+    fn text_waiter_bounds(&self) -> Option<(usize, u64)> {
+        let mut any = false;
+        let mut max_bytes = 0usize;
+        let mut max_newlines = 0u64;
+        for w in &self.waiters {
+            if let WaitCondition::Text(needle) = &w.condition {
+                any = true;
+                max_bytes = max_bytes.max(needle.len());
+                let newlines = needle.as_bytes().iter().filter(|&&b| b == b'\n').count() as u64;
+                max_newlines = max_newlines.max(newlines);
+            }
+        }
+        any.then_some((max_bytes, max_newlines))
+    }
+
     /// Wakes the `Text` waiters whose text is in lines `[from_line, to_line)`. A `whole` terminal
-    /// (after an epoch change) is searched per waiter; lines a feed changed are read once and every
-    /// waiter's text is looked for in them, so the cost follows what changed, not the terminal.
+    /// with a single single-line waiter uses `vt.search_lines`; multiple waiters, multi-line
+    /// needles, or incremental dirty ranges read each line once for all waiters together.
     fn check_text_waiters(&mut self, from_line: u64, to_line: u64, whole: bool, effects: &mut Vec<SessionEffect>) {
         let needles: Vec<&str> = self
             .waiters
@@ -2288,8 +2380,8 @@ impl<V: VtEngine> SessionMachine<V> {
         if needles.is_empty() {
             return;
         }
-        let found: Vec<bool> = if whole {
-            needles.iter().map(|needle| text_matches_in_range(&self.vt, from_line, to_line, needle)).collect()
+        let found: Vec<bool> = if whole && needles.len() == 1 {
+            vec![text_matches_in_range(&self.vt, from_line, to_line, needles[0])]
         } else {
             needles_in_lines(&self.vt, from_line, to_line, &needles, TEXT_SCAN_CHUNK_LINES)
         };
@@ -2312,6 +2404,11 @@ impl<V: VtEngine> SessionMachine<V> {
             }
         }
         self.waiters = kept;
+        if self.text_waiter_bounds().is_none()
+            && let Some(tid) = self.text_wait_flush_timer.take()
+        {
+            self.timers.cancel(tid);
+        }
     }
 
     fn wake_waiters(&mut self, predicate: impl Fn(&WaitCondition) -> bool, effects: &mut Vec<SessionEffect>) {
@@ -2424,6 +2521,9 @@ pub(crate) fn text_matches_in_range_chunked<V: VtEngine>(
 ) -> bool {
     if needle.is_empty() || from_line >= to_line {
         return false;
+    }
+    if needle.contains('\n') {
+        return needles_in_lines(vt, from_line, to_line, &[needle], chunk_lines)[0];
     }
     let mut found = Vec::new();
     let truncated = vt.search_lines(from_line, to_line, needle, true, 1, &mut found);

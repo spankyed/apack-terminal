@@ -14,9 +14,9 @@ use crate::{KITTY_TRANSFER_MAX_BYTES, MAX_FEED_SLICE_BYTES, MAX_IMAGE_PLACEMENTS
 
 use super::ffi_queries::{
     copy_kitty_pixels, handle_at_ground, hash_viewport_row, placement_counts, placement_total, query_alt_screen,
-    query_graphics, query_image_generation, query_images_generation, query_mouse_tracking, query_palette_overrides,
-    query_scrollback_rows, read_placement_u32, read_u16, track_active_top, tracked_screen_row,
-    viewport_row_has_placeholder,
+    query_graphics, query_image_generation, query_image_generation_by_id, query_images_generation,
+    query_mouse_tracking, query_palette_overrides, query_scrollback_rows, read_placement_u32, read_u16,
+    track_active_top, tracked_screen_row, viewport_row_has_placeholder,
 };
 use super::vt_impl::coalesce_feed_events;
 use super::{ApcState, GhosttyEngine, NamedImageProbe};
@@ -26,6 +26,11 @@ const BRACKETED_PASTE_MODE: u16 = 2004;
 
 /// A Kitty image as the cache keys it: `(image_id, image_generation)`.
 type ImageKey = (u32, u64);
+
+/// Silent `q=2` APC prefix prepended before a [`NamedImageProbe`] to abandon any in-flight `m=1`
+/// direct transfer so it cannot hijack the probe's `AA==` payload (shared with WAL recording so
+/// live VT and replay stay bit-for-bit identical).
+pub const NAMED_PROBE_ABANDON: &[u8] = b"Ga=t,t=116,q=2\x1b\\\x1b_";
 
 impl GhosttyEngine {
     pub(super) fn update_scroll_and_screen(
@@ -599,6 +604,13 @@ impl GhosttyEngine {
                 }
             }
         }
+        // L1: abandon any in-flight `m=1` direct transfer before non-query probes so the probe's
+        // `AA==` payload cannot be absorbed into an unrelated chunked transfer. Queries (`a=q`)
+        // must never abort an in-flight `m=1` transfer.
+        if !probe.is_query() {
+            let _ = self.feed_inner(NAMED_PROBE_ABANDON, false, &mut Vec::new());
+        }
+
         let enabled = true;
         let ptr = (&raw const enabled).cast::<std::ffi::c_void>();
         // SAFETY: `self.handle` is live for `&mut self`; `DisableNamedMediums` restores `false` on exit.
@@ -623,26 +635,92 @@ impl GhosttyEngine {
         self.feed_paced(bytes, stop_on_apc, events, &mut |_| MAX_FEED_SLICE_BYTES)
     }
 
-    /// Follows the Kitty transfers in flight ([`super::KittyTransfers`]) after a write: a full
-    /// reset ends both screens' transfers, a final transmit (`a=t`/`a=T`, `m=0`) that advances the
-    /// Kitty storage generation ends that screen's transfer (including smaller or same-size
-    /// overwrites, while ignoring `a=d` deletes and `a=p` placements), and a transfer past
-    /// [`KITTY_TRANSFER_MAX_BYTES`] is ended at ground with an empty final chunk, which makes the
-    /// library release its buffer.
-    fn track_kitty_transfers(&mut self, completed_transmit: Option<usize>) {
+    /// Follows the Kitty transfers and stored-image counts in flight ([`super::KittyTransfers`])
+    /// after a write: a full reset ends both screens' transfers and stored images, a final
+    /// transmit (`a=t`/`a=T`/`a=f`, `m=0`) that advances the screen's Kitty storage generation
+    /// ends that screen's transfer and records the stored image deterministically per screen, and a
+    /// transfer past [`KITTY_TRANSFER_MAX_BYTES`] is ended at ground with an empty final chunk.
+    pub(super) fn track_kitty_transfers(&mut self, completed_cmd: Option<(usize, super::KittyCmdOutcome)>) {
         if self.callbacks.with_mut(|cb| std::mem::take(&mut cb.full_reset)) {
             self.kitty.bytes = [0, 0];
             self.kitty.abort_pending = [false; 2];
-        }
-        let generation = query_images_generation(self.handle);
-        if generation != self.kitty.generation {
-            self.kitty.generation = generation;
-            if let Some(screen) = completed_transmit {
-                self.kitty.bytes[screen] = 0;
-                self.kitty.abort_pending[screen] = false;
-            }
+            self.kitty.in_chunked_transmit = [false; 2];
+            self.kitty.active_transmit_id = [0, 0];
+            self.stored_image_gens = [std::collections::HashMap::new(), std::collections::HashMap::new()];
+            self.stored_images_auto = [0, 0];
         }
         let screen = usize::from(self.alt_screen);
+        let mut final_transmit = None;
+        let mut refused_cmd = false;
+        match completed_cmd {
+            Some((cmd_screen, super::KittyCmdOutcome::MoreTransmit { id, is_frame })) => {
+                // Only the opening `m=1` chunk defines `a=` and `i=` in Kitty protocol; ignore
+                // spoofed `i=` on continuation chunks, and never let `a=f` alias an explicit ID.
+                if !self.kitty.in_chunked_transmit[cmd_screen] {
+                    self.kitty.in_chunked_transmit[cmd_screen] = true;
+                    self.kitty.active_transmit_id[cmd_screen] = if is_frame { 0 } else { id };
+                }
+            }
+            Some((cmd_screen, super::KittyCmdOutcome::FinalTransmit { id, is_frame })) => {
+                // Always consume and reset in-flight `m=1` metadata on ANY `m=0` command (even if
+                // `libghostty-vt` rejects the transfer without advancing `images_generation`) so a
+                // failed `m=0` or `NAMED_PROBE_ABANDON` can never leak a stale `i=` onto a later
+                // auto-assigned `a=t` commit (`H1`). Explicit single-chunk `a=f` frames always
+                // resolve to `0` (`stored_images_auto`) even if `in_chunked_transmit` was poisoned.
+                let eff_id = if is_frame {
+                    0
+                } else if self.kitty.in_chunked_transmit[cmd_screen] {
+                    self.kitty.active_transmit_id[cmd_screen]
+                } else {
+                    id
+                };
+                self.kitty.in_chunked_transmit[cmd_screen] = false;
+                self.kitty.active_transmit_id[cmd_screen] = 0;
+                final_transmit = Some((cmd_screen, eff_id));
+            }
+            Some((cmd_screen, super::KittyCmdOutcome::Delete)) => {
+                // `libghostty-vt` unconditionally aborts `storage.loading` on valid `a=d` commands;
+                // clear chunked-transmit ID tracking (fail-closed if `a=d` was malformed) while
+                // keeping `kitty.bytes` monotonic until a real commit or internal abort/delete so
+                // malformed `a=d` cannot reset `KITTY_TRANSFER_MAX_BYTES`.
+                self.kitty.in_chunked_transmit[cmd_screen] = false;
+                self.kitty.active_transmit_id[cmd_screen] = 0;
+            }
+            Some((_, super::KittyCmdOutcome::Refused)) => {
+                refused_cmd = true;
+            }
+            Some((_, super::KittyCmdOutcome::Other)) | None => {}
+        }
+        let prev_gen = self.kitty.generation[screen];
+        let generation = query_images_generation(self.handle);
+        if generation != prev_gen {
+            self.kitty.generation[screen] = generation;
+            match final_transmit {
+                Some((cmd_screen, eff_id)) => {
+                    self.kitty.bytes[cmd_screen] = 0;
+                    self.kitty.abort_pending[cmd_screen] = false;
+                    // Ground-truth explicit `i=` deduplication against `libghostty-vt`'s
+                    // `KittyGraphicsImageData::GENERATION` (`H1`): only deduplicate when `eff_id`
+                    // actually exists AND its generation was bumped by THIS commit (`img_gen > prev_gen`,
+                    // preventing prior `a=a` animation mutations from disguising an auto-assigned image
+                    // behind a poisoned `active_transmit_id`).
+                    let dedup_gen = (eff_id != 0).then(|| query_image_generation_by_id(self.handle, eff_id)).flatten();
+                    if let Some(img_gen) = dedup_gen
+                        && img_gen > prev_gen
+                        && self.stored_image_gens[cmd_screen].get(&eff_id).copied().flatten() != Some(img_gen)
+                    {
+                        self.stored_image_gens[cmd_screen].insert(eff_id, Some(img_gen));
+                    } else {
+                        self.stored_images_auto[cmd_screen] = self.stored_images_auto[cmd_screen].saturating_add(1);
+                    }
+                }
+                None if refused_cmd => {
+                    // Fail closed if any header `KittyCmd` refused still committed in `libghostty-vt`.
+                    self.stored_images_auto[screen] = self.stored_images_auto[screen].saturating_add(1);
+                }
+                None => {}
+            }
+        }
         if self.kitty.abort_pending[screen] && handle_at_ground(self.handle) {
             let end = b"\x1b_Gm=0,q=2;\x1b\\";
             // SAFETY: `self.handle` is live for `&mut self` and the parser is at ground, so this
@@ -652,31 +730,83 @@ impl GhosttyEngine {
             self.callbacks.with_mut(|cb| cb.events.clear());
             self.kitty.bytes[screen] = 0;
             self.kitty.abort_pending[screen] = false;
+            self.kitty.in_chunked_transmit[screen] = false;
+            self.kitty.active_transmit_id[screen] = 0;
             self.kitty.aborted = self.kitty.aborted.saturating_add(1);
+            self.kitty.generation[screen] = query_images_generation(self.handle);
         }
     }
 
-    /// Keeps the active screen's Kitty placements within [`MAX_IMAGE_PLACEMENTS`], read from the
-    /// library's own storage after each slice: past it, the placements of the image with the most
-    /// are deleted (a Kitty delete command written at ground), then the next most, until under it.
-    /// Off ground the deletion waits for the next slice, which stops at ground or the next APC start.
+    /// Keeps the active screen's Kitty placements within [`MAX_IMAGE_PLACEMENTS`] and prunes
+    /// stored images deterministically per screen when unplaced `a=t`/`a=f` floods exceed
+    /// `max_stored_images` (`H1`), while amortizing `placement_total` scans (`M1`).
     fn enforce_placement_cap(&mut self) {
         if !self.allow_images {
             return;
         }
         let screen = usize::from(self.alt_screen);
+        let stored_over_cap = self.stored_images_total(screen) > self.max_stored_images;
         let generation = query_images_generation(self.handle);
-        if !self.placement_cap_pending[screen] && generation == self.placement_cap_gen {
+        if !stored_over_cap && !self.placement_cap_pending[screen] && generation == self.placement_cap_gen[screen] {
             return;
         }
-        self.placement_cap_gen = generation;
+        self.placement_cap_gen[screen] = generation;
+
+        // H1: unplaced 1×1 `a=t` / `a=f` floods never raise `placement_total`, yet millions of
+        // tiny images can exhaust `LIVE_TERMINAL_MAX_BYTES` while pixel storage stays << 64 MiB.
+        // Prune deterministically per screen once tracked stored images exceed `max_stored_images`.
+        if stored_over_cap {
+            if !handle_at_ground(self.handle) {
+                self.placement_cap_pending[screen] = true;
+                return;
+            }
+            let delete_all = b"\x1b_Ga=d,d=R,x=1,y=4294967295,q=2\x1b\\";
+            // SAFETY: `self.handle` is live for `&mut self` and the parser is at ground.
+            unsafe { sys::ghostty_terminal_vt_write(self.handle, delete_all.as_ptr(), delete_all.len()) };
+            self.callbacks.with_mut(|cb| cb.events.clear());
+            self.kitty.in_chunked_transmit[screen] = false;
+            self.kitty.active_transmit_id[screen] = 0;
+            self.kitty.bytes[screen] = 0;
+            self.kitty.abort_pending[screen] = false;
+            self.stored_image_gens[screen].clear();
+            self.stored_images_auto[screen] = 0;
+            self.placement_cap_pending[screen] = false;
+            self.placement_check_budget[screen] = 0;
+            self.placement_near_cap_scans[screen] = 0;
+            let next_gen = query_images_generation(self.handle);
+            self.placement_cap_gen[screen] = next_gen;
+            self.kitty.generation[screen] = next_gen;
+            return;
+        }
+
+        // M1: skip scanning `placement_total` while we still have guaranteed headroom below the cap.
+        if !self.placement_cap_pending[screen] && self.placement_check_budget[screen] > 0 {
+            self.placement_check_budget[screen] -= 1;
+            return;
+        }
+
         // Counted first without reading any placement: under the cap, as almost always, that is all.
+        #[cfg(test)]
+        self.placement_total_scans.set(self.placement_total_scans.get().saturating_add(1));
         let Some(total) = placement_total(self.handle) else {
             return;
         };
+        const NEAR_CAP_MARGIN: usize = 256;
+        const MAX_NEAR_CAP_SCANS: u8 = 4;
         if total <= MAX_IMAGE_PLACEMENTS {
-            self.placement_cap_pending[screen] = false;
-            return;
+            if total > MAX_IMAGE_PLACEMENTS - NEAR_CAP_MARGIN {
+                self.placement_near_cap_scans[screen] = self.placement_near_cap_scans[screen].saturating_add(1);
+                if self.placement_near_cap_scans[screen] < MAX_NEAR_CAP_SCANS {
+                    self.placement_cap_pending[screen] = false;
+                    self.placement_check_budget[screen] = (MAX_IMAGE_PLACEMENTS - total) as u16;
+                    return;
+                }
+            } else {
+                self.placement_near_cap_scans[screen] = 0;
+                self.placement_cap_pending[screen] = false;
+                self.placement_check_budget[screen] = (MAX_IMAGE_PLACEMENTS - total) as u16;
+                return;
+            }
         }
         if !handle_at_ground(self.handle) {
             self.placement_cap_pending[screen] = true;
@@ -691,20 +821,34 @@ impl GhosttyEngine {
         let target = MAX_IMAGE_PLACEMENTS * 3 / 4;
         let mut by_count: Vec<(u32, usize)> = counts.into_iter().collect();
         by_count.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let mut deleted_any = false;
         for (image_id, placements) in by_count {
             if total <= target {
                 break;
             }
-            let delete = format!("\x1b_Ga=d,d=i,i={image_id},q=2\x1b\\");
+            // H1: uppercase `d=I` frees unreferenced stored image data along with its placements.
+            let delete = format!("\x1b_Ga=d,d=I,i={image_id},q=2\x1b\\");
             // SAFETY: `self.handle` is live for `&mut self` and the parser is at ground, so this
             // whole command is parsed on its own and cannot split a sequence from the PTY.
             unsafe { sys::ghostty_terminal_vt_write(self.handle, delete.as_ptr(), delete.len()) };
+            deleted_any = true;
+            self.stored_image_gens[screen].remove(&image_id);
             total = total.saturating_sub(placements);
+        }
+        if deleted_any {
+            self.kitty.in_chunked_transmit[screen] = false;
+            self.kitty.active_transmit_id[screen] = 0;
+            self.kitty.bytes[screen] = 0;
+            self.kitty.abort_pending[screen] = false;
         }
         // Nothing a delete raises is the program's: drop it.
         self.callbacks.with_mut(|cb| cb.events.clear());
         self.placement_cap_pending[screen] = false;
-        self.placement_cap_gen = query_images_generation(self.handle);
+        self.placement_near_cap_scans[screen] = 0;
+        self.placement_check_budget[screen] = MAX_IMAGE_PLACEMENTS.saturating_sub(total) as u16;
+        let next_gen = query_images_generation(self.handle);
+        self.placement_cap_gen[screen] = next_gen;
+        self.kitty.generation[screen] = next_gen;
     }
 
     /// Runs pending Kitty placement deletions / chunked-transfer aborts when a hostile stream chains
@@ -829,15 +973,17 @@ impl GhosttyEngine {
             let hit_apc_start = res == sys::Result::SUCCESS && (stop.reached & sys::TerminalBoundary::APC_START) != 0;
             // `libghostty-vt` maps `_`/`0x9f` (APC), `X`/`0x98` (SOS), and `^`/`0x9e` (PM) all to
             // the same `apc_string` handler and executes Kitty commands inside all three.
-            let completed_transmit = if hit_apc_start {
+            let completed_cmd = if hit_apc_start {
                 self.kitty.apc = ApcState::Opened;
                 None
             } else if res == sys::Result::SUCCESS {
                 // `boundaries` only requests `OSC_END`, `APC_START`, `APC_END`, and `GROUND`:
-                // every non-`APC_START` stop leaves the parser outside any APC string (including
-                // `APC_END | GROUND` on `CAN`/`0x9C`).
+                // every non-`APC_START` stop leaves the parser outside any APC string. Only true
+                // APC execution terminators (`0x1b` ESC or `0x9c` 8-bit ST) execute the command in
+                // `libghostty-vt`; `CAN (0x18)` / `SUB (0x1a)` / other C1 drops abort without executing.
                 self.kitty.apc = ApcState::Outside;
-                (region == ApcState::Kitty && self.kitty.cmd.is_final_transmit()).then_some(screen)
+                (region == ApcState::Kitty && matches!(stop.byte, 0x1b | 0x9c))
+                    .then(|| (screen, self.kitty.cmd.outcome()))
             } else {
                 None
             };
@@ -873,8 +1019,8 @@ impl GhosttyEngine {
             raw_events.extend(post_events);
 
             entered_apc = stop_on_apc && hit_apc_start && matches!(stop.byte, b'_' | 0x9f);
+            self.track_kitty_transfers(completed_cmd);
             self.enforce_placement_cap();
-            self.track_kitty_transfers(completed_transmit);
             if hit_apc_start {
                 let cur_screen = usize::from(self.alt_screen);
                 if self.placement_cap_pending[cur_screen] || self.kitty.abort_pending[cur_screen] {

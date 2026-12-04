@@ -37,6 +37,21 @@ pub struct QueueOverflow;
 /// framing overhead, `OutputDropped`/`Throttled` notices, or control replies.
 pub const RAW_PENDING_BUDGET_HEADROOM: usize = 262_144;
 
+/// Worst-case per-chunk wire framing overhead for a `BrokerMsg::Output` frame (`FRAME_HEADER_LEN`
+/// + 1-byte tag + up to 3-byte varint length for `<= 64 KiB` chunks).
+pub const RAW_CHUNK_OVERHEAD_BYTES: usize = apack_proto::FRAME_HEADER_LEN + 4;
+
+/// Computes the conservative [`MemoryBudget`] charge for `raw_bytes` queued in `pending_utf8`,
+/// including the wire framing overhead of every chunk emitted when drained or flushed.
+pub(crate) fn pending_budget_bytes(raw_bytes: usize, max_chunk_bytes: usize) -> usize {
+    if raw_bytes == 0 {
+        return 0;
+    }
+    let min_full_chunk = max_chunk_bytes.saturating_sub(3).max(1);
+    let max_chunks = raw_bytes.div_ceil(min_full_chunk);
+    raw_bytes.saturating_add(max_chunks.saturating_mul(RAW_CHUNK_OVERHEAD_BYTES))
+}
+
 /// Single per-connection hard byte budget shared by [`OutboundQueue`] tiers and all attached
 /// streams' [`RawOutputFlow`] pending UTF-8 buffers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -261,6 +276,7 @@ pub struct RawOutputFlow {
     utf8_tail: [u8; 3],
     utf8_tail_len: usize,
     pending_utf8: Vec<u8>,
+    pending_budget_charged: usize,
     throttled_since: Option<TimestampMs>,
     total_throttled_us: u64,
 }
@@ -287,6 +303,7 @@ impl RawOutputFlow {
             utf8_tail: [0; 3],
             utf8_tail_len: 0,
             pending_utf8: Vec::new(),
+            pending_budget_charged: 0,
             throttled_since: None,
             total_throttled_us: 0,
         }
@@ -317,24 +334,21 @@ impl RawOutputFlow {
         self.pending_utf8.len()
     }
 
-    /// Releases all buffered `pending_utf8` bytes back to `budget` (called on detach/close).
+    /// Releases all buffered `pending_utf8` bytes (and reserved framing overhead) back to `budget`.
     pub fn clear_pending(&mut self, budget: &mut MemoryBudget) {
-        let len = self.pending_utf8.len();
-        if len != 0 {
-            self.pending_utf8.clear();
-            budget.release(len);
-        }
+        self.pending_utf8.clear();
+        self.sync_pending_budget(budget);
     }
 
     /// Flushes all buffered `pending_utf8` bytes (and any incomplete trailing UTF-8 sequence as
     /// U+FFFD) into `max_chunk_bytes`-bounded UTF-8 chunks when the session exits, releasing the
-    /// pending bytes from `budget` so the caller can enqueue them strictly before `StreamClosed`.
+    /// pending bytes (and reserved framing overhead) from `budget` so the caller can enqueue them
+    /// strictly before `StreamClosed`.
     pub fn flush_on_exit(&mut self, budget: &mut MemoryBudget) -> Vec<String> {
         let mut chunks = Vec::new();
-        let pending_len = self.pending_utf8.len();
-        if pending_len != 0 {
+        if !self.pending_utf8.is_empty() {
             let buffered = core::mem::take(&mut self.pending_utf8);
-            budget.release(pending_len);
+            self.sync_pending_budget(budget);
             let text = String::from_utf8(buffered).unwrap_or_default();
             let mut offset = 0usize;
             while offset < text.len() {
@@ -407,11 +421,20 @@ impl RawOutputFlow {
             }
             let rest = &decoded[offset..];
             let stream_room = self.max_pending_bytes.saturating_sub(self.pending_utf8.len());
-            let room = stream_room.min(budget.pending_raw_room().saturating_sub(offset));
+            let emitted_wire = offset.saturating_add(delta.emit_chunks.len().saturating_mul(RAW_CHUNK_OVERHEAD_BYTES));
+            let avail_budget = budget.pending_raw_room().saturating_sub(emitted_wire);
+            let target_charge = self.pending_budget_charged.saturating_add(avail_budget);
+            let min_full_chunk = self.max_chunk_bytes.saturating_sub(3).max(1);
+            let block_cost = min_full_chunk.saturating_add(RAW_CHUNK_OVERHEAD_BYTES);
+            let full_blocks = target_charge / block_cost;
+            let rem = target_charge % block_cost;
+            let max_total_raw =
+                full_blocks.saturating_mul(min_full_chunk).saturating_add(rem.saturating_sub(RAW_CHUNK_OVERHEAD_BYTES));
+            let room = stream_room.min(max_total_raw.saturating_sub(self.pending_utf8.len()));
             let keep = floor_char_boundary(rest, room);
             if keep != 0 {
                 self.pending_utf8.extend_from_slice(&rest.as_bytes()[..keep]);
-                budget.reserve(keep).expect("keep <= budget.pending_raw_room() <= budget.remaining_bytes()");
+                self.sync_pending_budget(budget);
             }
             delta.dropped_bytes = (rest.len() - keep) as u64;
             if (!self.pending_utf8.is_empty() || self.credit_bytes == 0) && self.throttled_since.is_none() {
@@ -430,13 +453,27 @@ impl RawOutputFlow {
         delta
     }
 
+    fn sync_pending_budget(&mut self, budget: &mut MemoryBudget) {
+        let next = pending_budget_bytes(self.pending_utf8.len(), self.max_chunk_bytes);
+        match next.cmp(&self.pending_budget_charged) {
+            core::cmp::Ordering::Less => budget.release(self.pending_budget_charged - next),
+            core::cmp::Ordering::Greater => {
+                budget
+                    .reserve(next - self.pending_budget_charged)
+                    .expect("pending_budget_bytes delta pre-checked against budget");
+            }
+            core::cmp::Ordering::Equal => {}
+        }
+        self.pending_budget_charged = next;
+    }
+
     fn drain_pending_chunks(&mut self, out: &mut Vec<String>, budget: &mut MemoryBudget) {
         while !self.pending_utf8.is_empty() && self.credit_bytes > 0 {
             let text = core::str::from_utf8(&self.pending_utf8).expect("pending_utf8 always holds valid UTF-8");
             let take = take_chunk_len(&mut self.credit_bytes, &mut self.credit_debt, self.max_chunk_bytes, text).get();
             out.push(String::from(&text[..take]));
             self.pending_utf8.drain(..take);
-            budget.release(take);
+            self.sync_pending_budget(budget);
         }
     }
 

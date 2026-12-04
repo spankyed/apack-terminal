@@ -269,8 +269,12 @@ pub(crate) struct LiveSession {
     pending_wal_rollover: bool,
     /// Last `VtGenerations::images` observed when syncing image blobs to `wal`.
     wal_images_gen: u64,
-    /// Content hashes already persisted to `<record_dir>/blobs/` during this session.
-    wal_written_blobs: HashSet<BlobHash>,
+    /// Content hashes persisted (or queued for persistence) to `<record_dir>/blobs/` during this
+    /// session, mapped to the `WalHandle::blob_write_seq()` at enqueue (`0` = permanently skipped).
+    wal_written_blobs: HashMap<BlobHash, u64>,
+    /// Set when `sync_wal_image_blobs_with` saw transient WAL backlog backpressure so it retries
+    /// on subsequent turns even if `cur_gen == wal_images_gen` and `headroom_freed` was consumed.
+    wal_blob_retry_needed: bool,
     rewind_reader: Option<WalReader>,
     rewind_at_ms: u64,
     last_activity: Instant,
@@ -299,6 +303,8 @@ pub(crate) struct LiveSession {
     pending_image_tail: Vec<u8>,
     /// Cached natural exit status deferred until any in-flight `pending_image` finishes.
     reaped_exit: Option<(Option<i32>, Option<String>)>,
+    /// `true` once post-exit tail PTY bytes have been drained and the PTY master closed (`B3`).
+    tail_drained: bool,
     /// Post-exit ConPTY drain window (`ChildExited -> DrainingConPtyToEof(deadline)` on Windows).
     pub(crate) exit_drain: Option<ExitDrainState>,
     /// Per registered `Wait` (by connection and request), FIFO queue of holds released with each
@@ -415,9 +421,13 @@ impl LiveSession {
     }
 
     /// `true` when the session's PTY may be read in `turn`: its reads are not paused, it has VT budget
-    /// left in `turn`, and nothing it read earlier still waits to be fed.
+    /// left in `turn`, nothing it read earlier still waits to be fed, and its leader has not exited.
     pub(crate) fn may_read_pty(&self, turn: u64) -> bool {
-        !self.is_pty_paused() && self.vt_backlog.is_empty() && !self.vt_budget.exhausted(turn)
+        !self.is_pty_paused()
+            && self.vt_backlog.is_empty()
+            && !self.vt_budget.exhausted(turn)
+            && self.reaped_exit.is_none()
+            && !self.tail_drained
     }
 
     /// `true` while the session is tearing down or draining final output after child exit.
@@ -618,10 +628,13 @@ impl ShardRunner {
                 sess.is_draining_exit()
                     || (sess.pending_image_feed.is_none()
                         && sess.machine.vt().at_ground()
-                        && sess
-                            .wal
-                            .as_ref()
-                            .is_some_and(|w| !w.is_failed() && (sess.pending_wal_rollover || w.rollover_needed()))),
+                        && sess.wal.as_ref().is_some_and(|w| {
+                            !w.is_failed()
+                                && (sess.pending_wal_rollover
+                                    || w.rollover_needed()
+                                    || w.has_live_blob_headroom_freed()
+                                    || sess.wal_blob_retry_needed)
+                        })),
                 sess.is_pty_paused(),
                 pty_eof,
                 sess.compressed_idle,
@@ -772,8 +785,20 @@ impl ShardRunner {
             ShardCmd::StreamMsg { session_id, conn, stream_id, attachment_id, req_id, msg } => {
                 let mut effects = Vec::new();
                 if let Some(sess) = self.sessions.get_mut(&session_id) {
-                    sess.machine.handle_stream_msg((conn, stream_id), attachment_id, req_id, msg, &mut effects);
-                    self.apply_effects_with_permit(session_id, effects, permit);
+                    if sess.rewound && is_mutating_stream_msg(&msg) {
+                        self.send_stream_error(
+                            conn,
+                            stream_id.as_stream_id(),
+                            Some(attachment_id),
+                            req_id,
+                            ErrorCode::Malformed,
+                            "rewound session is read-only",
+                            permit,
+                        );
+                    } else {
+                        sess.machine.handle_stream_msg((conn, stream_id), attachment_id, req_id, msg, &mut effects);
+                        self.apply_effects_with_permit(session_id, effects, permit);
+                    }
                 } else {
                     self.send_stream_error(
                         conn,
@@ -1037,4 +1062,23 @@ impl ShardRunner {
             permit,
         });
     }
+}
+
+/// Returns `true` for session-stream messages that mutate a live session or write to its PTY and
+/// must therefore be rejected on read-only rewound recordings (`M6`).
+pub(crate) fn is_mutating_stream_msg(msg: &apack_proto::messages::ClientMsg) -> bool {
+    use apack_proto::messages::ClientMsg;
+    matches!(
+        msg,
+        ClientMsg::ExplicitResize { .. }
+            | ClientMsg::Key(_)
+            | ClientMsg::Text { .. }
+            | ClientMsg::Pointer(_)
+            | ClientMsg::Focus { .. }
+            | ClientMsg::Paste { .. }
+            | ClientMsg::Write { .. }
+            | ClientMsg::SetCursorDefaults { .. }
+            | ClientMsg::Pause
+            | ClientMsg::Resume
+    )
 }

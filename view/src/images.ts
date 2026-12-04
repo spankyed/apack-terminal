@@ -31,6 +31,8 @@ const DEFAULT_MAX_BYTES = 64 * 1024 * 1024
 const MAX_FAILED_PER_SOURCE = 1024
 const MAX_DROPPED_FOR_SPACE = 4096
 const MAX_CONCURRENT_DECODES = 4
+const MAX_CONCURRENT_FETCHES = 8
+const MAX_PENDING_FETCHES = 64
 
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
 const IHDR = [0x49, 0x48, 0x44, 0x52]
@@ -82,6 +84,13 @@ export class ImageCache {
   private usedBytes = 0
   private activeDecodes = 0
   private readonly decodeWaiters: Array<() => void> = []
+  private activeFetches = 0
+  private readonly fetchWaiters: Array<{
+    readonly key: string
+    readonly source: TerminalSource
+    readonly wake: (granted: boolean) => void
+  }> = []
+  private readonly overflowCallbacks = new Set<() => void>()
   private disposed = false
 
   constructor(options: ImageCacheOptions = {}) {
@@ -127,6 +136,72 @@ export class ImageCache {
     this.droppedForSpace.add(key)
     if (this.droppedForSpace.size > MAX_DROPPED_FOR_SPACE) {
       this.droppedForSpace.delete(this.droppedForSpace.values().next().value!)
+    }
+  }
+
+  private wakeNextFetchWaiter(): void {
+    if (this.fetchWaiters.length === 0) return
+    // Prioritize visible placements ahead of nearby prefetches so a frame with many images
+    // always loads what is on screen first (`H6`).
+    let pick = -1
+    for (let i = 0; i < this.fetchWaiters.length; i += 1) {
+      const w = this.wantOf(this.fetchWaiters[i]!.key)
+      if (w === 'visible') {
+        pick = i
+        break
+      }
+      if (w === 'nearby' && pick === -1) pick = i
+    }
+    if (pick === -1) pick = 0
+    const next = this.fetchWaiters.splice(pick, 1)[0]!
+    next.wake(true)
+  }
+
+  private async acquireFetchSlot(source: TerminalSource, key: string): Promise<boolean> {
+    if (this.disposed) return false
+    if (this.activeFetches < MAX_CONCURRENT_FETCHES) {
+      this.activeFetches += 1
+      return true
+    }
+    // Slot ownership transfers atomically from `releaseFetchSlot()` when `granted === true`:
+    // never re-check `activeFetches` or re-push onto `fetchWaiters` (prevents synchronous slot
+    // stealing / priority inversion and unbounded `fetchWaiters` growth past `MAX_PENDING_FETCHES`).
+    const granted = await new Promise<boolean>((resolve) => {
+      this.fetchWaiters.push({ key, source, wake: resolve })
+    })
+    if (!granted) return false
+    if (this.disposed) {
+      this.activeFetches = Math.max(0, this.activeFetches - 1)
+      return false
+    }
+    return true
+  }
+
+  private releaseFetchSlot(): void {
+    if (this.fetchWaiters.length > 0 && !this.disposed) {
+      // Transfer the held slot atomically to the highest-priority waiter (activeFetches unchanged).
+      this.wakeNextFetchWaiter()
+      return
+    }
+    this.activeFetches = Math.max(0, this.activeFetches - 1)
+    // Flush shed overflow callbacks as soon as the waiter queue drains and ANY fetch slot opens
+    // (not only when `activeFetches === 0`, preventing starvation while a slow fetch stays active).
+    if (
+      this.fetchWaiters.length === 0
+      && this.activeFetches < MAX_CONCURRENT_FETCHES
+      && !this.disposed
+      && this.overflowCallbacks.size > 0
+    ) {
+      const callbacks = [...this.overflowCallbacks]
+      this.overflowCallbacks.clear()
+      for (const cb of callbacks) {
+        if (this.disposed) break
+        try {
+          cb()
+        } catch {
+          // Isolate callback failures so sibling views still repaint and retry shed images.
+        }
+      }
     }
   }
 
@@ -239,64 +314,110 @@ export class ImageCache {
       if (onReady) sourceCallbacks.get(key)?.add(onReady)
       return existing
     }
+    if (this.activeFetches >= MAX_CONCURRENT_FETCHES && this.fetchWaiters.length >= MAX_PENDING_FETCHES) {
+      let preempted = false
+      if (this.wantOf(key) === 'visible') {
+        for (let i = this.fetchWaiters.length - 1; i >= 0; i -= 1) {
+          if (this.wantOf(this.fetchWaiters[i]!.key) !== 'visible') {
+            const victim = this.fetchWaiters.splice(i, 1)[0]!
+            // Clear the preempted waiter from inflight maps synchronously and preserve its
+            // callbacks in `overflowCallbacks` so a concurrent scroll into view never attaches to
+            // a doomed promise or drops its repaint callback.
+            this.inflight.get(victim.source)?.delete(victim.key)
+            const victimCbs = this.inflightCallbacks.get(victim.source)?.get(victim.key)
+            this.inflightCallbacks.get(victim.source)?.delete(victim.key)
+            if (victimCbs) {
+              for (const cb of victimCbs) {
+                if (this.overflowCallbacks.size < MAX_PENDING_FETCHES) this.overflowCallbacks.add(cb)
+              }
+            }
+            victim.wake(false)
+            preempted = true
+            break
+          }
+        }
+      }
+      if (!preempted) {
+        if (onReady && this.overflowCallbacks.size < MAX_PENDING_FETCHES) {
+          this.overflowCallbacks.add(onReady)
+        }
+        return Promise.resolve(null)
+      }
+    }
 
     const callbacks = new Set<() => void>()
     if (onReady) callbacks.add(onReady)
     sourceCallbacks.set(key, callbacks)
 
     let settled = false
+    let selfPromise: Promise<DecodedImage | null> | undefined
     const promise = (async (): Promise<DecodedImage | null> => {
       let entry: DecodedImage | null = null
       let waiting: Set<() => void> | undefined
+      let slotHeld = false
       try {
-        const data = await source.getImageBlob(blob)
-        if (this.disposed) return null
-        if (data.bytes.length > this.maxBytes) {
-          this.recordFailed(source, key)
+        slotHeld = await this.acquireFetchSlot(source, key)
+        if (!slotHeld || this.disposed) return null
+        const alreadyCached = this.entries.get(key)
+        if (alreadyCached) {
+          entry = alreadyCached
+          waiting = sourceCallbacks.get(key)
+        } else if (this.failed.get(source)?.has(key) || this.droppedForSpace.has(key)) {
           return null
-        }
-        const decoded = await this.runBoundedDecode(data)
-        if (!decoded) return null
-        if (this.disposed) {
-          closeIfBitmap(decoded.source)
-          return null
-        }
-        const validDims =
-          Number.isFinite(decoded.width)
-          && Number.isFinite(decoded.height)
-          && decoded.width > 0
-          && decoded.height > 0
-        const pixelBytes = validDims ? decoded.width * decoded.height * 4 : Number.NaN
-        // An image that alone exceeds the cap can never be kept: refused like a failure, not fetched again.
-        if (!validDims || !Number.isFinite(pixelBytes) || pixelBytes > this.maxBytes) {
-          closeIfBitmap(decoded.source)
-          this.recordFailed(source, key)
-          return null
-        }
-        const existingEntry = this.entries.get(key)
-        if (existingEntry) {
-          closeIfBitmap(decoded.source)
-          entry = existingEntry
         } else {
-          const byteSize = Math.max(data.bytes.length, pixelBytes)
-          const made: DecodedImage = {
-            key,
-            source: decoded.source,
-            width: decoded.width,
-            height: decoded.height,
-            byteSize,
+          const data = await source.getImageBlob(blob)
+          if (this.disposed) return null
+          if (data.bytes.length > this.maxBytes) {
+            this.recordFailed(source, key)
+            return null
           }
-          if (!this.insert(made)) return null
-          entry = made
+          const decoded = await this.runBoundedDecode(data)
+          if (!decoded) return null
+          if (this.disposed) {
+            closeIfBitmap(decoded.source)
+            return null
+          }
+          const validDims =
+            Number.isFinite(decoded.width)
+            && Number.isFinite(decoded.height)
+            && decoded.width > 0
+            && decoded.height > 0
+          const pixelBytes = validDims ? decoded.width * decoded.height * 4 : Number.NaN
+          // An image that alone exceeds the cap can never be kept: refused like a failure, not fetched again.
+          if (!validDims || !Number.isFinite(pixelBytes) || pixelBytes > this.maxBytes) {
+            closeIfBitmap(decoded.source)
+            this.recordFailed(source, key)
+            return null
+          }
+          const existingEntry = this.entries.get(key)
+          if (existingEntry) {
+            closeIfBitmap(decoded.source)
+            entry = existingEntry
+          } else {
+            const byteSize = Math.max(data.bytes.length, pixelBytes)
+            const made: DecodedImage = {
+              key,
+              source: decoded.source,
+              width: decoded.width,
+              height: decoded.height,
+              byteSize,
+            }
+            if (!this.insert(made)) return null
+            entry = made
+          }
+          waiting = sourceCallbacks.get(key)
         }
-        waiting = sourceCallbacks.get(key)
       } catch {
         this.recordFailed(source, key)
         return null
       } finally {
         settled = true
-        sourceInflight.delete(key)
-        sourceCallbacks.delete(key)
+        // Only delete inflight entries that still belong to THIS promise (preemption may have
+        // already replaced them with a fresh visible retry), and clean up BEFORE releasing the
+        // fetch slot so overflow callbacks see clean inflight state.
+        if (sourceInflight.get(key) === selfPromise) sourceInflight.delete(key)
+        if (sourceCallbacks.get(key) === callbacks) sourceCallbacks.delete(key)
+        if (slotHeld) this.releaseFetchSlot()
       }
 
       if (this.disposed) return null
@@ -313,6 +434,7 @@ export class ImageCache {
       return this.disposed ? null : entry
     })()
 
+    selfPromise = promise
     if (!settled) sourceInflight.set(key, promise)
     return promise
   }
@@ -380,6 +502,8 @@ export class ImageCache {
 
   dispose(): void {
     this.disposed = true
+    for (const waiter of this.fetchWaiters.splice(0)) waiter.wake(false)
+    this.overflowCallbacks.clear()
     for (const wake of this.decodeWaiters.splice(0)) wake()
     const keys = [...this.entries.keys()]
     const sources = [...this.entries.values()].map((e) => e.source)

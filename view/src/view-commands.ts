@@ -32,7 +32,16 @@ export class CommandFoldController {
   }
 
   setFolds(folds: readonly Fold[]): void {
-    const sorted = folds.filter((fold) => fold.last > fold.first).sort((a, b) => a.first - b.first)
+    const sorted = folds
+      .filter(
+        (fold) =>
+          Number.isSafeInteger(fold.first)
+          && Number.isSafeInteger(fold.last)
+          && fold.first >= 0
+          && fold.last > fold.first
+          && fold.last < Number.MAX_SAFE_INTEGER,
+      )
+      .sort((a, b) => a.first - b.first)
     for (let index = 1; index < sorted.length; index += 1) {
       if (sorted[index]!.first <= sorted[index - 1]!.last) throw new RangeError('folds overlap')
     }
@@ -54,7 +63,16 @@ export class CommandFoldController {
   }
 
   foldStartingAt(line: number): Fold | undefined {
-    return this.foldList.find((known) => known.first === line)
+    let lo = 0
+    let hi = this.foldList.length - 1
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1
+      const fold = this.foldList[mid]!
+      if (fold.first === line) return fold
+      if (fold.first < line) lo = mid + 1
+      else hi = mid - 1
+    }
+    return undefined
   }
 
   hiddenIn(line: number): Fold | undefined {
@@ -69,10 +87,15 @@ export class CommandFoldController {
     let line = first
     while (lines.length < count) {
       const fold = this.hiddenIn(line)
-      if (fold) line = fold.last + 1
-      else {
+      if (fold) {
+        const next = fold.last + 1
+        if (!(next > line)) break
+        line = next
+      } else {
         lines.push(line)
-        line += 1
+        const next = line + 1
+        if (!(next > line)) break
+        line = next
       }
     }
     return { first, lines }

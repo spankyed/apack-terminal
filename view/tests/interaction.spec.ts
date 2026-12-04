@@ -589,4 +589,183 @@ describe('hovering a detected link', () => {
     point('pointerup', 2, 1, { button: 0, metaKey: true, at: 24 })
     expect(opened).toEqual(['https://apack.dev/docs/page'])
   })
+
+  it('Review #8: pre-paint resize cannot bypass B4 padding to open an unpainted spliced URL', () => {
+    const clock = new TestClock()
+    const opened: string[] = []
+    const { source, painted, point } = mountedView({ mac: true, clock, onLink: (l) => opened.push(l.target) })
+    // Frame 1 (80 cols): row 0 has `https://good.com` (cols 0..16, WRAPPED, 64 trailing blanks omitted),
+    // row 1 has `.evil.com`.
+    source.send(frame({
+      seq: 1,
+      size: { cols: 80, rows: 4 },
+      rows: [row(0, 'https://good.com', { wrapped: true }), row(1, '.evil.com')],
+    }))
+    painted()
+    point('pointermove', 4, 0, { at: 10 })
+
+    // Frame 2 arrives shrinking `cols` to 16 BEFORE paint() runs: PaintedView must keep Frame 1's
+    // 80-col snapshot so clicking before rAF still opens `https://good.com`, NEVER `https://good.com.evil.com`!
+    source.send(frame({
+      seq: 2,
+      size: { cols: 16, rows: 4 },
+      rows: [row(0, 'https://good.com', { wrapped: true }), row(1, '.evil.com')],
+    }))
+    point('pointerdown', 4, 0, { button: 0, metaKey: true, at: 12 })
+    point('pointerup', 4, 0, { button: 0, metaKey: true, at: 14 })
+    expect(opened).toEqual(['https://good.com'])
+  })
+
+  it('Round-2 #17: pre-paint font/metric change does not shift hit-testing on the last painted frame', () => {
+    const clock = new TestClock()
+    const opened: string[] = []
+    const { source, painter, painted, point } = mountedView({ mac: true, clock, onLink: (l) => opened.push(l.target) })
+    // Frame 1 paints at cellWidth=10, cellHeight=20: row 0 is y=[0,20), row 1 is y=[20,40).
+    source.send(frame({
+      seq: 1,
+      size: { cols: 40, rows: 4 },
+      rows: [row(0, 'https://row0.example'), row(1, 'https://row1.example')],
+    }))
+    painted()
+
+    // Simulate synchronous setFont()/DPR metric mutation BEFORE the next rAF paints.
+    // `point(..., 2, 1)` dispatches at clientY=30 (row 1 as painted at cellHeight=20, which
+    // would mis-resolve to row 0 if hit-testing read live `painter.metrics.cellHeight = 40`).
+    painter.metrics.cellHeight = 40
+    painter.metrics.cellWidth = 20
+    point('pointermove', 2, 1, { at: 10 })
+    point('pointerdown', 2, 1, { button: 0, metaKey: true, at: 12 })
+    point('pointerup', 2, 1, { button: 0, metaKey: true, at: 14 })
+    expect(opened).toEqual(['https://row1.example'])
+  })
+
+  it('Round-3 #9: pointerdown jumping to a link without an intervening pointermove enforces LINK_DWELL_MS', () => {
+    const clock = new TestClock()
+    const opened: string[] = []
+    const { source, painted, point } = mountedView({ mac: true, clock, onLink: (l) => opened.push(l.target) })
+    // Frame 1: plain text at (0, 0) sets non-null `lastClientPos` over no link.
+    source.send(frame({
+      seq: 1,
+      size: { cols: 40, rows: 4 },
+      rows: [row(0, 'plain text'), row(1, ''), row(2, '')],
+    }))
+    painted()
+    point('pointermove', 0, 0, { at: 10 })
+
+    // Frame 2: hostile output paints a link at row 2; tap/click jumps straight to (5, 2) without pointermove.
+    source.send(frame({
+      seq: 2,
+      size: { cols: 40, rows: 4 },
+      rows: [row(0, 'plain text'), row(1, ''), row(2, '     https://evil.example')],
+    }))
+    painted()
+    point('pointerdown', 6, 2, { button: 0, metaKey: true, at: 12 })
+    point('pointerup', 6, 2, { button: 0, metaKey: true, at: 14 })
+    expect(opened).toEqual([])
+
+    // After LINK_DWELL_MS elapses, clicking the same link succeeds.
+    clock.advance(LINK_DWELL_MS)
+    point('pointerdown', 6, 2, { button: 0, metaKey: true, at: 12 + LINK_DWELL_MS })
+    point('pointerup', 6, 2, { button: 0, metaKey: true, at: 14 + LINK_DWELL_MS })
+    expect(opened).toEqual(['https://evil.example'])
+
+    // DOM layout shift (canvas moves up by 2 rows = 40px without resizing or pointermove):
+    // pointer is still at (6, 0) where plain text was, so hovering was null; shifting canvas
+    // moves row 2 (`https://shifted.example`) under the stationary pointer — must STILL dwell!
+    const { painter: pa2, source: s2, painted: p2, point: pt2 } = mountedView({
+      mac: true,
+      clock,
+      onLink: (l) => opened.push(l.target),
+    })
+    s2.send(frame({
+      seq: 1,
+      size: { cols: 40, rows: 4 },
+      rows: [row(0, 'plain text'), row(1, ''), row(2, '     https://shifted.example')],
+    }))
+    p2()
+    pt2('pointermove', 6, 0, { at: 500 })
+    // Shift canvas top from 0 to -40px so clientY=10 (old row 0) now lands on row 2!
+    const origRect = pa2.canvas.getBoundingClientRect.bind(pa2.canvas)
+    pa2.canvas.getBoundingClientRect = () => {
+      const r = origRect()
+      return { ...r, top: r.top - 40, y: r.y - 40, bottom: r.bottom - 40 }
+    }
+    pt2('pointerdown', 6, 0, { button: 0, metaKey: true, at: 502 })
+    pt2('pointerup', 6, 0, { button: 0, metaKey: true, at: 504 })
+    expect(opened).toEqual(['https://evil.example'])
+  })
+
+  it('Round-3 #17 & #18: anchored placements skip fold headers and cull by pixelSize when cellSpan[1] === 0', async () => {
+    const clock = new TestClock()
+    const blobA = new Uint8Array(32).fill(0xa1)
+    const blobB = new Uint8Array(32).fill(0xb2)
+    const { source, view, painted } = mountedView({ clock })
+    const rows = Array.from({ length: 12 }, (_, i) => row(i, `line ${i}`))
+    source.imagesGen = 1
+    source.imagePlacements = [
+      // Placement A: pixel-sized (`cellSpan: [0, 0]`, `pixelSize: [100, 100]` -> 5 rows at cellHeight=20) on line 0
+      {
+        blob: blobA,
+        line: 0,
+        col: 0,
+        cellSpan: [0, 0],
+        cellOffset: [0, 0],
+        sourceRect: [0, 0, 1, 1],
+        pixelSize: [100, 100],
+        zIndex: 0,
+      },
+      // Placement B: anchored directly on fold header line 6 (folded 6..9)
+      {
+        blob: blobB,
+        line: 6,
+        col: 0,
+        cellSpan: [2, 2],
+        cellOffset: [0, 0],
+        sourceRect: [0, 0, 1, 1],
+        pixelSize: [20, 40],
+        zIndex: 0,
+      },
+    ]
+    source.send(frame({
+      seq: 1,
+      size: { cols: 40, rows: 4 },
+      firstActiveLine: 8,
+      scrollbackLines: 8,
+      rows,
+      fullSync: true,
+      imagesGen: 1,
+    }))
+    // Let `source.images()` microtask resolve into `render.placements`.
+    await Promise.resolve()
+    await Promise.resolve()
+    // Directly inject decoded entries in the cache so we test `imagesIn` culling without browser ImageBitmap.
+    const cache = (view as unknown as { imageCache: { entries: Map<string, unknown> } }).imageCache
+    const hex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('')
+    cache.entries.set(hex(blobA), {
+      key: 'imgA',
+      source: {} as ImageBitmap,
+      width: 1,
+      height: 1,
+      bytes: 4,
+      lastUsed: 1,
+    })
+    cache.entries.set(hex(blobB), {
+      key: 'imgB',
+      source: {} as ImageBitmap,
+      width: 1,
+      height: 1,
+      bytes: 4,
+      lastUsed: 1,
+    })
+    // Scroll to line 2: Placement A (line 0, 100px = 5 rows -> covers lines 0..5) MUST remain visible!
+    view.scrollTo(2)
+    view.setFolds([{ first: 6, last: 9 }])
+    const keysAtLine2 = (painted().images ?? []).map((i) => i.key)
+    expect(keysAtLine2).toContain('imgA')
+
+    // Scroll to line 6 (fold header): Placement B anchored on fold header `fold.first = 6` MUST be suppressed!
+    view.scrollTo(6)
+    const keysAtFoldHeader = (painted().images ?? []).map((i) => i.key)
+    expect(keysAtFoldHeader).not.toContain('imgB')
+  })
 })

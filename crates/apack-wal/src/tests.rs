@@ -3018,11 +3018,179 @@ fn audit_h2_live_blob_sets_through_the_worker() {
     let first = numbered_blob(1, 20 * 1024);
     assert!(h.write_blob(ImageEncoding::Png, first.clone()));
     // Within the largest blob, but past half the budget with the first on screen: not kept.
-    assert!(h.write_blob(ImageEncoding::Png, numbered_blob(2, 20 * 1024)));
+    assert_eq!(h.take_refused_live_blobs(), crate::RefusedLiveBlobs::Hashes(Vec::new()), "no refusal yet");
+    let second = numbered_blob(2, 20 * 1024);
+    let second_hash = hash_blob(&second);
+    assert!(h.write_blob(ImageEncoding::Png, second.clone()));
     h.flush_barrier().unwrap();
     assert!(!h.is_failed(), "a refused blob does not fail the recording");
+    assert_eq!(
+        h.take_refused_live_blobs(),
+        crate::RefusedLiveBlobs::Hashes(vec![second_hash]),
+        "LIVE_BLOB_REFUSAL must report exact refused hash"
+    );
+    assert_eq!(
+        h.take_refused_live_blobs(),
+        crate::RefusedLiveBlobs::Hashes(Vec::new()),
+        "take_refused_live_blobs() must drain atomically"
+    );
+    assert!(!h.has_live_blob_headroom_freed(), "no headroom freed yet");
+    assert!(!h.take_live_blob_headroom_freed(), "no headroom freed yet");
+    // Retaining the currently live blob changes `unevictable_blob_bytes` by 0 (`== before`): must NOT set flag.
+    let first_hash = hash_blob(&first);
+    assert!(h.set_live_blobs([first_hash]));
+    h.flush_barrier().unwrap();
+    assert!(!h.take_live_blob_headroom_freed(), "no-op set_live_blobs must not signal headroom_freed");
     assert_eq!(blob_file_count(&dir), 1);
     assert!(h.set_live_blobs([]));
+    h.flush_barrier().unwrap();
+    assert!(h.has_live_blob_headroom_freed(), "peek must observe headroom_freed without clearing");
+    assert!(h.take_live_blob_headroom_freed(), "evicting departing blob must set take_live_blob_headroom_freed()");
+    assert!(!h.has_live_blob_headroom_freed(), "take_live_blob_headroom_freed() must clear atomically");
+    assert!(!h.take_live_blob_headroom_freed(), "take_live_blob_headroom_freed() must clear atomically");
+    // Starting a segment whose keyframe increases `unevictable_blob_bytes` (0 -> 20K) must NOT
+    // set `headroom_freed`, whereas a later segment dropping it (20K -> 0) MUST set `headroom_freed`.
+    assert!(h.write_blob(ImageEncoding::Png, first.clone()));
+    assert!(h.start_segment(2, sample_keyframe(None, None, None)));
+    h.flush_barrier().unwrap();
+    assert!(h.take_live_blob_headroom_freed(), "StartSegment dropping pending blob must signal headroom_freed");
+    assert!(h.start_segment(3, sample_keyframe(None, None, None)));
+    h.flush_barrier().unwrap();
+    assert!(!h.take_live_blob_headroom_freed(), "StartSegment with 0 -> 0 unevictable bytes must not set flag");
+    // Round-2 #7: Blob `second` refused against active segment's pinned `first` MUST be written
+    // when `start_segment_with_blobs` seals the old segment and opens the replacement segment!
+    assert!(h.write_blob(ImageEncoding::Png, first.clone()));
+    assert!(h.start_segment(4, sample_keyframe(Some(first_hash), None, None)));
+    assert!(h.write_blob(ImageEncoding::Png, second.clone()));
+    h.flush_barrier().unwrap();
+    assert_eq!(h.take_refused_live_blobs(), crate::RefusedLiveBlobs::Hashes(vec![second_hash]));
+    assert!(!dir.join("blobs").join(blob_filename(second_hash, ImageEncoding::Png)).exists());
+    assert!(h.start_segment_with_blobs(
+        5,
+        sample_keyframe(Some(second_hash), None, None),
+        vec![(ImageEncoding::Png, second.clone())],
+    ));
+    h.flush_barrier().unwrap();
+    assert!(
+        dir.join("blobs").join(blob_filename(second_hash, ImageEncoding::Png)).exists(),
+        "start_segment_with_blobs must persist replacement blob after sealing previous active segment"
+    );
+    assert_eq!(h.take_refused_live_blobs(), crate::RefusedLiveBlobs::Hashes(Vec::new()));
+    // Round-3 #3/#4: verify monotonic `blob_write_seq` / `completed_blob_seq`, cumulative
+    // `live_blob_cap` truncation in `filter_segment_blobs`, and worker refusal reporting when an
+    // already-on-disk pinned blob (`20 KiB`) + bundled blob (`20 KiB`) exceed `live_blob_cap` (`32 KiB`).
+    assert!(h.blob_write_seq() > 0 && h.completed_blob_seq() == h.blob_write_seq());
+    let overflow_blob_a = numbered_blob(41, 20 * 1024);
+    let overflow_blob_b = numbered_blob(42, 20 * 1024);
+    let small_blob_c = numbered_blob(43, 12 * 1024); // 20 KiB + 12 KiB == exact 32 KiB cap
+    let overflow_hash_a = hash_blob(&overflow_blob_a);
+    let overflow_hash_b = hash_blob(&overflow_blob_b);
+    let small_hash_c = hash_blob(&small_blob_c);
+    let seq_before = h.blob_write_seq();
+    assert!(h.start_segment_with_blobs(
+        6,
+        sample_keyframe(Some(overflow_hash_a), Some(small_hash_c), None),
+        vec![
+            (ImageEncoding::Png, overflow_blob_a.clone()),
+            (ImageEncoding::Png, overflow_blob_b.clone()), // dropped by cumulative cap (`20+20 > 32 KiB`)
+            (ImageEncoding::Png, small_blob_c),            // still fits (`20+12 == 32 KiB`)
+            (ImageEncoding::Png, vec![7; 32 * 1024 + 1]),
+        ],
+    ));
+    assert!(h.blob_write_seq() > seq_before);
+    h.flush_barrier().unwrap();
+    assert_eq!(h.completed_blob_seq(), h.blob_write_seq());
+    assert!(dir.join("blobs").join(blob_filename(overflow_hash_a, ImageEncoding::Png)).exists());
+    assert!(dir.join("blobs").join(blob_filename(small_hash_c, ImageEncoding::Png)).exists());
+    assert!(
+        !dir.join("blobs").join(blob_filename(overflow_hash_b, ImageEncoding::Png)).exists(),
+        "filter_segment_blobs must enforce cumulative live_blob_cap before queuing"
+    );
+    assert_eq!(h.take_refused_live_blobs(), crate::RefusedLiveBlobs::Hashes(Vec::new()));
+    // Now with `overflow_hash_a` already on disk and pinned by the incoming keyframe, bundling
+    // `overflow_blob_b` (`20 KiB <= 32 KiB`) triggers worker-side `LIVE_BLOB_REFUSAL` (`20+20 > 32 KiB`).
+    assert!(h.start_segment_with_blobs(
+        7,
+        sample_keyframe(Some(overflow_hash_a), Some(overflow_hash_b), None),
+        vec![(ImageEncoding::Png, overflow_blob_b)],
+    ));
+    h.flush_barrier().unwrap();
+    assert_eq!(
+        h.take_refused_live_blobs(),
+        crate::RefusedLiveBlobs::Hashes(vec![overflow_hash_b]),
+        "bundled blob exceeding live_blob_cap alongside already-on-disk pinned blob must be recorded as refused"
+    );
+    // Verifier #2: already-on-disk blob `A` (in `pending_blobs` only, NOT in `keyframe_refs`)
+    // referenced alongside missing blob `B` by the incoming keyframe MUST remain pinned across
+    // `start_segment_with_blobs`'s `write_blob(B)` -> `evict_to_budget()` sweep!
+    let keep_a = numbered_blob(51, 10 * 1024);
+    let keep_b = numbered_blob(52, 10 * 1024);
+    let hash_keep_a = hash_blob(&keep_a);
+    let hash_keep_b = hash_blob(&keep_b);
+    assert!(h.start_segment(8, sample_keyframe(None, None, None)));
+    assert!(h.write_blob(ImageEncoding::Png, keep_a));
+    h.flush_barrier().unwrap();
+    assert!(h.start_segment_with_blobs(
+        9,
+        sample_keyframe(Some(hash_keep_a), Some(hash_keep_b), None),
+        vec![(ImageEncoding::Png, keep_b)],
+    ));
+    h.flush_barrier().unwrap();
+    assert!(
+        dir.join("blobs").join(blob_filename(hash_keep_a, ImageEncoding::Png)).exists(),
+        "already-on-disk incoming keyframe blob A must not be swept during start_segment_with_blobs"
+    );
+    assert!(
+        dir.join("blobs").join(blob_filename(hash_keep_b, ImageEncoding::Png)).exists(),
+        "bundled incoming keyframe blob B must be written during start_segment_with_blobs"
+    );
+    // Exact `max_blob_bytes` (32 KiB) blob must be accepted by `start_segment_with_blobs` (kills `>` -> `>=`).
+    let exact_max_blob = numbered_blob(53, 32 * 1024);
+    let hash_exact_max = hash_blob(&exact_max_blob);
+    assert!(h.start_segment_with_blobs(
+        10,
+        sample_keyframe(Some(hash_exact_max), None, None),
+        vec![(ImageEncoding::Png, exact_max_blob)],
+    ));
+    h.flush_barrier().unwrap();
+    assert!(
+        dir.join("blobs").join(blob_filename(hash_exact_max, ImageEncoding::Png)).exists(),
+        "exact max_blob_bytes blob must be accepted by start_segment_with_blobs"
+    );
+    assert!(h.start_segment(11, sample_keyframe(None, None, None)));
+    h.flush_barrier().unwrap();
+    let _ = h.take_live_blob_headroom_freed();
+    // Unit-test `record_refused_live_blob` exact cap, deduplication, and overflow signaling (#6).
+    let mut rec = crate::writer::RefusedBlobState::default();
+    crate::writer::record_refused_live_blob(&mut rec, second_hash, 2);
+    crate::writer::record_refused_live_blob(&mut rec, second_hash, 2);
+    assert_eq!(rec.hashes.len(), 1, "duplicate refused hash must not be recorded twice");
+    assert!(!rec.overflowed);
+    let other_hash = first_hash;
+    crate::writer::record_refused_live_blob(&mut rec, other_hash, 2);
+    assert_eq!(rec.hashes.len(), 2);
+    assert!(!rec.overflowed);
+    crate::writer::record_refused_live_blob(&mut rec, hash_blob(b"third"), 2);
+    assert!(rec.overflowed, "exceeding cap must flip overflowed so caller clears local cache");
+    assert!(rec.hashes.is_empty());
+    // End-to-end overflow on WalHandle (>256 distinct refused blobs -> RefusedLiveBlobs::Overflowed).
+    assert!(h.write_blob(ImageEncoding::Png, first.clone()));
+    for i in 0..260u32 {
+        assert!(h.write_blob(ImageEncoding::Png, numbered_blob(1000 + i, 20 * 1024)));
+        if i % 32 == 31 {
+            h.flush_barrier().unwrap();
+        }
+    }
+    h.flush_barrier().unwrap();
+    assert_eq!(
+        h.take_refused_live_blobs(),
+        crate::RefusedLiveBlobs::Overflowed,
+        ">256 distinct refused blobs must report Overflowed"
+    );
+    assert_eq!(h.take_refused_live_blobs(), crate::RefusedLiveBlobs::Hashes(Vec::new()));
+    assert!(h.set_live_blobs([]));
+    h.flush_barrier().unwrap();
+    let _ = h.take_live_blob_headroom_freed();
     assert!(h.write_blob(ImageEncoding::Png, numbered_blob(3, 20 * 1024)));
     let third = hash_blob(&numbered_blob(3, 20 * 1024));
     assert!(h.set_live_blobs([third]));

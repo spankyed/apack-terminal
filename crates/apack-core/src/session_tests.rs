@@ -4698,3 +4698,264 @@ fn audit8_slice2_event_budgets_fetch_rows_clamp_marks_clamp_and_search_deltas() 
     assert_eq!(adj_deltas[0], (55, 106));
     assert_eq!(adj_deltas[1].0, 106);
 }
+
+#[test]
+fn audit9_b2_h3_l3_deferred_status_bounded_wait_scans_and_multiline_wait() {
+    let mut fx = Vec::new();
+
+    // 1. L3: Multi-line WaitCondition::Text ("lineA\nlineB") matches both on immediate registration
+    //    (is_wait_met) and incrementally across separate PTY feeds!
+    let mut vt_l3 = StubVt::new(20, 4);
+    vt_l3.use_row_text_of = true;
+    vt_l3.rows = vec!["lineA".into(), String::new(), String::new(), String::new()];
+    let mut s_l3 =
+        SessionMachine::new(sid(90), vt_l3, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
+    s_l3.register_wait(
+        conn(1),
+        RequestId::from_raw(1),
+        WaitCondition::Text("lineA\nlineB".into()),
+        5_000,
+        ts(1),
+        &mut fx,
+    );
+    assert!(
+        !fx.iter().any(|e| matches!(e, SessionEffect::Send { msg: BrokerMsg::Waited { .. }, .. })),
+        "lineB not written yet"
+    );
+    // Write lineB on row 1 with only row 1 dirty: newline margin must pull row 0 in and wake waiter!
+    s_l3.vt_mut().rows[1] = "lineB".into();
+    s_l3.vt_mut().dirty = DirtyViewport { scroll_delta: 0, dirty_rows: vec![1], full_dirty: false };
+    s_l3.on_pty_output(b"NOOP", ts(2), wall(2), &mut fx);
+    assert!(
+        fx.iter().any(|e| matches!(
+            e,
+            SessionEffect::Send { req_id, msg: BrokerMsg::Waited { outcome: WaitOutcome::Met }, .. }
+                if *req_id == RequestId::from_raw(1)
+        )),
+        "split multi-line WaitCondition::Text must wake incrementally: {fx:?}"
+    );
+    // Immediate is_wait_met for already-present multi-line needle!
+    fx.clear();
+    s_l3.register_wait(
+        conn(1),
+        RequestId::from_raw(2),
+        WaitCondition::Text("lineA\nlineB".into()),
+        5_000,
+        ts(3),
+        &mut fx,
+    );
+    assert!(
+        fx.iter().any(|e| matches!(
+            e,
+            SessionEffect::Send { req_id, msg: BrokerMsg::Waited { outcome: WaitOutcome::Met }, .. }
+                if *req_id == RequestId::from_raw(2)
+        )),
+        "is_wait_met must match existing multi-line needle: {fx:?}"
+    );
+
+    // 2. H3a: Giant soft-wrapped logical line (0..=50_000) must clamp incremental Text waiter scans
+    //    to `wrap_margin` around the dirty row instead of reading all 50,000 rows!
+    let mut vt_wrap = StubVt::new(80, 4);
+    vt_wrap.use_row_text_of = true;
+    vt_wrap.first_active_line = 50_000;
+    vt_wrap.scrollback = 50_000;
+    vt_wrap.wrapped_logical = Some((0, 50_003));
+    let mut s_wrap =
+        SessionMachine::new(sid(91), vt_wrap, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
+    s_wrap.register_wait(conn(1), RequestId::from_raw(3), WaitCondition::Text("SHORT".into()), 5_000, ts(1), &mut fx);
+    s_wrap.vt_mut().text_of_spans.borrow_mut().clear();
+    s_wrap.vt_mut().dirty = DirtyViewport { scroll_delta: 0, dirty_rows: vec![2], full_dirty: false };
+    s_wrap.on_pty_output(b"NOOP", ts(2), wall(2), &mut fx);
+    let spans = s_wrap.vt().text_of_spans.borrow().clone();
+    assert!(!spans.is_empty());
+    let total_rows_read: u64 = spans.iter().map(|(a, b)| b.saturating_sub(*a).saturating_add(1)).sum();
+    assert!(
+        total_rows_read <= 16,
+        "clamped wrapped-line waiter scan must read O(wrap_margin) rows, not 50k: {spans:?}"
+    );
+
+    // 3. H3b: Epoch change with large scrollback (> 128 lines) coalesces full-scrollback Text waiter
+    //    scans behind `TextWaitFlush` timer instead of rescanning full scrollback on every feed, AND
+    //    scans multiple waiters in a single pass when the timer fires!
+    let mut vt_ep = StubVt::new(80, 4);
+    vt_ep.use_row_text_of = true;
+    vt_ep.first_active_line = 1_000;
+    vt_ep.scrollback = 1_000;
+    let mut s_ep =
+        SessionMachine::new(sid(92), vt_ep, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
+    s_ep.register_wait(conn(1), RequestId::from_raw(10), WaitCondition::Text("MISS_A".into()), 5_000, ts(1), &mut fx);
+    s_ep.register_wait(conn(1), RequestId::from_raw(11), WaitCondition::Text("MISS_B".into()), 5_000, ts(1), &mut fx);
+    s_ep.vt_mut().text_of_spans.borrow_mut().clear();
+    // 5 consecutive epoch changes within coalesce window must ONLY read the 4-row active viewport,
+    // NEVER scanning the 1,000-row scrollback synchronously!
+    for i in 0..5u64 {
+        s_ep.on_pty_output(b"ALT", ts(10 + i), wall(10 + i), &mut fx);
+    }
+    let sync_spans = s_ep.vt().text_of_spans.borrow().clone();
+    assert!(
+        sync_spans.iter().all(|&(a, _)| a >= 990),
+        "epoch changes with large scrollback must defer full scan to TextWaitFlush (bounded margin near active): {sync_spans:?}"
+    );
+    // Advance clock past SEARCH_COALESCE_MS: ONE shared scan covers both waiters!
+    s_ep.vt_mut().text_of_spans.borrow_mut().clear();
+    s_ep.poll_timers(ts(500), &mut fx);
+    let flush_spans = s_ep.vt().text_of_spans.borrow().clone();
+    assert!(!flush_spans.is_empty());
+    let first_start_count = flush_spans.iter().filter(|&&(a, _)| a == 0).count();
+    assert_eq!(
+        first_start_count, 1,
+        "TextWaitFlush must scan scrollback ONCE across all active Text waiters: {flush_spans:?}"
+    );
+
+    // 4. Exact boundary `total_lines - oldest_line == 128` scans synchronously on ALT (no TextWaitFlush timer).
+    let mut vt_128 = StubVt::new(80, 4);
+    vt_128.use_row_text_of = true;
+    vt_128.first_active_line = 124;
+    vt_128.scrollback = 124; // total = 128, oldest = 0 -> diff == 128 (<= TEXT_SCAN_CHUNK_LINES)
+    let mut s_128 =
+        SessionMachine::new(sid(93), vt_128, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
+    s_128.register_wait(conn(1), RequestId::from_raw(20), WaitCondition::Text("MISS".into()), 5_000, ts(1), &mut fx);
+    s_128.on_pty_output(b"ALT", ts(10), wall(10), &mut fx);
+    assert_eq!(
+        s_128.next_deadline(),
+        Some(ts(5_001)),
+        "exact 128-line scrollback must scan synchronously without scheduling TextWaitFlush"
+    );
+
+    // 5. Large scrollback (> 128) where active viewport immediately wakes the ONLY Text waiter:
+    //    must NOT schedule an orphaned TextWaitFlush timer!
+    let mut vt_wake = StubVt::new(80, 4);
+    vt_wake.use_row_text_of = true;
+    vt_wake.first_active_line = 1_000;
+    vt_wake.scrollback = 1_000;
+    let mut s_wake =
+        SessionMachine::new(sid(94), vt_wake, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
+    s_wake.register_wait(
+        conn(1),
+        RequestId::from_raw(21),
+        WaitCondition::Text("HIT_NOW".into()),
+        5_000,
+        ts(1),
+        &mut fx,
+    );
+    s_wake.vt_mut().rows[0] = "HIT_NOW".into();
+    fx.clear();
+    s_wake.on_pty_output(b"ALT", ts(10), wall(10), &mut fx);
+    assert_eq!(s_wake.next_deadline(), None, "waking the only waiter on ALT must not schedule TextWaitFlush");
+
+    // 6. Review #2a: Multi-line needle whose first line soft-wraps across rows 0..=1 wakes when row 2 arrives!
+    let mut vt_ml = StubVt::new(4, 4);
+    vt_ml.use_row_text_of = true;
+    vt_ml.wrapped_logical = Some((0, 1));
+    vt_ml.rows = vec!["AAAA".into(), "A".into(), String::new(), String::new()];
+    let mut s_ml =
+        SessionMachine::new(sid(95), vt_ml, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
+    fx.clear();
+    s_ml.register_wait(
+        conn(1),
+        RequestId::from_raw(22),
+        WaitCondition::Text("AAAAA\nDONE".into()),
+        5_000,
+        ts(1),
+        &mut fx,
+    );
+    s_ml.vt_mut().rows[2] = "DONE".into();
+    s_ml.vt_mut().dirty = DirtyViewport { scroll_delta: 0, dirty_rows: vec![2], full_dirty: false };
+    s_ml.on_pty_output(b"NOOP", ts(2), wall(2), &mut fx);
+    assert!(
+        fx.iter().any(|e| matches!(
+            e,
+            SessionEffect::Send { req_id, msg: BrokerMsg::Waited { outcome: WaitOutcome::Met }, .. }
+                if *req_id == RequestId::from_raw(22)
+        )),
+        "multi-line needle with soft-wrapped preceding line must wake incrementally: {fx:?}"
+    );
+
+    // 7. Review #2b: Process exit while TextWaitFlush is pending flushes scrollback first -> Met (not Exited)!
+    let mut vt_ex = StubVt::new(80, 4);
+    vt_ex.use_row_text_of = true;
+    vt_ex.first_active_line = 1_000;
+    vt_ex.scrollback = 1_000;
+    let mut s_ex =
+        SessionMachine::new(sid(96), vt_ex, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
+    s_ex.register_wait(conn(1), RequestId::from_raw(23), WaitCondition::Text("EX_HIT".into()), 5_000, ts(1), &mut fx);
+    s_ex.on_pty_output(b"ALT", ts(10), wall(10), &mut fx);
+    assert_eq!(s_ex.next_deadline(), Some(ts(10 + 150)), "TextWaitFlush timer should be armed");
+    s_ex.vt_mut().rows[0] = "EX_HIT".into();
+    fx.clear();
+    s_ex.on_process_exit(Some(0), None, Vec::new(), wall(20), &mut fx);
+    assert!(
+        fx.iter().any(|e| matches!(
+            e,
+            SessionEffect::Send { req_id, msg: BrokerMsg::Waited { outcome: WaitOutcome::Met }, .. }
+                if *req_id == RequestId::from_raw(23)
+        )),
+        "pending TextWaitFlush must resolve Met before Exited on process exit: {fx:?}"
+    );
+
+    // 8. Review #7: WaitTimeout firing BEFORE (and at the same tick as) a pending TextWaitFlush
+    //    flushes the deferred scrollback scan first -> Met (never spurious Timeout)!
+    let mut vt_to = StubVt::new(80, 4);
+    vt_to.use_row_text_of = true;
+    vt_to.first_active_line = 1_000;
+    vt_to.scrollback = 1_000;
+    let mut s_to =
+        SessionMachine::new(sid(97), vt_to, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
+    s_to.register_wait(conn(1), RequestId::from_raw(24), WaitCondition::Text("TO_HIT".into()), 100, ts(1), &mut fx);
+    // Epoch change at t=50 arms TextWaitFlush for t=200 (after WaitTimeout at t=101!).
+    s_to.on_pty_output(b"ALT", ts(50), wall(50), &mut fx);
+    s_to.vt_mut().rows[0] = "TO_HIT".into();
+    fx.clear();
+    s_to.poll_timers(ts(101), &mut fx);
+    assert!(
+        fx.iter().any(|e| matches!(
+            e,
+            SessionEffect::Send { req_id, msg: BrokerMsg::Waited { outcome: WaitOutcome::Met }, .. }
+                if *req_id == RequestId::from_raw(24)
+        )),
+        "earlier WaitTimeout must flush pending TextWaitFlush and return Met: {fx:?}"
+    );
+    assert!(
+        !fx.iter()
+            .any(|e| matches!(e, SessionEffect::Send { msg: BrokerMsg::Waited { outcome: WaitOutcome::Timeout }, .. })),
+        "matched text must not also emit Timeout: {fx:?}"
+    );
+
+    // 9. Review #21: Cancelling or timing out the last Text waiter cancels orphaned TextWaitFlush!
+    let mut vt_can = StubVt::new(80, 4);
+    vt_can.use_row_text_of = true;
+    vt_can.first_active_line = 1_000;
+    vt_can.scrollback = 1_000;
+    let mut s_can =
+        SessionMachine::new(sid(98), vt_can, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
+    s_can.register_wait(conn(1), RequestId::from_raw(25), WaitCondition::Text("NEVER".into()), 5_000, ts(1), &mut fx);
+    s_can.on_pty_output(b"ALT", ts(10), wall(10), &mut fx);
+    assert_eq!(s_can.next_deadline(), Some(ts(160)));
+    s_can.cancel_waiters_for_conn(conn(1));
+    assert_eq!(s_can.next_deadline(), None, "cancelling last Text waiter must cancel orphaned TextWaitFlush");
+
+    s_can.register_wait(conn(1), RequestId::from_raw(26), WaitCondition::Text("NEVER".into()), 50, ts(200), &mut fx);
+    s_can.on_pty_output(b"ALT", ts(210), wall(210), &mut fx);
+    assert_eq!(s_can.next_deadline(), Some(ts(250)));
+    fx.clear();
+    s_can.poll_timers(ts(250), &mut fx);
+    assert_eq!(s_can.next_deadline(), None, "timing out last Text waiter must cancel orphaned TextWaitFlush");
+
+    // 10. Non-Text waiter timing out while TextWaitFlush is pending must NOT prematurely flush
+    //     TextWaitFlush or scan scrollback (`session.rs` poll_timers mutant kill).
+    let mut vt_idle = StubVt::new(80, 4);
+    vt_idle.use_row_text_of = true;
+    vt_idle.first_active_line = 1_000;
+    vt_idle.scrollback = 1_000;
+    let mut s_idle =
+        SessionMachine::new(sid(99), vt_idle, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
+    s_idle.register_wait(conn(1), RequestId::from_raw(27), WaitCondition::Text("NEVER".into()), 5_000, ts(1), &mut fx);
+    s_idle.register_wait(conn(1), RequestId::from_raw(28), WaitCondition::Idle, 50, ts(1), &mut fx);
+    s_idle.on_pty_output(b"ALT", ts(10), wall(10), &mut fx);
+    s_idle.vt_mut().text_of_spans.borrow_mut().clear();
+    fx.clear();
+    // At t=51, only Idle waiter times out; TextWaitFlush (t=160) must stay armed with 0 scans!
+    s_idle.poll_timers(ts(51), &mut fx);
+    assert!(s_idle.vt().text_of_spans.borrow().is_empty(), "Idle timeout must not scan scrollback");
+    assert_eq!(s_idle.next_deadline(), Some(ts(160)), "Idle timeout must keep pending TextWaitFlush armed");
+}

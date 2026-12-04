@@ -33,6 +33,7 @@ pub(super) fn detach_failed_wal(sess: &mut LiveSession, wal_reaper: &WalReaper) 
     sess.wal_has_segment = false;
     sess.pending_wal_rollover = false;
     sess.wal_written_blobs.clear();
+    sess.wal_blob_retry_needed = false;
     true
 }
 
@@ -54,6 +55,24 @@ pub(super) fn sync_wal_image_blobs(
     });
 }
 
+fn load_wal_blob_payload(
+    sess: &mut LiveSession,
+    blob: apack_proto::types::BlobHash,
+    image_store: &Arc<Mutex<ImageStore>>,
+    max_blob_bytes: u64,
+) -> Option<(apack_proto::types::ImageEncoding, Vec<u8>)> {
+    let loaded = {
+        let mut store = image_store.lock().unwrap_or_else(|e| e.into_inner());
+        store.get_blob(blob)
+    }
+    .or_else(|| {
+        sess.machine.vt_mut().rehydrate_image_blob(blob);
+        let mut store = image_store.lock().unwrap_or_else(|e| e.into_inner());
+        store.get_blob(blob)
+    });
+    loaded.filter(|(_, bytes)| is_wal_persistable_blob_under(bytes.len(), max_blob_bytes))
+}
+
 /// Persists every blob in `blobs` that is not currently recorded in `sess.wal_written_blobs`,
 /// returning `true` iff every persistable blob was accepted by `write_blob`. A blob larger than
 /// `max_blob_bytes` or than the recording keeps ([`WalHandle::max_blob_bytes`]) is never written.
@@ -70,34 +89,85 @@ fn persist_wal_blob_set(
     let max_blob_bytes = max_blob_bytes.min(wal.max_blob_bytes());
     let mut all_persisted = true;
     for &blob in blobs {
-        if sess.wal_written_blobs.contains(&blob) {
+        if sess.wal_written_blobs.contains_key(&blob) {
             continue;
         }
-        let mut loaded = {
-            let mut store = image_store.lock().unwrap_or_else(|e| e.into_inner());
-            store.get_blob(blob)
-        };
-        if loaded.is_none() && sess.machine.vt_mut().rehydrate_image_blob(blob) {
-            let mut store = image_store.lock().unwrap_or_else(|e| e.into_inner());
-            loaded = store.get_blob(blob);
-        }
-        match loaded {
-            Some((encoding, bytes)) if is_wal_persistable_blob_under(bytes.len(), max_blob_bytes) => {
-                if write_blob(wal, encoding, bytes) {
-                    sess.wal_written_blobs.insert(blob);
+        match load_wal_blob_payload(sess, blob, image_store, max_blob_bytes) {
+            Some((encoding, bytes)) => {
+                if let Some(wal) = &sess.wal
+                    && write_blob(wal, encoding, bytes)
+                {
+                    let seq = wal.blob_write_seq();
+                    sess.wal_written_blobs.insert(blob, seq);
                 } else {
                     all_persisted = false;
                 }
             }
             // Permanently unpersistable (evicted without rehydration, empty, or larger than the
-            // recording keeps): record as skipped so `wal_images_gen` advances and rollover/seal
-            // never wedge in a 50 Hz clone/lock spin.
-            _ => {
-                sess.wal_written_blobs.insert(blob);
+            // recording keeps): record as skipped (`seq = 0`) so `wal_images_gen` advances and
+            // rollover/seal never wedge in a 50 Hz clone/lock spin.
+            None => {
+                sess.wal_written_blobs.insert(blob, 0);
             }
         }
     }
     all_persisted
+}
+
+fn collect_wal_blob_payloads(
+    sess: &mut LiveSession,
+    blobs: &std::collections::BTreeSet<apack_proto::types::BlobHash>,
+    image_store: &Arc<Mutex<ImageStore>>,
+    max_blob_bytes: u64,
+    completed_seq: u64,
+) -> (Vec<(apack_proto::types::ImageEncoding, Vec<u8>)>, Vec<apack_proto::types::BlobHash>) {
+    let Some(wal) = &sess.wal else {
+        return (Vec::new(), Vec::new());
+    };
+    let max_blob_bytes = max_blob_bytes.min(wal.max_blob_bytes());
+    let mut payloads = Vec::new();
+    let mut hashes = Vec::new();
+    let mut total_bytes = 0u64;
+    for &blob in blobs {
+        // Only skip a blob when `WalWorker` has already finished its enqueued write (`seq <= completed_seq`)
+        // without refusing it, or it was permanently unpersistable (`seq == 0`). Unconfirmed in-flight
+        // writes (`seq > completed_seq`) are bundled so a same-turn rollover/close cannot race with
+        // `LIVE_BLOB_REFUSAL` against the outgoing segment (`Round-3 #3`).
+        if sess.wal_written_blobs.get(&blob).is_some_and(|&seq| seq <= completed_seq) {
+            continue;
+        }
+        match load_wal_blob_payload(sess, blob, image_store, max_blob_bytes) {
+            Some((enc, bytes)) => {
+                let len = bytes.len() as u64;
+                if total_bytes.saturating_add(len) > max_blob_bytes {
+                    continue;
+                }
+                total_bytes = total_bytes.saturating_add(len);
+                payloads.push((enc, bytes));
+                hashes.push(blob);
+            }
+            None => {
+                sess.wal_written_blobs.insert(blob, 0);
+            }
+        }
+    }
+    (payloads, hashes)
+}
+
+fn drain_refused_wal_blobs(sess: &mut LiveSession) {
+    let Some(wal) = &sess.wal else {
+        return;
+    };
+    match wal.take_refused_live_blobs() {
+        apack_wal::RefusedLiveBlobs::Hashes(hashes) => {
+            for hash in hashes {
+                sess.wal_written_blobs.remove(&hash);
+            }
+        }
+        apack_wal::RefusedLiveBlobs::Overflowed => {
+            sess.wal_written_blobs.clear();
+        }
+    }
 }
 
 pub(crate) fn sync_wal_image_blobs_with(
@@ -110,26 +180,36 @@ pub(crate) fn sync_wal_image_blobs_with(
     if detach_failed_wal(sess, wal_reaper) || sess.wal.is_none() {
         return;
     }
+    // Read `headroom_freed` BEFORE draining `refused_live_blobs` (matching the worker's
+    // release-acquire store order: refuse blob -> free headroom) so a race cannot consume
+    // `headroom_freed` while the refused hash is still absent from `wal_written_blobs` (`L4`).
+    let headroom_freed = sess.wal.as_ref().is_some_and(WalHandle::take_live_blob_headroom_freed);
+    drain_refused_wal_blobs(sess);
     let cur_gen = sess.machine.vt().generations().images;
-    if cur_gen == sess.wal_images_gen {
+    if cur_gen == sess.wal_images_gen && !headroom_freed && !sess.wal_blob_retry_needed {
         return;
     }
     let blobs = sess.machine.vt().active_image_blobs();
     // Notify the writer of the new live set BEFORE writing replacement blobs so departing blobs
     // are evicted from `pending_blobs` first and do not crowd out incoming blobs near `live_blob_cap`.
-    if let Some(wal) = &sess.wal {
-        let _ = wal.set_live_blobs(blobs.iter().copied());
+    if cur_gen != sess.wal_images_gen
+        && let Some(wal) = &sess.wal
+        && !wal.set_live_blobs(blobs.iter().copied())
+    {
+        sess.wal_blob_retry_needed = true;
+        return;
     }
     let all_persisted = persist_wal_blob_set(sess, &blobs, image_store, max_blob_bytes, &mut write_blob);
     let active: HashSet<_> = blobs.into_iter().collect();
-    sess.wal_written_blobs.retain(|h| active.contains(h));
+    sess.wal_written_blobs.retain(|h, _| active.contains(h));
+    sess.wal_blob_retry_needed = !all_persisted;
     if all_persisted {
         sess.wal_images_gen = cur_gen;
     }
 }
 
 /// Checks for pending WAL rollover and starts a fresh keyframe segment once the VT is at ground
-/// and all image blobs referenced by the keyframe have been persisted to `<dir>/blobs/`.
+/// and all image blobs referenced by the keyframe are bundled for atomic post-seal persistence.
 pub(super) fn maybe_rollover_wal(
     sess: &mut LiveSession,
     now_ms: u64,
@@ -158,33 +238,8 @@ pub(crate) fn maybe_rollover_wal_with(
     abi_hash: &[u8; 32],
     image_store: &Arc<Mutex<ImageStore>>,
     wal_reaper: &WalReaper,
-    can_accept: impl FnMut(&WalHandle) -> bool,
-    capture: impl FnOnce(&SessionMachine<GhosttyEngine>, &[u8; 32]) -> KeyframeV2,
-) {
-    maybe_rollover_wal_inner(
-        sess,
-        now_ms,
-        at_ground,
-        abi_hash,
-        image_store,
-        wal_reaper,
-        can_accept,
-        capture,
-        |wal, enc, bytes| wal.write_blob(enc, bytes),
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn maybe_rollover_wal_inner(
-    sess: &mut LiveSession,
-    now_ms: u64,
-    at_ground: bool,
-    abi_hash: &[u8; 32],
-    image_store: &Arc<Mutex<ImageStore>>,
-    wal_reaper: &WalReaper,
     mut can_accept: impl FnMut(&WalHandle) -> bool,
     capture: impl FnOnce(&SessionMachine<GhosttyEngine>, &[u8; 32]) -> KeyframeV2,
-    mut write_blob: impl FnMut(&WalHandle, apack_proto::types::ImageEncoding, Vec<u8>) -> bool,
 ) {
     if detach_failed_wal(sess, wal_reaper) {
         return;
@@ -205,40 +260,41 @@ fn maybe_rollover_wal_inner(
             return;
         }
     }
+    // Load `completed_blob_seq` BEFORE draining `refused_live_blobs` (matching the worker's
+    // Release order: record refusal -> store `completed_blob_seq`) so any blob with
+    // `seq <= completed` that was refused is guaranteed to be removed from `wal_written_blobs`.
+    let completed = sess.wal.as_ref().map_or(0, WalHandle::completed_blob_seq);
+    drain_refused_wal_blobs(sess);
     if !sess.wal.as_ref().is_some_and(&mut can_accept) {
         return;
     }
     let kf = capture(&sess.machine, abi_hash);
     let kf_refs = kf.referenced_blobs();
-    let missing: Vec<_> = kf_refs.iter().copied().filter(|h| !sess.wal_written_blobs.contains(h)).collect();
-    if !missing.is_empty() {
-        let persisted =
-            persist_wal_blob_set(sess, &missing, image_store, apack_wal::MAX_BLOB_FILE_BYTES, &mut write_blob);
-        if !persisted || !sess.wal.as_ref().is_some_and(&mut can_accept) {
-            return;
-        }
-    }
+    let (missing_blobs, missing_hashes) =
+        collect_wal_blob_payloads(sess, &kf_refs, image_store, apack_wal::MAX_BLOB_FILE_BYTES, completed);
     if let Some(wal) = &sess.wal
-        && wal.start_segment(now_ms, kf)
+        && wal.start_segment_with_blobs(now_ms, kf, missing_blobs)
     {
+        let seq = wal.blob_write_seq();
         sess.wal_has_segment = true;
         sess.pending_wal_rollover = false;
-        // `start_segment` clears `pending_blobs` and sweeps any blob absent from retained
-        // keyframes' `referenced_blobs()`; shrink `wal_written_blobs` to the exact pinned set
-        // so swept virtual (`U=1`) blobs are re-written if placed later.
-        sess.wal_written_blobs.retain(|h| kf_refs.contains(h));
+        // `start_segment_with_blobs` writes `missing_blobs` after sealing the previous active
+        // segment and sweeps any blob absent from retained keyframes' `referenced_blobs()`.
+        for h in missing_hashes {
+            sess.wal_written_blobs.insert(h, seq);
+        }
+        sess.wal_written_blobs.retain(|h, _| kf_refs.contains(h));
     }
 }
 
 /// Non-blockingly finalizes and detaches a session's [`WalHandle`] on exit/teardown:
 /// 1. Syncs any pending image blobs.
 /// 2. If a rollover keyframe (e.g. from a shed `> 16 MiB` `t=f`/`t=s` image or deferred initial
-///    segment) is pending and all referenced blobs are persisted, commits one terminal keyframe via
-///    `start_segment_on_close` so short-lived image commands are never lost.
+///    segment) is pending, commits one terminal keyframe via `start_segment_on_close_with_blobs`
+///    bundling any unconfirmed or backpressure-deferred live blobs (up to `live_blob_cap`) so
+///    short-lived or active-keyframe-blocked images are never lost on exit.
 /// 3. Seals the active segment if there is one (sealing none is a no-op), whether or not that
-///    keyframe could be committed: the active segment's own keyframe had its blobs persisted when
-///    it was started, and the records after it carry their images as output, so sealing it only
-///    commits what is there.
+///    keyframe could be committed.
 /// 4. Hands the worker thread to `wal_reaper` without blocking the shard thread.
 pub(super) fn close_session_wal(
     sess: &mut LiveSession,
@@ -257,27 +313,19 @@ pub(crate) fn close_session_wal_with(
     mut write_blob: impl FnMut(&WalHandle, apack_proto::types::ImageEncoding, Vec<u8>) -> bool,
 ) {
     sync_wal_image_blobs_with(sess, image_store, wal_reaper, apack_wal::MAX_BLOB_FILE_BYTES, &mut write_blob);
-    let blobs_synced = sess.wal_images_gen == sess.machine.vt().generations().images;
-    let mut all_refs_persisted = blobs_synced;
     if sess.wal.as_ref().is_some_and(WalHandle::take_rollover_needed) {
         sess.pending_wal_rollover = true;
     }
-    if sess.pending_wal_rollover && blobs_synced && !detach_failed_wal(sess, wal_reaper) && sess.wal.is_some() {
+    if sess.pending_wal_rollover && !detach_failed_wal(sess, wal_reaper) && sess.wal.is_some() {
+        let completed = sess.wal.as_ref().map_or(0, WalHandle::completed_blob_seq);
+        drain_refused_wal_blobs(sess);
         let now_ms = now_unix_ms();
         let kf = capture_keyframe(&sess.machine, abi_hash);
         let kf_refs = kf.referenced_blobs();
-        let missing: Vec<_> = kf_refs.iter().copied().filter(|h| !sess.wal_written_blobs.contains(h)).collect();
-        if !missing.is_empty() {
-            all_refs_persisted =
-                persist_wal_blob_set(sess, &missing, image_store, apack_wal::MAX_BLOB_FILE_BYTES, &mut write_blob);
-        }
-        if all_refs_persisted
-            && let Some(wal) = &sess.wal
-            && wal.start_segment_on_close(now_ms, kf)
-        {
-            sess.wal_has_segment = true;
-            sess.pending_wal_rollover = false;
-            sess.wal_written_blobs.retain(|h| kf_refs.contains(h));
+        let (missing_blobs, _) =
+            collect_wal_blob_payloads(sess, &kf_refs, image_store, apack_wal::MAX_BLOB_FILE_BYTES, completed);
+        if let Some(wal) = &sess.wal {
+            let _ = wal.start_segment_on_close_with_blobs(now_ms, kf, missing_blobs);
         }
     }
     if let Some(wal) = sess.wal.take() {
@@ -286,6 +334,8 @@ pub(crate) fn close_session_wal_with(
     }
     sess.wal_has_segment = false;
     sess.pending_wal_rollover = false;
+    sess.wal_written_blobs.clear();
+    sess.wal_blob_retry_needed = false;
 }
 
 /// Hard wire-byte budget for history rows extracted into a single WAL `VisualKeyframe` (`16 MiB`).
@@ -681,6 +731,11 @@ fn finish_replay(sess: &mut LiveSession, pending: PendingReplay, effects: &mut V
     if let Some((size, cell_px)) = pending.trailing_resize {
         sess.machine.replay_record(&ReplayRecord::Resize { size, cell_px });
     }
+    if pending.then_live.is_some() && !sess.machine.vt().at_ground() {
+        // Return the restored VT to ground before attaching the live shell so an unclosed APC/OSC
+        // at the end of a recording cannot swallow live shell output or stall segment 0 (`M5`).
+        sess.machine.vt_mut().feed(&[0x18], &mut Vec::new());
+    }
     sess.machine.finish_replay(pending.progress, effects);
     if let Some(mode) = pending.then_live {
         sess.machine.prepare_for_live_after_restore(mode, now_wall_ms());
@@ -739,6 +794,7 @@ mod tests {
     use apack_proto::types::SessionId;
     use apack_vt_ghostty::{GhosttyConfig, GhosttyEngine, ImageStore, encode_png_rgba};
     use apack_wal::{MAX_BLOB_FILE_BYTES, WalConfig, WalWorker, WalWriter};
+    use std::collections::HashMap;
     use std::sync::atomic::AtomicUsize;
     use std::time::Instant;
 
@@ -787,7 +843,8 @@ mod tests {
             wal_stage: Default::default(),
             pending_wal_rollover: true,
             wal_images_gen: 0,
-            wal_written_blobs: HashSet::new(),
+            wal_written_blobs: HashMap::new(),
+            wal_blob_retry_needed: false,
             rewind_reader: None,
             rewind_at_ms: 0,
             last_activity: Instant::now(),
@@ -806,6 +863,7 @@ mod tests {
             pending_image_feed: None,
             pending_image_tail: Vec::new(),
             reaped_exit: None,
+            tail_drained: false,
             exit_drain: None,
             wait_holds: std::collections::HashMap::new(),
             vt_budget: crate::shard::VtBudget::default(),
@@ -825,6 +883,7 @@ mod tests {
         //    close seal cleanly instead of spinning at 50 Hz.
         sess.wal_images_gen = 0;
         sess.wal_written_blobs.clear();
+        sess.wal_blob_retry_needed = false;
         let empty_store = Arc::new(Mutex::new(ImageStore::new(1024)));
         sync_wal_image_blobs(&mut sess, &empty_store, &reaper);
         assert_eq!(
@@ -882,7 +941,8 @@ mod tests {
             wal_stage: Default::default(),
             pending_wal_rollover: true,
             wal_images_gen: 0,
-            wal_written_blobs: HashSet::new(),
+            wal_written_blobs: HashMap::new(),
+            wal_blob_retry_needed: false,
             rewind_reader: None,
             rewind_at_ms: 0,
             last_activity: Instant::now(),
@@ -901,6 +961,7 @@ mod tests {
             pending_image_feed: None,
             pending_image_tail: Vec::new(),
             reaped_exit: None,
+            tail_drained: false,
             exit_drain: None,
             wait_holds: std::collections::HashMap::new(),
             vt_budget: crate::shard::VtBudget::default(),
@@ -915,7 +976,7 @@ mod tests {
         assert!(sess.wal_has_segment && !sess.pending_wal_rollover);
         sess.wal.as_ref().unwrap().flush_barrier().unwrap();
         assert!(
-            !sess.wal_written_blobs.contains(&blob_hash),
+            !sess.wal_written_blobs.contains_key(&blob_hash),
             "unreferenced U=1 blob must be pruned from wal_written_blobs on rollover"
         );
         let r_mid = WalReader::open(&rec_dir, &reg).unwrap();
@@ -933,29 +994,16 @@ mod tests {
             apack_core::time::WallMs::from_millis(200),
             &mut fx,
         );
-        // Verify that if `can_accept` turns false AFTER re-persisting the swept blob, rollover
-        // defers cleanly (keeping `pending_wal_rollover = true`) without thrashing or dropping.
+        // Verify that if `can_accept` is false, rollover defers cleanly (keeping
+        // `pending_wal_rollover = true` without falsely marking `blob_hash` written).
         sess.pending_wal_rollover = true;
-        let mut calls = 0usize;
-        maybe_rollover_wal_with(
-            &mut sess,
-            200,
-            true,
-            &abi_hash,
-            &store,
-            &reaper,
-            |_| {
-                calls += 1;
-                calls == 1
-            },
-            capture_keyframe,
-        );
-        assert!(sess.pending_wal_rollover, "rollover must defer when capacity fills after re-persisting swept blob");
-        assert!(sess.wal_written_blobs.contains(&blob_hash), "re-persisted blob must be recorded in wal_written_blobs");
-        // Now commit seg-2 with capacity available and close cleanly.
+        maybe_rollover_wal_with(&mut sess, 200, true, &abi_hash, &store, &reaper, |_| false, capture_keyframe);
+        assert!(sess.pending_wal_rollover, "rollover must defer when can_accept returns false");
+        assert!(!sess.wal_written_blobs.contains_key(&blob_hash), "deferred rollover must not mark swept blob written");
+        // Now commit seg-2 with capacity available (bundles swept U=1 blob atomically with StartSegment).
         maybe_rollover_wal(&mut sess, 200, true, &abi_hash, &store, &reaper);
         assert!(!sess.pending_wal_rollover);
-        assert!(sess.wal_written_blobs.contains(&blob_hash));
+        assert!(sess.wal_written_blobs.contains_key(&blob_hash));
         close_session_wal(&mut sess, &abi_hash, &store, &reaper);
         assert!(reaper.drain_bounded(std::time::Duration::from_secs(3)));
 
@@ -977,8 +1025,9 @@ mod tests {
         drop(reader);
 
         // 5. Verify sync_wal_image_blobs_with is a no-op when `sess.wal` is None,
-        //    maybe_rollover_wal_with defers when re-persisting a swept blob fails (`!persisted`),
-        //    and close_session_wal_with skips start_segment_on_close + seal when write_blob refuses them.
+        //    maybe_rollover_wal_with defers when `can_accept` is false, and close_session_wal_with
+        //    still bundles swept/unsent blobs via `start_segment_on_close_with_blobs` even when
+        //    `write_blob` hits transient backlog (`Round-3 #12`).
         let saved_gen = sess.wal_images_gen;
         sess.wal_images_gen = 0;
         sync_wal_image_blobs(&mut sess, &store, &reaper);
@@ -993,18 +1042,9 @@ mod tests {
         sess.wal_has_segment = false;
         sess.pending_wal_rollover = true;
         sess.wal_written_blobs.clear();
-        maybe_rollover_wal_inner(
-            &mut sess,
-            300,
-            true,
-            &abi_hash,
-            &store,
-            &reaper,
-            |_| true,
-            capture_keyframe,
-            |_w, _e, _b| false,
-        );
-        assert!(sess.pending_wal_rollover, "rollover must defer when re-persisting a swept blob returns false");
+        sess.wal_blob_retry_needed = false;
+        maybe_rollover_wal_with(&mut sess, 300, true, &abi_hash, &store, &reaper, |_| false, capture_keyframe);
+        assert!(sess.pending_wal_rollover, "rollover must defer when can_accept returns false");
         if let Some(w) = sess.wal.take() {
             reaper.close_async(w);
         }
@@ -1016,11 +1056,41 @@ mod tests {
         sess.wal = Some(wal2);
         sess.wal_has_segment = false;
         sess.pending_wal_rollover = true;
+        sess.wal_images_gen = 0;
         sess.wal_written_blobs.clear();
+        sess.wal_blob_retry_needed = false;
         close_session_wal_with(&mut sess, &abi_hash, &store, &reaper, |_w, _e, _b| false);
         assert!(reaper.drain_bounded(std::time::Duration::from_secs(3)));
         let r_fail = WalReader::open(&rec_dir_fail, &reg).unwrap();
-        assert!(r_fail.segments().is_empty(), "close must not commit/seal a keyframe with unpersisted swept blobs");
+        assert_eq!(r_fail.segments().len(), 1, "close must commit terminal segment bundling unsent swept blob");
+        assert!(r_fail.segments()[0].sealed, "terminal segment must be sealed on close");
+        assert!(
+            r_fail.read_blob(blob_hash, apack_proto::types::ImageEncoding::Png).is_ok(),
+            "terminal close must persist swept U=1 blob via start_segment_on_close_with_blobs"
+        );
+
+        let rec_dir_retry = tmp.path().join("u1-close-retry-needed");
+        let wal_w3 =
+            WalWriter::open_or_create(&rec_dir_retry, [0x66; 16], 100, WalConfig::default(), reg.clone()).unwrap();
+        sess.wal = Some(WalWorker::spawn(wal_w3));
+        sess.wal_has_segment = false;
+        sess.pending_wal_rollover = true;
+        sess.wal_images_gen = sess.machine.vt().generations().images;
+        sess.wal_written_blobs.clear();
+        sess.wal_blob_retry_needed = true;
+        close_session_wal_with(&mut sess, &abi_hash, &store, &reaper, |_w, _e, _b| false);
+        assert!(reaper.drain_bounded(std::time::Duration::from_secs(3)));
+        let r_retry = WalReader::open(&rec_dir_retry, &reg).unwrap();
+        assert_eq!(
+            r_retry.segments().len(),
+            1,
+            "close with wal_blob_retry_needed=true must still commit terminal segment bundling unsent blob"
+        );
+        assert!(r_retry.segments()[0].sealed);
+        assert!(
+            r_retry.read_blob(blob_hash, apack_proto::types::ImageEncoding::Png).is_ok(),
+            "close with wal_blob_retry_needed=true must persist bundled U=1 blob"
+        );
     }
 
     fn dir_bytes(dir: &std::path::Path) -> u64 {
@@ -1049,7 +1119,8 @@ mod tests {
             wal_stage: Default::default(),
             pending_wal_rollover: true,
             wal_images_gen: 0,
-            wal_written_blobs: HashSet::new(),
+            wal_written_blobs: HashMap::new(),
+            wal_blob_retry_needed: false,
             rewind_reader: None,
             rewind_at_ms: 0,
             last_activity: Instant::now(),
@@ -1068,6 +1139,7 @@ mod tests {
             pending_image_feed: None,
             pending_image_tail: Vec::new(),
             reaped_exit: None,
+            tail_drained: false,
             exit_drain: None,
             wait_holds: std::collections::HashMap::new(),
             vt_budget: crate::shard::VtBudget::default(),
@@ -1231,13 +1303,14 @@ mod tests {
         let store = Arc::new(Mutex::new(ImageStore::new(16 << 20)));
         let reaper = WalReaper::new();
         let mut cfg = GhosttyConfig::new(GridSize::new(20, 4).unwrap());
+        cfg.cell_px = CellPx { width: 8, height: 16 };
         cfg.image_store = Some(store.clone());
         let machine = SessionMachine::new(
             SessionId::new(95).unwrap(),
             GhosttyEngine::new(cfg).unwrap(),
             ResizePolicy::LatestActive,
             MarksMode::Claimed,
-            CellPx::default(),
+            CellPx { width: 8, height: 16 },
         );
         let writer = WalWriter::open_or_create(&rec_dir, [5; 16], 1, WalConfig::default(), reg.clone()).unwrap();
         let mut sess = live_session(machine, WalWorker::spawn(writer));
@@ -1245,7 +1318,7 @@ mod tests {
         assert!(sess.wal_has_segment);
         let png = encode_png_rgba(1, 1, &[1, 2, 3, 255]).unwrap();
         let b64 = apack_os::image_sources::encoded(&png);
-        let cmd = format!("\x1b_Ga=T,f=100,i=4,q=2;{}\x1b\\", std::str::from_utf8(&b64).unwrap());
+        let cmd = format!("\x1b_Ga=T,f=100,i=4,c=1,r=1,q=2;{}\x1b\\", std::str::from_utf8(&b64).unwrap());
         let mut fx = Vec::new();
         sess.machine.on_pty_output(
             cmd.as_bytes(),
@@ -1254,13 +1327,124 @@ mod tests {
             &mut fx,
         );
         let _ = sess.wal.as_ref().unwrap().write_output(20, cmd.into_bytes(), true);
+        let blob_hash = sess.machine.vt().active_image_blobs()[0];
         sess.pending_wal_rollover = true;
+        // Round-3 #12: even when `write_blob` fails under transient backlog (`|_, _, _| false`),
+        // `close_session_wal_with` must STILL bundle the unsent blob into
+        // `start_segment_on_close_with_blobs`, commit the terminal keyframe, and seal cleanly!
         close_session_wal_with(&mut sess, &[0u8; 32], &store, &reaper, |_, _, _| false);
         assert!(reaper.drain_bounded(std::time::Duration::from_secs(5)));
         let reader = WalReader::open(&rec_dir, &reg).unwrap();
-        assert_eq!(reader.segments().len(), 1, "the final keyframe was not committed");
-        assert!(reader.segments()[0].sealed, "the segment being recorded is sealed");
-        assert_eq!(reader.latest_segment_records().unwrap().unwrap().tail_records.len(), 1);
+        assert_eq!(reader.segments().len(), 2, "terminal keyframe must commit on close even under write_blob backlog");
+        assert!(reader.segments().iter().all(|s| s.sealed), "every segment must be sealed on close");
+        assert!(
+            reader.read_blob(blob_hash, apack_proto::types::ImageEncoding::Png).is_ok(),
+            "terminal close must bundle unsent blob via start_segment_on_close_with_blobs"
+        );
+        drop(reader);
+
+        // Round-3 #3 & #4:
+        // (a) Same-turn in-flight `Blob(B)` (optimistically inserted in `wal_written_blobs` with
+        //     `seq > completed_blob_seq`) that gets refused against Seg 1 MUST still be bundled by
+        //     `collect_wal_blob_payloads` on rollover/close so Seg 2 never misses `blobs/<B>.png`.
+        // (b) Cumulative cap in `collect_wal_blob_payloads`: multiple blobs each <= `max_blob_bytes`
+        //     whose sum exceeds `max_blob_bytes` must be capped cumulatively (without marking
+        //     skipped blobs as permanently unpersistable).
+        let r3_dir = tmp.path().join("r3_wal_race");
+        let make_noisy_png = |seed: u8, side: u32| -> Vec<u8> {
+            let mut rgba = vec![0u8; (side * side * 4) as usize];
+            let mut s: u32 = u32::from(seed).wrapping_mul(0x9E37_79B9).wrapping_add(1);
+            for b in &mut rgba {
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *b = (s >> 24) as u8;
+            }
+            encode_png_rgba(side, side, &rgba).unwrap()
+        };
+        let png_a = make_noisy_png(11, 48);
+        let png_b = make_noisy_png(22, 48);
+        let max_ab = png_a.len().max(png_b.len()) as u64;
+        assert!(png_a.len() + png_b.len() > (max_ab + 512) as usize);
+        let r3_cfg = WalConfig {
+            budget_bytes: (max_ab + 512) * 2, // live_blob_cap fits 1 image, not 2
+            segment_target_bytes: 1 << 20,
+            ..WalConfig::default()
+        };
+        let mut cfg_r3 = GhosttyConfig::new(GridSize::new(20, 4).unwrap());
+        cfg_r3.cell_px = CellPx { width: 8, height: 16 };
+        cfg_r3.image_store = Some(store.clone());
+        let machine_r3 = SessionMachine::new(
+            SessionId::new(97).unwrap(),
+            GhosttyEngine::new(cfg_r3).unwrap(),
+            ResizePolicy::LatestActive,
+            MarksMode::Claimed,
+            CellPx { width: 8, height: 16 },
+        );
+        let writer_r3 = WalWriter::open_or_create(&r3_dir, [7; 16], 1, r3_cfg, reg.clone()).unwrap();
+        let mut sess_r3 = live_session(machine_r3, WalWorker::spawn(writer_r3));
+        // Place A and commit Seg 1 pinning A.
+        let b64_a = apack_os::image_sources::encoded(&png_a);
+        let cmd_a = format!("\x1b_Ga=T,f=100,i=1,c=1,r=1,q=2;{}\x1b\\", std::str::from_utf8(&b64_a).unwrap());
+        sess_r3.machine.on_pty_output(
+            cmd_a.as_bytes(),
+            apack_core::time::TimestampMs::from_millis(10),
+            now_wall_ms(),
+            &mut fx,
+        );
+        maybe_rollover_wal(&mut sess_r3, 10, true, &[0u8; 32], &store, &reaper);
+        sess_r3.wal.as_ref().unwrap().flush_barrier().unwrap();
+        // Now delete A, place B, sync + close in the SAME turn WITHOUT waiting for flush_barrier!
+        // Also simulate an in-flight `seq = completed + 1` on `B` explicitly to exercise `seq <= completed`.
+        let b64_b = apack_os::image_sources::encoded(&png_b);
+        let cmd_swap = format!(
+            "\x1b_Ga=d,d=I,i=1,q=2\x1b\\\x1b_Ga=T,f=100,i=2,c=1,r=1,q=2;{}\x1b\\",
+            std::str::from_utf8(&b64_b).unwrap()
+        );
+        sess_r3.machine.on_pty_output(
+            cmd_swap.as_bytes(),
+            apack_core::time::TimestampMs::from_millis(20),
+            now_wall_ms(),
+            &mut fx,
+        );
+        let hash_b = sess_r3.machine.vt().active_image_blobs()[0];
+        // Verify cumulative cap directly on `collect_wal_blob_payloads` with both A and B unconfirmed.
+        let hash_a = apack_wal::blobs::hash_blob(&png_a);
+        let both_set: std::collections::BTreeSet<_> = [hash_a, hash_b].into_iter().collect();
+        let (capped_payloads, capped_hashes) =
+            collect_wal_blob_payloads(&mut sess_r3, &both_set, &store, apack_wal::MAX_BLOB_FILE_BYTES, 0);
+        let capped_sum: u64 = capped_payloads.iter().map(|(_, b)| b.len() as u64).sum();
+        assert!(capped_sum <= max_ab + 512, "collect_wal_blob_payloads must cap cumulative bytes: {capped_sum}");
+        assert_eq!(capped_hashes.len(), 1, "only one of the two >half-cap blobs fits cumulatively");
+        // Verify that an already-confirmed blob (`seq <= completed`) IS skipped (kills `<= -> <`
+        // and `<= -> ==`), and exact-boundary `max_blob_bytes == len` fits (kills `> -> >=`).
+        sess_r3.wal_written_blobs.insert(hash_b, 5);
+        let single_b: std::collections::BTreeSet<_> = [hash_b].into_iter().collect();
+        assert!(
+            collect_wal_blob_payloads(&mut sess_r3, &single_b, &store, apack_wal::MAX_BLOB_FILE_BYTES, 5).0.is_empty(),
+            "confirmed blob (seq == completed) must be skipped"
+        );
+        assert!(
+            collect_wal_blob_payloads(&mut sess_r3, &single_b, &store, apack_wal::MAX_BLOB_FILE_BYTES, 6).0.is_empty(),
+            "confirmed blob (seq < completed) must be skipped"
+        );
+        assert_eq!(
+            collect_wal_blob_payloads(&mut sess_r3, &single_b, &store, png_b.len() as u64, 4).0.len(),
+            1,
+            "in-flight unconfirmed blob (seq > completed) at exact max_blob_bytes boundary must be bundled"
+        );
+        sess_r3.wal_written_blobs.remove(&hash_b);
+        sess_r3.pending_wal_rollover = true;
+        close_session_wal(&mut sess_r3, &[0u8; 32], &store, &reaper);
+        assert!(reaper.drain_bounded(std::time::Duration::from_secs(5)));
+        let r3_reader = WalReader::open(&r3_dir, &reg).unwrap();
+        assert_eq!(r3_reader.segments().last().unwrap().id, 2, "segment 2 must commit on close");
+        assert!(
+            r3_reader.latest_segment_records().unwrap().unwrap().keyframe.referenced_blobs().contains(&hash_b),
+            "segment 2 keyframe must reference B"
+        );
+        assert!(
+            r3_reader.read_blob(hash_b, apack_proto::types::ImageEncoding::Png).is_ok(),
+            "same-turn rollover/close must persist B even when earlier async Blob(B) was refused against Seg 1"
+        );
     }
 
     /// Audit-7 follow-up (#6): replacing a large live image near `live_blob_cap` (`budget_bytes / 2`)

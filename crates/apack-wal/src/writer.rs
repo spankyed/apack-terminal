@@ -19,7 +19,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -588,6 +588,20 @@ impl WalWriter {
         keyframe: &KeyframeV2,
         max_file_bytes: u64,
     ) -> Result<EvictionReport, WalError> {
+        self.start_segment_with_keyframe_and_blobs_capped(at_ms, keyframe, &[], max_file_bytes)
+            .map(|(report, _)| report)
+    }
+
+    /// Seals the previous active segment (moving its `referenced_blobs` into evictable `closed`),
+    /// writes any missing keyframe `blobs` under the freed headroom BEFORE creating the new
+    /// segment file on disk, then creates the new segment and evicts to budget.
+    pub(crate) fn start_segment_with_keyframe_and_blobs_capped(
+        &mut self,
+        at_ms: u64,
+        keyframe: &KeyframeV2,
+        blobs: &[WalBlob],
+        max_file_bytes: u64,
+    ) -> Result<(EvictionReport, Vec<BlobHash>), WalError> {
         // Validate & encode keyframe BEFORE sealing the active segment or creating any file on disk.
         let effective_at_ms = at_ms.min(MAX_WAL_TIMESTAMP_MS).max(self.last_at_ms);
         let mut encoded_kf = Vec::new();
@@ -597,6 +611,21 @@ impl WalWriter {
         let next_id = seg_id.checked_add(1).ok_or(WalError::LimitExceeded("segment id overflow"))?;
 
         self.seal_active_capped(max_file_bytes)?;
+        // Previous active segment is now closed (evictable). Pin only the already-on-disk blobs
+        // required by the incoming `keyframe` in `pending_blobs` so `write_blob` -> `evict_to_budget()`
+        // cannot sweep or overshoot `live_blob_cap` on already-persisted incoming blobs while old-only
+        // blobs become evictable (`L4`).
+        self.pending_blobs = self.cap_keyframe_blobs(keyframe.referenced_blobs()).into_iter().collect();
+        let mut refused = Vec::new();
+        for blob in blobs {
+            match self.write_blob(blob.encoding(), blob.bytes()) {
+                Ok(_) => {}
+                Err(WalError::LimitExceeded(LIVE_BLOB_REFUSAL)) => {
+                    refused.push(crate::blobs::hash_blob(blob.bytes()));
+                }
+                Err(err) => return Err(err),
+            }
+        }
 
         let at_ms = self.monotonic_ms(effective_at_ms);
         let path = self.dir.join(segment_filename(seg_id));
@@ -635,7 +664,7 @@ impl WalWriter {
 
         // `evict_to_budget` sweeps unreferenced blobs both before checking budget and after evicting
         // any image-bearing segment, so images cleared within a single segment are always reclaimed.
-        self.evict_to_budget()
+        Ok((self.evict_to_budget()?, refused))
     }
 
     fn flush_pending_gaps(&mut self, at_ms: u64, max_file_bytes: u64) -> Result<bool, WalError> {
@@ -899,12 +928,12 @@ impl WalWriter {
 }
 
 enum WorkerCmd {
-    StartSegment { at_ms: u64, keyframe: Box<KeyframeV2> },
+    StartSegment { seq: u64, at_ms: u64, keyframe: Box<KeyframeV2>, blobs: Vec<WalBlob> },
     Output { at_ms: u64, bytes: Vec<u8>, vt_at_ground: bool },
     Resize { at_ms: u64, size: GridSize, cell_px: CellPx },
     Marks { at_ms: u64, key: Option<MarksKey>, last_seq: u64 },
     BacklogGap { at_ms: u64, dropped_bytes: u64 },
-    Blob(WalBlob),
+    Blob { seq: u64, blob: WalBlob },
     LiveBlobs(HashSet<BlobHash>),
     Seal,
     FlushBarrier(mpsc::SyncSender<Result<(), String>>),
@@ -914,6 +943,7 @@ struct QueueState {
     queue: VecDeque<(usize, WorkerCmd)>,
     queued_bytes: usize,
     control_queued: usize,
+    next_blob_seq: u64,
     closed: bool,
 }
 
@@ -935,25 +965,62 @@ impl WalWorker {
         let max_blob = writer.config().max_blob_bytes();
         let writer_state = Some(writer.claim.state());
         let shared = Arc::new((
-            Mutex::new(QueueState { queue: VecDeque::new(), queued_bytes: 0, control_queued: 0, closed: false }),
+            Mutex::new(QueueState {
+                queue: VecDeque::new(),
+                queued_bytes: 0,
+                control_queued: 0,
+                next_blob_seq: 0,
+                closed: false,
+            }),
             Condvar::new(),
         ));
         let failed = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
         let rollover_needed = Arc::new(AtomicBool::new(false));
+        let has_refused_live_blobs = Arc::new(AtomicBool::new(false));
+        let refused_live_blobs = Arc::new(Mutex::new(RefusedBlobState::default()));
+        let live_blob_headroom_freed = Arc::new(AtomicBool::new(false));
+        let completed_blob_seq = Arc::new(AtomicU64::new(0));
 
         let worker_shared = Arc::clone(&shared);
         let worker_failed = Arc::clone(&failed);
         let worker_done = Arc::clone(&done);
         let worker_rollover = Arc::clone(&rollover_needed);
+        let worker_has_refused = Arc::clone(&has_refused_live_blobs);
+        let worker_refused = Arc::clone(&refused_live_blobs);
+        let worker_headroom = Arc::clone(&live_blob_headroom_freed);
+        let worker_completed_blob_seq = Arc::clone(&completed_blob_seq);
         let thread = thread::spawn(move || {
             // RAII guard ensures `done` is set even if the worker panics, so `flush_barrier_timeout`
             // unblocks immediately with `WorkerClosed` instead of waiting for the full 30s deadline.
             let _done_guard = DoneGuard(worker_done);
-            run_worker_loop(writer, worker_shared, worker_failed, worker_rollover);
+            run_worker_loop(
+                writer,
+                worker_shared,
+                worker_failed,
+                worker_rollover,
+                worker_has_refused,
+                worker_refused,
+                worker_headroom,
+                worker_completed_blob_seq,
+            );
         });
 
-        WalHandle { shared, failed, done, rollover_needed, max_backlog, max_blob, writer_state, thread: Some(thread) }
+        WalHandle {
+            shared,
+            failed,
+            done,
+            rollover_needed,
+            has_refused_live_blobs,
+            refused_live_blobs,
+            live_blob_headroom_freed,
+            submitted_blob_seq: AtomicU64::new(0),
+            completed_blob_seq,
+            max_backlog,
+            max_blob,
+            writer_state,
+            thread: Some(thread),
+        }
     }
 }
 
@@ -989,11 +1056,46 @@ fn note_rollover_hint(rollover_needed: &AtomicBool, hint: RolloverHint) {
     }
 }
 
+const MAX_REFUSED_LIVE_BLOBS: usize = 256;
+
+/// Outcome of draining asynchronously refused live-blob hashes from [`WalHandle`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefusedLiveBlobs {
+    /// Exact set of refused hashes (empty when none were refused).
+    Hashes(Vec<BlobHash>),
+    /// More than the bounded refusal buffer were refused; callers must clear their local
+    /// persisted-blob cache and re-sync active blobs (idempotent O(1) for blobs already on disk).
+    Overflowed,
+}
+
+#[derive(Default)]
+pub(crate) struct RefusedBlobState {
+    pub(crate) hashes: Vec<BlobHash>,
+    pub(crate) overflowed: bool,
+}
+
+pub(crate) fn record_refused_live_blob(state: &mut RefusedBlobState, hash: BlobHash, cap: usize) {
+    if state.overflowed || state.hashes.contains(&hash) {
+        return;
+    }
+    if state.hashes.len() < cap {
+        state.hashes.push(hash);
+    } else {
+        state.hashes.clear();
+        state.overflowed = true;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_worker_loop(
     mut writer: WalWriter,
     shared: Arc<(Mutex<QueueState>, Condvar)>,
     failed: Arc<AtomicBool>,
     rollover_needed: Arc<AtomicBool>,
+    has_refused_live_blobs: Arc<AtomicBool>,
+    refused_live_blobs: Arc<Mutex<RefusedBlobState>>,
+    live_blob_headroom_freed: Arc<AtomicBool>,
+    completed_blob_seq: Arc<AtomicU64>,
 ) {
     let mut sticky_error: Option<String> = None;
 
@@ -1034,9 +1136,30 @@ fn run_worker_loop(
                     continue;
                 }
                 let res = match other {
-                    WorkerCmd::StartSegment { at_ms, keyframe } => {
+                    WorkerCmd::StartSegment { seq, at_ms, keyframe, blobs } => {
                         rollover_needed.store(false, Ordering::Release);
-                        writer.start_segment_with_keyframe(at_ms, &keyframe).map(|_| ())
+                        let before = writer.unevictable_blob_bytes();
+                        let res = writer
+                            .start_segment_with_keyframe_and_blobs_capped(
+                                at_ms,
+                                &keyframe,
+                                &blobs,
+                                MAX_SEGMENT_FILE_BYTES,
+                            )
+                            .map(|(_, refused_hashes)| {
+                                if !refused_hashes.is_empty() {
+                                    let mut refused = refused_live_blobs.lock().unwrap_or_else(|e| e.into_inner());
+                                    for hash in refused_hashes {
+                                        record_refused_live_blob(&mut refused, hash, MAX_REFUSED_LIVE_BLOBS);
+                                    }
+                                    has_refused_live_blobs.store(true, Ordering::Release);
+                                }
+                            });
+                        if writer.unevictable_blob_bytes() < before {
+                            live_blob_headroom_freed.store(true, Ordering::Release);
+                        }
+                        completed_blob_seq.store(seq, Ordering::Release);
+                        res
                     }
                     WorkerCmd::Output { at_ms, bytes, vt_at_ground } => writer
                         .record_output(at_ms, &bytes, vt_at_ground)
@@ -1057,13 +1180,29 @@ fn run_worker_loop(
                         }
                     }
                     // A blob refused for taking the images on screen past their share of the budget
-                    // is not kept; the recording goes on.
-                    WorkerCmd::Blob(blob) => match writer.write_blob(blob.encoding(), blob.bytes()) {
-                        Ok(_) | Err(WalError::LimitExceeded(LIVE_BLOB_REFUSAL)) => Ok(()),
-                        Err(err) => Err(err),
-                    },
+                    // is not kept; record its exact hash so the caller invalidates ONLY that hash
+                    // from its local persisted-blob cache and retries once headroom frees up (`L4`).
+                    WorkerCmd::Blob { seq, blob } => {
+                        let res = match writer.write_blob(blob.encoding(), blob.bytes()) {
+                            Ok(_) => Ok(()),
+                            Err(WalError::LimitExceeded(LIVE_BLOB_REFUSAL)) => {
+                                let hash = crate::blobs::hash_blob(blob.bytes());
+                                let mut refused = refused_live_blobs.lock().unwrap_or_else(|e| e.into_inner());
+                                record_refused_live_blob(&mut refused, hash, MAX_REFUSED_LIVE_BLOBS);
+                                has_refused_live_blobs.store(true, Ordering::Release);
+                                Ok(())
+                            }
+                            Err(err) => Err(err),
+                        };
+                        completed_blob_seq.store(seq, Ordering::Release);
+                        res
+                    }
                     WorkerCmd::LiveBlobs(live) => {
-                        writer.retain_live_blobs(&live);
+                        let before = writer.unevictable_blob_bytes();
+                        let _ = writer.retain_live_blobs(&live);
+                        if writer.unevictable_blob_bytes() < before {
+                            live_blob_headroom_freed.store(true, Ordering::Release);
+                        }
                         Ok(())
                     }
                     WorkerCmd::Seal => writer.seal_active(),
@@ -1084,6 +1223,11 @@ pub struct WalHandle {
     failed: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
     rollover_needed: Arc<AtomicBool>,
+    has_refused_live_blobs: Arc<AtomicBool>,
+    refused_live_blobs: Arc<Mutex<RefusedBlobState>>,
+    live_blob_headroom_freed: Arc<AtomicBool>,
+    submitted_blob_seq: AtomicU64,
+    completed_blob_seq: Arc<AtomicU64>,
     max_backlog: usize,
     max_blob: u64,
     writer_state: Option<Arc<WriterState>>,
@@ -1163,6 +1307,40 @@ impl WalHandle {
         self.rollover_needed.swap(false, Ordering::AcqRel)
     }
 
+    /// Drains and returns the exact hashes (or [`RefusedLiveBlobs::Overflowed`]) of any blobs
+    /// asynchronously refused by the background writer under `LIVE_BLOB_REFUSAL`, so the caller
+    /// invalidates only those hashes without re-enqueuing already-persisted blobs (`L4`).
+    pub fn take_refused_live_blobs(&self) -> RefusedLiveBlobs {
+        if !self.has_refused_live_blobs.swap(false, Ordering::AcqRel) {
+            return RefusedLiveBlobs::Hashes(Vec::new());
+        }
+        let mut state = self.refused_live_blobs.lock().unwrap_or_else(|e| e.into_inner());
+        let taken = std::mem::take(&mut *state);
+        if taken.overflowed { RefusedLiveBlobs::Overflowed } else { RefusedLiveBlobs::Hashes(taken.hashes) }
+    }
+
+    /// Returns `true` if the background writer has an unconsumed headroom-freed notification.
+    pub fn has_live_blob_headroom_freed(&self) -> bool {
+        self.live_blob_headroom_freed.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` once after the background writer's `retain_live_blobs` or `StartSegment`
+    /// reduced unevictable blob bytes, signaling that previously refused live blobs may now fit (`L4`).
+    pub fn take_live_blob_headroom_freed(&self) -> bool {
+        self.live_blob_headroom_freed.swap(false, Ordering::AcqRel)
+    }
+
+    /// Returns the monotonic sequence number of the latest enqueued blob or segment-blob write.
+    pub fn blob_write_seq(&self) -> u64 {
+        self.submitted_blob_seq.load(Ordering::Acquire)
+    }
+
+    /// Returns the monotonic sequence number of the latest blob or segment-blob write finished by
+    /// the background worker (synchronized `Release` after updating `refused_live_blobs`).
+    pub fn completed_blob_seq(&self) -> u64 {
+        self.completed_blob_seq.load(Ordering::Acquire)
+    }
+
     /// Lightweight O(1) preflight matching [`Self::start_segment`] admission rules 1:1 so callers
     /// never waste `capture_keyframe()` work under partial backlog.
     pub fn can_accept_segment(&self) -> bool {
@@ -1179,10 +1357,24 @@ impl WalHandle {
     /// matching [`Self::can_accept_segment`] 1:1 and charging `queued_bytes` so total peak memory
     /// stays bounded by `max_backlog + max_keyframe_bytes`.
     pub fn start_segment(&self, at_ms: u64, keyframe: KeyframeV2) -> bool {
+        self.start_segment_with_blobs(at_ms, keyframe, Vec::new())
+    }
+
+    /// Like [`Self::start_segment`], also carrying any missing keyframe blobs so the worker writes
+    /// them AFTER sealing the previous active segment (freeing its pinned blobs) and BEFORE
+    /// publishing the new segment file on disk (`L4`).
+    pub fn start_segment_with_blobs(
+        &self,
+        at_ms: u64,
+        keyframe: KeyframeV2,
+        blobs: Vec<(ImageEncoding, Vec<u8>)>,
+    ) -> bool {
         if self.is_failed() {
             return false;
         }
-        let cost = keyframe.estimated_memory_bytes().max(1);
+        let wal_blobs = self.filter_segment_blobs(blobs);
+        let blob_bytes: usize = wal_blobs.iter().map(|b| b.bytes().len()).fold(0usize, usize::saturating_add);
+        let cost = keyframe.estimated_memory_bytes().max(1).saturating_add(blob_bytes);
         let (lock, cv) = &*self.shared;
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
         if !can_admit_segment_locked(state.closed, state.control_queued, state.queued_bytes, self.max_backlog) {
@@ -1190,7 +1382,12 @@ impl WalHandle {
         }
         state.queued_bytes = state.queued_bytes.saturating_add(cost);
         state.control_queued += 1;
-        state.queue.push_back((cost, WorkerCmd::StartSegment { at_ms, keyframe: Box::new(keyframe) }));
+        state.next_blob_seq = state.next_blob_seq.saturating_add(1);
+        let seq = state.next_blob_seq;
+        self.submitted_blob_seq.store(seq, Ordering::Release);
+        state
+            .queue
+            .push_back((cost, WorkerCmd::StartSegment { seq, at_ms, keyframe: Box::new(keyframe), blobs: wal_blobs }));
         cv.notify_one();
         true
     }
@@ -1200,10 +1397,23 @@ impl WalHandle {
     /// `> max_backlog_bytes` image blob to commit its final keyframe before sealing without
     /// blocking the shard thread.
     pub fn start_segment_on_close(&self, at_ms: u64, keyframe: KeyframeV2) -> bool {
+        self.start_segment_on_close_with_blobs(at_ms, keyframe, Vec::new())
+    }
+
+    /// Like [`Self::start_segment_on_close`], also carrying missing keyframe blobs to write after
+    /// sealing the previous active segment and before creating the terminal segment file (`L4`).
+    pub fn start_segment_on_close_with_blobs(
+        &self,
+        at_ms: u64,
+        keyframe: KeyframeV2,
+        blobs: Vec<(ImageEncoding, Vec<u8>)>,
+    ) -> bool {
         if self.is_failed() {
             return false;
         }
-        let cost = keyframe.estimated_memory_bytes().max(1);
+        let wal_blobs = self.filter_segment_blobs(blobs);
+        let blob_bytes: usize = wal_blobs.iter().map(|b| b.bytes().len()).fold(0usize, usize::saturating_add);
+        let cost = keyframe.estimated_memory_bytes().max(1).saturating_add(blob_bytes);
         let (lock, cv) = &*self.shared;
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
         if state.closed || state.control_queued >= MAX_CONTROL_QUEUE_LEN {
@@ -1211,9 +1421,30 @@ impl WalHandle {
         }
         state.queued_bytes = state.queued_bytes.saturating_add(cost);
         state.control_queued += 1;
-        state.queue.push_back((cost, WorkerCmd::StartSegment { at_ms, keyframe: Box::new(keyframe) }));
+        state.next_blob_seq = state.next_blob_seq.saturating_add(1);
+        let seq = state.next_blob_seq;
+        self.submitted_blob_seq.store(seq, Ordering::Release);
+        state
+            .queue
+            .push_back((cost, WorkerCmd::StartSegment { seq, at_ms, keyframe: Box::new(keyframe), blobs: wal_blobs }));
         cv.notify_one();
         true
+    }
+
+    fn filter_segment_blobs(&self, blobs: Vec<(ImageEncoding, Vec<u8>)>) -> Vec<WalBlob> {
+        let mut total = 0u64;
+        let mut out = Vec::new();
+        for (enc, bytes) in blobs {
+            let len = bytes.len() as u64;
+            if total.saturating_add(len) > self.max_blob {
+                continue;
+            }
+            if let Ok(wb) = WalBlob::new(enc, bytes) {
+                total = total.saturating_add(len);
+                out.push(wb);
+            }
+        }
+        out
     }
 
     /// Enqueues raw PTY output bytes without blocking; sheds with an in-order
@@ -1350,7 +1581,10 @@ impl WalHandle {
         if state.closed || !try_reserve_blob_backlog(&mut state.queued_bytes, cost, self.max_backlog) {
             return false;
         }
-        state.queue.push_back((cost, WorkerCmd::Blob(blob)));
+        state.next_blob_seq = state.next_blob_seq.saturating_add(1);
+        let seq = state.next_blob_seq;
+        self.submitted_blob_seq.store(seq, Ordering::Release);
+        state.queue.push_back((cost, WorkerCmd::Blob { seq, blob }));
         cv.notify_one();
         true
     }
@@ -1495,7 +1729,13 @@ impl WalHandle {
     #[cfg(test)]
     pub(crate) fn spawn_test_blocked(release: mpsc::Receiver<()>) -> Self {
         let shared = Arc::new((
-            Mutex::new(QueueState { queue: VecDeque::new(), queued_bytes: 0, control_queued: 0, closed: false }),
+            Mutex::new(QueueState {
+                queue: VecDeque::new(),
+                queued_bytes: 0,
+                control_queued: 0,
+                next_blob_seq: 0,
+                closed: false,
+            }),
             Condvar::new(),
         ));
         let failed = Arc::new(AtomicBool::new(false));
@@ -1511,6 +1751,11 @@ impl WalHandle {
             failed,
             done,
             rollover_needed,
+            has_refused_live_blobs: Arc::new(AtomicBool::new(false)),
+            refused_live_blobs: Arc::new(Mutex::new(RefusedBlobState::default())),
+            live_blob_headroom_freed: Arc::new(AtomicBool::new(false)),
+            submitted_blob_seq: AtomicU64::new(0),
+            completed_blob_seq: Arc::new(AtomicU64::new(0)),
             max_backlog: 1024,
             max_blob: MAX_BLOB_FILE_BYTES,
             writer_state: None,
@@ -1521,7 +1766,13 @@ impl WalHandle {
     #[cfg(test)]
     pub(crate) fn spawn_test_panicking() -> Self {
         let shared = Arc::new((
-            Mutex::new(QueueState { queue: VecDeque::new(), queued_bytes: 0, control_queued: 0, closed: false }),
+            Mutex::new(QueueState {
+                queue: VecDeque::new(),
+                queued_bytes: 0,
+                control_queued: 0,
+                next_blob_seq: 0,
+                closed: false,
+            }),
             Condvar::new(),
         ));
         let failed = Arc::new(AtomicBool::new(false));
@@ -1537,6 +1788,11 @@ impl WalHandle {
             failed,
             done,
             rollover_needed,
+            has_refused_live_blobs: Arc::new(AtomicBool::new(false)),
+            refused_live_blobs: Arc::new(Mutex::new(RefusedBlobState::default())),
+            live_blob_headroom_freed: Arc::new(AtomicBool::new(false)),
+            submitted_blob_seq: AtomicU64::new(0),
+            completed_blob_seq: Arc::new(AtomicU64::new(0)),
             max_backlog: 1024,
             max_blob: MAX_BLOB_FILE_BYTES,
             writer_state: None,

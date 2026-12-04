@@ -177,13 +177,36 @@ impl ConPtyBridge {
     /// Wraps a spawned [`PtyMaster`] in bounded reader/writer threads, invoking `on_ready`
     /// whenever a new [`ConPtyOutput`] item is pushed or input queue space frees up.
     pub fn start(master: PtyMaster, on_ready: impl Fn() + Send + Sync + 'static) -> Result<Self, OsError> {
+        Self::start_returning_master(master, on_ready).map_err(|(_, err)| err)
+    }
+
+    /// Same as [`Self::start`], returning `master` back on failure so callers can terminate the
+    /// child process tree before dropping `master` (preventing synchronous `ClosePseudoConsole`
+    /// deadlocks when no reader thread is draining the ConPTY pipe).
+    pub fn start_returning_master(
+        master: PtyMaster,
+        on_ready: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self, (PtyMaster, OsError)> {
+        let _ = conpty_reaper_tx();
         let raw_master = master.master;
-        let mut reader = raw_master
-            .try_clone_reader()
-            .map_err(|err| OsError::io("cloning conpty reader", io::Error::other(err.to_string())))?;
-        let mut writer = raw_master
-            .take_writer()
-            .map_err(|err| OsError::io("taking conpty writer", io::Error::other(err.to_string())))?;
+        let mut reader = match raw_master.try_clone_reader() {
+            Ok(r) => r,
+            Err(err) => {
+                return Err((
+                    PtyMaster { master: raw_master },
+                    OsError::io("cloning conpty reader", io::Error::other(err.to_string())),
+                ));
+            }
+        };
+        let mut writer = match raw_master.take_writer() {
+            Ok(w) => w,
+            Err(err) => {
+                return Err((
+                    PtyMaster { master: raw_master },
+                    OsError::io("taking conpty writer", io::Error::other(err.to_string())),
+                ));
+            }
+        };
 
         let (output_tx, output_rx) = mpsc::sync_channel::<ConPtyOutput>(OUTPUT_CHANNEL_DEPTH);
         let pause = Arc::new(PauseGate::default());
@@ -192,41 +215,51 @@ impl ConPtyBridge {
 
         let reader_pause = Arc::clone(&pause);
         let reader_wake = Arc::clone(&wake);
-        std::thread::Builder::new()
-            .name("conpty-reader".to_owned())
-            .spawn(move || {
-                let mut buf = vec![0u8; READ_CHUNK_BYTES];
-                loop {
+        if let Err(err) = std::thread::Builder::new().name("conpty-reader".to_owned()).spawn(move || {
+            let mut buf = vec![0u8; READ_CHUNK_BYTES];
+            let mut consumer_alive = true;
+            loop {
+                if consumer_alive {
                     reader_pause.wait_unpaused();
-                    match reader.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
+                }
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        // Once the shard drops `output_rx` (teardown / failed spawn), keep draining
+                        // the ConPTY output pipe until EOF without allocating or waking so
+                        // `ClosePseudoConsole` can never deadlock on a full kernel pipe buffer.
+                        if consumer_alive {
                             if output_tx.send(ConPtyOutput::Data(buf[..n].to_vec())).is_err() {
-                                return;
+                                consumer_alive = false;
+                            } else {
+                                reader_wake();
                             }
-                            reader_wake();
                         }
                     }
                 }
+            }
+            if consumer_alive {
                 let _ = output_tx.send(ConPtyOutput::Eof);
                 reader_wake();
-            })
-            .map_err(|err| OsError::io("spawning conpty reader thread", err))?;
+            }
+        }) {
+            return Err((PtyMaster { master: raw_master }, OsError::io("spawning conpty reader thread", err)));
+        }
 
         let writer_input = Arc::clone(&input);
         let writer_wake = Arc::clone(&wake);
-        std::thread::Builder::new()
-            .name("conpty-writer".to_owned())
-            .spawn(move || {
-                while let Some(chunk) = writer_input.pop() {
-                    writer_wake();
-                    if writer.write_all(&chunk).is_err() {
-                        writer_input.mark_broken();
-                        break;
-                    }
+        if let Err(err) = std::thread::Builder::new().name("conpty-writer".to_owned()).spawn(move || {
+            while let Some(chunk) = writer_input.pop() {
+                writer_wake();
+                if writer.write_all(&chunk).is_err() {
+                    writer_input.mark_broken();
+                    break;
                 }
-            })
-            .map_err(|err| OsError::io("spawning conpty writer thread", err))?;
+            }
+        }) {
+            pause.begin_drain();
+            return Err((PtyMaster { master: raw_master }, OsError::io("spawning conpty writer thread", err)));
+        }
 
         Ok(Self { master: Mutex::new(Some(raw_master)), input, pause, output_rx, closed: AtomicBool::new(false) })
     }
@@ -267,9 +300,52 @@ impl ConPtyBridge {
     pub fn try_recv_output(&self) -> Option<ConPtyOutput> {
         self.output_rx.try_recv().ok()
     }
+}
 
-    /// Releases the ConPTY master handle on a background thread so closing the pseudo-console
-    /// flushes remaining output to the reader thread without stalling the calling shard thread.
+/// Fixed pool size for off-shard ConPTY teardown so one slow/wedged `ClosePseudoConsole` never
+/// head-of-line blocks other sessions' teardowns.
+const CONPTY_REAPER_WORKERS: usize = 4;
+
+/// Bounded multi-worker background reaper pool that drops ConPTY master handles
+/// (`ClosePseudoConsole`) off-shard without head-of-line blocking or permanently latching `None`
+/// after a transient OS thread-creation failure.
+fn conpty_reaper_tx() -> Option<mpsc::Sender<Box<dyn MasterPty + Send>>> {
+    static REAPER: Mutex<Option<mpsc::Sender<Box<dyn MasterPty + Send>>>> = Mutex::new(None);
+    let mut slot = REAPER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(tx) = slot.as_ref() {
+        return Some(tx.clone());
+    }
+    let (tx, rx) = mpsc::channel::<Box<dyn MasterPty + Send>>();
+    let shared_rx = Arc::new(Mutex::new(rx));
+    let mut ready = false;
+    for idx in 0..CONPTY_REAPER_WORKERS {
+        let worker_rx = Arc::clone(&shared_rx);
+        if std::thread::Builder::new()
+            .name(format!("conpty-reaper-{idx}"))
+            .spawn(move || {
+                loop {
+                    let next = worker_rx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).recv();
+                    match next {
+                        Ok(master) => drop(master),
+                        Err(_) => break,
+                    }
+                }
+            })
+            .is_ok()
+        {
+            ready = true;
+        }
+    }
+    if !ready {
+        return None;
+    }
+    *slot = Some(tx.clone());
+    Some(tx)
+}
+
+impl ConPtyBridge {
+    /// Releases the ConPTY master handle on the pre-spawned background reaper thread so closing
+    /// the pseudo-console flushes remaining output without stalling the calling shard thread.
     pub fn close_master_async(&self) {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
@@ -277,8 +353,10 @@ impl ConPtyBridge {
         self.input.close();
         self.pause.begin_drain();
         let master = self.master.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-        if let Some(master) = master {
-            let _ = std::thread::Builder::new().name("conpty-drop".to_owned()).spawn(move || drop(master));
+        if let Some(master) = master
+            && let Some(tx) = conpty_reaper_tx()
+        {
+            let _ = tx.send(master);
         }
     }
 }
@@ -298,6 +376,56 @@ mod tests {
 
     #[test]
     fn pause_gate_blocks_unblocks_and_drains_permanently() {
+        // Verify the ConPTY reaper pool runs at least 2 concurrent drops without head-of-line blocking.
+        struct ConcurrentDropMaster {
+            gate: Arc<(Mutex<usize>, Condvar)>,
+        }
+        impl MasterPty for ConcurrentDropMaster {
+            fn resize(&self, _size: portable_pty::PtySize) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn get_size(&self) -> anyhow::Result<portable_pty::PtySize> {
+                Ok(portable_pty::PtySize::default())
+            }
+            fn try_clone_reader(&self) -> anyhow::Result<Box<dyn Read + Send>> {
+                Ok(Box::new(io::empty()))
+            }
+            fn take_writer(&self) -> anyhow::Result<Box<dyn Write + Send>> {
+                Ok(Box::new(io::sink()))
+            }
+        }
+        impl Drop for ConcurrentDropMaster {
+            fn drop(&mut self) {
+                let (lock, cv) = &*self.gate;
+                let mut count = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                *count += 1;
+                cv.notify_all();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while *count < 2 {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let (next, _) = cv.wait_timeout(count, rem).unwrap_or_else(std::sync::PoisonError::into_inner);
+                    count = next;
+                }
+            }
+        }
+        let tx = conpty_reaper_tx().expect("conpty background reaper pool must initialize");
+        let drop_gate = Arc::new((Mutex::new(0usize), Condvar::new()));
+        tx.send(Box::new(ConcurrentDropMaster { gate: Arc::clone(&drop_gate) })).expect("send 1");
+        tx.send(Box::new(ConcurrentDropMaster { gate: Arc::clone(&drop_gate) })).expect("send 2");
+        let (lock, cv) = &*drop_gate;
+        let mut count = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while *count < 2 {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(!rem.is_zero(), "conpty reaper pool must run concurrent drops without HOL blocking");
+            let (next, _) = cv.wait_timeout(count, rem).unwrap_or_else(std::sync::PoisonError::into_inner);
+            count = next;
+        }
+        drop(count);
+
         let gate = Arc::new(PauseGate::default());
         gate.set_paused(true);
         let gate_bg = Arc::clone(&gate);

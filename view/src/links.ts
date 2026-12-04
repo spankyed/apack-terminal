@@ -226,6 +226,22 @@ function runsContiguous(row: PackedRow, leftIdx: number, rightIdx: number): bool
   return (leftCol & 0xffff) + (leftCol >>> 16) === (rightCol & 0xffff)
 }
 
+function hasPieceAt(row: PackedRow, col: number): boolean {
+  const pieces = row.pieces
+  if (!pieces || pieces.length === 0) return false
+  for (const piece of pieces) {
+    if (col >= piece.colStart && col < piece.colStart + piece.colLen) return true
+  }
+  return false
+}
+
+function firstCellWidthAtZero(row: PackedRow | undefined): number {
+  if (!row || row.runs.length < 4) return 0
+  if ((row.runs[0]! & 0xffff) !== 0) return 0
+  const cells = rowCells(row)
+  return cells[0]?.col === 0 ? cells[0]!.width : 0
+}
+
 /**
  * The link at a cell of a `PackedRow`, if there is one.
  *
@@ -236,6 +252,7 @@ export function linkAt(
   column: number,
   detectors: readonly Detector[],
   rowAt?: (line: number) => PackedRow | undefined,
+  columns?: number,
 ): Link | null {
   const rIdx = runIndexAt(row, column)
   if (rIdx === -1) return null
@@ -296,7 +313,8 @@ export function linkAt(
 
   /** Each joined row's cells, with where each cell's text starts in `text` */
   const parts: Array<{ readonly row: PackedRow; readonly cells: CellInfo[]; readonly starts: number[] }> = []
-  for (const part of joined) {
+  for (let pIdx = 0; pIdx < joined.length; pIdx += 1) {
+    const part = joined[pIdx]!
     const cells = part === row ? targetCells : rowCells(part)
     const starts: number[] = []
     let col = 0
@@ -306,6 +324,14 @@ export function linkAt(
       starts.push(text.length)
       text += c.text
       col = c.col + c.width
+    }
+    // Pad omitted trailing cells (e.g., blank cells or unresolved Kitty placeholders) on wrapped
+    // rows up to `columns` so plain-text URLs cannot be spliced across invisible gaps (`B4`),
+    // while preserving 1-column `SPACER_HEAD` gaps before a wrapped 2-cell wide character.
+    if (columns !== undefined && pIdx + 1 < joined.length && isWrapped(part) && col < columns) {
+      const wideWrapSpacer =
+        columns - col === 1 && !hasPieceAt(part, columns - 1) && firstCellWidthAtZero(joined[pIdx + 1]) === 2
+      if (!wideWrapSpacer) text += ' '.repeat(columns - col)
     }
     parts.push({ row: part, cells, starts })
   }
@@ -366,6 +392,7 @@ export function linkRuns(
   row: PackedRow,
   column: number,
   rowAt: (line: number) => PackedRow | undefined,
+  columns?: number,
 ): LinkRun[] {
   const own: LinkRun = { line: row.line, from: link.from, to: link.to }
   if (link.kind !== 'declared') return detectedRuns.get(link) ?? [own]
@@ -383,6 +410,16 @@ export function linkRuns(
     last += 4
   }
 
+  const reachesRightEdge = (r: PackedRow, runIdx: number, nextRow: PackedRow): boolean => {
+    if (columns === undefined) return true
+    const word = r.runs[runIdx]!
+    const endCol = (word & 0xffff) + (word >>> 16)
+    return (
+      endCol >= columns
+      || (endCol === columns - 1 && !hasPieceAt(r, columns - 1) && firstCellWidthAtZero(nextRow) === 2)
+    )
+  }
+
   const above: LinkRun[] = []
   let top = row
   let start = first
@@ -390,7 +427,7 @@ export function linkRuns(
     const previous = rowAt(top.line - 1)
     if (!previous || !isWrapped(previous) || previous.runs.length === 0) break
     const end = previous.runs.length - 4
-    if (runTarget(previous, end) !== target) break
+    if (runTarget(previous, end) !== target || !reachesRightEdge(previous, end, top)) break
     let begin = end
     while (begin >= 4 && runTarget(previous, begin - 4) === target && runsContiguous(previous, begin - 4, begin)) {
       begin -= 4
@@ -405,7 +442,15 @@ export function linkRuns(
   let stop = last
   while (below.length < JOINED_ROWS && stop === bottom.runs.length - 4 && isWrapped(bottom)) {
     const next = rowAt(bottom.line + 1)
-    if (!next || next.runs.length === 0 || (next.runs[0]! & 0xffff) !== 0 || runTarget(next, 0) !== target) break
+    if (
+      !next
+      || next.runs.length === 0
+      || (next.runs[0]! & 0xffff) !== 0
+      || runTarget(next, 0) !== target
+      || !reachesRightEdge(bottom, stop, next)
+    ) {
+      break
+    }
     let end = 0
     while (end + 4 < next.runs.length && runTarget(next, end + 4) === target && runsContiguous(next, end, end + 4)) {
       end += 4

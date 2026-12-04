@@ -48,13 +48,11 @@ impl BrokerServer {
         let shutdown = Arc::new(AtomicBool::new(false));
         let sig_shutdown = Arc::clone(&shutdown);
         let mut sig_guard: Option<ShutdownSignalGuard> = None;
-        let res = run_control_reactor(self.config, self.listener, shutdown, |wake| {
+        let res = run_control_reactor(self.config, self._hold, self.listener, shutdown, |wake| {
             sig_guard = install_shutdown_signals(sig_shutdown, move || wake.wake()).ok();
         })
         .map_err(|err| OsError::io("running control reactor", err));
         drop(sig_guard);
-        #[allow(clippy::drop_non_drop)]
-        drop(self._hold);
         res
     }
 
@@ -65,19 +63,15 @@ impl BrokerServer {
         let shutdown = Arc::new(AtomicBool::new(false));
         let (wake_tx, wake_rx) = mpsc::sync_channel::<ReactorWake>(1);
         let thread_shutdown = Arc::clone(&shutdown);
-        let hold = self._hold;
-        let config = self.config;
-        let listener = self.listener;
-
         let thread = thread::Builder::new()
             .name(String::from("apack-reactor"))
             .spawn(move || {
-                let res = run_control_reactor(config, listener, thread_shutdown, |wake| {
+                // Move `self` as a single struct so if thread creation fails, `BrokerServer`'s
+                // field drop order guarantees `listener` (`unlink`) drops before `_hold` (`flock`).
+                let BrokerServer { config, listener, _hold } = self;
+                run_control_reactor(config, _hold, listener, thread_shutdown, |wake| {
                     let _ = wake_tx.send(wake);
-                });
-                #[allow(clippy::drop_non_drop)]
-                drop(hold);
-                res
+                })
             })
             .map_err(|err| OsError::io("spawning reactor thread", err))?;
 

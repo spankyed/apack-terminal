@@ -30,6 +30,14 @@ export interface PaintedView {
   readonly offset: number
   /** Each drawn line's row, by line; a fold header is not a row */
   readonly rows: ReadonlyMap<number, PackedRow>
+  /** Terminal column count when drawn (prevents pre-paint resize from bypassing B4 padding) */
+  readonly columns: number
+  /** Terminal row count when drawn */
+  readonly rowCount: number
+  /** Cell pixel width when drawn (prevents pre-paint font/DPR changes from shifting hit-testing) */
+  readonly cellWidth: number
+  /** Cell pixel height when drawn */
+  readonly cellHeight: number
 }
 
 interface Hover {
@@ -342,14 +350,14 @@ export class PointerController {
     this.refreshBox()
     this.host.focus()
     event.preventDefault()
-    if (this.lastClientPos === null) {
-      // Nothing said where the pointer was (no move since it entered, or since a remount), so what is
-      // under it may have just been put there by output: the same rule as a change under a still pointer.
-      this.lastClientPos = { clientX: event.clientX, clientY: event.clientY }
+    const downHover = this.paintedHoverAt(event)
+    this.lastClientPos = { clientX: event.clientX, clientY: event.clientY }
+    if (downHover !== null && downHover.key !== (this.hovered?.key ?? null)) {
+      // Either no pointer move was recorded yet, pointerdown jumped to a different link without an
+      // intervening `pointermove` (e.g. touch tap / unfocused window), or the container shifted in
+      // the DOM without resizing: dwell it like any link appearing under the pointer.
       this.refreshHover(true)
       if (this.hovered) this.dwell(this.hovered.key)
-    } else {
-      this.lastClientPos = { clientX: event.clientX, clientY: event.clientY }
     }
     const at = this.positionOf(event)
     const validButton = event.button >= 0 && event.button <= 2
@@ -499,10 +507,10 @@ export class PointerController {
   /** The cell under `point` in the last painted frame, or `null` when out of bounds or before paint. */
   private paintedPositionOf(point: Point): CellPos | null {
     const painted = this.painted
-    const cols = this.host.columns()
-    const rows = this.host.rows()
-    if (!painted || painted.lines.length === 0 || cols <= 0 || rows <= 0) return null
-    const { cellWidth, cellHeight } = this.host.painter.metrics
+    if (!painted || painted.lines.length === 0 || painted.columns <= 0 || painted.rowCount <= 0) return null
+    const cols = painted.columns
+    const rows = painted.rowCount
+    const { cellWidth, cellHeight } = painted
     if (!(cellWidth > 0) || !(cellHeight > 0)) return null
     const { x, y } = this.pointIn(point)
     if (!(x >= 0) || !(y >= 0) || y >= rows * cellHeight) return null
@@ -515,13 +523,15 @@ export class PointerController {
   /** The link drawn under `point` in the last painted frame, resolved from painted rows alone. */
   private paintedHoverAt(point: Point): Hover | null {
     const at = this.paintedPositionOf(point)
-    const rows = this.painted?.rows
+    const painted = this.painted
+    const rows = painted?.rows
     const row = at ? rows?.get(at.line) : undefined
-    if (!at || !rows || !row) return null
+    if (!at || !painted || !rows || !row) return null
     const rowAt = (line: number) => rows.get(line)
-    const link = linkAt(row, at.col, this.host.detectors, rowAt)
+    const cols = painted.columns
+    const link = linkAt(row, at.col, this.host.detectors, rowAt, cols)
     if (!link) return null
-    const runs = linkRuns(link, row, at.col, rowAt)
+    const runs = linkRuns(link, row, at.col, rowAt, cols)
     return { key: linkKey(link, runs), link, runs }
   }
 

@@ -28,6 +28,7 @@ use apack_core::lease::ConnId;
 use apack_core::time::TimestampMs;
 #[cfg(unix)]
 use apack_os::pty_poller::{Interest, PollEvent, PollToken, PtyPoller};
+use apack_os::transport::SocketHold;
 #[cfg(unix)]
 use apack_os::transport::{
     hang_up, is_fd_exhaustion_error, listener_fd, set_listener_nonblocking, set_stream_nonblocking, stream_fd,
@@ -480,8 +481,13 @@ impl ReactorWake {
 }
 
 /// Runs the Control & Transport Reactor on the calling thread until shutdown or idle teardown.
+///
+/// Parameter order (`hold` declared before `listener`) is load-bearing on Unix: on any early `?`
+/// error before `ReactorState` is constructed, reverse-order parameter drop destroys `listener`
+/// (`ReclaimGuard::drop` -> `unlink`) strictly while `hold` (`flock`) is still locked.
 pub(crate) fn run_control_reactor(
     config: BrokerConfig,
+    hold: SocketHold,
     listener: Listener,
     shutdown_flag: Arc<AtomicBool>,
     on_wake_ready: impl FnOnce(ReactorWake),
@@ -564,8 +570,8 @@ pub(crate) fn run_control_reactor(
         shutdown_flag,
         wake_reactor: Arc::clone(&wake_fn),
         #[cfg(unix)]
-        listener,
-        #[cfg(unix)]
+        listener: Some(listener),
+        hold: Some(hold),
         socket_path: config.socket_path.clone(),
         #[cfg(unix)]
         poller,
@@ -577,6 +583,10 @@ pub(crate) fn run_control_reactor(
         read_buf: vec![0u8; CONN_READ_BUF_BYTES],
         #[cfg(unix)]
         accept_backoff_until: None,
+        #[cfg(windows)]
+        win_listener: Some(listener),
+        #[cfg(windows)]
+        win_accept_thread: Some(accept_thread),
         #[cfg(windows)]
         win_ev_tx,
         #[cfg(windows)]
@@ -687,14 +697,13 @@ pub(crate) fn run_control_reactor(
     let _ = wal_reaper.drain_bounded(Duration::from_secs(2));
     #[cfg(windows)]
     {
-        // Drop our Arc<Listener> FIRST so if `accept_thread` already exited the pipe disappears
-        // immediately (never spinning in `ERROR_PIPE_BUSY`); if `accept_thread` is still parked in
-        // `accept()`, the probe connect wakes it so it observes `shutdown_flag`, drops the last
-        // `Arc<Listener>`, and exits cleanly before `run_control_reactor` returns!
+        // Idempotent fallback if the loop exited without running `begin_shutdown()`.
         state.shutdown_flag.store(true, Ordering::Release);
-        drop(listener);
-        let _ = apack_os::transport::connect_local_stream(&config.socket_path);
-        let _ = accept_thread.join();
+        crate::transport_windows::release_win_listener(
+            &mut state.win_listener,
+            &mut state.win_accept_thread,
+            &state.socket_path,
+        );
     }
 
     Ok(())
@@ -723,8 +732,9 @@ pub(crate) struct ReactorState {
     shutdown_flag: Arc<AtomicBool>,
     wake_reactor: Arc<dyn Fn() + Send + Sync>,
     #[cfg(unix)]
-    listener: Listener,
-    #[cfg(unix)]
+    listener: Option<Listener>,
+    #[allow(dead_code)]
+    hold: Option<SocketHold>,
     socket_path: String,
     #[cfg(unix)]
     poller: PtyPoller,
@@ -736,6 +746,10 @@ pub(crate) struct ReactorState {
     read_buf: Vec<u8>,
     #[cfg(unix)]
     accept_backoff_until: Option<Instant>,
+    #[cfg(windows)]
+    win_listener: Option<Arc<Listener>>,
+    #[cfg(windows)]
+    win_accept_thread: Option<std::thread::JoinHandle<()>>,
     #[cfg(windows)]
     pub(crate) win_ev_tx: mpsc::SyncSender<WinTransportEvent>,
     #[cfg(windows)]
@@ -818,17 +832,30 @@ impl ReactorState {
         self.shutdown_flag.store(true, Ordering::Release);
         #[cfg(unix)]
         {
-            // Unlinked now, not at exit, so a client connecting while sessions end fails at once
-            // (and `proxy` autostart starts a new broker) instead of waiting on a closed listener.
+            // Unlink the socket path while still holding `SocketHold`, then close the listener and
+            // drop `SocketHold` immediately so a replacement broker can bind without waiting for
+            // our old sessions to finish draining (preventing `HELD_EXIT` starvation).
             let _ = std::fs::remove_file(&self.socket_path);
             let _ = self.poller.deregister(LISTENER_TOKEN);
+            self.listener = None;
+            self.hold = None;
             for (tok, d) in self.draining_unix.drain() {
                 let _ = self.poller.deregister(tok);
                 let _ = hang_up(&d.stream);
             }
         }
         #[cfg(windows)]
-        abort_draining_win_conns(&mut self.draining_win);
+        {
+            abort_draining_win_conns(&mut self.draining_win);
+            // Release the named-pipe `FILE_FLAG_FIRST_PIPE_INSTANCE` listener immediately on
+            // shutdown so a replacement broker can bind without waiting for old sessions/WAL
+            // drains (preventing `HELD_EXIT` starvation on Windows, matching Unix `H4`).
+            crate::transport_windows::release_win_listener(
+                &mut self.win_listener,
+                &mut self.win_accept_thread,
+                &self.socket_path,
+            );
+        }
         // Terminate ALL sessions (kept and non-kept alike) so explicit shutdown never deadlocks.
         for shard in &self.shards {
             shard.send(ShardCmd::TeardownAll);
@@ -922,7 +949,10 @@ impl ReactorState {
         if !force && now < until {
             return;
         }
-        if self.poller.register(LISTENER_TOKEN, listener_fd(&self.listener), Interest::READ).is_ok() {
+        let Some(listener) = self.listener.as_ref() else {
+            return;
+        };
+        if self.poller.register(LISTENER_TOKEN, listener_fd(listener), Interest::READ).is_ok() {
             self.accept_backoff_until = None;
         } else {
             self.accept_backoff_until = Some(compute_accept_backoff_deadline(now));
@@ -931,8 +961,8 @@ impl ReactorState {
 
     #[cfg(unix)]
     fn accept_unix_connections(&mut self) {
-        loop {
-            match self.listener.accept() {
+        while let Some(listener) = self.listener.as_ref() {
+            match listener.accept() {
                 Ok(stream) => {
                     let peer_ok = matches!(verify_peer_is_current_user(&stream), Ok(true));
                     let nonblock_ok = set_stream_nonblocking(&stream, true).is_ok();
@@ -2050,7 +2080,8 @@ mod reactor_unit_tests {
             shutdown_deadline: None,
             shutdown_flag: Arc::new(AtomicBool::new(false)),
             wake_reactor: Arc::new(|| {}),
-            listener,
+            listener: Some(listener),
+            hold: None,
             socket_path: sock.clone(),
             poller,
             token_to_conn: HashMap::new(),
@@ -2069,7 +2100,7 @@ mod reactor_unit_tests {
         credit: FrameCredit,
     ) -> (ConnId, NonZeroStreamId, StreamAttachmentId, Stream) {
         let client_end = connect_local_stream(sock).unwrap();
-        let server_end = state.listener.accept().unwrap();
+        let server_end = state.listener.as_ref().unwrap().accept().unwrap();
         set_stream_nonblocking(&server_end, true).unwrap();
         let conn = state.alloc_conn_id();
         let tok = PollToken(conn.get());
@@ -2462,7 +2493,7 @@ mod reactor_unit_tests {
 
         // 7. `poll_draining_unix` flushes queued tail bytes to peer and removes the draining entry.
         let mut drain_peer = connect_local_stream(&sock).unwrap();
-        let drain_server = state.listener.accept().unwrap();
+        let drain_server = state.listener.as_ref().unwrap().accept().unwrap();
         set_stream_nonblocking(&drain_server, true).unwrap();
         let drain_tok = PollToken(9001);
         state.poller.register(drain_tok, stream_fd(&drain_server), Interest::WRITE).unwrap();
@@ -2488,7 +2519,7 @@ mod reactor_unit_tests {
         {
             use std::io::Write;
             let _sat_peer = connect_local_stream(&sock).unwrap();
-            let mut sat_server = state.listener.accept().unwrap();
+            let mut sat_server = state.listener.as_ref().unwrap().accept().unwrap();
             set_stream_nonblocking(&sat_server, true).unwrap();
             // One byte at a time, so the socket is full whatever its buffer size.
             let fill = [0x55u8; 1];
@@ -3224,7 +3255,7 @@ mod reactor_unit_tests {
         state.start_grace = Duration::ZERO;
         assert!(state.start_grace_over(), "past the grace with nobody connected");
         let _peer = connect_local_stream(&sock).unwrap();
-        let server = state.listener.accept().unwrap();
+        let server = state.listener.as_ref().unwrap().accept().unwrap();
         let tok = PollToken(77);
         state.draining_unix.insert(
             tok,
@@ -3338,5 +3369,21 @@ mod reactor_unit_tests {
         assert!(!events.is_empty(), "poller must wake on post-FIN bytes");
         state.handle_unix_events(&events);
         assert!(!state.conns.contains_key(&conn2), "post-FIN bytes must close fin_pending conn immediately");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit9_h4_begin_shutdown_releases_socket_hold_and_listener_immediately() {
+        let (_tmp, sock, mut state, _mb) = make_test_reactor(1 << 20);
+        let hold = apack_os::transport::acquire_socket_hold(&sock).unwrap();
+        state.hold = Some(hold);
+        assert!(apack_os::transport::acquire_socket_hold(&sock).is_err());
+        state.begin_shutdown();
+        assert!(state.listener.is_none());
+        assert!(state.hold.is_none());
+        let hold2 = apack_os::transport::acquire_socket_hold(&sock).expect("replacement must acquire hold immediately");
+        let listener2 = bind_local_listener(&sock).expect("replacement must bind immediately");
+        drop(listener2);
+        drop(hold2);
     }
 }

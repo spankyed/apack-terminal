@@ -40,14 +40,18 @@ pub(crate) const LIVE_TERMINAL_MAX_BYTES: usize =
 /// `128–400 MiB` `o=z` zlib-bomb allocations before decompression runs.
 pub(crate) const LIVE_ALLOC_MAX_BYTES: usize = 112 << 20;
 
-/// Allocators not yet freed (their states, which each terminal's library side points to).
+/// Minimum byte charge per allocation to account for allocator slab granularity (prevents millions
+/// of tiny 3–4 B 1×1 pixel slices from under-reporting real RSS by 4–8×).
+const MIN_ALLOC_CHARGE_BYTES: usize = 32;
 #[cfg(test)]
-static LIVE_ALLOCATORS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    static THREAD_LIVE_ALLOCATORS: Cell<isize> = const { Cell::new(0) };
+}
 
-/// Allocators created and not yet dropped, in this process.
+/// Allocators created and not yet dropped on the current thread.
 #[cfg(test)]
-pub(crate) fn live_allocators() -> usize {
-    LIVE_ALLOCATORS.load(std::sync::atomic::Ordering::Relaxed)
+pub(crate) fn live_allocators() -> isize {
+    THREAD_LIVE_ALLOCATORS.with(Cell::get)
 }
 
 struct CappedState {
@@ -96,7 +100,7 @@ impl CappedAllocator {
             refused: Cell::new(0),
         })));
         #[cfg(test)]
-        LIVE_ALLOCATORS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        THREAD_LIVE_ALLOCATORS.with(|n| n.set(n.get() + 1));
         // SAFETY: `state` was just leaked and nothing else refers to it yet.
         unsafe {
             let raw = state.as_ptr();
@@ -123,6 +127,12 @@ impl CappedAllocator {
         self.state().max_alloc.set(LIVE_ALLOC_MAX_BYTES);
     }
 
+    /// Current live bytes held through this allocator.
+    #[cfg(test)]
+    pub(crate) fn live_bytes(&self) -> usize {
+        self.state().live.get()
+    }
+
     /// The most bytes held through this allocator at once, and the allocations refused for the cap.
     pub(crate) fn usage(&self) -> (usize, u64) {
         (self.state().peak.get(), self.state().refused.get())
@@ -135,7 +145,7 @@ impl Drop for CappedAllocator {
         // dropped (see `GhosttyEngine::drop` and `restore_snapshot`).
         drop(unsafe { Box::from_raw(self.0.as_ptr()) });
         #[cfg(test)]
-        LIVE_ALLOCATORS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        THREAD_LIVE_ALLOCATORS.with(|n| n.set(n.get() - 1));
     }
 }
 
@@ -149,7 +159,7 @@ unsafe extern "C" fn capped_alloc(ctx: *mut c_void, len: usize, alignment: u8, _
         else {
             return std::ptr::null_mut();
         };
-        let alloc_bytes = layout.size();
+        let alloc_bytes = layout.size().max(MIN_ALLOC_CHARGE_BYTES);
         if alloc_bytes > state.max_alloc.get() {
             state.refused.set(state.refused.get().saturating_add(1));
             return std::ptr::null_mut();
@@ -185,6 +195,6 @@ unsafe extern "C" fn capped_free(ctx: *mut c_void, memory: *mut c_void, len: usi
         // SAFETY: the library frees a block it got from `capped_alloc` with the same length and
         // alignment, so `layout` is the one it was allocated with.
         unsafe { std::alloc::dealloc(memory.cast(), layout) };
-        state.live.set(state.live.get().saturating_sub(layout.size()));
+        state.live.set(state.live.get().saturating_sub(layout.size().max(MIN_ALLOC_CHARGE_BYTES)));
     })
 }
