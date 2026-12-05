@@ -150,4 +150,91 @@ describe('Input & keyboard handling', () => {
     expect(leftWrites).toBe(2)
     input.dispose()
   })
+
+  it('routes drop events, drop/paste inputTypes, and multi-line/ESC insertions through paste()', async () => {
+    const pasted: string[] = []
+    const source = new FakeSource()
+    const input = new Input(source, {
+      mac: true,
+      paste: (text) => pasted.push(text),
+      copy: () => {},
+      focused: () => {},
+    })
+    const { field } = input
+
+    // 1. Direct drop event calls preventDefault() and routes through options.paste
+    const dropEv = new Event('drop', { bubbles: true, cancelable: true }) as DragEvent
+    Object.defineProperty(dropEv, 'dataTransfer', { value: { getData: () => 'dropped\nrm -rf /' } })
+    field.dispatchEvent(dropEv)
+    expect(dropEv.defaultPrevented).toBe(true)
+    expect(pasted).toEqual(['dropped\nrm -rf /'])
+    expect(source.texts).toEqual([])
+
+    // 2. Non-typing inputTypes (drop, paste, yank, replacement, etc.) fail closed through paste()
+    for (const inputType of [
+      'insertFromDrop',
+      'insertFromPaste',
+      'insertFromPasteAsQuotation',
+      'insertFromYank',
+      'insertReplacementText',
+    ]) {
+      field.value = `via-${inputType}`
+      const ev = new Event('input', { bubbles: true })
+      Object.defineProperty(ev, 'inputType', { value: inputType })
+      field.dispatchEvent(ev)
+    }
+    expect(pasted).toEqual([
+      'dropped\nrm -rf /',
+      'via-insertFromDrop',
+      'via-insertFromPaste',
+      'via-insertFromPasteAsQuotation',
+      'via-insertFromYank',
+      'via-insertReplacementText',
+    ])
+    expect(source.texts).toEqual([])
+
+    // 3. Generic input carrying any C0/C1 control char (\n, \r -> \n, ESC, C1 CSI \u009b, \x03)
+    //    routes through paste instead of raw sendText
+    for (const dangerous of ['line1\nline2', 'cmd\r', '\x1b[201~evil', '\u009b201~evil', 'sig\x03']) {
+      field.value = dangerous
+      field.dispatchEvent(new Event('input', { bubbles: true }))
+    }
+    expect(pasted.slice(-5)).toEqual(['line1\nline2', 'cmd\n', '\x1b[201~evil', '\u009b201~evil', 'sig\x03'])
+    expect(source.texts).toEqual([])
+
+    // 4. Composition committing text with newline routes through paste; plain text still uses sendText
+    field.dispatchEvent(new Event('compositionstart'))
+    field.value = 'first\nsecond'
+    field.dispatchEvent(new Event('compositionend'))
+    expect(pasted.at(-1)).toBe('first\nsecond')
+    expect(source.texts).toEqual([])
+
+    field.value = 'plain-emoji-🎉'
+    field.dispatchEvent(new Event('input', { bubbles: true }))
+    expect(source.texts).toEqual(['plain-emoji-🎉'])
+
+    // W3C `insertFromComposition` (WebKit/Safari finalized IME commit) sends plain text via sendText,
+    // while still routing any control characters through paste.
+    field.value = 'かな'
+    const imeCommit = new Event('input', { bubbles: true })
+    Object.defineProperty(imeCommit, 'inputType', { value: 'insertFromComposition' })
+    field.dispatchEvent(imeCommit)
+    expect(source.texts).toEqual(['plain-emoji-🎉', 'かな'])
+
+    field.value = 'かな\n'
+    const imeNewline = new Event('input', { bubbles: true })
+    Object.defineProperty(imeNewline, 'inputType', { value: 'insertFromComposition' })
+    field.dispatchEvent(imeNewline)
+    expect(pasted.at(-1)).toBe('かな\n')
+    expect(source.texts).toEqual(['plain-emoji-🎉', 'かな'])
+
+    // 5. After dispose(), drop listener is detached
+    const countBefore = pasted.length
+    input.dispose()
+    const afterDispose = new Event('drop', { bubbles: true, cancelable: true }) as DragEvent
+    Object.defineProperty(afterDispose, 'dataTransfer', { value: { getData: () => 'ignored' } })
+    field.dispatchEvent(afterDispose)
+    expect(afterDispose.defaultPrevented).toBe(false)
+    expect(pasted).toHaveLength(countBefore)
+  })
 })

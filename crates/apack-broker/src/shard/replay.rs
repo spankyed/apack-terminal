@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use apack_core::marks::MarksMode;
-use apack_core::session::{Replay, ReplayRecord, RestoreKeyframe, SessionEffect, SessionMachine};
+use apack_core::session::{Replay, ReplayFinish, ReplayRecord, RestoreKeyframe, SessionEffect, SessionMachine};
 use apack_core::time::WallMs;
 use apack_core::vt::VtEngine;
 use apack_proto::types::{CellPx, GridSize, ImageEncoding, MarksKey, PackedRow, ResizePolicy, SessionId};
@@ -170,6 +170,12 @@ fn drain_refused_wal_blobs(sess: &mut LiveSession) {
     }
 }
 
+/// Single live-WAL persistence gate: detaches any failed WAL and refuses both segment rollover and
+/// image-blob syncing whenever no WAL is attached or a replay is still in flight.
+fn ready_for_live_wal_io(sess: &mut LiveSession, wal_reaper: &WalReaper) -> bool {
+    !detach_failed_wal(sess, wal_reaper) && sess.wal.is_some() && sess.replay.is_none()
+}
+
 pub(crate) fn sync_wal_image_blobs_with(
     sess: &mut LiveSession,
     image_store: &Arc<Mutex<ImageStore>>,
@@ -177,7 +183,7 @@ pub(crate) fn sync_wal_image_blobs_with(
     max_blob_bytes: u64,
     mut write_blob: impl FnMut(&WalHandle, apack_proto::types::ImageEncoding, Vec<u8>) -> bool,
 ) {
-    if detach_failed_wal(sess, wal_reaper) || sess.wal.is_none() {
+    if !ready_for_live_wal_io(sess, wal_reaper) {
         return;
     }
     // Read `headroom_freed` BEFORE draining `refused_live_blobs` (matching the worker's
@@ -230,6 +236,42 @@ pub(super) fn maybe_rollover_wal(
     );
 }
 
+/// Runs `maybe_rollover_wal` followed by `sync_wal_image_blobs` in canonical order so any pending
+/// or threshold-triggered segment rollover bundles unconfirmed keyframe blobs in a single queue
+/// charge first, and `sync_wal_image_blobs` becomes an `O(1)` no-op when all active blobs were
+/// covered (or immediately persists any remaining virtual `U=1`, alt-screen, or `> 16 MiB` blobs).
+pub(super) fn flush_wal_rollover_and_blobs(
+    sess: &mut LiveSession,
+    now_ms: u64,
+    at_ground: bool,
+    abi_hash: &[u8; 32],
+    image_store: &Arc<Mutex<ImageStore>>,
+    wal_reaper: &WalReaper,
+) {
+    maybe_rollover_wal(sess, now_ms, at_ground, abi_hash, image_store, wal_reaper);
+    sync_wal_image_blobs(sess, image_store, wal_reaper);
+}
+
+fn reconcile_post_rollover_blobs(
+    sess: &mut LiveSession,
+    seq: u64,
+    missing_hashes: Vec<apack_proto::types::BlobHash>,
+    kf_refs: &std::collections::BTreeSet<apack_proto::types::BlobHash>,
+) {
+    // `start_segment_with_blobs` writes `missing_blobs` after sealing the previous active segment
+    // and sweeps any blob absent from retained keyframes' `referenced_blobs()`.
+    for h in missing_hashes {
+        sess.wal_written_blobs.insert(h, seq);
+    }
+    sess.wal_written_blobs.retain(|h, _| kf_refs.contains(h));
+    if sess.machine.vt().active_image_blobs().iter().all(|h| sess.wal_written_blobs.contains_key(h)) {
+        sess.wal_images_gen = sess.machine.vt().generations().images;
+        sess.wal_blob_retry_needed = false;
+    } else {
+        sess.wal_blob_retry_needed = true;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn maybe_rollover_wal_with(
     sess: &mut LiveSession,
@@ -241,11 +283,9 @@ pub(crate) fn maybe_rollover_wal_with(
     mut can_accept: impl FnMut(&WalHandle) -> bool,
     capture: impl FnOnce(&SessionMachine<GhosttyEngine>, &[u8; 32]) -> KeyframeV2,
 ) {
-    if detach_failed_wal(sess, wal_reaper) {
-        return;
-    }
-    // A keyframe of a replay part way would record a screen the session never showed: it waits.
-    if sess.replay.is_some() {
+    // Refuse rollover on failed/missing WAL or while a replay is still in flight (a keyframe of a
+    // replay part way would record a screen the session never showed).
+    if !ready_for_live_wal_io(sess, wal_reaper) {
         return;
     }
     if sess.wal.as_ref().is_some_and(WalHandle::take_rollover_needed) {
@@ -253,12 +293,6 @@ pub(crate) fn maybe_rollover_wal_with(
     }
     if !at_ground || !sess.pending_wal_rollover {
         return;
-    }
-    if sess.wal_images_gen != sess.machine.vt().generations().images {
-        sync_wal_image_blobs(sess, image_store, wal_reaper);
-        if sess.wal_images_gen != sess.machine.vt().generations().images {
-            return;
-        }
     }
     // Load `completed_blob_seq` BEFORE draining `refused_live_blobs` (matching the worker's
     // Release order: record refusal -> store `completed_blob_seq`) so any blob with
@@ -268,6 +302,10 @@ pub(crate) fn maybe_rollover_wal_with(
     if !sess.wal.as_ref().is_some_and(&mut can_accept) {
         return;
     }
+    // `capture` populates `kf.referenced_blobs()` (syncing any newly placed images into
+    // `ImageStore`), and `start_segment_with_blobs` bundles every unconfirmed referenced blob
+    // atomically in a single queue charge without double-charging `queued_bytes` via a separate
+    // pre-rollover `sync_wal_image_blobs`.
     let kf = capture(&sess.machine, abi_hash);
     let kf_refs = kf.referenced_blobs();
     let (missing_blobs, missing_hashes) =
@@ -278,21 +316,15 @@ pub(crate) fn maybe_rollover_wal_with(
         let seq = wal.blob_write_seq();
         sess.wal_has_segment = true;
         sess.pending_wal_rollover = false;
-        // `start_segment_with_blobs` writes `missing_blobs` after sealing the previous active
-        // segment and sweeps any blob absent from retained keyframes' `referenced_blobs()`.
-        for h in missing_hashes {
-            sess.wal_written_blobs.insert(h, seq);
-        }
-        sess.wal_written_blobs.retain(|h, _| kf_refs.contains(h));
+        reconcile_post_rollover_blobs(sess, seq, missing_hashes, &kf_refs);
     }
 }
 
 /// Non-blockingly finalizes and detaches a session's [`WalHandle`] on exit/teardown:
-/// 1. Syncs any pending image blobs.
-/// 2. If a rollover keyframe (e.g. from a shed `> 16 MiB` `t=f`/`t=s` image or deferred initial
+/// 1. If a rollover keyframe (e.g. from a shed `> 16 MiB` `t=f`/`t=s` image or deferred initial
 ///    segment) is pending, commits one terminal keyframe via `start_segment_on_close_with_blobs`
-///    bundling any unconfirmed or backpressure-deferred live blobs (up to `live_blob_cap`) so
-///    short-lived or active-keyframe-blocked images are never lost on exit.
+///    bundling any unconfirmed or backpressure-deferred referenced blobs in a single queue charge.
+/// 2. Syncs any remaining live image blobs not covered by the closing keyframe.
 /// 3. Seals the active segment if there is one (sealing none is a no-op), whether or not that
 ///    keyframe could be committed.
 /// 4. Hands the worker thread to `wal_reaper` without blocking the shard thread.
@@ -312,7 +344,6 @@ pub(crate) fn close_session_wal_with(
     wal_reaper: &WalReaper,
     mut write_blob: impl FnMut(&WalHandle, apack_proto::types::ImageEncoding, Vec<u8>) -> bool,
 ) {
-    sync_wal_image_blobs_with(sess, image_store, wal_reaper, apack_wal::MAX_BLOB_FILE_BYTES, &mut write_blob);
     if sess.wal.as_ref().is_some_and(WalHandle::take_rollover_needed) {
         sess.pending_wal_rollover = true;
     }
@@ -322,12 +353,18 @@ pub(crate) fn close_session_wal_with(
         let now_ms = now_unix_ms();
         let kf = capture_keyframe(&sess.machine, abi_hash);
         let kf_refs = kf.referenced_blobs();
-        let (missing_blobs, _) =
+        let (missing_blobs, missing_hashes) =
             collect_wal_blob_payloads(sess, &kf_refs, image_store, apack_wal::MAX_BLOB_FILE_BYTES, completed);
-        if let Some(wal) = &sess.wal {
-            let _ = wal.start_segment_on_close_with_blobs(now_ms, kf, missing_blobs);
+        if let Some(wal) = &sess.wal
+            && wal.start_segment_on_close_with_blobs(now_ms, kf, missing_blobs)
+        {
+            let seq = wal.blob_write_seq();
+            sess.wal_has_segment = true;
+            sess.pending_wal_rollover = false;
+            reconcile_post_rollover_blobs(sess, seq, missing_hashes, &kf_refs);
         }
     }
+    sync_wal_image_blobs_with(sess, image_store, wal_reaper, apack_wal::MAX_BLOB_FILE_BYTES, &mut write_blob);
     if let Some(wal) = sess.wal.take() {
         let _ = wal.seal();
         wal_reaper.close_async(wal);
@@ -373,6 +410,7 @@ pub(crate) fn capture_keyframe(machine: &SessionMachine<GhosttyEngine>, abi_hash
         marks_last_seq: machine.marks_last_seq(),
         marks_active_vouched_seq: machine.marks_active_vouched_seq(),
         marks_refused: machine.marks_refused(),
+        last_cwd: machine.cwd().map(str::to_owned),
         commands: machine.commands(),
     };
 
@@ -566,30 +604,9 @@ fn restore_keyframe(visual: &VisualKeyframe) -> RestoreKeyframe {
         marks_last_seq: visual.marks_last_seq,
         marks_active_vouched_seq: visual.marks_active_vouched_seq,
         marks_refused: visual.marks_refused,
+        last_cwd: visual.last_cwd.clone(),
         commands: visual.commands.clone(),
     }
-}
-
-#[cfg(test)]
-fn slice_to_replay_inputs(
-    slice: &SeekSlice,
-    trailing_resize: Option<(GridSize, CellPx)>,
-) -> (RestoreKeyframe, Vec<ReplayRecord<'_>>) {
-    let restore_kf = restore_keyframe(&slice.keyframe.visual);
-    let mut tail: Vec<ReplayRecord<'_>> = slice
-        .tail_records
-        .iter()
-        .filter_map(|timed| match &timed.record {
-            WalRecord::Output(bytes) => Some(ReplayRecord::Output { at_ms: WallMs::from_millis(timed.at_ms), bytes }),
-            WalRecord::Resize { size, cell_px } => Some(ReplayRecord::Resize { size: *size, cell_px: *cell_px }),
-            WalRecord::Marks { key, last_seq } => Some(ReplayRecord::Marks { key: *key, last_seq: *last_seq }),
-            WalRecord::Keyframe(_) | WalRecord::Gap { .. } => None,
-        })
-        .collect();
-    if let Some((size, cell_px)) = trailing_resize {
-        tail.push(ReplayRecord::Resize { size, cell_px });
-    }
-    (restore_kf, tail)
 }
 
 /// Replays `slice` into `machine` in one go, however long that takes: what the shard does a slice at
@@ -603,8 +620,34 @@ pub(crate) fn restore_machine_from_slice(
     emit_status_events: bool,
     effects: &mut Vec<SessionEffect>,
 ) {
-    let (restore_kf, tail) = slice_to_replay_inputs(slice, trailing_resize);
-    machine.restore_from_replay(fresh_engine, restore_kf, &tail, emit_status_events, effects);
+    let restore_kf = restore_keyframe(&slice.keyframe.visual);
+    let replay = machine.restore_replaying(fresh_engine, restore_kf, emit_status_events, effects);
+    for timed in &slice.tail_records {
+        match &timed.record {
+            WalRecord::Output(bytes) => {
+                machine.replay_record(&ReplayRecord::Output { at_ms: WallMs::from_millis(timed.at_ms), bytes });
+            }
+            WalRecord::Resize { size, cell_px } => {
+                machine.replay_record(&ReplayRecord::Resize { size: *size, cell_px: *cell_px });
+            }
+            WalRecord::Marks { key, last_seq } => {
+                machine.replay_record(&ReplayRecord::Marks { key: *key, last_seq: *last_seq });
+            }
+            WalRecord::Gap { .. } => {
+                if !machine.vt().at_ground() {
+                    let _ = machine.replay_output_with(WallMs::from_millis(timed.at_ms), |vt, events| {
+                        vt.feed(&[0x18], events);
+                        1
+                    });
+                }
+            }
+            WalRecord::Keyframe(_) => {}
+        }
+    }
+    if let Some((size, cell_px)) = trailing_resize {
+        machine.replay_record(&ReplayRecord::Resize { size, cell_px });
+    }
+    machine.finish_replay(replay, ReplayFinish::Historical, effects);
 }
 
 /// A recording replayed into a session a slice at a time within the session's VT budget
@@ -708,7 +751,18 @@ pub(super) fn feed_replay(sess: &mut LiveSession, turn: u64, effects: &mut Vec<S
             WalRecord::Marks { key, last_seq } => {
                 machine.replay_record(&ReplayRecord::Marks { key: *key, last_seq: *last_seq });
             }
-            WalRecord::Keyframe(_) | WalRecord::Gap { .. } => {}
+            WalRecord::Gap { .. } => {
+                if !machine.vt().at_ground() {
+                    // An off-ground gap (e.g. a shed >16 MiB named-source image or NonGroundCap drop)
+                    // can leave the replay VT inside an unclosed APC/OSC; CAN (0x18) returns it to
+                    // ground so subsequent recorded output records are never swallowed (`Audit-10 #11`).
+                    let _ = machine.replay_output_with(WallMs::from_millis(timed.at_ms), |vt, events| {
+                        vt.feed(&[0x18], events);
+                        1
+                    });
+                }
+            }
+            WalRecord::Keyframe(_) => {}
         }
         pending.next += 1;
         pending.offset = 0;
@@ -736,10 +790,11 @@ fn finish_replay(sess: &mut LiveSession, pending: PendingReplay, effects: &mut V
         // at the end of a recording cannot swallow live shell output or stall segment 0 (`M5`).
         sess.machine.vt_mut().feed(&[0x18], &mut Vec::new());
     }
-    sess.machine.finish_replay(pending.progress, effects);
-    if let Some(mode) = pending.then_live {
-        sess.machine.prepare_for_live_after_restore(mode, now_wall_ms());
-    }
+    let finish = match pending.then_live {
+        Some(mode) => ReplayFinish::Live { mode, now: now_wall_ms() },
+        None => ReplayFinish::Historical,
+    };
+    sess.machine.finish_replay(pending.progress, finish, effects);
 }
 
 /// Ends `sess`'s pending replay where it is (a session being ended stops replaying), finishing it
@@ -1519,5 +1574,190 @@ mod tests {
             .read_blob(blobs_after[0], apack_proto::types::ImageEncoding::Png)
             .expect("replacement blob B must be persisted on disk");
         assert!(!loaded.is_empty(), "replacement blob B must not be dropped by live_blob_cap ordering");
+    }
+
+    #[test]
+    fn audit10_wal_gap_returns_offground_replay_vt_to_ground() {
+        let store = Arc::new(Mutex::new(ImageStore::new(16 << 20)));
+        let cfg = GhosttyConfig::new(GridSize::new(40, 4).unwrap());
+        let machine = SessionMachine::new(
+            SessionId::new(98).unwrap(),
+            GhosttyEngine::new(cfg).unwrap(),
+            ResizePolicy::LatestActive,
+            MarksMode::Claimed,
+            CellPx::default(),
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let writer = WalWriter::open_or_create(
+            tmp.path().join("gap_rec"),
+            [0xaa; 16],
+            1,
+            WalConfig::default(),
+            RecordingRegistry::new(),
+        )
+        .unwrap();
+        let mut sess = live_session(machine, WalWorker::spawn(writer));
+        let fresh = GhosttyEngine::new(GhosttyConfig::new(GridSize::new(40, 4).unwrap())).unwrap();
+        let kf = capture_keyframe(&sess.machine, &[0u8; 32]);
+        let mut fx = Vec::new();
+        let progress = sess.machine.restore_replaying(fresh, restore_keyframe(&kf.visual), false, &mut fx);
+        sess.replay = Some(PendingReplay {
+            progress,
+            records: vec![
+                apack_wal::TimedRecord { at_ms: 10, record: WalRecord::Output(b"\x1b_Gopen_apc_without_st".to_vec()) },
+                apack_wal::TimedRecord {
+                    at_ms: 20,
+                    record: WalRecord::Gap { dropped_bytes: 17 << 20, reason: apack_wal::GapReason::BacklogOverflow },
+                },
+                apack_wal::TimedRecord { at_ms: 30, record: WalRecord::Output(b"AFTER_GAP_VISIBLE".to_vec()) },
+            ],
+            next: 0,
+            offset: 0,
+            trailing_resize: None,
+            then_live: None,
+        });
+        assert!(feed_replay(&mut sess, 1, &mut fx));
+        assert!(sess.machine.vt().at_ground(), "replay VT must return to ground across an off-ground Gap");
+        let text = sess.machine.vt().text_of(
+            apack_proto::types::CellSpan {
+                start: apack_proto::types::CellPos { line: 0, col: 0 },
+                end: apack_proto::types::CellPos { line: 3, col: 39 },
+            },
+            1024,
+        );
+        assert!(text.contains("AFTER_GAP_VISIBLE"), "output after off-ground Gap must not be swallowed: {text:?}");
+        let reaper = WalReaper::new();
+        close_session_wal(&mut sess, &[0u8; 32], &store, &reaper);
+        assert!(reaper.drain_bounded(std::time::Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn pr145_r2_rollover_keeps_blob_retry_for_unreferenced_virtual_u1_and_syncs_immediately() {
+        let store = Arc::new(Mutex::new(ImageStore::new(16 << 20)));
+        let mut cfg = GhosttyConfig::new(GridSize::new(40, 4).unwrap());
+        cfg.cell_px = CellPx { width: 8, height: 16 };
+        cfg.image_store = Some(Arc::clone(&store));
+        let machine = SessionMachine::new(
+            SessionId::new(99).unwrap(),
+            GhosttyEngine::new(cfg).unwrap(),
+            ResizePolicy::LatestActive,
+            MarksMode::Claimed,
+            CellPx { width: 8, height: 16 },
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let rec_dir = tmp.path().join("u1_pre_tail");
+        let reg = RecordingRegistry::new();
+        let writer = WalWriter::open_or_create(&rec_dir, [0xbb; 16], 1, WalConfig::default(), reg.clone()).unwrap();
+        let mut sess = live_session(machine, WalWorker::spawn(writer));
+        let reaper = WalReaper::new();
+
+        // Emit a U=1 virtual placement WITHOUT printing U+10EEEE placeholder cells yet (mirrors
+        // `images.rs` rolling over before feeding `tail`).
+        let mut ev = Vec::new();
+        sess.machine.vt_mut().feed(b"\x1b_Ga=T,U=1,f=32,s=1,v=1,i=1,p=1,c=1,r=1,q=2;/wAA/w==\x1b\\", &mut ev);
+        let active = sess.machine.vt().active_image_blobs();
+        assert_eq!(active.len(), 1);
+        let u1_hash = active[0];
+
+        sess.pending_wal_rollover = true;
+        maybe_rollover_wal(&mut sess, 10, true, &[0u8; 32], &store, &reaper);
+        assert!(
+            sess.wal_blob_retry_needed && sess.wal_images_gen == 0,
+            "rollover whose kf_refs omits an active U=1 blob must keep wal_blob_retry_needed=true"
+        );
+
+        // `flush_wal_rollover_and_blobs` runs `sync_wal_image_blobs` immediately after and persists it.
+        flush_wal_rollover_and_blobs(&mut sess, 11, true, &[0u8; 32], &store, &reaper);
+        assert!(!sess.wal_blob_retry_needed);
+        assert_eq!(sess.wal_images_gen, sess.machine.vt().generations().images);
+
+        close_session_wal(&mut sess, &[0u8; 32], &store, &reaper);
+        assert!(reaper.drain_bounded(std::time::Duration::from_secs(3)));
+        let reader = WalReader::open(&rec_dir, &reg).unwrap();
+        assert!(
+            reader.read_blob(u1_hash, apack_proto::types::ImageEncoding::Png).is_ok(),
+            "active U=1 blob omitted from rollover kf_refs must still be persisted to WAL"
+        );
+    }
+
+    #[test]
+    fn pr145_r4_sync_wal_blobs_waits_for_replay_and_oracle_mirrors_off_ground_gap() {
+        let store = Arc::new(Mutex::new(ImageStore::new(16 << 20)));
+        let mut cfg = GhosttyConfig::new(GridSize::new(40, 4).unwrap());
+        cfg.cell_px = CellPx { width: 8, height: 16 };
+        cfg.image_store = Some(Arc::clone(&store));
+        let mut machine = SessionMachine::new(
+            SessionId::new(100).unwrap(),
+            GhosttyEngine::new(cfg.clone()).unwrap(),
+            ResizePolicy::LatestActive,
+            MarksMode::Claimed,
+            CellPx { width: 8, height: 16 },
+        );
+        // 1. Mid-replay guard: even when the VT has an active image blob, `sync_wal_image_blobs`
+        //    and `flush_wal_rollover_and_blobs` must not write blobs while `sess.replay.is_some()`.
+        let mut ev = Vec::new();
+        machine.vt_mut().feed(b"\x1b_Ga=T,f=32,s=1,v=1,i=1,q=2;/wAA/w==\x1b\\", &mut ev);
+        assert_eq!(machine.vt().active_image_blobs().len(), 1);
+        let kf = capture_keyframe(&machine, &[0u8; 32]);
+        let tmp = tempfile::tempdir().unwrap();
+        let rec_dir = tmp.path().join("mid_replay_guard");
+        let reg = RecordingRegistry::new();
+        let writer = WalWriter::open_or_create(&rec_dir, [0xcc; 16], 1, WalConfig::default(), reg.clone()).unwrap();
+        let mut sess = live_session(machine, WalWorker::spawn(writer));
+        let reaper = WalReaper::new();
+
+        let fresh = GhosttyEngine::new(cfg.clone()).unwrap();
+        let slice = SeekSlice {
+            segment_id: 1,
+            keyframe_at_ms: 1,
+            keyframe: kf.clone(),
+            tail_records: vec![
+                TimedRecord { at_ms: 2, record: WalRecord::Output(b"\x1b_Ga=t,m=1;".to_vec()) },
+                TimedRecord {
+                    at_ms: 3,
+                    record: WalRecord::Gap { reason: apack_wal::GapReason::NonGroundCap, dropped_bytes: 16 },
+                },
+                TimedRecord { at_ms: 4, record: WalRecord::Output(b"ORACLE_VISIBLE".to_vec()) },
+            ],
+        };
+        let mut fx = Vec::new();
+        sess.replay = Some(replay_into(&mut sess.machine, fresh, slice.clone(), None, false, &mut fx));
+        sess.pending_wal_rollover = true;
+        let mut writes = 0usize;
+        sync_wal_image_blobs_with(&mut sess, &store, &reaper, apack_wal::MAX_BLOB_FILE_BYTES, |_, _, _| {
+            writes += 1;
+            true
+        });
+        assert_eq!(writes, 0, "sync_wal_image_blobs_with must not write blobs while sess.replay.is_some()");
+        flush_wal_rollover_and_blobs(&mut sess, 10, true, &[0u8; 32], &store, &reaper);
+        assert!(!sess.wal_has_segment && sess.wal_written_blobs.is_empty() && sess.wal_images_gen == 0);
+
+        // Once replay finishes, `flush_wal_rollover_and_blobs` writes Segment 0 cleanly.
+        assert!(feed_replay(&mut sess, 1, &mut fx));
+        assert!(sess.replay.is_none());
+        let at_ground = sess.machine.vt().at_ground();
+        flush_wal_rollover_and_blobs(&mut sess, 20, at_ground, &[0u8; 32], &store, &reaper);
+        assert!(sess.wal_has_segment);
+        close_session_wal(&mut sess, &[0u8; 32], &store, &reaper);
+        assert!(reaper.drain_bounded(std::time::Duration::from_secs(3)));
+
+        // 2. Test oracle `restore_machine_from_slice` mirrors `feed_replay` on off-ground Gap.
+        let mut oracle_machine = SessionMachine::new(
+            SessionId::new(101).unwrap(),
+            GhosttyEngine::new(cfg.clone()).unwrap(),
+            ResizePolicy::LatestActive,
+            MarksMode::Claimed,
+            CellPx { width: 8, height: 16 },
+        );
+        let oracle_fresh = GhosttyEngine::new(cfg).unwrap();
+        restore_machine_from_slice(&mut oracle_machine, oracle_fresh, &slice, None, false, &mut Vec::new());
+        let text = oracle_machine.vt().text_of(
+            apack_proto::types::CellSpan {
+                start: apack_proto::types::CellPos { line: 0, col: 0 },
+                end: apack_proto::types::CellPos { line: 3, col: 39 },
+            },
+            1024,
+        );
+        assert!(text.contains("ORACLE_VISIBLE"), "oracle must inject CAN on off-ground Gap: {text:?}");
     }
 }

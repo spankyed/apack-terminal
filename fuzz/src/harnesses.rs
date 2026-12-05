@@ -457,7 +457,8 @@ fn fuzz_marks_ops(mode: MarksMode, key: MarksKey, mut ops: &[u8]) {
             6 => {
                 let restored_mode = tracker.mode();
                 let (last_seq, active, refused) = (tracker.last_seq(), tracker.active_vouched_seq(), tracker.refused());
-                tracker.restore_from_keyframe(restored_mode, last_seq, active, refused, tracker.commands());
+                let cwd = tracker.last_cwd().map(str::to_owned);
+                tracker.restore_from_keyframe(restored_mode, last_seq, active, refused, cwd, tracker.commands());
             }
             _ => tracker.prepare_for_live_after_restore(mode, wall),
         }
@@ -496,6 +497,7 @@ fn fuzz_marks_restore(mode: MarksMode, data: &[u8]) {
         marks_last_seq,
         marks_active_vouched_seq,
         marks_refused,
+        last_cwd: None,
         commands,
     };
     let tail = [

@@ -1449,6 +1449,7 @@ impl WalHandle {
 
     /// Enqueues raw PTY output bytes without blocking; sheds with an in-order
     /// [`GapReason::BacklogOverflow`] record coalesced at the tail of the queue if overloaded.
+    #[must_use = "a `false` return means output was shed to a BacklogGap and the caller should arm a rollover keyframe"]
     pub fn write_output(&self, at_ms: u64, bytes: Vec<u8>, vt_at_ground: bool) -> bool {
         if self.is_failed() {
             return false;

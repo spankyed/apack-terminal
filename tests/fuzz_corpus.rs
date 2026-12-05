@@ -242,6 +242,7 @@ fn committed_seeds_exercise_deep_parser_branches() {
             marks_last_seq,
             marks_active_vouched_seq,
             marks_refused,
+            last_cwd: None,
             commands,
         };
         let tail = [ReplayRecord::Output { at_ms: apack_core::time::WallMs::from_millis(2), bytes: output }];
@@ -535,6 +536,7 @@ fn regenerate_fuzz_seeds() {
             marks_last_seq: 3,
             marks_active_vouched_seq: None,
             marks_refused: 1,
+            last_cwd: Some(String::from("/tmp")),
             commands: Vec::new(),
         },
         engine: None,

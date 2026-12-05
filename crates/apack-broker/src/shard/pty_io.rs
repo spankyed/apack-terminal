@@ -400,7 +400,7 @@ impl ShardRunner {
                 continue;
             }
             let at_ground = sess.machine.vt().at_ground();
-            super::replay::maybe_rollover_wal(
+            super::replay::flush_wal_rollover_and_blobs(
                 sess,
                 now_unix_ms(),
                 at_ground,
@@ -527,9 +527,8 @@ impl ShardRunner {
                 sess.vt_backlog.extend_from_slice(&bytes[consumed..]);
             }
 
-            // Always sync image blobs, flush any staged VT output (including probes staged when a
-            // split named-image ST returns `consumed == 0`), write updated marks, and check rollover.
-            super::replay::sync_wal_image_blobs(sess, &self.shared.image_store, &self.shared.wal_reaper);
+            // Flush staged VT output and marks first, then run rollover + blob sync in canonical
+            // order so inline `t=d` blobs neither crowd out PTY output nor double-charge rollover.
             sess.flush_wal_output(now_ms);
             let marks_seq = sess.machine.marks_last_seq();
             if sess.wal_has_segment
@@ -539,7 +538,7 @@ impl ShardRunner {
                 let _ = wal.write_marks(now_ms, sess.machine.marks_key(), marks_seq);
             }
             let at_ground = sess.machine.vt().at_ground();
-            super::replay::maybe_rollover_wal(
+            super::replay::flush_wal_rollover_and_blobs(
                 sess,
                 now_ms,
                 at_ground,

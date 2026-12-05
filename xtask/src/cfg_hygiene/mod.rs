@@ -1,5 +1,6 @@
-//! `check-cfg-hygiene`: verifies that mutable `#[cfg(windows)]` / `#[cfg(not(unix))]` logic
-//! lives inside `.cargo/windows-only` files rather than hidden in mixed cross-platform files.
+//! `check-cfg-hygiene`: verifies via `syn`'s full Rust AST that mutable `#[cfg(windows)]` /
+//! `#[cfg(not(unix))]` logic lives inside `.cargo/windows-only` files rather than hidden in mixed
+//! cross-platform files.
 //!
 //! **Why this matters for mutation testing:**
 //! - Linux mutation shards skip `#[cfg(windows)]` / `#[cfg(not(unix))]` regions (not compiled on Linux).
@@ -8,20 +9,23 @@
 //! - Consequently, any Windows-only function, `impl`, inline `mod`, trait default method, or mutable
 //!   branch/operator placed outside `.cargo/windows-only` is a silent blind spot for BOTH mutation gates.
 //!
-//! Thin wiring (such as `mod foo_windows;`, `use`, struct/enum fields, match-arm delegation, or
-//! single-call delegation into `*_windows.rs`) is permitted in mixed files; real Windows-only logic
-//! must live in `.cargo/windows-only` or be extracted into a cross-platform helper tested everywhere.
+//! Thin wiring (such as `mod foo_windows;`, `use`, struct/enum/union fields & variants, match-arm
+//! delegation, or single-call delegation into `*_windows.rs`) is permitted in mixed files; real
+//! Windows-only logic must live in `.cargo/windows-only` or be extracted into a cross-platform helper
+//! tested everywhere.
 
-mod inspect;
-mod lexer;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
-use inspect::{external_mod_name, inspect_windows_construct, skip_attached_construct};
-use lexer::{Tok, TokKind, tokenize};
+use proc_macro2::{Delimiter, TokenStream, TokenTree};
+use syn::ext::IdentExt;
+use syn::parse::{Parse, ParseStream, Parser};
+use syn::spanned::Spanned;
+use syn::visit::{self, Visit};
+use syn::{AttrStyle, Attribute, Expr, Item, Stmt, Token};
 
 /// Production source trees scanned relative to the repository root.
 pub const ROOTS: [&str; 2] = ["src", "crates"];
@@ -37,24 +41,22 @@ pub struct Violation {
     pub reason: String,
 }
 
-/// An external (non-inline) `#[cfg(windows)] mod <name>;` declaration whose target file must be
-/// listed in `.cargo/windows-only` so Windows mutation CI covers it.
+/// An external (non-inline) Windows-only `mod <name>;` declaration whose resolved target file must
+/// be listed in `.cargo/windows-only` so Windows mutation CI covers it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalWindowsMod {
     /// 1-based line number of the `#[cfg(...)]` / `#[cfg_attr(...)]` attribute or `mod` declaration.
     pub line: usize,
-    /// Module identifier name.
+    /// Unraw module identifier name.
     pub name: String,
-    /// Optional `#[path = "..."]` or `#[cfg_attr(..., path = "...")]` override attached to the `mod`.
-    pub explicit_path: Option<String>,
-    /// Enclosing inline `mod <outer> { ... }` scope names.
-    pub mod_scope: Vec<String>,
+    /// Candidate repository-relative paths in `rustc` resolution order (`foo.rs`, `foo/mod.rs`, or explicit `#[path]`).
+    pub candidates: Vec<PathBuf>,
 }
 
 /// Summary of scanning one Rust source file.
 #[derive(Debug, Default)]
 pub struct ScanResult {
-    /// Total `#[cfg(...)]` / `#![cfg(...)]` attributes seen in this file.
+    /// Total `#[cfg(...)]` / `#![cfg(...)]` / `#[cfg_attr(...)]` attributes seen in this file.
     pub cfg_attrs_seen: usize,
     /// Violations discovered in this file.
     pub violations: Vec<Violation>,
@@ -83,8 +85,9 @@ pub fn check(root: &Path) -> Result<(), String> {
         let source = std::fs::read_to_string(file).map_err(|e| format!("{rel}: {e}"))?;
         if windows_only.contains(&rel) {
             // Even inside an allowlisted `.cargo/windows-only` file, any non-test external
-            // `mod <child>;` inherits Windows-only compilation and must also be allowlisted.
+            // `mod <child>;` compiled on Windows must also be allowlisted (and parse errors fail closed).
             let res = scan_source_inner(&rel, &source, true);
+            violations.extend(res.violations);
             for ext_mod in res.external_windows_mods {
                 validate_external_windows_mod(root, &rel, &ext_mod, &windows_only, &mut violations);
             }
@@ -118,53 +121,10 @@ pub fn check(root: &Path) -> Result<(), String> {
     Err(format!(
         "check-cfg-hygiene: found {} mutable #[cfg(windows)] / #[cfg(not(unix))] site(s) outside .cargo/windows-only:\n\
          {rendered}\n\
-         Move Windows-only logic into a file listed in .cargo/windows-only (or extract a cross-platform helper).",
+         Move Windows-only logic into a file listed in .cargo/windows-only (so Windows mutation CI covers it),\n\
+         or extract pure logic into a cross-platform helper tested on Linux/macOS/Windows.",
         violations.len()
     ))
-}
-
-fn normalize_rel_path(path: &Path) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    for comp in path.components() {
-        match comp {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                parts.pop();
-            }
-            std::path::Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
-            _ => {}
-        }
-    }
-    if parts.is_empty() { path.to_string_lossy().replace('\\', "/") } else { parts.join("/") }
-}
-
-fn resolve_external_mod_candidates(
-    parent_rel: &str,
-    mod_scope: &[String],
-    name: &str,
-    explicit_path: Option<&str>,
-) -> Vec<String> {
-    let parent_path = Path::new(parent_rel);
-    let parent_dir = parent_path.parent().unwrap_or_else(|| Path::new(""));
-    let file_name = parent_path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    let base_dir = if matches!(file_name, "lib.rs" | "main.rs" | "mod.rs") {
-        parent_dir.to_path_buf()
-    } else {
-        let stem = parent_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-        parent_dir.join(stem)
-    };
-    if let Some(p) = explicit_path {
-        let mut dir = if mod_scope.is_empty() { parent_dir.to_path_buf() } else { base_dir };
-        for s in mod_scope {
-            dir.push(s);
-        }
-        return vec![normalize_rel_path(&dir.join(p))];
-    }
-    let mut dir = base_dir;
-    for s in mod_scope {
-        dir.push(s);
-    }
-    vec![normalize_rel_path(&dir.join(format!("{name}.rs"))), normalize_rel_path(&dir.join(name).join("mod.rs"))]
 }
 
 fn validate_external_windows_mod(
@@ -174,144 +134,98 @@ fn validate_external_windows_mod(
     windows_only: &HashSet<String>,
     violations: &mut Vec<Violation>,
 ) {
-    let candidates = resolve_external_mod_candidates(
-        parent_rel,
-        &ext_mod.mod_scope,
-        &ext_mod.name,
-        ext_mod.explicit_path.as_deref(),
-    );
-    let existing: Vec<&String> = candidates.iter().filter(|rel| root.join(rel).is_file()).collect();
-    if existing.is_empty() {
-        if !candidates.iter().any(|c| windows_only.contains(c)) {
-            violations.push(Violation {
-                path: parent_rel.to_owned(),
-                line: ext_mod.line,
-                reason: format!(
-                    "external Windows-only module `mod {};` target ({}) is not listed in .cargo/windows-only",
-                    ext_mod.name,
-                    candidates.join(" or ")
-                ),
-            });
-        }
+    let Some(first) = ext_mod.candidates.first() else {
         return;
+    };
+    let resolved = ext_mod.candidates.iter().find(|c| root.join(c).is_file()).unwrap_or(first);
+    let target_rel = normalize_rel_path(resolved);
+    if !windows_only.contains(&target_rel) {
+        violations.push(Violation {
+            path: parent_rel.to_owned(),
+            line: ext_mod.line,
+            reason: format!(
+                "external Windows-only module `mod {};` resolves to `{target_rel}`, which is not listed in .cargo/windows-only",
+                ext_mod.name
+            ),
+        });
     }
-    for rel in existing {
-        if !windows_only.contains(rel) {
-            violations.push(Violation {
-                path: parent_rel.to_owned(),
-                line: ext_mod.line,
-                reason: format!(
-                    "external Windows-only module `mod {};` resolves to `{rel}`, which is not listed in .cargo/windows-only",
-                    ext_mod.name
-                ),
-            });
-        }
-    }
-}
-
-fn is_skipped_path(rel: &str) -> bool {
-    if rel.starts_with("crates/apack-sim/") {
-        return true;
-    }
-    let parts: Vec<&str> = rel.split('/').collect();
-    if parts.last().is_some_and(|&name| name == "tests.rs" || name.ends_with("_tests.rs")) {
-        return true;
-    }
-    parts.iter().any(|&comp| comp == "tests" || comp == "benches")
 }
 
 fn collect_prod_rs_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    if !dir.exists() {
+        return Err(format!("check-cfg-hygiene: expected directory {} does not exist", dir.display()));
+    }
     let entries = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     for entry in entries {
         let path = entry.map_err(|e| format!("{}: {e}", dir.display()))?.path();
-        let rel = normalize_rel_path(path.strip_prefix(root).unwrap_or(&path));
-        if is_skipped_path(&rel) {
-            continue;
-        }
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if path.is_dir() {
+            if matches!(name, "tests" | "benches" | "target") {
+                continue;
+            }
             collect_prod_rs_files(root, &path, out)?;
         } else if path.extension().is_some_and(|ext| ext == "rs") {
+            let rel = normalize_rel_path(path.strip_prefix(root).unwrap_or(&path));
+            if is_test_only_filename(name) || rel.contains("/tests/") {
+                continue;
+            }
             out.push(path);
         }
     }
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Attribute & cfg(...) predicate analysis
-// ---------------------------------------------------------------------------
-
-struct ParsedAttr<'a> {
-    is_inner: bool,
-    line: usize,
-    inner: &'a [Tok],
-    next_idx: usize,
+fn is_test_only_filename(name: &str) -> bool {
+    name == "tests.rs" || name.ends_with("_tests.rs")
 }
 
-fn parse_attr(tokens: &[Tok], idx: usize) -> Option<ParsedAttr<'_>> {
-    if !tokens.get(idx)?.is_punct("#") {
-        return None;
-    }
-    let line = tokens[idx].line;
-    let (is_inner, bracket_idx) =
-        if tokens.get(idx + 1).is_some_and(|t| t.is_punct("!")) { (true, idx + 2) } else { (false, idx + 1) };
-    if !tokens.get(bracket_idx).is_some_and(|t| t.is_punct("[")) {
-        return None;
-    }
-    let close_idx = find_matching_delim(tokens, bracket_idx, "[", "]")?;
-    Some(ParsedAttr { is_inner, line, inner: &tokens[bracket_idx + 1..close_idx], next_idx: close_idx + 1 })
-}
-
-fn find_matching_delim(tokens: &[Tok], open_idx: usize, open: &str, close: &str) -> Option<usize> {
-    let mut depth = 0usize;
-    for (idx, tok) in tokens.iter().enumerate().skip(open_idx) {
-        if tok.is_punct(open) {
-            depth += 1;
-        } else if tok.is_punct(close) {
-            depth -= 1;
-            if depth == 0 {
-                return Some(idx);
+/// Lexically normalizes `/` and `\` separators as well as `.` and `..` segments without touching the filesystem.
+fn normalize_rel_path(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let is_abs = raw.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in raw.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.last().is_some_and(|&last| last != "..") {
+                    parts.pop();
+                } else if !is_abs {
+                    parts.push("..");
+                }
             }
+            normal => parts.push(normal),
         }
     }
-    None
+    if is_abs { format!("/{}", parts.join("/")) } else { parts.join("/") }
 }
+
+fn ident_unraw_str(id: &syn::Ident) -> String {
+    id.unraw().to_string()
+}
+
+fn is_builtin_attr_path(path: &syn::Path, target: &str) -> bool {
+    let segs: Vec<String> = path.segments.iter().map(|s| ident_unraw_str(&s.ident)).collect();
+    match segs.as_slice() {
+        [single] => single == target,
+        [root, .., last] if matches!(root.as_str(), "core" | "std") => last == target,
+        _ => false,
+    }
+}
+
+fn is_test_attr_path(path: &syn::Path) -> bool {
+    path.segments.last().is_some_and(|s| ident_unraw_str(&s.ident) == "test")
+}
+
+// ============================================================================
+// Exact Boolean SAT/valuation `cfg(...)` / `cfg_attr(...)` evaluator
+// ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tri {
-    True,
     False,
     Unknown,
-}
-
-impl Tri {
-    fn from_bool(b: bool) -> Self {
-        if b { Self::True } else { Self::False }
-    }
-
-    fn not(self) -> Self {
-        match self {
-            Self::True => Self::False,
-            Self::False => Self::True,
-            Self::Unknown => Self::Unknown,
-        }
-    }
-
-    fn and(self, rhs: Self) -> Self {
-        match (self, rhs) {
-            (Self::False, _) | (_, Self::False) => Self::False,
-            (Self::True, Self::True) => Self::True,
-            _ => Self::Unknown,
-        }
-    }
-
-    fn or(self, rhs: Self) -> Self {
-        match (self, rhs) {
-            (Self::True, _) | (_, Self::True) => Self::True,
-            (Self::False, Self::False) => Self::False,
-            _ => Self::Unknown,
-        }
-    }
+    True,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -320,120 +234,262 @@ struct TargetEnv {
     unix: bool,
     linux: bool,
     test: bool,
+    vendor: &'static str,
+    env: &'static str,
+    arch: &'static str,
 }
 
-const WIN_PROD: TargetEnv = TargetEnv { windows: true, unix: false, linux: false, test: false };
-const WIN_TEST: TargetEnv = TargetEnv { windows: true, unix: false, linux: false, test: true };
-const LINUX_PROD: TargetEnv = TargetEnv { windows: false, unix: true, linux: true, test: false };
-const LINUX_TEST: TargetEnv = TargetEnv { windows: false, unix: true, linux: true, test: true };
+/// Concrete Windows production targets (`x86_64`/`aarch64` MSVC + GNU).
+const WIN_PROD_PROFILES: [TargetEnv; 3] = [
+    TargetEnv { windows: true, unix: false, linux: false, test: false, vendor: "pc", env: "msvc", arch: "x86_64" },
+    TargetEnv { windows: true, unix: false, linux: false, test: false, vendor: "pc", env: "msvc", arch: "aarch64" },
+    TargetEnv { windows: true, unix: false, linux: false, test: false, vendor: "pc", env: "gnu", arch: "x86_64" },
+];
 
-fn extract_cfg_pred(inner: &[Tok]) -> Option<&[Tok]> {
-    if inner.len() >= 3
-        && inner[0].is_ident("cfg")
-        && inner[1].is_punct("(")
-        && let Some(close) = find_matching_delim(inner, 1, "(", ")")
-    {
-        Some(&inner[2..close])
-    } else {
-        None
+/// Concrete Linux CI production targets (`x86_64` + `aarch64` GNU).
+const LINUX_PROD_PROFILES: [TargetEnv; 2] = [
+    TargetEnv { windows: false, unix: true, linux: true, test: false, vendor: "unknown", env: "gnu", arch: "x86_64" },
+    TargetEnv { windows: false, unix: true, linux: true, test: false, vendor: "unknown", env: "gnu", arch: "aarch64" },
+];
+
+/// Concrete Linux CI `cargo-mutants` test targets (`x86_64` + `aarch64` GNU, `cfg(test)`).
+const LINUX_TEST_PROFILES: [TargetEnv; 2] = [
+    TargetEnv { windows: false, unix: true, linux: true, test: true, vendor: "unknown", env: "gnu", arch: "x86_64" },
+    TargetEnv { windows: false, unix: true, linux: true, test: true, vendor: "unknown", env: "gnu", arch: "aarch64" },
+];
+
+/// Hard upper bound on distinct unknown atoms in a `#[cfg]` formula (`2^16 = 65_536` truth-table
+/// rows max; formulas exceeding this cap fail closed rather than approximating).
+const MAX_EXACT_UNKNOWN_ATOMS: usize = 16;
+
+#[derive(Debug, Clone)]
+enum CfgPred {
+    /// Rust 1.88+ boolean literal `cfg(true)` / `cfg(false)` (distinct from raw `r#true` / `r#false`).
+    Bool(bool),
+    /// `windows`, `unix`, `test`, `doctest`, `debug_assertions`, or bare/raw ident.
+    Ident(String),
+    /// `key = "val"` (e.g. `target_os = "windows"`).
+    KeyVal(String, String),
+    /// `all(...)`
+    All(Vec<CfgPred>),
+    /// `any(...)`
+    Any(Vec<CfgPred>),
+    /// `not(...)`
+    Not(Box<CfgPred>),
+    /// Unrecognized cfg predicate keyed by normalized token representation.
+    Unknown(String),
+}
+
+impl Parse for CfgPred {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        if input.peek(syn::LitBool) {
+            let lit: syn::LitBool = input.parse()?;
+            if input.peek(syn::token::Paren) || input.peek(Token![=]) {
+                return Err(input.error("unexpected arguments after boolean cfg literal"));
+            }
+            return Ok(CfgPred::Bool(lit.value));
+        }
+        let path: syn::Path = input.call(syn::Path::parse_mod_style)?;
+        let name = if path.leading_colon.is_none() && path.segments.len() == 1 {
+            ident_unraw_str(&path.segments[0].ident)
+        } else {
+            path.segments.iter().map(|s| ident_unraw_str(&s.ident)).collect::<Vec<_>>().join("::")
+        };
+        if input.peek(syn::token::Paren) {
+            let content;
+            syn::parenthesized!(content in input);
+            match name.as_str() {
+                "all" => {
+                    let items = content.parse_terminated(CfgPred::parse, Token![,])?;
+                    Ok(CfgPred::All(items.into_iter().collect()))
+                }
+                "any" => {
+                    let items = content.parse_terminated(CfgPred::parse, Token![,])?;
+                    Ok(CfgPred::Any(items.into_iter().collect()))
+                }
+                "not" => {
+                    let inner: CfgPred = content.parse()?;
+                    let _ = content.parse::<Option<Token![,]>>()?;
+                    if !content.is_empty() {
+                        return Err(content.error("unexpected extra tokens in cfg(not(...))"));
+                    }
+                    Ok(CfgPred::Not(Box::new(inner)))
+                }
+                _ => {
+                    let inner: TokenStream = content.parse()?;
+                    Ok(CfgPred::Unknown(format!("{name}({inner})")))
+                }
+            }
+        } else if input.peek(Token![=]) {
+            let _: Token![=] = input.parse()?;
+            let lit: syn::LitStr = input.parse()?;
+            Ok(CfgPred::KeyVal(name, lit.value()))
+        } else {
+            Ok(CfgPred::Ident(name))
+        }
     }
 }
 
-fn is_test_attr(inner: &[Tok]) -> bool {
-    inner.len() == 1 && inner[0].is_ident("test")
+impl CfgPred {
+    fn eval_atom(&self, env: TargetEnv) -> Result<bool, String> {
+        match self {
+            Self::Bool(b) => Ok(*b),
+            Self::Ident(name) => match name.as_str() {
+                "windows" => Ok(env.windows),
+                "unix" => Ok(env.unix),
+                "test" => Ok(env.test),
+                "target_thread_local" => Ok(true),
+                "debug_assertions" => Err("id:debug_assertions".to_owned()),
+                // Closed-world for Cargo builds without custom `rustc-cfg` flags: all other
+                // bare/raw idents (`r#true`, `r#false`, `doctest`, `miri`, `proc_macro`, `linux`,
+                // `macos`, etc.) evaluate to `false`.
+                _ => Ok(false),
+            },
+            Self::KeyVal(key, val) => match key.as_str() {
+                "target_os" => Ok(match val.as_str() {
+                    "windows" => env.windows,
+                    "linux" => env.linux,
+                    _ => false,
+                }),
+                "target_family" => Ok(match val.as_str() {
+                    "windows" => env.windows,
+                    "unix" => env.unix,
+                    _ => false,
+                }),
+                "target_vendor" => Ok(val == env.vendor),
+                "target_env" => Ok(val == env.env),
+                "target_abi" => Ok(val.is_empty()),
+                "target_arch" => Ok(val == env.arch),
+                "target_pointer_width" => Ok(val == "64"),
+                "target_endian" => Ok(val == "little"),
+                "panic" => Ok(val == "unwind"),
+                "target_feature" => Ok(match env.arch {
+                    "x86_64" => {
+                        matches!(val.as_str(), "fxsr" | "sse" | "sse2")
+                            || (env.windows && matches!(val.as_str(), "cmpxchg16b" | "sse3"))
+                    }
+                    "aarch64" => val == "neon",
+                    _ => false,
+                }),
+                "target_has_atomic"
+                | "target_has_atomic_load_store"
+                | "target_has_atomic_equal_alignment"
+                | "target_has_atomic_primitive_alignment" => {
+                    Ok(matches!(val.as_str(), "8" | "16" | "32" | "64" | "ptr")
+                        || ((env.arch == "aarch64" || (env.arch == "x86_64" && env.windows)) && val == "128"))
+                }
+                // Only Cargo features are dynamic across CI builds; all other deterministic or
+                // non-default target keys (`target_feature = "crt-static"`, unknown `k = "v"`,
+                // etc.) evaluate closed-world to `false` on our CI profiles.
+                "feature" => Err(format!("kv:feature={val}")),
+                _ => Ok(false),
+            },
+            Self::Unknown(raw) => Err(format!("raw:{raw}")),
+            Self::All(_) | Self::Any(_) | Self::Not(_) => unreachable!("compound predicate"),
+        }
+    }
+
+    fn collect_unknown_atoms(&self, env: TargetEnv, out: &mut BTreeSet<String>) {
+        match self {
+            Self::All(items) | Self::Any(items) => {
+                for p in items {
+                    p.collect_unknown_atoms(env, out);
+                }
+            }
+            Self::Not(inner) => inner.collect_unknown_atoms(env, out),
+            leaf => {
+                if let Err(atom) = leaf.eval_atom(env) {
+                    out.insert(atom);
+                }
+            }
+        }
+    }
+
+    fn eval_exact(&self, env: TargetEnv, atoms: &[String], mask: usize) -> bool {
+        match self {
+            Self::All(items) => items.iter().all(|p| p.eval_exact(env, atoms, mask)),
+            Self::Any(items) => items.iter().any(|p| p.eval_exact(env, atoms, mask)),
+            Self::Not(inner) => !inner.eval_exact(env, atoms, mask),
+            leaf => match leaf.eval_atom(env) {
+                Ok(b) => b,
+                Err(atom) => {
+                    let idx = atoms.binary_search(&atom).expect("atom collected");
+                    ((mask >> idx) & 1) != 0
+                }
+            },
+        }
+    }
 }
 
-fn split_top_level_commas(tokens: &[Tok]) -> Vec<&[Tok]> {
-    let mut parts = Vec::new();
-    let mut start = 0usize;
-    let mut depth = 0usize;
-    for (i, tok) in tokens.iter().enumerate() {
-        if tok.is_punct("(") || tok.is_punct("[") || tok.is_punct("{") {
-            depth += 1;
-        } else if tok.is_punct(")") || tok.is_punct("]") || tok.is_punct("}") {
-            depth = depth.saturating_sub(1);
-        } else if depth == 0 && tok.is_punct(",") {
-            parts.push(&tokens[start..i]);
-            start = i + 1;
-        }
-    }
-    if start < tokens.len() {
-        parts.push(&tokens[start..]);
-    }
-    parts
+#[derive(Debug, Clone)]
+enum CfgClause {
+    /// Direct `#[cfg(P)]`: holds iff `P`.
+    Direct(CfgPred),
+    /// Conditional `#[cfg_attr(C, nested)]`: holds iff `¬C ∨ nested`.
+    Implies { cond: CfgPred, nested: Box<CfgClause> },
 }
 
-fn unwrap_call<'a>(tokens: &'a [Tok], name: &str) -> Option<&'a [Tok]> {
-    if tokens.len() >= 3
-        && tokens[0].is_ident(name)
-        && tokens[1].is_punct("(")
-        && find_matching_delim(tokens, 1, "(", ")") == Some(tokens.len() - 1)
-    {
-        Some(&tokens[2..tokens.len() - 1])
-    } else {
-        None
+impl CfgClause {
+    fn collect_unknown_atoms(&self, env: TargetEnv, out: &mut BTreeSet<String>) {
+        match self {
+            Self::Direct(p) => p.collect_unknown_atoms(env, out),
+            Self::Implies { cond, nested } => {
+                cond.collect_unknown_atoms(env, out);
+                nested.collect_unknown_atoms(env, out);
+            }
+        }
+    }
+
+    fn eval_exact(&self, env: TargetEnv, atoms: &[String], mask: usize) -> bool {
+        match self {
+            Self::Direct(p) => p.eval_exact(env, atoms, mask),
+            Self::Implies { cond, nested } => !cond.eval_exact(env, atoms, mask) || nested.eval_exact(env, atoms, mask),
+        }
     }
 }
 
-fn eval_pred(pred: &[Tok], env: TargetEnv) -> Tri {
-    if pred.len() == 1 {
-        if pred[0].is_ident("windows") {
-            return Tri::from_bool(env.windows);
+fn clauses_exceed_atom_cap(clauses: &[CfgClause]) -> bool {
+    let mut atom_set = BTreeSet::new();
+    for c in clauses {
+        c.collect_unknown_atoms(WIN_PROD_PROFILES[0], &mut atom_set);
+        if atom_set.len() > MAX_EXACT_UNKNOWN_ATOMS {
+            return true;
         }
-        if pred[0].is_ident("unix") {
-            return Tri::from_bool(env.unix);
-        }
-        if pred[0].is_ident("test") {
-            return Tri::from_bool(env.test);
-        }
-        return Tri::Unknown;
     }
-    if pred.len() == 3
-        && pred[1].is_punct("=")
-        && let TokKind::StringLit(val) = &pred[2].kind
-    {
-        if pred[0].is_ident("target_os") {
-            return Tri::from_bool(match val.as_str() {
-                "windows" => env.windows,
-                "linux" => env.linux,
-                _ => false,
-            });
-        }
-        if pred[0].is_ident("target_family") {
-            return Tri::from_bool(match val.as_str() {
-                "windows" => env.windows,
-                "unix" => env.unix,
-                _ => false,
-            });
-        }
-        if pred[0].is_ident("target_env") {
-            return Tri::from_bool(match val.as_str() {
-                "msvc" => env.windows,
-                "gnu" => env.linux,
-                _ => false,
-            });
-        }
-        if pred[0].is_ident("target_arch") {
-            return Tri::from_bool(val == "x86_64");
-        }
-        if pred[0].is_ident("target_pointer_width") {
-            return Tri::from_bool(val == "64");
-        }
-        if pred[0].is_ident("target_endian") {
-            return Tri::from_bool(val == "little");
-        }
-        return Tri::Unknown;
+    false
+}
+
+/// Exact truth-table valuation over `<= MAX_EXACT_UNKNOWN_ATOMS` unknown atoms (returns `None` on cap overflow).
+fn eval_clauses_exact(clauses: &[CfgClause], env: TargetEnv) -> Option<Tri> {
+    if clauses.is_empty() {
+        return Some(Tri::True);
     }
-    if let Some(inner) = unwrap_call(pred, "not") {
-        return eval_pred(inner, env).not();
+    let mut atom_set = BTreeSet::new();
+    for c in clauses {
+        c.collect_unknown_atoms(env, &mut atom_set);
+        if atom_set.len() > MAX_EXACT_UNKNOWN_ATOMS {
+            return None;
+        }
     }
-    if let Some(args) = unwrap_call(pred, "all") {
-        return split_top_level_commas(args).into_iter().fold(Tri::True, |acc, p| acc.and(eval_pred(p, env)));
+    let atoms: Vec<String> = atom_set.into_iter().collect();
+    let total = 1usize << atoms.len();
+    let mut saw_true = false;
+    let mut saw_false = false;
+    for mask in 0..total {
+        if clauses.iter().all(|c| c.eval_exact(env, &atoms, mask)) {
+            saw_true = true;
+        } else {
+            saw_false = true;
+        }
+        if saw_true && saw_false {
+            return Some(Tri::Unknown);
+        }
     }
-    if let Some(args) = unwrap_call(pred, "any") {
-        return split_top_level_commas(args).into_iter().fold(Tri::False, |acc, p| acc.or(eval_pred(p, env)));
-    }
-    Tri::Unknown
+    Some(if saw_true { Tri::True } else { Tri::False })
+}
+
+fn possible_on_win_prod(clauses: &[CfgClause]) -> bool {
+    WIN_PROD_PROFILES.iter().any(|&env| eval_clauses_exact(clauses, env).is_none_or(|t| t != Tri::False))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -444,288 +500,2579 @@ enum CfgKind {
     Other,
 }
 
-/// Classifies the conjunction of all `#[cfg(...)]` predicates (and optional `#[test]`) on a single
-/// item, block, or module using 3-valued logic across Windows/Linux production & test targets.
-fn classify_cfg_group(preds: &[&[Tok]], has_test_attr: bool) -> CfgKind {
+fn classify_cfg_group(clauses: &[CfgClause], has_test_attr: bool) -> CfgKind {
     if has_test_attr {
         return CfgKind::Test;
     }
-    if preds.is_empty() {
+    if clauses.is_empty() {
         return CfgKind::NotCfg;
     }
-    let eval_all = |env: TargetEnv| preds.iter().fold(Tri::True, |acc, p| acc.and(eval_pred(p, env)));
-    let win_prod = eval_all(WIN_PROD);
-    let linux_prod = eval_all(LINUX_PROD);
-    let win_test = eval_all(WIN_TEST);
-    let linux_test = eval_all(LINUX_TEST);
-
-    // Compiles ONLY when `cfg(test)` is active (never in Windows or Linux production).
-    if win_prod == Tri::False && linux_prod == Tri::False && (win_test != Tri::False || linux_test != Tri::False) {
+    // Joint quantification over unknown atoms (`debug_assertions`, `feature = "..."`):
+    // classify as `WindowsOnly` iff there exists a single concrete build assignment `mask` where
+    // Windows compiles the item while Linux CI neither compiles nor tests it.
+    let mut atom_set = BTreeSet::new();
+    for c in clauses {
+        c.collect_unknown_atoms(WIN_PROD_PROFILES[0], &mut atom_set);
+        if atom_set.len() > MAX_EXACT_UNKNOWN_ATOMS {
+            return CfgKind::WindowsOnly;
+        }
+    }
+    let atoms: Vec<String> = atom_set.into_iter().collect();
+    let total = 1usize << atoms.len();
+    let mut any_win_prod = false;
+    let mut any_linux_prod = false;
+    let mut any_win_only_config = false;
+    for mask in 0..total {
+        let w = WIN_PROD_PROFILES.iter().any(|&env| clauses.iter().all(|c| c.eval_exact(env, &atoms, mask)));
+        let lp = LINUX_PROD_PROFILES.iter().any(|&env| clauses.iter().all(|c| c.eval_exact(env, &atoms, mask)));
+        let lt = LINUX_TEST_PROFILES.iter().any(|&env| clauses.iter().all(|c| c.eval_exact(env, &atoms, mask)));
+        any_win_prod |= w;
+        any_linux_prod |= lp;
+        if w && !lp && !lt {
+            any_win_only_config = true;
+        }
+    }
+    if !any_win_prod && !any_linux_prod {
         return CfgKind::Test;
     }
-    // Can compile in Windows production, while NEVER compiling in Linux production or Linux tests
-    // (so Linux mutation testing never mutates it).
-    if win_prod != Tri::False && linux_prod == Tri::False && linux_test == Tri::False {
+    if any_win_only_config {
         return CfgKind::WindowsOnly;
     }
     CfgKind::Other
 }
 
-/// Advances from inside an enclosing `{ ... }` block to just past its closing `}`.
-fn skip_to_enclosing_brace_end(tokens: &[Tok], start: usize) -> usize {
-    let mut depth = 1usize;
-    let mut i = start;
-    while i < tokens.len() {
-        if tokens[i].is_punct("{") {
-            depth += 1;
-        } else if tokens[i].is_punct("}") {
-            depth -= 1;
-            if depth == 0 {
-                return i + 1;
-            }
-        }
-        i += 1;
+fn wrap_cond_prefix(mut clause: CfgClause, cond_prefix: &[CfgPred]) -> CfgClause {
+    for cond in cond_prefix.iter().rev() {
+        clause = CfgClause::Implies { cond: cond.clone(), nested: Box::new(clause) };
     }
-    tokens.len()
+    clause
 }
 
-/// Scans a single Rust source file for mutable `#[cfg(windows)]` / `#[cfg(not(unix))]` sites.
+/// Parses the comma-separated items inside a `cfg_attr(cond, item1, item2, ...)` argument list,
+/// extracting nested `cfg(...)`, `test`, `cfg_attr(...)`, and `path = "..."` overrides recursively.
+fn parse_cfg_attr_tokens(
+    tokens: TokenStream,
+    cond_prefix: &mut Vec<CfgPred>,
+    clauses_out: &mut Vec<CfgClause>,
+    paths_out: &mut Vec<(Vec<CfgPred>, String)>,
+) -> syn::Result<()> {
+    let parser = |input: ParseStream<'_>| -> syn::Result<()> {
+        let cond: CfgPred = input.parse()?;
+        let _: Token![,] = input.parse()?;
+        cond_prefix.push(cond);
+        let mut inner_err: Option<syn::Error> = None;
+        while !input.is_empty() {
+            let mut item_tts = Vec::new();
+            while !input.is_empty() && !input.peek(Token![,]) {
+                item_tts.push(input.parse::<TokenTree>()?);
+            }
+            let _ = input.parse::<Option<Token![,]>>()?;
+            if !item_tts.is_empty()
+                && let Err(e) =
+                    inspect_nested_attr_tokens(item_tts.into_iter().collect(), cond_prefix, clauses_out, paths_out)
+            {
+                inner_err.get_or_insert(e);
+            }
+        }
+        cond_prefix.pop();
+        if let Some(e) = inner_err {
+            return Err(e);
+        }
+        Ok(())
+    };
+    parser.parse2(tokens)
+}
+
+fn inspect_nested_attr_tokens(
+    tokens: TokenStream,
+    cond_prefix: &mut Vec<CfgPred>,
+    clauses_out: &mut Vec<CfgClause>,
+    paths_out: &mut Vec<(Vec<CfgPred>, String)>,
+) -> syn::Result<()> {
+    let parser = |input: ParseStream<'_>| -> syn::Result<()> {
+        if input.peek(syn::token::Unsafe) {
+            let _: syn::token::Unsafe = input.parse()?;
+            let content;
+            syn::parenthesized!(content in input);
+            let _: TokenStream = content.parse()?;
+            if !input.is_empty() {
+                return Err(input.error("unexpected trailing tokens after nested unsafe(...) attribute"));
+            }
+            return Ok(());
+        }
+        let path: syn::Path = input.call(syn::Path::parse_mod_style)?;
+        if is_builtin_attr_path(&path, "cfg") {
+            let content;
+            syn::parenthesized!(content in input);
+            let pred: CfgPred = content.parse()?;
+            let _ = content.parse::<Option<Token![,]>>()?;
+            if !content.is_empty() {
+                return Err(content.error("unexpected extra tokens in nested cfg(...)"));
+            }
+            if !input.is_empty() {
+                return Err(input.error("unexpected trailing tokens after nested cfg(...)"));
+            }
+            clauses_out.push(wrap_cond_prefix(CfgClause::Direct(pred), cond_prefix));
+        } else if is_builtin_attr_path(&path, "cfg_attr") {
+            let content;
+            syn::parenthesized!(content in input);
+            let inner: TokenStream = content.parse()?;
+            if !input.is_empty() {
+                return Err(input.error("unexpected trailing tokens after nested cfg_attr(...)"));
+            }
+            parse_cfg_attr_tokens(inner, cond_prefix, clauses_out, paths_out)?;
+        } else if is_builtin_attr_path(&path, "path") {
+            let _: Token![=] = input.parse()?;
+            let lit: syn::LitStr = input.parse()?;
+            if !input.is_empty() {
+                return Err(input.error("unexpected trailing tokens after nested path = ..."));
+            }
+            paths_out.push((cond_prefix.clone(), lit.value()));
+        } else if is_test_attr_path(&path) {
+            if input.peek(syn::token::Paren) {
+                let content;
+                syn::parenthesized!(content in input);
+                let _: TokenStream = content.parse()?;
+            }
+            if !input.is_empty() {
+                return Err(input.error("unexpected trailing tokens after nested test attribute"));
+            }
+            // `#[cfg_attr(cond, test)]` (including parameterized forms like `tokio::test(...)`)
+            // strips the item in `cond` prod builds and skips it in `cargo-mutants` when `cond`
+            // holds, while leaving it as production code when `¬cond`!
+            clauses_out.push(wrap_cond_prefix(CfgClause::Direct(CfgPred::Ident("false".to_owned())), cond_prefix));
+        } else {
+            // Consume arbitrary arguments on unrelated nested attributes (`allow(...)`, `inline`, etc.).
+            let _: TokenStream = input.parse()?;
+        }
+        Ok(())
+    };
+    parser.parse2(tokens)
+}
+
+struct ParsedAttrs {
+    kind: CfgKind,
+    has_test: bool,
+    cfg_line: Option<usize>,
+    cfg_attrs_seen: usize,
+    clauses: Vec<CfgClause>,
+    explicit_path: Option<String>,
+    cfg_attr_paths: Vec<(usize, Vec<CfgPred>, String)>,
+    errors: Vec<(usize, String)>,
+}
+
+fn parse_single_cfg_pred(tokens: TokenStream) -> syn::Result<CfgPred> {
+    let parser = |input: ParseStream<'_>| -> syn::Result<CfgPred> {
+        let pred: CfgPred = input.parse()?;
+        let _ = input.parse::<Option<Token![,]>>()?;
+        if !input.is_empty() {
+            return Err(input.error("unexpected extra tokens in #[cfg(...)]"));
+        }
+        Ok(pred)
+    };
+    parser.parse2(tokens)
+}
+
+fn parse_attr_group(attrs: &[Attribute], inner_only: bool) -> ParsedAttrs {
+    let mut clauses = Vec::new();
+    let mut cfg_line = None;
+    let mut cfg_attrs_seen = 0usize;
+    let mut has_test = false;
+    let mut explicit_path = None;
+    let mut cfg_attr_paths = Vec::new();
+    let mut errors = Vec::new();
+
+    for attr in attrs {
+        let is_inner = matches!(attr.style, AttrStyle::Inner(_));
+        if is_inner != inner_only {
+            continue;
+        }
+        let line = attr.span().start().line;
+        if is_test_attr_path(attr.path()) {
+            has_test = true;
+            continue;
+        }
+        if is_builtin_attr_path(attr.path(), "cfg") {
+            cfg_attrs_seen += 1;
+            cfg_line.get_or_insert(line);
+            match &attr.meta {
+                syn::Meta::List(ml) => match parse_single_cfg_pred(ml.tokens.clone()) {
+                    Ok(pred) => clauses.push(CfgClause::Direct(pred)),
+                    Err(err) => errors.push((line, format!("malformed #[cfg(...)] attribute: {err}"))),
+                },
+                _ => errors.push((line, "malformed #[cfg] attribute: expected parenthesized predicate".to_owned())),
+            }
+            continue;
+        }
+        if is_builtin_attr_path(attr.path(), "cfg_attr") {
+            match &attr.meta {
+                syn::Meta::List(ml) => {
+                    let before_clauses = clauses.len();
+                    let mut found_paths = Vec::new();
+                    match parse_cfg_attr_tokens(ml.tokens.clone(), &mut Vec::new(), &mut clauses, &mut found_paths) {
+                        Ok(()) => {
+                            if clauses.len() > before_clauses {
+                                cfg_attrs_seen += 1;
+                                cfg_line.get_or_insert(line);
+                            }
+                            if !found_paths.is_empty() {
+                                cfg_attrs_seen += 1;
+                                cfg_attr_paths.extend(found_paths.into_iter().map(|(preds, p)| (line, preds, p)));
+                            }
+                        }
+                        Err(err) => {
+                            cfg_attrs_seen += 1;
+                            errors.push((line, format!("malformed #[cfg_attr(...)] attribute: {err}")));
+                        }
+                    }
+                }
+                _ => {
+                    cfg_attrs_seen += 1;
+                    errors.push((line, "malformed #[cfg_attr] attribute: expected argument list".to_owned()));
+                }
+            }
+            continue;
+        }
+        if is_builtin_attr_path(attr.path(), "path") {
+            match &attr.meta {
+                syn::Meta::NameValue(nv) => {
+                    if let Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. }) = &nv.value {
+                        explicit_path = Some(s.value());
+                    } else {
+                        errors.push((line, "unsupported non-literal #[path = ...] attribute".to_owned()));
+                    }
+                }
+                _ => errors.push((line, "malformed #[path] attribute: expected `#[path = \"...\"]`".to_owned())),
+            }
+        }
+    }
+
+    if clauses_exceed_atom_cap(&clauses) {
+        errors.push((
+            cfg_line.unwrap_or(1),
+            format!("#[cfg] predicate exceeds maximum unknown-atom complexity ({MAX_EXACT_UNKNOWN_ATOMS})"),
+        ));
+    }
+
+    ParsedAttrs {
+        kind: classify_cfg_group(&clauses, has_test),
+        has_test,
+        cfg_line,
+        cfg_attrs_seen,
+        clauses,
+        explicit_path,
+        cfg_attr_paths,
+        errors,
+    }
+}
+
+fn is_test_only_attrs(attrs: &[Attribute]) -> bool {
+    parse_attr_group(attrs, false).kind == CfgKind::Test || parse_attr_group(attrs, true).kind == CfgKind::Test
+}
+
+/// Parses Rust 2024 `unsafe extern "C"` items (`safe fn ...;`, `unsafe static ...;`,
+/// `safe static ...;`) that `syn` emits as `ForeignItem::Verbatim` into their outer attributes
+/// plus a standard `syn::ForeignItem` by stripping the `safe`/`unsafe` item safety qualifier.
+fn parse_verbatim_foreign_item(tokens: TokenStream) -> Option<(Vec<Attribute>, syn::ForeignItem)> {
+    let tts: Vec<TokenTree> = tokens.into_iter().collect();
+    let mut attrs = Vec::new();
+    let mut i = 0usize;
+    while i + 1 < tts.len() {
+        if let TokenTree::Punct(hash) = &tts[i]
+            && hash.as_char() == '#'
+            && let TokenTree::Group(bracket) = &tts[i + 1]
+            && bracket.delimiter() == Delimiter::Bracket
+        {
+            let snippet: TokenStream = [tts[i].clone(), tts[i + 1].clone()].into_iter().collect();
+            if let Ok(parsed) = Attribute::parse_outer.parse2(snippet) {
+                attrs.extend(parsed);
+                i += 2;
+                continue;
+            }
+        }
+        break;
+    }
+    let mut reconstructed = Vec::with_capacity(tts.len().saturating_sub(i));
+    // Preserve optional `pub` / `pub(...)` visibility prefix.
+    if matches!(tts.get(i), Some(TokenTree::Ident(id)) if ident_unraw_str(id) == "pub") {
+        reconstructed.push(tts[i].clone());
+        i += 1;
+        if matches!(tts.get(i), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis) {
+            reconstructed.push(tts[i].clone());
+            i += 1;
+        }
+    }
+    // Strip Rust 2024 `safe` / `unsafe` qualifier immediately preceding `fn` or `static`.
+    if matches!(tts.get(i), Some(TokenTree::Ident(id)) if matches!(ident_unraw_str(id).as_str(), "safe" | "unsafe"))
+        && matches!(tts.get(i + 1), Some(TokenTree::Ident(id)) if matches!(ident_unraw_str(id).as_str(), "fn" | "static"))
+    {
+        i += 1;
+    }
+    reconstructed.extend(tts[i..].iter().cloned());
+    let stream: TokenStream = reconstructed.into_iter().collect();
+    let item = syn::parse2::<syn::ForeignItem>(stream).ok()?;
+    if matches!(item, syn::ForeignItem::Verbatim(_)) {
+        return None;
+    }
+    Some((attrs, item))
+}
+
+// ============================================================================
+// Mutable Windows-only logic inspector (`syn::visit::Visit` over AST + macro tokens)
+// ============================================================================
+
+#[derive(Default)]
+struct MutableLogicFinder {
+    reason: Option<String>,
+    in_macro: bool,
+}
+
+impl MutableLogicFinder {
+    fn flag(&mut self, msg: impl Into<String>) {
+        if self.reason.is_none() {
+            self.reason = Some(msg.into());
+        }
+    }
+
+    fn scan_macro_body_tokens(&mut self, tokens: TokenStream) {
+        if self.reason.is_some() {
+            return;
+        }
+        let prev_in_macro = self.in_macro;
+        self.in_macro = true;
+        // First try parsing comma-separated expressions (`vec![...]`, `assert!(...)`, `format!(...)`).
+        if let Ok(exprs) = syn::punctuated::Punctuated::<Expr, Token![,]>::parse_terminated.parse2(tokens.clone()) {
+            for e in &exprs {
+                self.visit_expr(e);
+                if self.reason.is_some() {
+                    self.in_macro = prev_in_macro;
+                    return;
+                }
+            }
+            self.in_macro = prev_in_macro;
+            return;
+        }
+        // Next try parsing as block statements.
+        if let Ok(stmts) = syn::Block::parse_within.parse2(tokens.clone()) {
+            for s in &stmts {
+                self.visit_stmt(s);
+                if self.reason.is_some() {
+                    self.in_macro = prev_in_macro;
+                    return;
+                }
+            }
+            self.in_macro = prev_in_macro;
+            return;
+        }
+        // Fallback token-level scan for custom macro DSLs (`matches!(x, Some(n) if n > 0)`, metavariable bodies).
+        self.scan_raw_tokens(tokens);
+        self.in_macro = prev_in_macro;
+    }
+
+    fn scan_raw_tokens(&mut self, tokens: TokenStream) {
+        let tts: Vec<TokenTree> = tokens.into_iter().collect();
+        let mut i = 0usize;
+        let mut in_closure_params = false;
+        while i < tts.len() && self.reason.is_none() {
+            match &tts[i] {
+                TokenTree::Ident(id) => {
+                    let s = ident_unraw_str(id);
+                    match s.as_str() {
+                        "if" => self.flag("conditional `if` branch"),
+                        "else" => self.flag("`else` branch"),
+                        "match" => self.flag("`match` dispatch"),
+                        "for" => self.flag("`for` loop"),
+                        "while" => self.flag("`while` loop"),
+                        "loop" => self.flag("`loop`"),
+                        "fn" => self.flag("nested function"),
+                        "impl" => self.flag("nested `impl` block"),
+                        "mod" => self.flag("nested module"),
+                        "include" if matches!(tts.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!') => {
+                            self.flag("`include!` macro");
+                        }
+                        _ => {}
+                    }
+                }
+                TokenTree::Punct(p) => {
+                    let prev = i.checked_sub(1).and_then(|idx| tts.get(idx));
+                    let next = tts.get(i + 1);
+                    let prev_is_value = match prev {
+                        Some(TokenTree::Literal(_) | TokenTree::Group(_)) => true,
+                        Some(TokenTree::Punct(pp)) if pp.as_char() == '?' => true,
+                        Some(TokenTree::Ident(id)) => {
+                            let raw = id.to_string();
+                            raw.starts_with("r#")
+                                || !matches!(
+                                    raw.as_str(),
+                                    "move"
+                                        | "async"
+                                        | "static"
+                                        | "const"
+                                        | "let"
+                                        | "return"
+                                        | "as"
+                                        | "mut"
+                                        | "ref"
+                                        | "in"
+                                        | "where"
+                                )
+                        }
+                        _ => false,
+                    };
+                    match p.as_char() {
+                        ';' => in_closure_params = false,
+                        '+' => self.flag("arithmetic/bitwise operator"),
+                        '*' | '/' | '%' | '^' => {
+                            let is_assign = matches!(next, Some(TokenTree::Punct(np)) if np.as_char() == '=');
+                            if is_assign || prev_is_value {
+                                self.flag("arithmetic/bitwise operator");
+                            }
+                        }
+                        '-' => {
+                            let is_arrow = matches!(next, Some(TokenTree::Punct(np)) if np.as_char() == '>');
+                            let is_neg_lit = !prev_is_value && matches!(next, Some(TokenTree::Literal(_)));
+                            if !is_arrow && !is_neg_lit {
+                                self.flag("subtraction/negation operator `-`");
+                            }
+                        }
+                        '=' if matches!(next, Some(TokenTree::Punct(np)) if np.as_char() == '=') => {
+                            self.flag("comparison operator `==`");
+                        }
+                        '<' => {
+                            let is_turbofish = i >= 2
+                                && matches!(
+                                    (tts.get(i - 2), prev),
+                                    (Some(TokenTree::Punct(a)), Some(TokenTree::Punct(b)))
+                                        if a.as_char() == ':' && b.as_char() == ':'
+                                );
+                            if is_turbofish {
+                                // Find matching `>` and validate with `syn::AngleBracketedGenericArguments`
+                                // so valid turbofish (`::<Option<Vec<u32>>>`) is parsed via AST (catching
+                                // const-generic logic) while non-generic macro DSLs (`::< a + b >`) fall through.
+                                let mut depth = 1usize;
+                                let mut j = i + 1;
+                                while j < tts.len() && depth > 0 {
+                                    match &tts[j] {
+                                        TokenTree::Punct(tp) if tp.as_char() == '<' => depth += 1,
+                                        TokenTree::Punct(tp)
+                                            if tp.as_char() == '>'
+                                                && !matches!(
+                                                    tts.get(j.saturating_sub(1)),
+                                                    Some(TokenTree::Punct(pp)) if matches!(pp.as_char(), '-' | '=')
+                                                ) =>
+                                        {
+                                            depth -= 1;
+                                        }
+                                        _ => {}
+                                    }
+                                    j += 1;
+                                }
+                                if depth == 0 {
+                                    let turbo_stream: TokenStream = tts[i - 2..j].iter().cloned().collect();
+                                    if let Ok(args) = syn::parse2::<syn::AngleBracketedGenericArguments>(turbo_stream) {
+                                        self.visit_angle_bracketed_generic_arguments(&args);
+                                        i = j;
+                                        continue;
+                                    }
+                                }
+                            }
+                            self.flag("comparison operator `<`");
+                        }
+                        '>' if !matches!(prev, Some(TokenTree::Punct(pp)) if matches!(pp.as_char(), '=' | '-')) => {
+                            self.flag("comparison operator `>`");
+                        }
+                        '!' => {
+                            if matches!(next, Some(TokenTree::Punct(np)) if np.as_char() == '=') {
+                                self.flag("comparison operator `!=`");
+                            } else {
+                                let is_macro_bang =
+                                    matches!(
+                                        prev,
+                                        Some(TokenTree::Ident(id))
+                                            if !matches!(
+                                                ident_unraw_str(id).as_str(),
+                                                "return"
+                                                    | "break"
+                                                    | "yield"
+                                                    | "else"
+                                                    | "in"
+                                                    | "if"
+                                                    | "while"
+                                                    | "match"
+                                                    | "let"
+                                                    | "const"
+                                                    | "static"
+                                                    | "where"
+                                            )
+                                    ) && matches!(next, Some(TokenTree::Group(_) | TokenTree::Ident(_)));
+                                let is_inner_attr = matches!(prev, Some(TokenTree::Punct(pp)) if pp.as_char() == '#');
+                                let is_never_ret = i >= 2
+                                    && matches!(
+                                        (tts.get(i - 2), prev),
+                                        (Some(TokenTree::Punct(a)), Some(TokenTree::Punct(b)))
+                                            if a.as_char() == '-' && b.as_char() == '>'
+                                    );
+                                if !is_macro_bang && !is_inner_attr && !is_never_ret {
+                                    self.flag("boolean negation `!`");
+                                }
+                            }
+                        }
+                        '&' => {
+                            let is_and_or_assign =
+                                matches!(next, Some(TokenTree::Punct(np)) if matches!(np.as_char(), '&' | '='));
+                            if is_and_or_assign || prev_is_value {
+                                self.flag("boolean/bitwise `&` operator");
+                            }
+                        }
+                        '|' => {
+                            let is_or_or = matches!(next, Some(TokenTree::Punct(np)) if np.as_char() == '|')
+                                || matches!(prev, Some(TokenTree::Punct(pp)) if pp.as_char() == '|');
+                            let is_assign = matches!(next, Some(TokenTree::Punct(np)) if np.as_char() == '=');
+                            if !is_or_or && !is_assign {
+                                if !in_closure_params && !prev_is_value && looks_like_closure_param_pipes(&tts, i) {
+                                    in_closure_params = true;
+                                } else if in_closure_params {
+                                    in_closure_params = false;
+                                } else if prev_is_value {
+                                    self.flag("boolean/bitwise `|` operator");
+                                }
+                            } else if is_assign || prev_is_value {
+                                self.flag("boolean/bitwise `|` operator");
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                TokenTree::Group(g) => {
+                    if g.delimiter() == Delimiter::Brace {
+                        in_closure_params = false;
+                    }
+                    self.scan_macro_body_tokens(g.stream());
+                }
+                TokenTree::Literal(_) => {}
+            }
+            i += 1;
+        }
+    }
+
+    fn scan_macro_rules_rhs(&mut self, tokens: TokenStream) {
+        let tts: Vec<TokenTree> = tokens.into_iter().collect();
+        let mut i = 0usize;
+        while i + 2 < tts.len() && self.reason.is_none() {
+            if let (TokenTree::Punct(eq), TokenTree::Punct(gt), TokenTree::Group(rhs)) =
+                (&tts[i], &tts[i + 1], &tts[i + 2])
+                && eq.as_char() == '='
+                && gt.as_char() == '>'
+            {
+                let rhs_tts: Vec<TokenTree> = rhs.stream().into_iter().collect();
+                if contains_opaque_metavariable(&rhs_tts) {
+                    self.flag("opaque Windows-only macro metavariable");
+                    return;
+                }
+                self.scan_macro_body_tokens(rhs.stream());
+                i += 3;
+                continue;
+            }
+            i += 1;
+        }
+    }
+}
+
+/// Checks whether a single `|` at `tts[open_idx]` (with `!prev_is_value`) opens an unambiguous
+/// closure parameter list (`|x|`, `|a: u32, b: &mut u32|`) rather than a macro DSL leading
+/// or-pattern + bitwise OR (`| None, a | b`, `| core::option::Option::None, a | b`).
+fn looks_like_closure_param_pipes(tts: &[TokenTree], open_idx: usize) -> bool {
+    let mut k = open_idx + 1;
+    let mut angle_depth = 0usize;
+    let mut saw_comma = false;
+    let mut in_param_type = false;
+    let mut saw_type_colon = false;
+    let mut first_ident_checked = false;
+    while k < tts.len() {
+        match &tts[k] {
+            TokenTree::Punct(p) if p.as_char() == '|' && angle_depth == 0 => {
+                if matches!(tts.get(k + 1), Some(TokenTree::Punct(np)) if np.as_char() == '|') {
+                    return false;
+                }
+                // Multi-param unannotated `| None, a | b` in a macro can split two macro arguments;
+                // require `: Type` annotation whenever a comma appears inside `|...|`.
+                return !saw_comma || saw_type_colon;
+            }
+            TokenTree::Punct(p) if p.as_char() == '<' => angle_depth += 1,
+            TokenTree::Punct(p) if p.as_char() == '>' => angle_depth = angle_depth.saturating_sub(1),
+            TokenTree::Punct(p) if p.as_char() == ',' && angle_depth == 0 => {
+                saw_comma = true;
+                in_param_type = false;
+            }
+            TokenTree::Punct(p) if p.as_char() == ':' && angle_depth == 0 => {
+                let is_double_colon = matches!(tts.get(k + 1), Some(TokenTree::Punct(np)) if np.as_char() == ':')
+                    || matches!(
+                        k.checked_sub(1).and_then(|idx| tts.get(idx)),
+                        Some(TokenTree::Punct(pp)) if pp.as_char() == ':'
+                    );
+                if is_double_colon {
+                    // Path separator `::` is only valid inside a `: Type` annotation, never in a
+                    // closure param name (`| core::option::Option::None, a | b` is a pattern!).
+                    if !in_param_type {
+                        return false;
+                    }
+                } else {
+                    in_param_type = true;
+                    saw_type_colon = true;
+                }
+            }
+            TokenTree::Punct(p) if matches!(p.as_char(), ',' | ':' | '&' | '\'' | '*' | '_' | '.') => {}
+            TokenTree::Ident(id) => {
+                if !first_ident_checked {
+                    first_ident_checked = true;
+                    let s = ident_unraw_str(id);
+                    if !matches!(s.as_str(), "mut" | "ref") && s.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                    {
+                        return false;
+                    }
+                }
+            }
+            TokenTree::Group(_) => {}
+            _ => return false,
+        }
+        k += 1;
+    }
+    false
+}
+
+fn is_unambiguous_macro_closure(c: &syn::ExprClosure) -> bool {
+    if c.inputs.is_empty() {
+        return true;
+    }
+    if c.inputs.iter().all(|p| matches!(p, syn::Pat::Type(_))) {
+        return true;
+    }
+    if c.inputs.len() == 1 {
+        return match &c.inputs[0] {
+            syn::Pat::Wild(_) | syn::Pat::Type(_) => true,
+            syn::Pat::Ident(pi) if pi.subpat.is_none() => {
+                let s = ident_unraw_str(&pi.ident);
+                !s.chars().next().is_some_and(|ch| ch.is_ascii_uppercase())
+            }
+            _ => false,
+        };
+    }
+    false
+}
+
+fn is_let_chain(expr: &Expr) -> bool {
+    match expr {
+        Expr::Let(_) => true,
+        Expr::Binary(b) if matches!(b.op, syn::BinOp::And(_)) => is_let_chain(&b.left) && is_let_chain(&b.right),
+        _ => false,
+    }
+}
+
+fn visit_let_chain_exprs(finder: &mut MutableLogicFinder, expr: &Expr) {
+    match expr {
+        Expr::Let(l) => {
+            finder.visit_pat(&l.pat);
+            finder.visit_expr(&l.expr);
+        }
+        Expr::Binary(b) if matches!(b.op, syn::BinOp::And(_)) => {
+            visit_let_chain_exprs(finder, &b.left);
+            visit_let_chain_exprs(finder, &b.right);
+        }
+        other => finder.visit_expr(other),
+    }
+}
+
+fn is_include_macro(mac: &syn::Macro) -> bool {
+    mac.path.segments.last().is_some_and(|s| ident_unraw_str(&s.ident) == "include")
+}
+
+fn is_macro_rules_path(path: &syn::Path) -> bool {
+    path.segments.last().is_some_and(|s| ident_unraw_str(&s.ident) == "macro_rules")
+}
+
+impl<'ast> Visit<'ast> for MutableLogicFinder {
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        if self.reason.is_some() {
+            return;
+        }
+        if is_include_macro(mac) {
+            self.flag("`include!` macro");
+        } else if is_macro_rules_path(&mac.path) {
+            self.scan_macro_rules_rhs(mac.tokens.clone());
+        } else {
+            self.scan_macro_body_tokens(mac.tokens.clone());
+        }
+    }
+
+    fn visit_item(&mut self, item: &'ast Item) {
+        if self.reason.is_some() || is_test_only_attrs(item_attrs(item)) {
+            return;
+        }
+        match item {
+            Item::Fn(f) => self.flag(format!("nested function `{}`", ident_unraw_str(&f.sig.ident))),
+            Item::Impl(_) => self.flag("nested `impl` block"),
+            Item::Mod(m) => self.flag(format!("nested module `mod {}`", ident_unraw_str(&m.ident))),
+            Item::Trait(t) => {
+                self.visit_generics(&t.generics);
+                for sb in &t.supertraits {
+                    self.visit_type_param_bound(sb);
+                }
+                for ti in &t.items {
+                    if self.reason.is_some() {
+                        break;
+                    }
+                    let ti_attrs = trait_item_attrs(ti);
+                    if is_test_only_attrs(ti_attrs) {
+                        continue;
+                    }
+                    if let syn::TraitItem::Fn(f) = ti
+                        && f.default.is_some()
+                    {
+                        self.flag("trait default method body");
+                        break;
+                    }
+                    visit::visit_trait_item(self, ti);
+                }
+            }
+            Item::Const(c) => {
+                self.visit_generics(&c.generics);
+                self.visit_type(&c.ty);
+                self.visit_expr(&c.expr);
+            }
+            Item::Static(s) => {
+                self.visit_type(&s.ty);
+                self.visit_expr(&s.expr);
+            }
+            Item::Struct(s) => {
+                self.visit_generics(&s.generics);
+                self.visit_fields(&s.fields);
+            }
+            Item::Union(u) => {
+                self.visit_generics(&u.generics);
+                self.visit_fields_named(&u.fields);
+            }
+            Item::Enum(e) => {
+                self.visit_generics(&e.generics);
+                for v in &e.variants {
+                    self.visit_variant(v);
+                }
+            }
+            Item::Type(t) => {
+                self.visit_generics(&t.generics);
+                self.visit_type(&t.ty);
+            }
+            Item::TraitAlias(ta) => {
+                self.visit_generics(&ta.generics);
+                for b in &ta.bounds {
+                    self.visit_type_param_bound(b);
+                }
+            }
+            Item::ForeignMod(fm) => visit::visit_item_foreign_mod(self, fm),
+            Item::Macro(m) => {
+                if m.ident.is_some() {
+                    self.scan_macro_rules_rhs(m.mac.tokens.clone());
+                } else {
+                    self.visit_macro(&m.mac);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn visit_field(&mut self, field: &'ast syn::Field) {
+        if self.reason.is_some() || is_test_only_attrs(&field.attrs) {
+            return;
+        }
+        visit::visit_field(self, field);
+    }
+
+    fn visit_variant(&mut self, variant: &'ast syn::Variant) {
+        if self.reason.is_some() || is_test_only_attrs(&variant.attrs) {
+            return;
+        }
+        visit::visit_variant(self, variant);
+    }
+
+    fn visit_pat(&mut self, pat: &'ast syn::Pat) {
+        if self.reason.is_some() || is_test_only_attrs(pat_attrs(pat)) {
+            return;
+        }
+        visit::visit_pat(self, pat);
+    }
+
+    fn visit_field_pat(&mut self, fp: &'ast syn::FieldPat) {
+        if self.reason.is_some() || is_test_only_attrs(&fp.attrs) {
+            return;
+        }
+        visit::visit_field_pat(self, fp);
+    }
+
+    fn visit_bare_fn_arg(&mut self, arg: &'ast syn::BareFnArg) {
+        if self.reason.is_some() || is_test_only_attrs(&arg.attrs) {
+            return;
+        }
+        visit::visit_bare_fn_arg(self, arg);
+    }
+
+    fn visit_field_value(&mut self, fv: &'ast syn::FieldValue) {
+        if self.reason.is_some() || is_test_only_attrs(&fv.attrs) {
+            return;
+        }
+        visit::visit_field_value(self, fv);
+    }
+
+    fn visit_generic_param(&mut self, gp: &'ast syn::GenericParam) {
+        let attrs = match gp {
+            syn::GenericParam::Lifetime(l) => &l.attrs,
+            syn::GenericParam::Type(t) => &t.attrs,
+            syn::GenericParam::Const(c) => &c.attrs,
+        };
+        if self.reason.is_some() || is_test_only_attrs(attrs) {
+            return;
+        }
+        visit::visit_generic_param(self, gp);
+    }
+
+    fn visit_fn_arg(&mut self, arg: &'ast syn::FnArg) {
+        let attrs = match arg {
+            syn::FnArg::Receiver(r) => &r.attrs,
+            syn::FnArg::Typed(t) => &t.attrs,
+        };
+        if self.reason.is_some() || is_test_only_attrs(attrs) {
+            return;
+        }
+        visit::visit_fn_arg(self, arg);
+    }
+
+    fn visit_foreign_item(&mut self, item: &'ast syn::ForeignItem) {
+        if self.reason.is_some() {
+            return;
+        }
+        if let syn::ForeignItem::Verbatim(ts) = item {
+            if let Some((attrs, parsed)) = parse_verbatim_foreign_item(ts.clone()) {
+                if !is_test_only_attrs(&attrs) {
+                    self.visit_foreign_item(&parsed);
+                }
+            } else {
+                self.scan_raw_tokens(ts.clone());
+            }
+            return;
+        }
+        let attrs: &[Attribute] = match item {
+            syn::ForeignItem::Fn(f) => &f.attrs,
+            syn::ForeignItem::Static(s) => &s.attrs,
+            syn::ForeignItem::Type(t) => &t.attrs,
+            syn::ForeignItem::Macro(m) => &m.attrs,
+            _ => &[],
+        };
+        if is_test_only_attrs(attrs) {
+            return;
+        }
+        visit::visit_foreign_item(self, item);
+    }
+
+    fn visit_stmt(&mut self, stmt: &'ast Stmt) {
+        if self.reason.is_some() {
+            return;
+        }
+        match stmt {
+            Stmt::Local(local) => {
+                if is_test_only_attrs(&local.attrs) {
+                    return;
+                }
+                self.visit_pat(&local.pat);
+                if let Some(init) = &local.init {
+                    self.visit_expr(&init.expr);
+                    if init.diverge.is_some() {
+                        self.flag("`else` branch");
+                    }
+                }
+            }
+            Stmt::Item(item) => self.visit_item(item),
+            Stmt::Expr(expr, _) => self.visit_expr(expr),
+            Stmt::Macro(m) => {
+                if !is_test_only_attrs(&m.attrs) {
+                    self.visit_macro(&m.mac);
+                }
+            }
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        if self.reason.is_some() || is_test_only_attrs(expr_attrs(expr)) {
+            return;
+        }
+        match expr {
+            Expr::If(e) => {
+                if e.else_branch.is_some() {
+                    self.flag("`else` branch");
+                } else if is_let_chain(&e.cond) {
+                    visit_let_chain_exprs(self, &e.cond);
+                    self.visit_block(&e.then_branch);
+                } else {
+                    self.flag("conditional `if` branch");
+                }
+            }
+            Expr::Match(_) => self.flag("`match` dispatch"),
+            Expr::ForLoop(_) => self.flag("`for` loop"),
+            Expr::While(_) => self.flag("`while` loop"),
+            Expr::Loop(_) => self.flag("`loop`"),
+            Expr::Binary(b) => {
+                let reason = match b.op {
+                    syn::BinOp::Sub(_) => "subtraction operator `-`",
+                    syn::BinOp::BitOr(_) => "bitwise OR `|`",
+                    syn::BinOp::BitAnd(_) => "bitwise AND `&`",
+                    syn::BinOp::And(_) | syn::BinOp::Or(_) => "boolean logic operator",
+                    syn::BinOp::Lt(_) => "comparison operator `<`",
+                    syn::BinOp::Gt(_) => "comparison operator `>`",
+                    syn::BinOp::Eq(_) | syn::BinOp::Ne(_) | syn::BinOp::Le(_) | syn::BinOp::Ge(_) => {
+                        "comparison operator"
+                    }
+                    _ => "arithmetic/bitwise operator",
+                };
+                self.flag(reason);
+            }
+            Expr::Unary(u) => match u.op {
+                syn::UnOp::Not(_) => self.flag("boolean negation `!`"),
+                syn::UnOp::Neg(_) if !matches!(&*u.expr, Expr::Lit(_)) => self.flag("unary negation `-`"),
+                _ => self.visit_expr(&u.expr),
+            },
+            Expr::Macro(m) => self.visit_macro(&m.mac),
+            Expr::Closure(c) => {
+                // Inside macro invocations, `syn` can parse a leading or-pattern + bitwise OR
+                // (`eval!(x, | None, a | b)` or `eval!(x, | 1, a | b)`) as a synthetic `Expr::Closure`.
+                // Require closures parsed out of macro arguments to be unambiguous (`||`, `move |...|`,
+                // `: Type`-annotated params, or a single lowercase/`_` binding).
+                if self.in_macro && !is_unambiguous_macro_closure(c) {
+                    self.flag("boolean/bitwise `|` operator");
+                } else {
+                    visit::visit_expr_closure(self, c);
+                }
+            }
+            _ => visit::visit_expr(self, expr),
+        }
+    }
+}
+
+fn find_mutable_logic_with(f: impl FnOnce(&mut MutableLogicFinder)) -> Option<String> {
+    let mut finder = MutableLogicFinder::default();
+    f(&mut finder);
+    finder.reason.map(|r| format!("mutable Windows-only logic ({r}) outside .cargo/windows-only"))
+}
+
+fn find_mutable_logic_expr(expr: &Expr) -> Option<String> {
+    find_mutable_logic_with(|finder| finder.visit_expr(expr))
+}
+
+fn find_mutable_logic_stmt(stmt: &Stmt) -> Option<String> {
+    find_mutable_logic_with(|finder| finder.visit_stmt(stmt))
+}
+
+// ============================================================================
+// Top-level AST visitor (`HygieneVisitor`)
+// ============================================================================
+
+struct HygieneVisitor<'a> {
+    rel_path: &'a str,
+    file_is_windows_only: bool,
+    /// Directory containing `rel_path` (used for `#[path = "..."]` at `inline_mod_dirs.is_empty()`).
+    file_dir: PathBuf,
+    /// Default submodule search directory at the root of `rel_path` (`file_dir` for `lib`/`main`/`mod`,
+    /// else `file_dir/<stem>`).
+    root_mod_dir: PathBuf,
+    /// Stack of active inline `mod` `(search_dir, path_selection_clauses)` entries (`None` when
+    /// inside an unresolvable metavariable inline module `mod $m { ... }` without explicit `#[path]`).
+    inline_mod_dirs: Vec<(Option<PathBuf>, Vec<CfgClause>)>,
+    active_clauses: Vec<CfgClause>,
+    seen_violations: HashSet<(usize, String)>,
+    result: ScanResult,
+}
+
+enum RawModShape {
+    ExternalConcrete(String),
+    ExternalMetavar,
+    InlineConcrete(String),
+    InlineMetavar,
+    NotMod,
+}
+
+/// Skips leading visibility / macro-metavariable / repetition prefixes (`pub`, `pub(...)`,
+/// `$vis`, `$($vis)?`, `$($vis:vis)*`, etc.) and returns the index of the next token.
+fn skip_macro_vis_prefix(tts: &[TokenTree], mut k: usize) -> usize {
+    loop {
+        if matches!(tts.get(k), Some(TokenTree::Ident(id)) if ident_unraw_str(id) == "pub") {
+            k += 1;
+            if matches!(tts.get(k), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis) {
+                k += 1;
+            }
+            continue;
+        }
+        if matches!(tts.get(k), Some(TokenTree::Punct(d)) if d.as_char() == '$') {
+            match tts.get(k + 1) {
+                Some(TokenTree::Ident(_)) => {
+                    k += 2;
+                    continue;
+                }
+                Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis => {
+                    k += 2;
+                    // Optional repetition separator token followed by `*` / `+` / `?`:
+                    if matches!(tts.get(k), Some(TokenTree::Punct(q)) if matches!(q.as_char(), '*' | '+' | '?')) {
+                        k += 1;
+                    } else if matches!(
+                        tts.get(k + 1),
+                        Some(TokenTree::Punct(q)) if matches!(q.as_char(), '*' | '+' | '?')
+                    ) {
+                        k += 2;
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        break;
+    }
+    k
+}
+
+fn classify_raw_mod_unit(unit: &[TokenTree]) -> RawModShape {
+    let mut k = skip_macro_vis_prefix(unit, 0);
+    if !matches!(unit.get(k), Some(TokenTree::Ident(id)) if ident_unraw_str(id) == "mod") {
+        return RawModShape::NotMod;
+    }
+    k += 1;
+    match (unit.get(k), unit.get(k + 1), unit.get(k + 2)) {
+        (Some(TokenTree::Ident(name)), Some(TokenTree::Punct(semi)), _) if semi.as_char() == ';' => {
+            RawModShape::ExternalConcrete(ident_unraw_str(name))
+        }
+        (Some(TokenTree::Ident(name)), Some(TokenTree::Group(g)), _) if g.delimiter() == Delimiter::Brace => {
+            RawModShape::InlineConcrete(ident_unraw_str(name))
+        }
+        (Some(TokenTree::Punct(dollar)), Some(TokenTree::Ident(_)), Some(TokenTree::Punct(semi)))
+            if dollar.as_char() == '$' && semi.as_char() == ';' =>
+        {
+            RawModShape::ExternalMetavar
+        }
+        (Some(TokenTree::Punct(dollar)), Some(TokenTree::Ident(_)), Some(TokenTree::Group(g)))
+            if dollar.as_char() == '$' && g.delimiter() == Delimiter::Brace =>
+        {
+            RawModShape::InlineMetavar
+        }
+        _ => RawModShape::NotMod,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnitForm {
+    /// Always terminated by top-level `;` (`let`, `static`, `type`, `use`, `extern crate`, non-block `const <ident>`).
+    SemicolonOnly,
+    /// Item with optional generic header `<...>` terminated by `;` or body `{ ... }` at `angle_depth == 0`.
+    HeaderItem,
+    /// Expression or match arm: stops at `;`, `,`, or `{ ... }` when not followed by a continuation token.
+    ExprOrArm,
+}
+
+fn classify_unit_form(tts: &[TokenTree], start: usize) -> UnitForm {
+    let mut k = skip_macro_vis_prefix(tts, start);
+    while k < tts.len() {
+        match &tts[k] {
+            TokenTree::Ident(id) => match ident_unraw_str(id).as_str() {
+                "unsafe" | "async" | "default" | "auto" => k += 1,
+                "let" | "static" | "type" | "use" => return UnitForm::SemicolonOnly,
+                "extern" => {
+                    k += 1;
+                    if matches!(tts.get(k), Some(TokenTree::Ident(c)) if ident_unraw_str(c) == "crate") {
+                        return UnitForm::SemicolonOnly;
+                    }
+                    if matches!(tts.get(k), Some(TokenTree::Literal(_))) {
+                        k += 1;
+                    }
+                    if matches!(tts.get(k), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace) {
+                        return UnitForm::HeaderItem;
+                    }
+                }
+                "const" => {
+                    // `const { ... }` is an expression block; `const [unsafe] [extern] fn` is a `HeaderItem`;
+                    // `const NAME: T = ...;` is `SemicolonOnly`.
+                    match tts.get(k + 1) {
+                        Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace => return UnitForm::ExprOrArm,
+                        Some(TokenTree::Ident(next_id))
+                            if matches!(ident_unraw_str(next_id).as_str(), "fn" | "unsafe" | "extern") =>
+                        {
+                            k += 1;
+                        }
+                        _ => return UnitForm::SemicolonOnly,
+                    }
+                }
+                "fn" | "struct" | "enum" | "union" | "trait" | "impl" | "mod" => {
+                    return UnitForm::HeaderItem;
+                }
+                _ => return UnitForm::ExprOrArm,
+            },
+            _ => return UnitForm::ExprOrArm,
+        }
+    }
+    UnitForm::ExprOrArm
+}
+
+fn is_expr_continuation_token(tt: Option<&TokenTree>, allow_postfix_group: bool, allow_prefix_ambiguous: bool) -> bool {
+    match tt {
+        Some(TokenTree::Punct(p)) => match p.as_char() {
+            '.' | '?' | '+' | '/' | '%' | '^' | '>' | '=' => true,
+            '*' | '&' | '-' | '!' | '<' | '|' => allow_prefix_ambiguous,
+            _ => false,
+        },
+        Some(TokenTree::Ident(id)) => ident_unraw_str(id) == "as",
+        Some(TokenTree::Group(g)) if allow_postfix_group => {
+            matches!(g.delimiter(), Delimiter::Bracket | Delimiter::Parenthesis)
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` if a `{ ... }` block's last token is `;`, meaning it evaluates to `()` (unit)
+/// and therefore cannot be the left-hand operand of a binary/prefix operator on the next line.
+fn block_ends_with_semicolon(stream: TokenStream) -> bool {
+    matches!(stream.into_iter().last(), Some(TokenTree::Punct(p)) if p.as_char() == ';')
+}
+
+/// Scans an `if <cond> { body }` or `else if <cond> { body }` starting at `cond_start` and
+/// returns the index of `{ body }` (skipping a `{ ... }` that starts the condition expression, e.g.
+/// `if { true } { body }`, `if unsafe { *p } { body }`, `if const { true } { body }`, or
+/// `else if a && { b } { body }`). Uses raw token spelling so variables like `r#let` are NOT
+/// treated as keywords.
+fn find_if_body_brace(tts: &[TokenTree], cond_start: usize) -> usize {
+    let mut k = cond_start;
+    while k < tts.len() {
+        if matches!(&tts[k], TokenTree::Group(bg) if bg.delimiter() == Delimiter::Brace) {
+            let preceded_by_cond_op = k == cond_start
+                || match &tts[k - 1] {
+                    TokenTree::Punct(p) => {
+                        matches!(p.as_char(), '=' | '!' | '&' | '|' | '+' | '-' | '*' | '/' | '%' | '^' | '<' | '>')
+                    }
+                    TokenTree::Ident(id) => {
+                        matches!(id.to_string().as_str(), "if" | "let" | "in" | "return" | "unsafe" | "const")
+                    }
+                    _ => false,
+                };
+            let has_following_body = k + 1 < tts.len()
+                && !matches!(tts.get(k + 1), Some(TokenTree::Punct(p)) if matches!(p.as_char(), ';' | ','));
+            if preceded_by_cond_op && has_following_body {
+                k += 1;
+                continue;
+            }
+            return k;
+        }
+        k += 1;
+    }
+    tts.len()
+}
+
+fn find_attributed_unit_end(
+    tts: &[TokenTree],
+    start: usize,
+    allow_speculative_cont: bool,
+    in_generic_params: bool,
+) -> usize {
+    let form = classify_unit_form(tts, start);
+    let starts_with_if = matches!(tts.get(start), Some(TokenTree::Ident(id)) if ident_unraw_str(id) == "if");
+    let starts_with_const_generic =
+        in_generic_params && matches!(tts.get(start), Some(TokenTree::Ident(id)) if ident_unraw_str(id) == "const");
+    let stop_on_closing_angle = in_generic_params;
+    let mut angle_depth = 0usize;
+    let mut k = if starts_with_if { find_if_body_brace(tts, start + 1) } else { start };
+    while k < tts.len() {
+        match &tts[k] {
+            TokenTree::Punct(p) if p.as_char() == ';' => return k + 1,
+            TokenTree::Punct(p)
+                if p.as_char() == ','
+                    && (form == UnitForm::ExprOrArm || starts_with_const_generic)
+                    && angle_depth == 0 =>
+            {
+                return k + 1;
+            }
+            TokenTree::Punct(p) if p.as_char() == '<' && (form == UnitForm::HeaderItem || stop_on_closing_angle) => {
+                angle_depth += 1;
+                k += 1;
+            }
+            TokenTree::Punct(p)
+                if p.as_char() == '>'
+                    && (form == UnitForm::HeaderItem || stop_on_closing_angle)
+                    && !matches!(
+                        k.checked_sub(1).and_then(|idx| tts.get(idx)),
+                        Some(TokenTree::Punct(prev)) if matches!(prev.as_char(), '-' | '=')
+                    ) =>
+            {
+                if angle_depth == 0 && stop_on_closing_angle {
+                    return k;
+                }
+                angle_depth = angle_depth.saturating_sub(1);
+                k += 1;
+            }
+            TokenTree::Group(g)
+                if g.delimiter() == Delimiter::Brace && form != UnitForm::SemicolonOnly && angle_depth == 0 =>
+            {
+                if form == UnitForm::HeaderItem {
+                    return (k + 1).min(tts.len());
+                }
+                // `ExprOrArm`: only consume `else { ... }` / `else if <cond> { ... }` chains when
+                // the attributed unit actually begins with `if` (never attach `cfg_if!`'s `else`
+                // branch to `if #[cfg(...)] { ... }`).
+                if starts_with_if {
+                    while matches!(tts.get(k + 1), Some(TokenTree::Ident(id)) if ident_unraw_str(id) == "else") {
+                        if matches!(tts.get(k + 2), Some(TokenTree::Ident(id)) if ident_unraw_str(id) == "if") {
+                            k = find_if_body_brace(tts, k + 3);
+                        } else {
+                            k += 2;
+                            while k < tts.len() {
+                                if matches!(&tts[k], TokenTree::Group(bg) if bg.delimiter() == Delimiter::Brace) {
+                                    break;
+                                }
+                                k += 1;
+                            }
+                        }
+                        if k >= tts.len() {
+                            return tts.len();
+                        }
+                    }
+                }
+                // A standalone `{ ...; }` unit-typed statement block cannot be the LHS of a
+                // prefix-ambiguous operator (`*out = a + b;`), whereas a value block `{ 10usize }`
+                // can continue into `- if ...` across lines.
+                let allow_prefix = allow_speculative_cont
+                    && !(k == start && form == UnitForm::ExprOrArm && block_ends_with_semicolon(g.stream()));
+                if is_expr_continuation_token(tts.get(k + 1), allow_speculative_cont, allow_prefix) {
+                    k += 1;
+                    continue;
+                }
+                return (k + 1).min(tts.len());
+            }
+            _ => k += 1,
+        }
+    }
+    tts.len()
+}
+
+/// If an unparseable macro attribute `[...]` begins with built-in `path`, `cfg`, or `cfg_attr`
+/// (bare or qualified with `core::`/`std::`, matching `is_builtin_attr_path`), returns that
+/// attribute name so callers fail closed instead of silently dropping `#[path = $p]` / `#[cfg($p)]`.
+fn unparseable_security_attr_name(bracket_stream: TokenStream) -> Option<&'static str> {
+    let tts: Vec<TokenTree> = bracket_stream.into_iter().collect();
+    let mut i = 0usize;
+    let mut segments: Vec<String> = Vec::new();
+    while i < tts.len() {
+        match &tts[i] {
+            TokenTree::Punct(p) if p.as_char() == ':' => i += 1,
+            TokenTree::Ident(id) => {
+                segments.push(ident_unraw_str(id));
+                i += 1;
+            }
+            _ => break,
+        }
+    }
+    let name = match segments.as_slice() {
+        [single] => single.as_str(),
+        [root, leaf] if matches!(root.as_str(), "core" | "std") => leaf.as_str(),
+        _ => return None,
+    };
+    match name {
+        "path" => Some("path"),
+        "cfg" => Some("cfg"),
+        "cfg_attr" => Some("cfg_attr"),
+        _ => None,
+    }
+}
+
+/// Returns `true` if `tokens` under a Windows-only context expands any opaque macro metavariable
+/// (`$item`, `$e`, `$(...)*`, etc.) other than concrete `$crate`.
+fn contains_opaque_metavariable(tokens: &[TokenTree]) -> bool {
+    let mut i = 0usize;
+    while i < tokens.len() {
+        match &tokens[i] {
+            TokenTree::Punct(p) if p.as_char() == '$' => match tokens.get(i + 1) {
+                Some(TokenTree::Ident(id)) if ident_unraw_str(id) == "crate" => i += 2,
+                Some(TokenTree::Ident(_) | TokenTree::Group(_)) => return true,
+                _ => i += 1,
+            },
+            TokenTree::Group(g) => {
+                let inner: Vec<TokenTree> = g.stream().into_iter().collect();
+                if contains_opaque_metavariable(&inner) {
+                    return true;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+impl<'a> HygieneVisitor<'a> {
+    fn new(rel_path: &'a str, file_is_windows_only: bool) -> Self {
+        let parent_path = Path::new(rel_path);
+        let file_dir = parent_path.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+        let stem = parent_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let root_mod_dir = if matches!(stem, "lib" | "main" | "mod") { file_dir.clone() } else { file_dir.join(stem) };
+        Self {
+            rel_path,
+            file_is_windows_only,
+            file_dir,
+            root_mod_dir,
+            inline_mod_dirs: Vec::new(),
+            active_clauses: Vec::new(),
+            seen_violations: HashSet::new(),
+            result: ScanResult::default(),
+        }
+    }
+
+    fn push_raw_violation(&mut self, line: usize, reason: String) {
+        if self.seen_violations.insert((line, reason.clone())) {
+            self.result.violations.push(Violation { path: self.rel_path.to_owned(), line, reason });
+        }
+    }
+
+    fn push_violation(&mut self, line: usize, reason: impl Into<String>) {
+        if !self.file_is_windows_only {
+            self.push_raw_violation(line, reason.into());
+        }
+    }
+
+    fn report_parse_errors(&mut self, parsed: &ParsedAttrs) {
+        for (line, msg) in &parsed.errors {
+            // Malformed `#[cfg]` / `#[cfg_attr]` / `#[path]` fails closed even in `.cargo/windows-only`!
+            self.push_raw_violation(*line, msg.clone());
+        }
+    }
+
+    fn classify_with_active(&self, parsed: &ParsedAttrs) -> CfgKind {
+        if parsed.has_test {
+            return CfgKind::Test;
+        }
+        if self.active_clauses.is_empty() {
+            return parsed.kind;
+        }
+        if parsed.clauses.is_empty() {
+            return CfgKind::NotCfg;
+        }
+        let mut combined = Vec::with_capacity(self.active_clauses.len() + parsed.clauses.len());
+        combined.extend(self.active_clauses.iter().cloned());
+        combined.extend(parsed.clauses.iter().cloned());
+        classify_cfg_group(&combined, false)
+    }
+
+    fn current_default_mod_dir(&self) -> Option<&Path> {
+        match self.inline_mod_dirs.last() {
+            None => Some(&self.root_mod_dir),
+            Some((dir, _)) => dir.as_deref(),
+        }
+    }
+
+    fn current_dir_path_clauses(&self) -> &[CfgClause] {
+        self.inline_mod_dirs.last().map_or(&[], |(_, c)| c.as_slice())
+    }
+
+    /// Per the Rust Reference ("Module source filenames"), an explicit `#[path = "..."]` at the top
+    /// level of a file resolves relative to `self.file_dir`, whereas inside an inline `mod` it
+    /// resolves relative to the enclosing inline module's directory.
+    fn current_explicit_path_base(&self) -> Option<&Path> {
+        match self.inline_mod_dirs.last() {
+            None => Some(&self.file_dir),
+            Some((dir, _)) => dir.as_deref(),
+        }
+    }
+
+    fn external_mod_candidates(&self, mod_name: &str, explicit_path: Option<&str>) -> Option<Vec<PathBuf>> {
+        if let Some(explicit) = explicit_path {
+            self.current_explicit_path_base().map(|base| vec![base.join(explicit)])
+        } else {
+            self.current_default_mod_dir()
+                .map(|base| vec![base.join(format!("{mod_name}.rs")), base.join(mod_name).join("mod.rs")])
+        }
+    }
+
+    fn inline_mod_dir_for(&self, mod_name: Option<&str>, explicit_path: Option<&str>) -> Option<PathBuf> {
+        if let Some(explicit) = explicit_path {
+            self.current_explicit_path_base().map(|base| base.join(explicit))
+        } else {
+            let name = mod_name?;
+            self.current_default_mod_dir().map(|base| base.join(name))
+        }
+    }
+
+    fn record_external_mod(&mut self, parsed: &ParsedAttrs, fallback_line: usize, mod_name: &str) {
+        let dir_clauses = self.current_dir_path_clauses();
+        let mut base_clauses = Vec::with_capacity(self.active_clauses.len() + dir_clauses.len() + parsed.clauses.len());
+        base_clauses.extend(self.active_clauses.iter().cloned());
+        base_clauses.extend(dir_clauses.iter().cloned());
+        base_clauses.extend(parsed.clauses.iter().cloned());
+        if !possible_on_win_prod(&base_clauses) {
+            return;
+        }
+
+        for (line, preds, p) in &parsed.cfg_attr_paths {
+            let mut override_clauses = base_clauses.clone();
+            override_clauses.extend(preds.iter().cloned().map(CfgClause::Direct));
+            let win_prod = possible_on_win_prod(&override_clauses);
+            if (self.file_is_windows_only && win_prod)
+                || classify_cfg_group(&override_clauses, false) == CfgKind::WindowsOnly
+            {
+                if let Some(candidates) = self.external_mod_candidates(mod_name, Some(p)) {
+                    self.result.external_windows_mods.push(ExternalWindowsMod {
+                        line: *line,
+                        name: mod_name.to_owned(),
+                        candidates,
+                    });
+                } else {
+                    self.push_raw_violation(
+                        *line,
+                        format!(
+                            "Windows-only external module `mod {mod_name};` inside metavariable module cannot be statically verified against .cargo/windows-only"
+                        ),
+                    );
+                }
+            }
+        }
+
+        let mut default_clauses = base_clauses;
+        for (_, preds, _) in &parsed.cfg_attr_paths {
+            default_clauses.push(CfgClause::Direct(CfgPred::Not(Box::new(CfgPred::All(preds.clone())))));
+        }
+        let default_win_prod = possible_on_win_prod(&default_clauses);
+        if (self.file_is_windows_only && default_win_prod)
+            || classify_cfg_group(&default_clauses, false) == CfgKind::WindowsOnly
+        {
+            if let Some(candidates) = self.external_mod_candidates(mod_name, parsed.explicit_path.as_deref()) {
+                self.result.external_windows_mods.push(ExternalWindowsMod {
+                    line: fallback_line,
+                    name: mod_name.to_owned(),
+                    candidates,
+                });
+            } else {
+                self.push_raw_violation(
+                    fallback_line,
+                    format!(
+                        "Windows-only external module `mod {mod_name};` inside metavariable module cannot be statically verified against .cargo/windows-only"
+                    ),
+                );
+            }
+        }
+    }
+
+    fn record_metavar_external_mod(&mut self, parsed: &ParsedAttrs, fallback_line: usize) {
+        let dir_clauses = self.current_dir_path_clauses();
+        let mut base_clauses = Vec::with_capacity(self.active_clauses.len() + dir_clauses.len() + parsed.clauses.len());
+        base_clauses.extend(self.active_clauses.iter().cloned());
+        base_clauses.extend(dir_clauses.iter().cloned());
+        base_clauses.extend(parsed.clauses.iter().cloned());
+        if !possible_on_win_prod(&base_clauses) {
+            return;
+        }
+
+        for (line, preds, p) in &parsed.cfg_attr_paths {
+            let mut override_clauses = base_clauses.clone();
+            override_clauses.extend(preds.iter().cloned().map(CfgClause::Direct));
+            let win_prod = possible_on_win_prod(&override_clauses);
+            if (self.file_is_windows_only && win_prod)
+                || classify_cfg_group(&override_clauses, false) == CfgKind::WindowsOnly
+            {
+                if let Some(candidates) = self.external_mod_candidates("$metavar", Some(p)) {
+                    self.result.external_windows_mods.push(ExternalWindowsMod {
+                        line: *line,
+                        name: "$metavar".to_owned(),
+                        candidates,
+                    });
+                } else {
+                    self.push_raw_violation(
+                        *line,
+                        "Windows-only macro external `mod $...;` cannot be statically verified against .cargo/windows-only"
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+
+        let mut default_clauses = base_clauses;
+        for (_, preds, _) in &parsed.cfg_attr_paths {
+            default_clauses.push(CfgClause::Direct(CfgPred::Not(Box::new(CfgPred::All(preds.clone())))));
+        }
+        let default_win_prod = possible_on_win_prod(&default_clauses);
+        if (self.file_is_windows_only && default_win_prod)
+            || classify_cfg_group(&default_clauses, false) == CfgKind::WindowsOnly
+        {
+            if let Some(explicit) = parsed.explicit_path.as_deref()
+                && let Some(candidates) = self.external_mod_candidates("$metavar", Some(explicit))
+            {
+                self.result.external_windows_mods.push(ExternalWindowsMod {
+                    line: fallback_line,
+                    name: "$metavar".to_owned(),
+                    candidates,
+                });
+            } else {
+                // Fail closed even in `.cargo/windows-only`: `mod $m;` without an explicit resolvable
+                // `#[path]` cannot be statically verified against `.cargo/windows-only`.
+                self.push_raw_violation(
+                    fallback_line,
+                    "Windows-only macro external `mod $...;` cannot be statically verified against .cargo/windows-only"
+                        .to_owned(),
+                );
+            }
+        }
+    }
+
+    /// Computes all inline-module `(base_dir, path_selection_clauses)` entries reachable on `WIN_PROD`.
+    fn reachable_inline_mod_dirs(
+        &self,
+        parsed: &ParsedAttrs,
+        mod_name: Option<&str>,
+    ) -> Vec<(Option<PathBuf>, Vec<CfgClause>)> {
+        let parent_path_clauses = self.current_dir_path_clauses();
+        let mut active_and_item = Vec::with_capacity(self.active_clauses.len() + parsed.clauses.len());
+        active_and_item.extend(self.active_clauses.iter().cloned());
+        active_and_item.extend(parsed.clauses.iter().cloned());
+
+        let mut dirs = Vec::new();
+        for (_, preds, p) in &parsed.cfg_attr_paths {
+            let mut path_clauses = parent_path_clauses.to_vec();
+            path_clauses.extend(preds.iter().cloned().map(CfgClause::Direct));
+            let mut check = active_and_item.clone();
+            check.extend(path_clauses.iter().cloned());
+            if possible_on_win_prod(&check) {
+                dirs.push((self.inline_mod_dir_for(mod_name, Some(p)), path_clauses));
+            }
+        }
+        let mut default_path_clauses = parent_path_clauses.to_vec();
+        for (_, preds, _) in &parsed.cfg_attr_paths {
+            default_path_clauses.push(CfgClause::Direct(CfgPred::Not(Box::new(CfgPred::All(preds.clone())))));
+        }
+        let mut default_check = active_and_item;
+        default_check.extend(default_path_clauses.iter().cloned());
+        if possible_on_win_prod(&default_check) || dirs.is_empty() {
+            dirs.push((self.inline_mod_dir_for(mod_name, parsed.explicit_path.as_deref()), default_path_clauses));
+        }
+        dirs
+    }
+
+    /// Checks inner `#![...]` attributes on a file/module/impl/trait/fn/extern/block.
+    /// Returns `None` if the container should be skipped (either test-only or flagged Windows-only),
+    /// or `Some(clauses)` to inherit into the container's children.
+    fn check_inner_attrs(&mut self, attrs: &[Attribute], fallback_line: usize) -> Option<Vec<CfgClause>> {
+        let parsed = parse_attr_group(attrs, true);
+        self.result.cfg_attrs_seen += parsed.cfg_attrs_seen;
+        self.report_parse_errors(&parsed);
+        match self.classify_with_active(&parsed) {
+            CfgKind::Test => None,
+            CfgKind::WindowsOnly => {
+                if !self.file_is_windows_only {
+                    self.push_violation(
+                        parsed.cfg_line.unwrap_or(fallback_line),
+                        "Windows-only inner attribute `#![cfg(...)]` outside .cargo/windows-only",
+                    );
+                    None
+                } else {
+                    Some(parsed.clauses)
+                }
+            }
+            CfgKind::NotCfg | CfgKind::Other => Some(parsed.clauses),
+        }
+    }
+
+    /// Scans raw macro body tokens (including `macro_rules!` expansion arms) for nested `#[cfg(...)]`
+    /// / `#[cfg_attr(...)]` attributes so macros can never hide Windows-only items or logic.
+    fn scan_macro_tokens_for_cfg(&mut self, tokens: TokenStream) {
+        if let Ok(file) = syn::parse2::<syn::File>(tokens.clone()) {
+            self.visit_file(&file);
+            return;
+        }
+        let tts: Vec<TokenTree> = tokens.into_iter().collect();
+        self.scan_token_slice_for_cfg(&tts);
+    }
+
+    fn scan_token_slice_for_cfg(&mut self, tts: &[TokenTree]) {
+        let entry_saved = self.active_clauses.len();
+        let mut i = 0usize;
+        let mut expect_generics_header = false;
+        let mut generic_angle_depth = 0usize;
+        while i < tts.len() {
+            if let TokenTree::Punct(p) = &tts[i]
+                && p.as_char() == '#'
+            {
+                let mut syn_attrs = Vec::new();
+                let mut unparseable_outer_sec_attrs: Vec<(usize, String)> = Vec::new();
+                let mut unparseable_inner_sec_attrs: Vec<(usize, String)> = Vec::new();
+                let mut cursor = i;
+                while cursor < tts.len() {
+                    if let TokenTree::Punct(hash) = &tts[cursor]
+                        && hash.as_char() == '#'
+                    {
+                        if let Some(TokenTree::Group(bracket)) = tts.get(cursor + 1)
+                            && bracket.delimiter() == Delimiter::Bracket
+                        {
+                            let snippet: TokenStream =
+                                [tts[cursor].clone(), tts[cursor + 1].clone()].into_iter().collect();
+                            if let Ok(parsed_attrs) = Attribute::parse_outer.parse2(snippet) {
+                                syn_attrs.extend(parsed_attrs);
+                                cursor += 2;
+                                continue;
+                            }
+                            if let Some(sec_attr) = unparseable_security_attr_name(bracket.stream()) {
+                                unparseable_outer_sec_attrs.push((
+                                    hash.span().start().line,
+                                    format!(
+                                        "unparseable macro attribute `#[{sec_attr} ...]` cannot be statically verified"
+                                    ),
+                                ));
+                                cursor += 2;
+                                continue;
+                            }
+                        } else if let (Some(TokenTree::Punct(bang)), Some(TokenTree::Group(bracket))) =
+                            (tts.get(cursor + 1), tts.get(cursor + 2))
+                            && bang.as_char() == '!'
+                            && bracket.delimiter() == Delimiter::Bracket
+                        {
+                            let snippet: TokenStream =
+                                [tts[cursor].clone(), tts[cursor + 1].clone(), tts[cursor + 2].clone()]
+                                    .into_iter()
+                                    .collect();
+                            if let Ok(parsed_attrs) = Attribute::parse_inner.parse2(snippet) {
+                                syn_attrs.extend(parsed_attrs);
+                                cursor += 3;
+                                continue;
+                            }
+                            if let Some(sec_attr) = unparseable_security_attr_name(bracket.stream()) {
+                                unparseable_inner_sec_attrs.push((
+                                    hash.span().start().line,
+                                    format!(
+                                        "unparseable macro inner attribute `#![{sec_attr} ...]` cannot be statically verified"
+                                    ),
+                                ));
+                                cursor += 3;
+                                continue;
+                            }
+                        }
+                    }
+                    break;
+                }
+                if !syn_attrs.is_empty()
+                    || !unparseable_outer_sec_attrs.is_empty()
+                    || !unparseable_inner_sec_attrs.is_empty()
+                {
+                    let outer = parse_attr_group(&syn_attrs, false);
+                    let inner = parse_attr_group(&syn_attrs, true);
+                    self.result.cfg_attrs_seen += outer.cfg_attrs_seen + inner.cfg_attrs_seen;
+                    self.report_parse_errors(&outer);
+                    self.report_parse_errors(&inner);
+                    let line = outer.cfg_line.or(inner.cfg_line).unwrap_or_else(|| p.span().start().line);
+                    let inner_kind = self.classify_with_active(&inner);
+                    if inner_kind == CfgKind::WindowsOnly && !self.file_is_windows_only {
+                        self.push_violation(
+                            line,
+                            "Windows-only inner attribute `#![cfg(...)]` outside .cargo/windows-only",
+                        );
+                        self.active_clauses.truncate(entry_saved);
+                        return;
+                    }
+                    if inner_kind == CfgKind::Test {
+                        self.active_clauses.truncate(entry_saved);
+                        return;
+                    }
+                    for (u_line, u_msg) in unparseable_inner_sec_attrs {
+                        self.push_raw_violation(u_line, u_msg);
+                    }
+                    self.active_clauses.extend(inner.clauses);
+
+                    let outer_kind = self.classify_with_active(&outer);
+                    let item_end =
+                        find_attributed_unit_end(tts, cursor, outer_kind != CfgKind::Test, generic_angle_depth > 0);
+                    if outer_kind == CfgKind::Test {
+                        i = item_end;
+                        continue;
+                    }
+                    for (u_line, u_msg) in unparseable_outer_sec_attrs {
+                        self.push_raw_violation(u_line, u_msg);
+                    }
+
+                    let unit_slice = &tts[cursor..item_end];
+                    let mod_prefix_end = skip_macro_vis_prefix(unit_slice, 0);
+                    let mod_has_opaque_prefix = outer_kind == CfgKind::WindowsOnly
+                        && !self.file_is_windows_only
+                        && contains_opaque_metavariable(&unit_slice[..mod_prefix_end]);
+                    if !mod_has_opaque_prefix {
+                        match classify_raw_mod_unit(unit_slice) {
+                            RawModShape::ExternalConcrete(mod_name) => {
+                                self.record_external_mod(&outer, line, &mod_name);
+                                i = item_end;
+                                continue;
+                            }
+                            RawModShape::ExternalMetavar => {
+                                self.record_metavar_external_mod(&outer, line);
+                                i = item_end;
+                                continue;
+                            }
+                            RawModShape::InlineConcrete(mod_name) => {
+                                if outer_kind == CfgKind::WindowsOnly && !self.file_is_windows_only {
+                                    self.push_violation(
+                                        line,
+                                        format!("inline Windows-only module `mod {mod_name} {{ ... }}` outside .cargo/windows-only"),
+                                    );
+                                    i = item_end;
+                                    continue;
+                                }
+                                let outer_saved = self.active_clauses.len();
+                                self.active_clauses.extend(outer.clauses.iter().cloned());
+                                let dirs = self.reachable_inline_mod_dirs(&outer, Some(&mod_name));
+                                for (idx, dir) in dirs.into_iter().enumerate() {
+                                    self.inline_mod_dirs.push(dir);
+                                    let before_c = self.result.cfg_attrs_seen;
+                                    for tt in unit_slice {
+                                        if let TokenTree::Group(g) = tt {
+                                            self.scan_macro_tokens_for_cfg(g.stream());
+                                        }
+                                    }
+                                    if idx > 0 {
+                                        self.result.cfg_attrs_seen = before_c;
+                                    }
+                                    self.inline_mod_dirs.pop();
+                                }
+                                self.active_clauses.truncate(outer_saved);
+                                i = item_end;
+                                continue;
+                            }
+                            RawModShape::InlineMetavar => {
+                                if outer_kind == CfgKind::WindowsOnly && !self.file_is_windows_only {
+                                    self.push_violation(
+                                        line,
+                                        "inline Windows-only module `mod $... { ... }` outside .cargo/windows-only",
+                                    );
+                                    i = item_end;
+                                    continue;
+                                }
+                                let outer_saved = self.active_clauses.len();
+                                self.active_clauses.extend(outer.clauses.iter().cloned());
+                                let dirs = self.reachable_inline_mod_dirs(&outer, None);
+                                for (idx, dir) in dirs.into_iter().enumerate() {
+                                    self.inline_mod_dirs.push(dir);
+                                    let before_c = self.result.cfg_attrs_seen;
+                                    for tt in unit_slice {
+                                        if let TokenTree::Group(g) = tt {
+                                            self.scan_macro_tokens_for_cfg(g.stream());
+                                        }
+                                    }
+                                    if idx > 0 {
+                                        self.result.cfg_attrs_seen = before_c;
+                                    }
+                                    self.inline_mod_dirs.pop();
+                                }
+                                self.active_clauses.truncate(outer_saved);
+                                i = item_end;
+                                continue;
+                            }
+                            RawModShape::NotMod => {}
+                        }
+                    }
+
+                    if outer_kind == CfgKind::WindowsOnly && !self.file_is_windows_only {
+                        if contains_opaque_metavariable(unit_slice) {
+                            self.push_violation(
+                                line,
+                                "opaque Windows-only macro metavariable outside .cargo/windows-only",
+                            );
+                            i = item_end;
+                            continue;
+                        }
+                        let unit_stream: TokenStream = unit_slice.iter().cloned().collect();
+                        let mut finder = MutableLogicFinder::default();
+                        finder.scan_macro_body_tokens(unit_stream);
+                        if let Some(r) = finder.reason {
+                            self.push_violation(
+                                line,
+                                format!("mutable Windows-only logic ({r}) outside .cargo/windows-only"),
+                            );
+                        }
+                        i = item_end;
+                        continue;
+                    }
+
+                    let outer_saved = self.active_clauses.len();
+                    self.active_clauses.extend(outer.clauses);
+                    // Recurse across the full `unit_slice` (strictly smaller since `cursor > i`)
+                    // so top-level `#[cfg(...)]` after `$(#[$meta])*` or inside `<...>` generics is never dropped.
+                    self.scan_token_slice_for_cfg(unit_slice);
+                    self.active_clauses.truncate(outer_saved);
+                    i = item_end;
+                    continue;
+                }
+            }
+            // Also detect unattributed `mod` / `$vis mod` / `$($vis)? mod` inside macros:
+            let maybe_mod_start = matches!(&tts[i], TokenTree::Ident(id) if matches!(ident_unraw_str(id).as_str(), "mod" | "pub"))
+                || matches!(&tts[i], TokenTree::Punct(d) if d.as_char() == '$');
+            if maybe_mod_start {
+                let item_end = find_attributed_unit_end(tts, i, false, false);
+                let unit_slice = &tts[i..item_end];
+                let empty_parsed = parse_attr_group(&[], false);
+                let line = tts[i].span().start().line;
+                match classify_raw_mod_unit(unit_slice) {
+                    RawModShape::ExternalConcrete(mod_name) => {
+                        self.record_external_mod(&empty_parsed, line, &mod_name);
+                        i = item_end;
+                        continue;
+                    }
+                    RawModShape::ExternalMetavar => {
+                        self.record_metavar_external_mod(&empty_parsed, line);
+                        i = item_end;
+                        continue;
+                    }
+                    RawModShape::InlineConcrete(mod_name) => {
+                        if self.classify_with_active(&empty_parsed) == CfgKind::WindowsOnly
+                            && !self.file_is_windows_only
+                        {
+                            self.push_violation(
+                                line,
+                                format!(
+                                    "inline Windows-only module `mod {mod_name} {{ ... }}` outside .cargo/windows-only"
+                                ),
+                            );
+                            i = item_end;
+                            continue;
+                        }
+                        let dirs = self.reachable_inline_mod_dirs(&empty_parsed, Some(&mod_name));
+                        for (idx, dir) in dirs.into_iter().enumerate() {
+                            self.inline_mod_dirs.push(dir);
+                            let before_c = self.result.cfg_attrs_seen;
+                            for tt in unit_slice {
+                                if let TokenTree::Group(g) = tt {
+                                    self.scan_macro_tokens_for_cfg(g.stream());
+                                }
+                            }
+                            if idx > 0 {
+                                self.result.cfg_attrs_seen = before_c;
+                            }
+                            self.inline_mod_dirs.pop();
+                        }
+                        i = item_end;
+                        continue;
+                    }
+                    RawModShape::InlineMetavar => {
+                        if self.classify_with_active(&empty_parsed) == CfgKind::WindowsOnly
+                            && !self.file_is_windows_only
+                        {
+                            self.push_violation(
+                                line,
+                                "inline Windows-only module `mod $... { ... }` outside .cargo/windows-only",
+                            );
+                            i = item_end;
+                            continue;
+                        }
+                        let dirs = self.reachable_inline_mod_dirs(&empty_parsed, None);
+                        for (idx, dir) in dirs.into_iter().enumerate() {
+                            self.inline_mod_dirs.push(dir);
+                            let before_c = self.result.cfg_attrs_seen;
+                            for tt in unit_slice {
+                                if let TokenTree::Group(g) = tt {
+                                    self.scan_macro_tokens_for_cfg(g.stream());
+                                }
+                            }
+                            if idx > 0 {
+                                self.result.cfg_attrs_seen = before_c;
+                            }
+                            self.inline_mod_dirs.pop();
+                        }
+                        i = item_end;
+                        continue;
+                    }
+                    RawModShape::NotMod => {}
+                }
+            }
+            match &tts[i] {
+                TokenTree::Ident(id) => {
+                    let s = id.to_string();
+                    if matches!(s.as_str(), "struct" | "enum" | "union" | "trait" | "impl" | "fn" | "type") {
+                        expect_generics_header = true;
+                    } else if s == "where" && generic_angle_depth == 0 {
+                        expect_generics_header = false;
+                    }
+                }
+                TokenTree::Punct(p) if p.as_char() == '<' && (expect_generics_header || generic_angle_depth > 0) => {
+                    generic_angle_depth += 1;
+                }
+                TokenTree::Punct(p)
+                    if p.as_char() == '>'
+                        && generic_angle_depth > 0
+                        && !matches!(
+                            i.checked_sub(1).and_then(|idx| tts.get(idx)),
+                            Some(TokenTree::Punct(prev)) if matches!(prev.as_char(), '-' | '=')
+                        ) =>
+                {
+                    generic_angle_depth -= 1;
+                    if generic_angle_depth == 0 {
+                        expect_generics_header = false;
+                    }
+                }
+                TokenTree::Punct(p) if matches!(p.as_char(), ';' | ',' | '=') && generic_angle_depth == 0 => {
+                    expect_generics_header = false;
+                }
+                TokenTree::Group(g) => {
+                    if matches!(g.delimiter(), Delimiter::Brace | Delimiter::Parenthesis) && generic_angle_depth == 0 {
+                        expect_generics_header = false;
+                    }
+                    self.scan_macro_tokens_for_cfg(g.stream());
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        self.active_clauses.truncate(entry_saved);
+    }
+}
+
+impl<'ast> Visit<'ast> for HygieneVisitor<'_> {
+    fn visit_file(&mut self, file: &'ast syn::File) {
+        let Some(inner) = self.check_inner_attrs(&file.attrs, 1) else {
+            return;
+        };
+        let saved = self.active_clauses.len();
+        self.active_clauses.extend(inner);
+        visit::visit_file(self, file);
+        self.active_clauses.truncate(saved);
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        self.scan_macro_tokens_for_cfg(mac.tokens.clone());
+        visit::visit_macro(self, mac);
+    }
+
+    fn visit_item(&mut self, item: &'ast Item) {
+        let attrs = item_attrs(item);
+        let parsed = parse_attr_group(attrs, false);
+        self.result.cfg_attrs_seen += parsed.cfg_attrs_seen;
+        self.report_parse_errors(&parsed);
+        let line = parsed.cfg_line.unwrap_or_else(|| item.span().start().line);
+        let kind = self.classify_with_active(&parsed);
+
+        match kind {
+            CfgKind::Test => return,
+            CfgKind::WindowsOnly if !self.file_is_windows_only => {
+                if parse_attr_group(attrs, true).kind == CfgKind::Test {
+                    return;
+                }
+                match item {
+                    Item::Mod(m) if m.content.is_none() => {
+                        self.record_external_mod(&parsed, line, &ident_unraw_str(&m.ident));
+                    }
+                    Item::Mod(m) => {
+                        self.push_violation(
+                            line,
+                            format!(
+                                "inline Windows-only module `mod {} {{ ... }}` outside .cargo/windows-only",
+                                ident_unraw_str(&m.ident)
+                            ),
+                        );
+                    }
+                    Item::Fn(f) => {
+                        self.push_violation(
+                            line,
+                            format!(
+                                "Windows-only function `{}` outside .cargo/windows-only",
+                                ident_unraw_str(&f.sig.ident)
+                            ),
+                        );
+                    }
+                    Item::Impl(_) => {
+                        self.push_violation(line, "Windows-only `impl` block outside .cargo/windows-only");
+                    }
+                    other => {
+                        if let Some(reason) = find_mutable_logic_with(|f| f.visit_item(other)) {
+                            self.push_violation(line, reason);
+                        }
+                    }
+                }
+                return;
+            }
+            CfgKind::WindowsOnly | CfgKind::NotCfg | CfgKind::Other => {}
+        }
+
+        if let Item::Mod(m) = item
+            && m.content.is_none()
+        {
+            self.record_external_mod(&parsed, line, &ident_unraw_str(&m.ident));
+            return;
+        }
+
+        let saved = self.active_clauses.len();
+        self.active_clauses.extend(parsed.clauses.iter().cloned());
+        match item {
+            Item::Mod(m) => {
+                if let Some(inner) = self.check_inner_attrs(&m.attrs, m.span().start().line) {
+                    self.active_clauses.extend(inner);
+                    let mod_name = ident_unraw_str(&m.ident);
+                    let dirs = self.reachable_inline_mod_dirs(&parsed, Some(&mod_name));
+                    for (idx, dir) in dirs.into_iter().enumerate() {
+                        self.inline_mod_dirs.push(dir);
+                        let before_c = self.result.cfg_attrs_seen;
+                        visit::visit_item_mod(self, m);
+                        if idx > 0 {
+                            self.result.cfg_attrs_seen = before_c;
+                        }
+                        self.inline_mod_dirs.pop();
+                    }
+                }
+            }
+            Item::Impl(imp) => {
+                if let Some(inner) = self.check_inner_attrs(&imp.attrs, imp.span().start().line) {
+                    self.active_clauses.extend(inner);
+                    visit::visit_item_impl(self, imp);
+                }
+            }
+            Item::Trait(tr) => {
+                if let Some(inner) = self.check_inner_attrs(&tr.attrs, tr.span().start().line) {
+                    self.active_clauses.extend(inner);
+                    visit::visit_item_trait(self, tr);
+                }
+            }
+            Item::Fn(f) => {
+                if let Some(inner) = self.check_inner_attrs(&f.attrs, f.span().start().line) {
+                    self.active_clauses.extend(inner);
+                    visit::visit_item_fn(self, f);
+                }
+            }
+            Item::ForeignMod(fm) => {
+                if let Some(inner) = self.check_inner_attrs(&fm.attrs, fm.span().start().line) {
+                    self.active_clauses.extend(inner);
+                    visit::visit_item_foreign_mod(self, fm);
+                }
+            }
+            Item::Macro(m) => {
+                self.scan_macro_tokens_for_cfg(m.mac.tokens.clone());
+            }
+            _ => visit::visit_item(self, item),
+        }
+        self.active_clauses.truncate(saved);
+    }
+
+    fn visit_impl_item(&mut self, item: &'ast syn::ImplItem) {
+        let attrs: &[Attribute] = match item {
+            syn::ImplItem::Const(c) => &c.attrs,
+            syn::ImplItem::Fn(f) => &f.attrs,
+            syn::ImplItem::Type(t) => &t.attrs,
+            syn::ImplItem::Macro(m) => &m.attrs,
+            _ => &[],
+        };
+        let parsed = parse_attr_group(attrs, false);
+        self.result.cfg_attrs_seen += parsed.cfg_attrs_seen;
+        self.report_parse_errors(&parsed);
+        let line = parsed.cfg_line.unwrap_or_else(|| item.span().start().line);
+        match self.classify_with_active(&parsed) {
+            CfgKind::Test => return,
+            CfgKind::WindowsOnly if !self.file_is_windows_only => {
+                if parse_attr_group(attrs, true).kind == CfgKind::Test {
+                    return;
+                }
+                match item {
+                    syn::ImplItem::Fn(f) => self.push_violation(
+                        line,
+                        format!(
+                            "Windows-only function `{}` outside .cargo/windows-only",
+                            ident_unraw_str(&f.sig.ident)
+                        ),
+                    ),
+                    other => {
+                        if let Some(reason) = find_mutable_logic_with(|f| f.visit_impl_item(other)) {
+                            self.push_violation(line, reason);
+                        }
+                    }
+                }
+                return;
+            }
+            CfgKind::WindowsOnly | CfgKind::NotCfg | CfgKind::Other => {}
+        }
+        let saved = self.active_clauses.len();
+        self.active_clauses.extend(parsed.clauses);
+        if let Some(inner) = self.check_inner_attrs(attrs, item.span().start().line) {
+            self.active_clauses.extend(inner);
+            visit::visit_impl_item(self, item);
+        }
+        self.active_clauses.truncate(saved);
+    }
+
+    fn visit_trait_item(&mut self, item: &'ast syn::TraitItem) {
+        let attrs = trait_item_attrs(item);
+        let parsed = parse_attr_group(attrs, false);
+        self.result.cfg_attrs_seen += parsed.cfg_attrs_seen;
+        self.report_parse_errors(&parsed);
+        let line = parsed.cfg_line.unwrap_or_else(|| item.span().start().line);
+        match self.classify_with_active(&parsed) {
+            CfgKind::Test => return,
+            CfgKind::WindowsOnly if !self.file_is_windows_only => {
+                if parse_attr_group(attrs, true).kind == CfgKind::Test {
+                    return;
+                }
+                match item {
+                    syn::TraitItem::Fn(f) if f.default.is_some() => {
+                        self.push_violation(line, "Windows-only trait default method body outside .cargo/windows-only");
+                    }
+                    other => {
+                        if let Some(reason) = find_mutable_logic_with(|f| f.visit_trait_item(other)) {
+                            self.push_violation(line, reason);
+                        }
+                    }
+                }
+                return;
+            }
+            CfgKind::WindowsOnly | CfgKind::NotCfg | CfgKind::Other => {}
+        }
+        let saved = self.active_clauses.len();
+        self.active_clauses.extend(parsed.clauses);
+        if let Some(inner) = self.check_inner_attrs(attrs, item.span().start().line) {
+            self.active_clauses.extend(inner);
+            visit::visit_trait_item(self, item);
+        }
+        self.active_clauses.truncate(saved);
+    }
+
+    fn visit_foreign_item(&mut self, item: &'ast syn::ForeignItem) {
+        if let syn::ForeignItem::Verbatim(ts) = item {
+            if let Some((attrs, parsed_item)) = parse_verbatim_foreign_item(ts.clone()) {
+                let parsed = parse_attr_group(&attrs, false);
+                self.result.cfg_attrs_seen += parsed.cfg_attrs_seen;
+                self.report_parse_errors(&parsed);
+                let line = parsed.cfg_line.unwrap_or_else(|| item.span().start().line);
+                match self.classify_with_active(&parsed) {
+                    CfgKind::Test => return,
+                    CfgKind::WindowsOnly if !self.file_is_windows_only => {
+                        if let Some(reason) = find_mutable_logic_with(|f| f.visit_foreign_item(&parsed_item)) {
+                            self.push_violation(line, reason);
+                        }
+                        return;
+                    }
+                    CfgKind::WindowsOnly | CfgKind::NotCfg | CfgKind::Other => {}
+                }
+                let saved = self.active_clauses.len();
+                self.active_clauses.extend(parsed.clauses);
+                visit::visit_foreign_item(self, &parsed_item);
+                self.active_clauses.truncate(saved);
+            } else {
+                self.scan_macro_tokens_for_cfg(ts.clone());
+            }
+            return;
+        }
+        let attrs: &[Attribute] = match item {
+            syn::ForeignItem::Fn(f) => &f.attrs,
+            syn::ForeignItem::Static(s) => &s.attrs,
+            syn::ForeignItem::Type(t) => &t.attrs,
+            syn::ForeignItem::Macro(m) => &m.attrs,
+            _ => &[],
+        };
+        let parsed = parse_attr_group(attrs, false);
+        self.result.cfg_attrs_seen += parsed.cfg_attrs_seen;
+        self.report_parse_errors(&parsed);
+        let line = parsed.cfg_line.unwrap_or_else(|| item.span().start().line);
+        match self.classify_with_active(&parsed) {
+            CfgKind::Test => return,
+            CfgKind::WindowsOnly if !self.file_is_windows_only => {
+                if let Some(reason) = find_mutable_logic_with(|f| f.visit_foreign_item(item)) {
+                    self.push_violation(line, reason);
+                }
+                return;
+            }
+            CfgKind::WindowsOnly | CfgKind::NotCfg | CfgKind::Other => {}
+        }
+        let saved = self.active_clauses.len();
+        self.active_clauses.extend(parsed.clauses);
+        visit::visit_foreign_item(self, item);
+        self.active_clauses.truncate(saved);
+    }
+
+    fn visit_generic_param(&mut self, param: &'ast syn::GenericParam) {
+        let attrs: &[Attribute] = match param {
+            syn::GenericParam::Lifetime(l) => &l.attrs,
+            syn::GenericParam::Type(t) => &t.attrs,
+            syn::GenericParam::Const(c) => &c.attrs,
+        };
+        let parsed = parse_attr_group(attrs, false);
+        self.result.cfg_attrs_seen += parsed.cfg_attrs_seen;
+        self.report_parse_errors(&parsed);
+        let line = parsed.cfg_line.unwrap_or_else(|| param.span().start().line);
+        match self.classify_with_active(&parsed) {
+            CfgKind::Test => return,
+            CfgKind::WindowsOnly if !self.file_is_windows_only => {
+                if let Some(reason) = find_mutable_logic_with(|f| f.visit_generic_param(param)) {
+                    self.push_violation(line, reason);
+                }
+                return;
+            }
+            CfgKind::WindowsOnly | CfgKind::NotCfg | CfgKind::Other => {}
+        }
+        let saved = self.active_clauses.len();
+        self.active_clauses.extend(parsed.clauses);
+        visit::visit_generic_param(self, param);
+        self.active_clauses.truncate(saved);
+    }
+
+    fn visit_fn_arg(&mut self, arg: &'ast syn::FnArg) {
+        let attrs: &[Attribute] = match arg {
+            syn::FnArg::Receiver(r) => &r.attrs,
+            syn::FnArg::Typed(t) => &t.attrs,
+        };
+        let parsed = parse_attr_group(attrs, false);
+        self.result.cfg_attrs_seen += parsed.cfg_attrs_seen;
+        self.report_parse_errors(&parsed);
+        let line = parsed.cfg_line.unwrap_or_else(|| arg.span().start().line);
+        match self.classify_with_active(&parsed) {
+            CfgKind::Test => return,
+            CfgKind::WindowsOnly if !self.file_is_windows_only => {
+                if let Some(reason) = find_mutable_logic_with(|f| f.visit_fn_arg(arg)) {
+                    self.push_violation(line, reason);
+                }
+                return;
+            }
+            CfgKind::WindowsOnly | CfgKind::NotCfg | CfgKind::Other => {}
+        }
+        let saved = self.active_clauses.len();
+        self.active_clauses.extend(parsed.clauses);
+        visit::visit_fn_arg(self, arg);
+        self.active_clauses.truncate(saved);
+    }
+
+    fn visit_field(&mut self, field: &'ast syn::Field) {
+        let parsed = parse_attr_group(&field.attrs, false);
+        self.result.cfg_attrs_seen += parsed.cfg_attrs_seen;
+        self.report_parse_errors(&parsed);
+        let line = parsed.cfg_line.unwrap_or_else(|| field.span().start().line);
+        match self.classify_with_active(&parsed) {
+            CfgKind::Test => return,
+            CfgKind::WindowsOnly if !self.file_is_windows_only => {
+                if let Some(reason) = find_mutable_logic_with(|f| f.visit_type(&field.ty)) {
+                    self.push_violation(line, reason);
+                }
+                return;
+            }
+            CfgKind::WindowsOnly | CfgKind::NotCfg | CfgKind::Other => {}
+        }
+        let saved = self.active_clauses.len();
+        self.active_clauses.extend(parsed.clauses);
+        visit::visit_field(self, field);
+        self.active_clauses.truncate(saved);
+    }
+
+    fn visit_variant(&mut self, variant: &'ast syn::Variant) {
+        let parsed = parse_attr_group(&variant.attrs, false);
+        self.result.cfg_attrs_seen += parsed.cfg_attrs_seen;
+        self.report_parse_errors(&parsed);
+        let line = parsed.cfg_line.unwrap_or_else(|| variant.span().start().line);
+        match self.classify_with_active(&parsed) {
+            CfgKind::Test => return,
+            CfgKind::WindowsOnly if !self.file_is_windows_only => {
+                if let Some(reason) = find_mutable_logic_with(|f| f.visit_variant(variant)) {
+                    self.push_violation(line, reason);
+                }
+                return;
+            }
+            CfgKind::WindowsOnly | CfgKind::NotCfg | CfgKind::Other => {}
+        }
+        let saved = self.active_clauses.len();
+        self.active_clauses.extend(parsed.clauses);
+        visit::visit_variant(self, variant);
+        self.active_clauses.truncate(saved);
+    }
+
+    fn visit_stmt(&mut self, stmt: &'ast Stmt) {
+        let attrs = match stmt {
+            Stmt::Local(l) => &l.attrs,
+            Stmt::Item(_) => {
+                visit::visit_stmt(self, stmt);
+                return;
+            }
+            Stmt::Expr(e, _) => expr_attrs(e),
+            Stmt::Macro(m) => &m.attrs,
+        };
+        let parsed = parse_attr_group(attrs, false);
+        self.result.cfg_attrs_seen += parsed.cfg_attrs_seen;
+        self.report_parse_errors(&parsed);
+        let line = parsed.cfg_line.unwrap_or_else(|| stmt.span().start().line);
+        match self.classify_with_active(&parsed) {
+            CfgKind::Test => return,
+            CfgKind::WindowsOnly if !self.file_is_windows_only => {
+                if let Some(reason) = find_mutable_logic_stmt(stmt) {
+                    self.push_violation(line, reason);
+                }
+                return;
+            }
+            CfgKind::WindowsOnly | CfgKind::NotCfg | CfgKind::Other => {}
+        }
+        let saved = self.active_clauses.len();
+        self.active_clauses.extend(parsed.clauses);
+        if let Stmt::Expr(e, _) = stmt {
+            self.visit_expr_body(e);
+        } else {
+            visit::visit_stmt(self, stmt);
+        }
+        self.active_clauses.truncate(saved);
+    }
+
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        let attrs = expr_attrs(expr);
+        let parsed = parse_attr_group(attrs, false);
+        self.result.cfg_attrs_seen += parsed.cfg_attrs_seen;
+        self.report_parse_errors(&parsed);
+        let line = parsed.cfg_line.unwrap_or_else(|| expr.span().start().line);
+        match self.classify_with_active(&parsed) {
+            CfgKind::Test => return,
+            CfgKind::WindowsOnly if !self.file_is_windows_only => {
+                if let Some(reason) = find_mutable_logic_expr(expr) {
+                    self.push_violation(line, reason);
+                }
+                return;
+            }
+            CfgKind::WindowsOnly | CfgKind::NotCfg | CfgKind::Other => {}
+        }
+        let saved = self.active_clauses.len();
+        self.active_clauses.extend(parsed.clauses);
+        self.visit_expr_body(expr);
+        self.active_clauses.truncate(saved);
+    }
+
+    fn visit_field_value(&mut self, fv: &'ast syn::FieldValue) {
+        let parsed = parse_attr_group(&fv.attrs, false);
+        self.result.cfg_attrs_seen += parsed.cfg_attrs_seen;
+        self.report_parse_errors(&parsed);
+        let line = parsed.cfg_line.unwrap_or_else(|| fv.span().start().line);
+        match self.classify_with_active(&parsed) {
+            CfgKind::Test => return,
+            CfgKind::WindowsOnly if !self.file_is_windows_only => {
+                if let Some(reason) = find_mutable_logic_expr(&fv.expr) {
+                    self.push_violation(line, reason);
+                }
+                return;
+            }
+            CfgKind::WindowsOnly | CfgKind::NotCfg | CfgKind::Other => {}
+        }
+        let saved = self.active_clauses.len();
+        self.active_clauses.extend(parsed.clauses);
+        visit::visit_field_value(self, fv);
+        self.active_clauses.truncate(saved);
+    }
+
+    fn visit_arm(&mut self, arm: &'ast syn::Arm) {
+        let parsed = parse_attr_group(&arm.attrs, false);
+        self.result.cfg_attrs_seen += parsed.cfg_attrs_seen;
+        self.report_parse_errors(&parsed);
+        let line = parsed.cfg_line.unwrap_or_else(|| arm.span().start().line);
+        match self.classify_with_active(&parsed) {
+            CfgKind::Test => return,
+            CfgKind::WindowsOnly if !self.file_is_windows_only => {
+                if arm.guard.is_some() {
+                    self.push_violation(
+                        line,
+                        "mutable Windows-only logic (conditional `if` branch) outside .cargo/windows-only",
+                    );
+                } else if let Some(reason) = find_mutable_logic_with(|f| {
+                    f.visit_pat(&arm.pat);
+                    f.visit_expr(&arm.body);
+                }) {
+                    self.push_violation(line, reason);
+                }
+                return;
+            }
+            CfgKind::WindowsOnly | CfgKind::NotCfg | CfgKind::Other => {}
+        }
+        let saved = self.active_clauses.len();
+        self.active_clauses.extend(parsed.clauses);
+        visit::visit_arm(self, arm);
+        self.active_clauses.truncate(saved);
+    }
+
+    fn visit_pat(&mut self, pat: &'ast syn::Pat) {
+        let parsed = parse_attr_group(pat_attrs(pat), false);
+        self.result.cfg_attrs_seen += parsed.cfg_attrs_seen;
+        self.report_parse_errors(&parsed);
+        let line = parsed.cfg_line.unwrap_or_else(|| pat.span().start().line);
+        match self.classify_with_active(&parsed) {
+            CfgKind::Test => return,
+            CfgKind::WindowsOnly if !self.file_is_windows_only => {
+                if let Some(reason) = find_mutable_logic_with(|f| f.visit_pat(pat)) {
+                    self.push_violation(line, reason);
+                }
+                return;
+            }
+            CfgKind::WindowsOnly | CfgKind::NotCfg | CfgKind::Other => {}
+        }
+        let saved = self.active_clauses.len();
+        self.active_clauses.extend(parsed.clauses);
+        visit::visit_pat(self, pat);
+        self.active_clauses.truncate(saved);
+    }
+
+    fn visit_field_pat(&mut self, fp: &'ast syn::FieldPat) {
+        let parsed = parse_attr_group(&fp.attrs, false);
+        self.result.cfg_attrs_seen += parsed.cfg_attrs_seen;
+        self.report_parse_errors(&parsed);
+        let line = parsed.cfg_line.unwrap_or_else(|| fp.span().start().line);
+        match self.classify_with_active(&parsed) {
+            CfgKind::Test => return,
+            CfgKind::WindowsOnly if !self.file_is_windows_only => {
+                if let Some(reason) = find_mutable_logic_with(|f| f.visit_field_pat(fp)) {
+                    self.push_violation(line, reason);
+                }
+                return;
+            }
+            CfgKind::WindowsOnly | CfgKind::NotCfg | CfgKind::Other => {}
+        }
+        let saved = self.active_clauses.len();
+        self.active_clauses.extend(parsed.clauses);
+        visit::visit_field_pat(self, fp);
+        self.active_clauses.truncate(saved);
+    }
+
+    fn visit_bare_fn_arg(&mut self, arg: &'ast syn::BareFnArg) {
+        let parsed = parse_attr_group(&arg.attrs, false);
+        self.result.cfg_attrs_seen += parsed.cfg_attrs_seen;
+        self.report_parse_errors(&parsed);
+        let line = parsed.cfg_line.unwrap_or_else(|| arg.span().start().line);
+        match self.classify_with_active(&parsed) {
+            CfgKind::Test => return,
+            CfgKind::WindowsOnly if !self.file_is_windows_only => {
+                if let Some(reason) = find_mutable_logic_with(|f| f.visit_bare_fn_arg(arg)) {
+                    self.push_violation(line, reason);
+                }
+                return;
+            }
+            CfgKind::WindowsOnly | CfgKind::NotCfg | CfgKind::Other => {}
+        }
+        let saved = self.active_clauses.len();
+        self.active_clauses.extend(parsed.clauses);
+        visit::visit_bare_fn_arg(self, arg);
+        self.active_clauses.truncate(saved);
+    }
+}
+
+fn pat_attrs(pat: &syn::Pat) -> &[Attribute] {
+    match pat {
+        syn::Pat::Const(p) => &p.attrs,
+        syn::Pat::Ident(p) => &p.attrs,
+        syn::Pat::Lit(p) => &p.attrs,
+        syn::Pat::Macro(p) => &p.attrs,
+        syn::Pat::Or(p) => &p.attrs,
+        syn::Pat::Paren(p) => &p.attrs,
+        syn::Pat::Path(p) => &p.attrs,
+        syn::Pat::Range(p) => &p.attrs,
+        syn::Pat::Reference(p) => &p.attrs,
+        syn::Pat::Rest(p) => &p.attrs,
+        syn::Pat::Slice(p) => &p.attrs,
+        syn::Pat::Struct(p) => &p.attrs,
+        syn::Pat::Tuple(p) => &p.attrs,
+        syn::Pat::TupleStruct(p) => &p.attrs,
+        syn::Pat::Type(p) => &p.attrs,
+        syn::Pat::Wild(p) => &p.attrs,
+        _ => &[],
+    }
+}
+
+impl HygieneVisitor<'_> {
+    fn visit_expr_body(&mut self, expr: &Expr) {
+        let attrs = expr_attrs(expr);
+        let Some(inner) = self.check_inner_attrs(attrs, expr.span().start().line) else {
+            return;
+        };
+        let saved = self.active_clauses.len();
+        self.active_clauses.extend(inner);
+        visit::visit_expr(self, expr);
+        self.active_clauses.truncate(saved);
+    }
+}
+
+fn trait_item_attrs(item: &syn::TraitItem) -> &[Attribute] {
+    match item {
+        syn::TraitItem::Const(c) => &c.attrs,
+        syn::TraitItem::Fn(f) => &f.attrs,
+        syn::TraitItem::Type(t) => &t.attrs,
+        syn::TraitItem::Macro(m) => &m.attrs,
+        _ => &[],
+    }
+}
+
+fn item_attrs(item: &Item) -> &[Attribute] {
+    match item {
+        Item::Const(i) => &i.attrs,
+        Item::Enum(i) => &i.attrs,
+        Item::ExternCrate(i) => &i.attrs,
+        Item::Fn(i) => &i.attrs,
+        Item::ForeignMod(i) => &i.attrs,
+        Item::Impl(i) => &i.attrs,
+        Item::Macro(i) => &i.attrs,
+        Item::Mod(i) => &i.attrs,
+        Item::Static(i) => &i.attrs,
+        Item::Struct(i) => &i.attrs,
+        Item::Trait(i) => &i.attrs,
+        Item::TraitAlias(i) => &i.attrs,
+        Item::Type(i) => &i.attrs,
+        Item::Union(i) => &i.attrs,
+        Item::Use(i) => &i.attrs,
+        _ => &[],
+    }
+}
+
+fn expr_attrs(expr: &Expr) -> &[Attribute] {
+    match expr {
+        Expr::Array(e) => &e.attrs,
+        Expr::Assign(e) => &e.attrs,
+        Expr::Async(e) => &e.attrs,
+        Expr::Await(e) => &e.attrs,
+        Expr::Binary(e) => &e.attrs,
+        Expr::Block(e) => &e.attrs,
+        Expr::Break(e) => &e.attrs,
+        Expr::Call(e) => &e.attrs,
+        Expr::Cast(e) => &e.attrs,
+        Expr::Closure(e) => &e.attrs,
+        Expr::Const(e) => &e.attrs,
+        Expr::Continue(e) => &e.attrs,
+        Expr::Field(e) => &e.attrs,
+        Expr::ForLoop(e) => &e.attrs,
+        Expr::Group(e) => &e.attrs,
+        Expr::If(e) => &e.attrs,
+        Expr::Index(e) => &e.attrs,
+        Expr::Infer(e) => &e.attrs,
+        Expr::Let(e) => &e.attrs,
+        Expr::Lit(e) => &e.attrs,
+        Expr::Loop(e) => &e.attrs,
+        Expr::Macro(e) => &e.attrs,
+        Expr::Match(e) => &e.attrs,
+        Expr::MethodCall(e) => &e.attrs,
+        Expr::Paren(e) => &e.attrs,
+        Expr::Path(e) => &e.attrs,
+        Expr::Range(e) => &e.attrs,
+        Expr::RawAddr(e) => &e.attrs,
+        Expr::Reference(e) => &e.attrs,
+        Expr::Repeat(e) => &e.attrs,
+        Expr::Return(e) => &e.attrs,
+        Expr::Struct(e) => &e.attrs,
+        Expr::Try(e) => &e.attrs,
+        Expr::TryBlock(e) => &e.attrs,
+        Expr::Tuple(e) => &e.attrs,
+        Expr::Unary(e) => &e.attrs,
+        Expr::Unsafe(e) => &e.attrs,
+        Expr::While(e) => &e.attrs,
+        Expr::Yield(e) => &e.attrs,
+        _ => &[],
+    }
+}
+
+/// Scans a single Rust source string for mutable Windows-only `#[cfg(...)]` violations.
 pub fn scan_source(rel_path: &str, source: &str) -> ScanResult {
     scan_source_inner(rel_path, source, false)
 }
 
 fn scan_source_inner(rel_path: &str, source: &str, file_is_windows_only: bool) -> ScanResult {
-    let tokens = tokenize(source);
-    let mut result = ScanResult::default();
-    let mut i = 0usize;
-    let mut brace_depth = 0usize;
-    let mut mod_scope: Vec<(String, usize)> = Vec::new();
-    let scope_names = |scope: &[(String, usize)]| -> Vec<String> { scope.iter().map(|(n, _)| n.clone()).collect() };
-
-    while i < tokens.len() {
-        if tokens[i].is_punct("{") {
-            brace_depth += 1;
-            i += 1;
-            continue;
+    let parsed = match syn::parse_file(source) {
+        Ok(file) => file,
+        Err(err) => {
+            let mut result = ScanResult::default();
+            result.violations.push(Violation {
+                path: rel_path.to_owned(),
+                line: err.span().start().line,
+                reason: format!("failed to parse Rust source in check-cfg-hygiene: {err}"),
+            });
+            return result;
         }
-        if tokens[i].is_punct("}") {
-            brace_depth = brace_depth.saturating_sub(1);
-            while mod_scope.last().is_some_and(|(_, d)| *d > brace_depth) {
-                mod_scope.pop();
-            }
-            i += 1;
-            continue;
-        }
-
-        // Track inline `mod <name> { ... }` scopes for resolving nested external `mod` targets.
-        if tokens[i].is_ident("mod")
-            && let Some(TokKind::Ident(mod_name)) = tokens.get(i + 1).map(|t| &t.kind)
-        {
-            if tokens.get(i + 2).is_some_and(|t| t.is_punct("{")) {
-                mod_scope.push((mod_name.clone(), brace_depth + 1));
-                brace_depth += 1;
-                i += 3;
-                continue;
-            }
-            if file_is_windows_only && tokens.get(i + 2).is_some_and(|t| t.is_punct(";")) {
-                result.external_windows_mods.push(ExternalWindowsMod {
-                    line: tokens[i].line,
-                    name: mod_name.clone(),
-                    explicit_path: None,
-                    mod_scope: scope_names(&mod_scope),
-                });
-                i += 3;
-                continue;
-            }
-        }
-
-        let Some(attr) = parse_attr(&tokens, i) else {
-            i += 1;
-            continue;
-        };
-
-        if attr.is_inner {
-            // Collect consecutive stacked inner `#![...]` attributes so conjunctions like
-            // `#![cfg(not(test))] #![cfg(any(test, windows))]` are evaluated together.
-            let mut inner_preds = Vec::new();
-            let mut first_cfg_line = None;
-            let mut has_test = is_test_attr(attr.inner);
-            if let Some(pred) = extract_cfg_pred(attr.inner) {
-                result.cfg_attrs_seen += 1;
-                inner_preds.push(pred);
-                first_cfg_line = Some(attr.line);
-            }
-            let mut cursor = attr.next_idx;
-            while let Some(next_attr) = parse_attr(&tokens, cursor) {
-                if !next_attr.is_inner {
-                    break;
-                }
-                if is_test_attr(next_attr.inner) {
-                    has_test = true;
-                }
-                if let Some(pred) = extract_cfg_pred(next_attr.inner) {
-                    result.cfg_attrs_seen += 1;
-                    inner_preds.push(pred);
-                    first_cfg_line.get_or_insert(next_attr.line);
-                }
-                cursor = next_attr.next_idx;
-            }
-            match classify_cfg_group(&inner_preds, has_test) {
-                CfgKind::Test => {
-                    if brace_depth == 0 {
-                        return result;
-                    }
-                    i = skip_to_enclosing_brace_end(&tokens, cursor);
-                    brace_depth -= 1;
-                    while mod_scope.last().is_some_and(|(_, d)| *d > brace_depth) {
-                        mod_scope.pop();
-                    }
-                    continue;
-                }
-                CfgKind::WindowsOnly if !file_is_windows_only => {
-                    result.violations.push(Violation {
-                        path: rel_path.to_owned(),
-                        line: first_cfg_line.unwrap_or(attr.line),
-                        reason: "Windows-only inner attribute `#![cfg(...)]` outside .cargo/windows-only".to_owned(),
-                    });
-                    if brace_depth == 0 {
-                        return result;
-                    }
-                    i = skip_to_enclosing_brace_end(&tokens, cursor);
-                    brace_depth -= 1;
-                    while mod_scope.last().is_some_and(|(_, d)| *d > brace_depth) {
-                        mod_scope.pop();
-                    }
-                    continue;
-                }
-                CfgKind::WindowsOnly | CfgKind::NotCfg | CfgKind::Other => {
-                    i = cursor;
-                    continue;
-                }
-            }
-        }
-
-        // Collect consecutive stacked outer attributes starting at `i` and evaluate their
-        // `#[cfg(...)]` conjunction together so split predicates cannot evade detection.
-        let mut outer_preds = Vec::new();
-        let mut first_cfg_line = None;
-        let mut has_test = is_test_attr(attr.inner);
-        let mut cfg_attr_paths: Vec<(usize, &[Tok], String)> = Vec::new();
-        if let Some(pred) = extract_cfg_pred(attr.inner) {
-            result.cfg_attrs_seen += 1;
-            outer_preds.push(pred);
-            first_cfg_line = Some(attr.line);
-        }
-        if let Some((pred, p)) = extract_cfg_attr_path(attr.inner) {
-            result.cfg_attrs_seen += 1;
-            cfg_attr_paths.push((attr.line, pred, p));
-        }
-        let mut explicit_path = parse_path_attr(attr.inner);
-        let mut cursor = attr.next_idx;
-
-        while let Some(next_attr) = parse_attr(&tokens, cursor) {
-            if next_attr.is_inner {
-                break;
-            }
-            if is_test_attr(next_attr.inner) {
-                has_test = true;
-            }
-            if let Some(pred) = extract_cfg_pred(next_attr.inner) {
-                result.cfg_attrs_seen += 1;
-                outer_preds.push(pred);
-                first_cfg_line.get_or_insert(next_attr.line);
-            }
-            if let Some((pred, p)) = extract_cfg_attr_path(next_attr.inner) {
-                result.cfg_attrs_seen += 1;
-                cfg_attr_paths.push((next_attr.line, pred, p));
-            }
-            if let Some(p) = parse_path_attr(next_attr.inner) {
-                explicit_path = Some(p);
-            }
-            cursor = next_attr.next_idx;
-        }
-
-        let group_kind = classify_cfg_group(&outer_preds, has_test);
-        match group_kind {
-            CfgKind::Test => {
-                i = skip_attached_construct(&tokens, cursor);
-                continue;
-            }
-            CfgKind::WindowsOnly => {
-                let cfg_line = first_cfg_line.unwrap_or(attr.line);
-                let end = skip_attached_construct(&tokens, cursor);
-                let slice = &tokens[cursor..end];
-                if let Some(mod_name) = external_mod_name(slice) {
-                    result.external_windows_mods.push(ExternalWindowsMod {
-                        line: cfg_line,
-                        name: mod_name.to_owned(),
-                        explicit_path,
-                        mod_scope: scope_names(&mod_scope),
-                    });
-                } else if !file_is_windows_only && let Some(reason) = inspect_windows_construct(slice) {
-                    result.violations.push(Violation { path: rel_path.to_owned(), line: cfg_line, reason });
-                }
-                i = end;
-            }
-            CfgKind::NotCfg | CfgKind::Other => {
-                let end = skip_attached_construct(&tokens, cursor);
-                let slice = &tokens[cursor..end];
-                if let Some(mod_name) = external_mod_name(slice) {
-                    let mut recorded_cfg_attr = false;
-                    for (line, pred, p) in cfg_attr_paths {
-                        let mut combined = outer_preds.clone();
-                        combined.push(pred);
-                        if file_is_windows_only || classify_cfg_group(&combined, false) == CfgKind::WindowsOnly {
-                            result.external_windows_mods.push(ExternalWindowsMod {
-                                line,
-                                name: mod_name.to_owned(),
-                                explicit_path: Some(p),
-                                mod_scope: scope_names(&mod_scope),
-                            });
-                            recorded_cfg_attr = true;
-                        }
-                    }
-                    if file_is_windows_only && !recorded_cfg_attr {
-                        result.external_windows_mods.push(ExternalWindowsMod {
-                            line: first_cfg_line.unwrap_or(attr.line),
-                            name: mod_name.to_owned(),
-                            explicit_path,
-                            mod_scope: scope_names(&mod_scope),
-                        });
-                    }
-                    i = end;
-                } else {
-                    i = cursor;
-                }
-            }
-        }
-    }
-
-    result
-}
-
-fn extract_cfg_attr_path(inner: &[Tok]) -> Option<(&[Tok], String)> {
-    let args = unwrap_call(inner, "cfg_attr")?;
-    let parts = split_top_level_commas(args);
-    if parts.len() < 2 {
-        return None;
-    }
-    let pred = parts[0];
-    for nested in &parts[1..] {
-        if let Some(path) = parse_path_attr(nested) {
-            return Some((pred, path));
-        }
-    }
-    None
-}
-
-fn parse_path_attr(inner: &[Tok]) -> Option<String> {
-    if inner.len() == 3
-        && inner[0].is_ident("path")
-        && inner[1].is_punct("=")
-        && let TokKind::StringLit(s) = &inner[2].kind
-    {
-        return Some(s.clone());
-    }
-    None
+    };
+    let mut visitor = HygieneVisitor::new(rel_path, file_is_windows_only);
+    visitor.visit_file(&parsed);
+    visitor.result
 }

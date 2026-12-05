@@ -648,17 +648,28 @@ impl GhosttyEngine {
             self.kitty.active_transmit_id = [0, 0];
             self.stored_image_gens = [std::collections::HashMap::new(), std::collections::HashMap::new()];
             self.stored_images_auto = [0, 0];
+            self.restored_kitty_floor = [0, 0];
         }
         let screen = usize::from(self.alt_screen);
+        self.hydrate_restored_screen(screen);
         let mut final_transmit = None;
         let mut refused_cmd = false;
         match completed_cmd {
-            Some((cmd_screen, super::KittyCmdOutcome::MoreTransmit { id, is_frame })) => {
-                // Only the opening `m=1` chunk defines `a=` and `i=` in Kitty protocol; ignore
-                // spoofed `i=` on continuation chunks, and never let `a=f` alias an explicit ID.
-                if !self.kitty.in_chunked_transmit[cmd_screen] {
+            Some((cmd_screen, super::KittyCmdOutcome::MoreTransmit { id, is_frame, non_direct })) => {
+                // Only the opening direct (`t=d`) `m=1` chunk opens a chunked transfer and defines
+                // `a=`/`i=`. `libghostty-vt` ignores `t=` on continuation chunks while
+                // `storage.loading != null`; if an explicit `a=f` arrives while
+                // `in_chunked_transmit` was poisoned, clear `active_transmit_id` so the closing
+                // `m=0` cannot alias an explicit image ID.
+                if self.kitty.in_chunked_transmit[cmd_screen] {
+                    if is_frame {
+                        self.kitty.active_transmit_id[cmd_screen] = 0;
+                    }
+                } else if !non_direct {
                     self.kitty.in_chunked_transmit[cmd_screen] = true;
                     self.kitty.active_transmit_id[cmd_screen] = if is_frame { 0 } else { id };
+                } else {
+                    final_transmit = Some((cmd_screen, if is_frame { 0 } else { id }));
                 }
             }
             Some((cmd_screen, super::KittyCmdOutcome::FinalTransmit { id, is_frame })) => {
@@ -982,8 +993,10 @@ impl GhosttyEngine {
                 // APC execution terminators (`0x1b` ESC or `0x9c` 8-bit ST) execute the command in
                 // `libghostty-vt`; `CAN (0x18)` / `SUB (0x1a)` / other C1 drops abort without executing.
                 self.kitty.apc = ApcState::Outside;
-                (region == ApcState::Kitty && matches!(stop.byte, 0x1b | 0x9c))
-                    .then(|| (screen, self.kitty.cmd.outcome()))
+                (region == ApcState::Kitty
+                    && (stop.reached & sys::TerminalBoundary::APC_END) == sys::TerminalBoundary::APC_END
+                    && matches!(stop.byte, 0x1b | 0x9c))
+                .then(|| (screen, self.kitty.cmd.outcome()))
             } else {
                 None
             };
