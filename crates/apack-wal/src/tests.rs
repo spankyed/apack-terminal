@@ -1922,6 +1922,43 @@ fn pr4_async_close_reaper_panic_guard_backlog_atomic_degrade_and_security() {
     assert!(cmd_kf.degrade_to_limits(cmd_empty_raw, 1 << 20));
     assert!(cmd_kf.fits_limits(cmd_empty_raw, 1 << 20));
     assert!(cmd_kf.visual.commands.is_empty());
+    assert_eq!(
+        cmd_kf.visual.last_cwd.as_deref(),
+        Some("/tmp"),
+        "last_cwd must be preserved once trimming earlier sections fits within budget"
+    );
+
+    // 3g. PR #145 R3 #2: `last_cwd` pre-clamping (UTF-8 safe, preserving valid rows), exact-limit
+    //     non-degradation, Step-5 shedding, and `estimated_memory_bytes` accounting.
+    let mut over_cwd = sample_keyframe(None, None, None);
+    let mut huge_utf8 = String::from("a");
+    huge_utf8.push_str(&"é".repeat(apack_proto::MAX_STRING_BYTES / 2 + 4));
+    let expected_rows = over_cwd.visual.primary_rows.len();
+    over_cwd.visual.last_cwd = Some(huge_utf8);
+    assert!(over_cwd.degrade_to_limits(1 << 24, 1 << 24));
+    assert_eq!(over_cwd.visual.primary_rows.len(), expected_rows, "oversized last_cwd must not wipe rows");
+    let clamped_cwd = over_cwd.visual.last_cwd.as_deref().expect("clamped last_cwd retained");
+    assert_eq!(clamped_cwd.len(), apack_proto::MAX_STRING_BYTES - 1, "must truncate on UTF-8 boundary");
+    assert!(over_cwd.fits_limits(1 << 24, 1 << 24));
+
+    let mut exact_cwd = sample_keyframe(None, None, None);
+    exact_cwd.visual.last_cwd = Some("x".repeat(apack_proto::MAX_STRING_BYTES));
+    assert!(!exact_cwd.degrade_to_limits(1 << 24, 1 << 24), "exact MAX_STRING_BYTES last_cwd must not degrade");
+    let no_cwd_mem = {
+        let mut copy = exact_cwd.clone();
+        copy.visual.last_cwd = None;
+        copy.estimated_memory_bytes()
+    };
+    assert_eq!(exact_cwd.estimated_memory_bytes() - no_cwd_mem, apack_proto::MAX_STRING_BYTES);
+
+    let mut shed_cwd = cmd_empty.clone();
+    shed_cwd.visual.last_cwd = Some("/".to_owned() + &"z".repeat(512));
+    let mut no_cwd = shed_cwd.clone();
+    no_cwd.visual.last_cwd = None;
+    let no_cwd_raw = no_cwd.encode_uncompressed().len();
+    assert!(shed_cwd.degrade_to_limits(no_cwd_raw, 1 << 20));
+    assert!(shed_cwd.visual.last_cwd.is_none(), "Step 5 must drop last_cwd when over byte budget");
+    assert!(shed_cwd.fits_limits(no_cwd_raw, 1 << 20));
 
     // 4. Keyframe backlog charging (`start_segment`) + `write_output_atomic` + `record_backlog_gap`.
     let bl_dir = tmp.path().join("backlog-atomic");

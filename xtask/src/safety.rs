@@ -161,8 +161,12 @@ pub fn is_unsafe_site(line: &str) -> bool {
                     continue;
                 }
             }
-            // Lifetime or unmatched `'`: consume `'` and any attached identifier so `'a` / `'unsafe` isn't bare.
+            // Lifetime or unmatched `'`: consume `'` and optional `r#` + identifier so `'a`,
+            // `'unsafe`, and Rust 2021/2024 raw lifetimes `'r#unsafe` are never read as bare `unsafe`.
             i += 1;
+            if i + 2 <= bytes.len() && bytes[i] == b'r' && bytes[i + 1] == b'#' {
+                i += 2;
+            }
             while let Some(ch) = line[i..].chars().next() {
                 if ch.is_alphanumeric() || ch == '_' {
                     i += ch.len_utf8();
@@ -516,6 +520,7 @@ impl<'a> SafetyCollector<'a> {
             match &tts[i] {
                 TokenTree::Ident(id) if id == "unsafe" => {
                     let pos = id.span().start();
+                    let is_fn_decl = is_macro_unsafe_fn_decl(&tts, i);
                     let same_line_stmt = stmt_sep_line == Some(pos.line);
                     let same_line_comma = comma_sep_line == Some(pos.line);
                     if line_scoped || saw_stmt_end {
@@ -524,7 +529,7 @@ impl<'a> SafetyCollector<'a> {
                             col: pos.column,
                             unit_start_line: pos.line,
                             preceded_on_start_line: same_line_stmt || same_line_comma,
-                            is_unsafe_fn_decl: false,
+                            is_unsafe_fn_decl: is_fn_decl,
                         });
                     } else if same_line_stmt || (pos.line > open_line && same_line_comma) {
                         self.push_site(UnsafeSite {
@@ -532,10 +537,10 @@ impl<'a> SafetyCollector<'a> {
                             col: pos.column,
                             unit_start_line: pos.line,
                             preceded_on_start_line: true,
-                            is_unsafe_fn_decl: false,
+                            is_unsafe_fn_decl: is_fn_decl,
                         });
                     } else {
-                        self.record_site(id.span(), false);
+                        self.record_site(id.span(), is_fn_decl);
                     }
                 }
                 TokenTree::Punct(p) if p.as_char() == ';' => {
@@ -853,6 +858,52 @@ impl<'ast> Visit<'ast> for SafetyCollector<'_> {
         self.pop_unit();
     }
 
+    fn visit_fields_unnamed(&mut self, fields: &'ast syn::FieldsUnnamed) {
+        let open_line = fields.paren_token.span.open().start().line;
+        let mut prev_end_line: Option<usize> = None;
+        for (idx, field) in fields.unnamed.iter().enumerate() {
+            let code_span = vis_or_span(&field.vis, field.ty.span());
+            let start_line = self.earliest_unit_start(code_span, &field.attrs).line;
+            let same_line_sibling = idx > 0 && start_line > open_line && prev_end_line == Some(start_line);
+            if same_line_sibling {
+                self.unit_stack.push(UnitFrame { start_line, preceded: true });
+                visit::visit_field(self, field);
+                self.pop_unit();
+            } else if !field.attrs.is_empty() && start_line > open_line {
+                self.push_unit(code_span, &field.attrs);
+                visit::visit_field(self, field);
+                self.pop_unit();
+            } else {
+                visit::visit_field(self, field);
+            }
+            prev_end_line = Some(field.span().end().line);
+        }
+    }
+
+    fn visit_field(&mut self, field: &'ast syn::Field) {
+        let code_span = vis_or_span(&field.vis, field.ident.as_ref().map_or_else(|| field.ty.span(), |id| id.span()));
+        self.push_unit(code_span, &field.attrs);
+        visit::visit_field(self, field);
+        self.pop_unit();
+    }
+
+    fn visit_variant(&mut self, variant: &'ast syn::Variant) {
+        self.push_unit(variant.ident.span(), &variant.attrs);
+        visit::visit_variant(self, variant);
+        self.pop_unit();
+    }
+
+    fn visit_bare_fn_arg(&mut self, arg: &'ast syn::BareFnArg) {
+        let code_span = arg.name.as_ref().map_or_else(|| arg.ty.span(), |(id, _)| id.span());
+        if !arg.attrs.is_empty() {
+            self.push_unit(code_span, &arg.attrs);
+            visit::visit_bare_fn_arg(self, arg);
+            self.pop_unit();
+        } else {
+            visit::visit_bare_fn_arg(self, arg);
+        }
+    }
+
     fn visit_expr(&mut self, expr: &'ast Expr) {
         match expr {
             Expr::Unsafe(u) => {
@@ -862,12 +913,36 @@ impl<'ast> Visit<'ast> for SafetyCollector<'_> {
             Expr::Verbatim(tokens) => {
                 self.scan_verbatim_tokens(tokens.clone(), false);
             }
+            Expr::Block(b) => {
+                for attr in &b.attrs {
+                    self.visit_attribute(attr);
+                }
+                self.visit_inline_expr_block(&b.block);
+            }
+            Expr::Async(a) => {
+                for attr in &a.attrs {
+                    self.visit_attribute(attr);
+                }
+                self.visit_inline_expr_block(&a.block);
+            }
+            Expr::Const(c) => {
+                for attr in &c.attrs {
+                    self.visit_attribute(attr);
+                }
+                self.visit_inline_expr_block(&c.block);
+            }
+            Expr::TryBlock(tb) => {
+                for attr in &tb.attrs {
+                    self.visit_attribute(attr);
+                }
+                self.visit_inline_expr_block(&tb.block);
+            }
             Expr::If(i) => {
                 for attr in &i.attrs {
                     self.visit_attribute(attr);
                 }
                 self.visit_expr(&i.cond);
-                self.visit_block(&i.then_branch);
+                self.visit_inline_expr_block(&i.then_branch);
                 if let Some((else_tok, else_expr)) = &i.else_branch {
                     let else_pos = else_tok.span().start();
                     let close_pos = i.then_branch.brace_token.span.close().start();
@@ -976,6 +1051,43 @@ impl<'ast> Visit<'ast> for SafetyCollector<'_> {
         }
         visit::visit_type_bare_fn(self, ty);
     }
+}
+
+impl SafetyCollector<'_> {
+    /// Visits an inline expression block (`if` branch, `{ ... }`, `const { ... }`, `async { ... }`,
+    /// `try { ... }`, match-arm block). When the block holds a single tail expression on the same
+    /// line as the enclosing `UnitFrame` (e.g. `let x = if cond { unsafe { *ptr } } else { 0 };`
+    /// or `Some(p) => { unsafe { *p } }`), inherit the enclosing frame instead of marking the inner
+    /// expression `preceded: true`. Multi-statement blocks (`{ safe(); unsafe { ... } }`) and
+    /// function declaration bodies (`fn f() { unsafe { ... } }`) always use strict `visit_block`.
+    fn visit_inline_expr_block(&mut self, block: &syn::Block) {
+        let open_line = block.brace_token.span.open().start().line;
+        if let [Stmt::Expr(expr, None)] = block.stmts.as_slice()
+            && expr.span().start().line == open_line
+            && self.unit_stack.last().is_some_and(|f| f.start_line == open_line)
+        {
+            self.visit_expr(expr);
+            return;
+        }
+        self.visit_block(block);
+    }
+}
+
+/// Returns `true` iff `tts[i]` (`unsafe`) introduces an `unsafe fn <name>` /
+/// `unsafe extern [abi] fn <name>` declaration inside a macro body rather than a bare-fn type
+/// (`unsafe fn(...)`, `struct S(unsafe fn())`, `[unsafe fn(); 1]`, `0 as unsafe fn()`).
+fn is_macro_unsafe_fn_decl(tts: &[TokenTree], i: usize) -> bool {
+    let fn_idx = match tts.get(i + 1) {
+        Some(TokenTree::Ident(n)) if n == "fn" => i + 1,
+        Some(TokenTree::Ident(n)) if n == "extern" => match tts.get(i + 2) {
+            Some(TokenTree::Ident(f)) if f == "fn" => i + 2,
+            Some(TokenTree::Literal(_)) if matches!(tts.get(i + 3), Some(TokenTree::Ident(f)) if f == "fn") => i + 3,
+            _ => return false,
+        },
+        _ => return false,
+    };
+    matches!(tts.get(fn_idx + 1), Some(TokenTree::Ident(_)))
+        || matches!(tts.get(fn_idx + 1), Some(TokenTree::Punct(p)) if p.as_char() == '$')
 }
 
 fn vis_or_span(vis: &syn::Visibility, fallback: Span) -> Span {
@@ -1763,6 +1875,84 @@ mod tests {
         assert!(is_justified(&doc_hidden_single_line, 1));
         let inline_block_doc_ok = ["// SAFETY: valid.", "/** doc */ pub unsafe fn f() {}"];
         assert!(is_justified(&inline_block_doc_ok, 1));
+
+        // 4. PR #145 Round-3 regressions (#9 inline expression blocks, #10 field/variant attrs,
+        //    #11 macro `/// # Safety` on `unsafe fn`, #12 raw lifetimes `'r#unsafe`):
+        let inline_if_above =
+            ["// SAFETY: ptr is valid when cond is true.", "let x = if cond { unsafe { *ptr } } else { 0 };"];
+        assert!(is_justified(&inline_if_above, 1));
+        let inline_if_trailing = ["let x = if cond { unsafe { *ptr } } else { 0 }; // SAFETY: ptr is valid."];
+        assert!(is_justified(&inline_if_trailing, 0));
+        let inline_const_trailing = ["const X: i32 = const { unsafe { *PTR } }; // SAFETY: PTR is valid."];
+        assert!(is_justified(&inline_const_trailing, 0));
+        let inline_async_trailing = ["let fut = async { unsafe { *ptr } }; // SAFETY: ptr is valid."];
+        assert!(is_justified(&inline_async_trailing, 0));
+        let inline_match_arm = [
+            "match opt {",
+            "    // SAFETY: ptr is valid.",
+            "    Some(ptr) => { unsafe { *ptr } }",
+            "    None => 0,",
+            "}",
+        ];
+        assert!(is_justified(&inline_match_arm, 2));
+        // Multi-statement inline blocks & fn bodies MUST remain rejected:
+        let multi_stmt_inline_bad = ["// SAFETY: covers safe() only", "let x = { safe(); unsafe { boom() } };"];
+        assert!(!is_justified(&multi_stmt_inline_bad, 1));
+        let fn_body_single_line_bad = ["// SAFETY: covers fn only", "fn safe_fn() { unsafe { boom() } }"];
+        assert!(!is_justified(&fn_body_single_line_bad, 1));
+
+        let struct_field_attr_ok = [
+            "struct Callbacks {",
+            "    id: u32,",
+            "    // SAFETY: matches C library callback signature.",
+            "    #[allow(dead_code)]",
+            "    on_event: unsafe extern \"C\" fn(i32),",
+            "}",
+        ];
+        assert!(is_justified(&struct_field_attr_ok, 4));
+        let enum_variant_attr_ok = [
+            "enum Cb {",
+            "    None,",
+            "    // SAFETY: matches C signature.",
+            "    #[allow(dead_code)]",
+            "    Raw(unsafe extern \"C\" fn(i32)),",
+            "}",
+        ];
+        assert!(is_justified(&enum_variant_attr_ok, 4));
+
+        let macro_doc_safety_ok = [
+            "cfg_if::cfg_if! {",
+            "    if #[cfg(unix)] {",
+            "        /// # Safety",
+            "        /// `fd` must be an open file descriptor.",
+            "        pub unsafe fn close_fd(fd: i32) {}",
+            "    }",
+            "}",
+        ];
+        assert!(is_justified(&macro_doc_safety_ok, 4));
+        let macro_bare_fn_doc_bad = [
+            "cfg_if::cfg_if! {",
+            "    if #[cfg(unix)] {",
+            "        /// # Safety",
+            "        /// Not a fn decl.",
+            "        type Cb = unsafe extern \"C\" fn();",
+            "    }",
+            "}",
+        ];
+        assert!(!is_justified(&macro_bare_fn_doc_bad, 4));
+        let macro_tuple_bare_fn_doc_bad = [
+            "cfg_if::cfg_if! {",
+            "    if #[cfg(unix)] {",
+            "        /// # Safety",
+            "        /// Not a fn decl.",
+            "        struct S(unsafe fn());",
+            "    }",
+            "}",
+        ];
+        assert!(!is_justified(&macro_tuple_bare_fn_doc_bad, 4));
+
+        assert!(!is_unsafe_site("fn f<'r#unsafe>(x: &'r#unsafe str) {}"));
+        assert!(is_unsafe_site("fn f<'r#unsafe>(x: &'r#unsafe str) { unsafe { ok() } }"));
 
         // `ROOTS` includes `benches`.
         assert!(ROOTS.contains(&"benches"));

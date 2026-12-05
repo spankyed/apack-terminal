@@ -338,10 +338,11 @@ impl CfgPred {
                 "windows" => Ok(env.windows),
                 "unix" => Ok(env.unix),
                 "test" => Ok(env.test),
+                "target_thread_local" => Ok(true),
                 "debug_assertions" => Err("id:debug_assertions".to_owned()),
-                // In Cargo builds without custom `rustc-cfg` flags, all other bare/raw idents
-                // (`r#true`, `r#false`, `doctest`, `miri`, `proc_macro`, `linux`, `macos`, etc.)
-                // evaluate to `false`.
+                // Closed-world for Cargo builds without custom `rustc-cfg` flags: all other
+                // bare/raw idents (`r#true`, `r#false`, `doctest`, `miri`, `proc_macro`, `linux`,
+                // `macos`, etc.) evaluate to `false`.
                 _ => Ok(false),
             },
             Self::KeyVal(key, val) => match key.as_str() {
@@ -357,10 +358,25 @@ impl CfgPred {
                 }),
                 "target_vendor" => Ok(val == env.vendor),
                 "target_env" => Ok(val == env.env),
+                "target_abi" => Ok(val.is_empty()),
                 "target_arch" => Ok(val == env.arch),
                 "target_pointer_width" => Ok(val == "64"),
                 "target_endian" => Ok(val == "little"),
-                _ => Err(format!("kv:{key}={val}")),
+                "panic" => Ok(val == "unwind"),
+                "target_feature" => Ok(match env.arch {
+                    "x86_64" => matches!(val.as_str(), "fxsr" | "sse" | "sse2" | "x87"),
+                    "aarch64" => val == "neon",
+                    _ => false,
+                }),
+                "target_has_atomic" | "target_has_atomic_load_store" | "target_has_atomic_equal_alignment" => {
+                    Ok(matches!(val.as_str(), "8" | "16" | "32" | "64" | "ptr")
+                        || (env.arch == "aarch64" && val == "128"))
+                }
+                // Only Cargo features are dynamic across CI builds; all other deterministic or
+                // non-default target keys (`target_feature = "crt-static"`, unknown `k = "v"`,
+                // etc.) evaluate closed-world to `false` on our CI profiles.
+                "feature" => Err(format!("kv:feature={val}")),
+                _ => Ok(false),
             },
             Self::Unknown(raw) => Err(format!("raw:{raw}")),
             Self::All(_) | Self::Any(_) | Self::Not(_) => unreachable!("compound predicate"),
@@ -804,7 +820,13 @@ impl MutableLogicFinder {
                         _ => false,
                     };
                     match p.as_char() {
-                        '+' | '*' | '/' | '%' | '^' => self.flag("arithmetic/bitwise operator"),
+                        '+' | '*' => self.flag("arithmetic/bitwise operator"),
+                        '/' | '%' | '^' => {
+                            let is_assign = matches!(next, Some(TokenTree::Punct(np)) if np.as_char() == '=');
+                            if is_assign || prev_is_value {
+                                self.flag("arithmetic/bitwise operator");
+                            }
+                        }
                         '-' => {
                             let is_arrow = matches!(next, Some(TokenTree::Punct(np)) if np.as_char() == '>');
                             let is_neg_lit = !prev_is_value && matches!(next, Some(TokenTree::Literal(_)));
@@ -815,7 +837,42 @@ impl MutableLogicFinder {
                         '=' if matches!(next, Some(TokenTree::Punct(np)) if np.as_char() == '=') => {
                             self.flag("comparison operator `==`");
                         }
-                        '<' => self.flag("comparison operator `<`"),
+                        '<' => {
+                            let is_turbofish = i >= 2
+                                && matches!(
+                                    (tts.get(i - 2), prev),
+                                    (Some(TokenTree::Punct(a)), Some(TokenTree::Punct(b)))
+                                        if a.as_char() == ':' && b.as_char() == ':'
+                                );
+                            if is_turbofish {
+                                // Skip balanced generic arguments `::<Option<Vec<u32>>>` while still
+                                // inspecting any `[u8; expr]` or `{ expr }` groups inside them.
+                                let mut depth = 1usize;
+                                let mut j = i + 1;
+                                while j < tts.len() && depth > 0 && self.reason.is_none() {
+                                    match &tts[j] {
+                                        TokenTree::Punct(tp) if tp.as_char() == '<' => depth += 1,
+                                        TokenTree::Punct(tp)
+                                            if tp.as_char() == '>'
+                                                && !matches!(
+                                                    tts.get(j.saturating_sub(1)),
+                                                    Some(TokenTree::Punct(pp)) if matches!(pp.as_char(), '-' | '=')
+                                                ) =>
+                                        {
+                                            depth -= 1;
+                                        }
+                                        TokenTree::Group(g) => self.scan_macro_body_tokens(g.stream()),
+                                        _ => {}
+                                    }
+                                    j += 1;
+                                }
+                                if depth == 0 {
+                                    i = j;
+                                    continue;
+                                }
+                            }
+                            self.flag("comparison operator `<`");
+                        }
                         '>' if !matches!(prev, Some(TokenTree::Punct(pp)) if matches!(pp.as_char(), '=' | '-')) => {
                             self.flag("comparison operator `>`");
                         }
@@ -1026,6 +1083,27 @@ impl<'ast> Visit<'ast> for MutableLogicFinder {
         visit::visit_variant(self, variant);
     }
 
+    fn visit_pat(&mut self, pat: &'ast syn::Pat) {
+        if self.reason.is_some() || is_test_only_attrs(pat_attrs(pat)) {
+            return;
+        }
+        visit::visit_pat(self, pat);
+    }
+
+    fn visit_field_pat(&mut self, fp: &'ast syn::FieldPat) {
+        if self.reason.is_some() || is_test_only_attrs(&fp.attrs) {
+            return;
+        }
+        visit::visit_field_pat(self, fp);
+    }
+
+    fn visit_bare_fn_arg(&mut self, arg: &'ast syn::BareFnArg) {
+        if self.reason.is_some() || is_test_only_attrs(&arg.attrs) {
+            return;
+        }
+        visit::visit_bare_fn_arg(self, arg);
+    }
+
     fn visit_stmt(&mut self, stmt: &'ast Stmt) {
         if self.reason.is_some() {
             return;
@@ -1124,9 +1202,11 @@ struct HygieneVisitor<'a> {
     /// Default submodule search directory at the root of `rel_path` (`file_dir` for `lib`/`main`/`mod`,
     /// else `file_dir/<stem>`).
     root_mod_dir: PathBuf,
-    /// Stack of active inline `mod` `(search_dir, path_selection_clauses)` entries.
-    inline_mod_dirs: Vec<(PathBuf, Vec<CfgClause>)>,
+    /// Stack of active inline `mod` `(search_dir, path_selection_clauses)` entries (`None` when
+    /// inside an unresolvable metavariable inline module `mod $m { ... }` without explicit `#[path]`).
+    inline_mod_dirs: Vec<(Option<PathBuf>, Vec<CfgClause>)>,
     active_clauses: Vec<CfgClause>,
+    seen_violations: HashSet<(usize, String)>,
     result: ScanResult,
 }
 
@@ -1134,23 +1214,50 @@ enum RawModShape {
     ExternalConcrete(String),
     ExternalMetavar,
     InlineConcrete(String),
+    InlineMetavar,
     NotMod,
 }
 
-fn classify_raw_mod_unit(unit: &[TokenTree]) -> RawModShape {
-    let mut k = 0usize;
-    // Skip optional `pub` / `pub(...)` or `$vis:vis` metavariable visibility:
-    if matches!(unit.get(k), Some(TokenTree::Ident(id)) if ident_unraw_str(id) == "pub") {
-        k += 1;
-        if matches!(unit.get(k), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis) {
+/// Skips leading visibility / macro-metavariable / repetition prefixes (`pub`, `pub(...)`,
+/// `$vis`, `$($vis)?`, `$($vis:vis)*`, etc.) and returns the index of the next token.
+fn skip_macro_vis_prefix(tts: &[TokenTree], mut k: usize) -> usize {
+    loop {
+        if matches!(tts.get(k), Some(TokenTree::Ident(id)) if ident_unraw_str(id) == "pub") {
             k += 1;
+            if matches!(tts.get(k), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis) {
+                k += 1;
+            }
+            continue;
         }
-    } else if matches!(
-        (unit.get(k), unit.get(k + 1)),
-        (Some(TokenTree::Punct(d)), Some(TokenTree::Ident(_))) if d.as_char() == '$'
-    ) {
-        k += 2;
+        if matches!(tts.get(k), Some(TokenTree::Punct(d)) if d.as_char() == '$') {
+            match tts.get(k + 1) {
+                Some(TokenTree::Ident(_)) => {
+                    k += 2;
+                    continue;
+                }
+                Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis => {
+                    k += 2;
+                    // Optional repetition separator token followed by `*` / `+` / `?`:
+                    if matches!(tts.get(k), Some(TokenTree::Punct(q)) if matches!(q.as_char(), '*' | '+' | '?')) {
+                        k += 1;
+                    } else if matches!(
+                        tts.get(k + 1),
+                        Some(TokenTree::Punct(q)) if matches!(q.as_char(), '*' | '+' | '?')
+                    ) {
+                        k += 2;
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        break;
     }
+    k
+}
+
+fn classify_raw_mod_unit(unit: &[TokenTree]) -> RawModShape {
+    let mut k = skip_macro_vis_prefix(unit, 0);
     if !matches!(unit.get(k), Some(TokenTree::Ident(id)) if ident_unraw_str(id) == "mod") {
         return RawModShape::NotMod;
     }
@@ -1167,62 +1274,97 @@ fn classify_raw_mod_unit(unit: &[TokenTree]) -> RawModShape {
         {
             RawModShape::ExternalMetavar
         }
+        (Some(TokenTree::Punct(dollar)), Some(TokenTree::Ident(_)), Some(TokenTree::Group(g)))
+            if dollar.as_char() == '$' && g.delimiter() == Delimiter::Brace =>
+        {
+            RawModShape::InlineMetavar
+        }
         _ => RawModShape::NotMod,
     }
 }
 
-fn starts_item_declaration(tts: &[TokenTree], start: usize) -> bool {
-    let mut k = start;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnitForm {
+    /// Always terminated by top-level `;` (`let`, `static`, `type`, `use`, `extern crate`, non-block `const <ident>`).
+    SemicolonOnly,
+    /// Item with optional generic header `<...>` terminated by `;` or body `{ ... }` at `angle_depth == 0`.
+    HeaderItem,
+    /// Expression or match arm: stops at `;`, `,`, or `{ ... }` when not followed by a continuation token.
+    ExprOrArm,
+}
+
+fn classify_unit_form(tts: &[TokenTree], start: usize) -> UnitForm {
+    let mut k = skip_macro_vis_prefix(tts, start);
     while k < tts.len() {
         match &tts[k] {
-            TokenTree::Punct(d) if d.as_char() == '$' && matches!(tts.get(k + 1), Some(TokenTree::Ident(_))) => {
-                k += 2;
-            }
             TokenTree::Ident(id) => match ident_unraw_str(id).as_str() {
-                "pub" => {
-                    k += 1;
-                    if matches!(tts.get(k), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis) {
-                        k += 1;
-                    }
-                }
                 "unsafe" | "async" | "default" | "auto" => k += 1,
+                "let" | "static" | "type" | "use" => return UnitForm::SemicolonOnly,
                 "extern" => {
                     k += 1;
+                    if matches!(tts.get(k), Some(TokenTree::Ident(c)) if ident_unraw_str(c) == "crate") {
+                        return UnitForm::SemicolonOnly;
+                    }
                     if matches!(tts.get(k), Some(TokenTree::Literal(_))) {
                         k += 1;
                     }
                     if matches!(tts.get(k), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace) {
-                        return true;
+                        return UnitForm::HeaderItem;
                     }
                 }
                 "const" => {
-                    return !matches!(tts.get(k + 1), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace);
+                    // `const { ... }` is an expression block; `const [unsafe] [extern] fn` is a `HeaderItem`;
+                    // `const NAME: T = ...;` is `SemicolonOnly`.
+                    match tts.get(k + 1) {
+                        Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace => return UnitForm::ExprOrArm,
+                        Some(TokenTree::Ident(next_id))
+                            if matches!(ident_unraw_str(next_id).as_str(), "fn" | "unsafe" | "extern") =>
+                        {
+                            k += 1;
+                        }
+                        _ => return UnitForm::SemicolonOnly,
+                    }
                 }
-                "fn" | "struct" | "enum" | "union" | "trait" | "impl" | "type" | "static" | "mod" | "use" => {
-                    return true;
+                "fn" | "struct" | "enum" | "union" | "trait" | "impl" | "mod" => {
+                    return UnitForm::HeaderItem;
                 }
-                _ => return false,
+                _ => return UnitForm::ExprOrArm,
             },
-            _ => return false,
+            _ => return UnitForm::ExprOrArm,
         }
     }
-    false
+    UnitForm::ExprOrArm
 }
 
-fn find_attributed_unit_end(tts: &[TokenTree], start: usize) -> usize {
-    let is_item = starts_item_declaration(tts, start);
+fn is_expr_continuation_token(tt: Option<&TokenTree>, allow_postfix_group: bool) -> bool {
+    match tt {
+        Some(TokenTree::Punct(p)) => {
+            matches!(p.as_char(), '.' | '?' | '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^' | '<' | '>' | '=' | '!')
+        }
+        Some(TokenTree::Ident(id)) => ident_unraw_str(id) == "as",
+        Some(TokenTree::Group(g)) if allow_postfix_group => {
+            matches!(g.delimiter(), Delimiter::Bracket | Delimiter::Parenthesis)
+        }
+        _ => false,
+    }
+}
+
+fn find_attributed_unit_end(tts: &[TokenTree], start: usize, allow_postfix_group_at_start: bool) -> usize {
+    let form = classify_unit_form(tts, start);
     let mut angle_depth = 0usize;
     let mut k = start;
     while k < tts.len() {
         match &tts[k] {
             TokenTree::Punct(p) if p.as_char() == ';' => return k + 1,
-            TokenTree::Punct(p) if p.as_char() == ',' && !is_item && angle_depth == 0 => return k + 1,
-            TokenTree::Punct(p) if is_item && p.as_char() == '<' => {
+            TokenTree::Punct(p) if p.as_char() == ',' && form == UnitForm::ExprOrArm && angle_depth == 0 => {
+                return k + 1;
+            }
+            TokenTree::Punct(p) if form == UnitForm::HeaderItem && p.as_char() == '<' => {
                 angle_depth += 1;
                 k += 1;
             }
             TokenTree::Punct(p)
-                if is_item
+                if form == UnitForm::HeaderItem
                     && p.as_char() == '>'
                     && !matches!(
                         k.checked_sub(1).and_then(|idx| tts.get(idx)),
@@ -1232,13 +1374,14 @@ fn find_attributed_unit_end(tts: &[TokenTree], start: usize) -> usize {
                 angle_depth = angle_depth.saturating_sub(1);
                 k += 1;
             }
-            TokenTree::Group(g) if g.delimiter() == Delimiter::Brace && angle_depth == 0 => {
-                // Consume optional `else { ... }` / `else if ... { ... }` chains; continue only
-                // if followed by `.` / `?` (e.g. `Struct { ... }.field;`).
-                if matches!(tts.get(k + 1), Some(TokenTree::Punct(p)) if matches!(p.as_char(), '.' | '?')) {
-                    k += 1;
-                    continue;
+            TokenTree::Group(g)
+                if g.delimiter() == Delimiter::Brace && form != UnitForm::SemicolonOnly && angle_depth == 0 =>
+            {
+                if form == UnitForm::HeaderItem {
+                    return (k + 1).min(tts.len());
                 }
+                // `ExprOrArm`: consume `else { ... }` / `else if ... { ... }` chains, and continue
+                // scanning if followed by a postfix/binary/cast continuation (`+`, `.`, `?`, `as`, `[...]`, `(...)`).
                 while matches!(tts.get(k + 1), Some(TokenTree::Ident(id)) if ident_unraw_str(id) == "else") {
                     k += 2;
                     while k < tts.len() {
@@ -1247,6 +1390,11 @@ fn find_attributed_unit_end(tts: &[TokenTree], start: usize) -> usize {
                         }
                         k += 1;
                     }
+                }
+                let allow_postfix_group = allow_postfix_group_at_start || k > start;
+                if is_expr_continuation_token(tts.get(k + 1), allow_postfix_group) {
+                    k += 1;
+                    continue;
                 }
                 return (k + 1).min(tts.len());
             }
@@ -1269,20 +1417,27 @@ impl<'a> HygieneVisitor<'a> {
             root_mod_dir,
             inline_mod_dirs: Vec::new(),
             active_clauses: Vec::new(),
+            seen_violations: HashSet::new(),
             result: ScanResult::default(),
+        }
+    }
+
+    fn push_raw_violation(&mut self, line: usize, reason: String) {
+        if self.seen_violations.insert((line, reason.clone())) {
+            self.result.violations.push(Violation { path: self.rel_path.to_owned(), line, reason });
         }
     }
 
     fn push_violation(&mut self, line: usize, reason: impl Into<String>) {
         if !self.file_is_windows_only {
-            self.result.violations.push(Violation { path: self.rel_path.to_owned(), line, reason: reason.into() });
+            self.push_raw_violation(line, reason.into());
         }
     }
 
     fn report_parse_errors(&mut self, parsed: &ParsedAttrs) {
         for (line, msg) in &parsed.errors {
             // Malformed `#[cfg]` / `#[cfg_attr]` / `#[path]` fails closed even in `.cargo/windows-only`!
-            self.result.violations.push(Violation { path: self.rel_path.to_owned(), line: *line, reason: msg.clone() });
+            self.push_raw_violation(*line, msg.clone());
         }
     }
 
@@ -1302,8 +1457,11 @@ impl<'a> HygieneVisitor<'a> {
         classify_cfg_group(&combined, false)
     }
 
-    fn current_default_mod_dir(&self) -> &Path {
-        self.inline_mod_dirs.last().map_or(&self.root_mod_dir, |(d, _)| d.as_path())
+    fn current_default_mod_dir(&self) -> Option<&Path> {
+        match self.inline_mod_dirs.last() {
+            None => Some(&self.root_mod_dir),
+            Some((dir, _)) => dir.as_deref(),
+        }
     }
 
     fn current_dir_path_clauses(&self) -> &[CfgClause] {
@@ -1313,24 +1471,28 @@ impl<'a> HygieneVisitor<'a> {
     /// Per the Rust Reference ("Module source filenames"), an explicit `#[path = "..."]` at the top
     /// level of a file resolves relative to `self.file_dir`, whereas inside an inline `mod` it
     /// resolves relative to the enclosing inline module's directory.
-    fn current_explicit_path_base(&self) -> &Path {
-        self.inline_mod_dirs.last().map_or(&self.file_dir, |(d, _)| d.as_path())
-    }
-
-    fn external_mod_candidates(&self, mod_name: &str, explicit_path: Option<&str>) -> Vec<PathBuf> {
-        if let Some(explicit) = explicit_path {
-            vec![self.current_explicit_path_base().join(explicit)]
-        } else {
-            let base = self.current_default_mod_dir();
-            vec![base.join(format!("{mod_name}.rs")), base.join(mod_name).join("mod.rs")]
+    fn current_explicit_path_base(&self) -> Option<&Path> {
+        match self.inline_mod_dirs.last() {
+            None => Some(&self.file_dir),
+            Some((dir, _)) => dir.as_deref(),
         }
     }
 
-    fn inline_mod_dir_for(&self, mod_name: &str, explicit_path: Option<&str>) -> PathBuf {
+    fn external_mod_candidates(&self, mod_name: &str, explicit_path: Option<&str>) -> Option<Vec<PathBuf>> {
         if let Some(explicit) = explicit_path {
-            self.current_explicit_path_base().join(explicit)
+            self.current_explicit_path_base().map(|base| vec![base.join(explicit)])
         } else {
-            self.current_default_mod_dir().join(mod_name)
+            self.current_default_mod_dir()
+                .map(|base| vec![base.join(format!("{mod_name}.rs")), base.join(mod_name).join("mod.rs")])
+        }
+    }
+
+    fn inline_mod_dir_for(&self, mod_name: Option<&str>, explicit_path: Option<&str>) -> Option<PathBuf> {
+        if let Some(explicit) = explicit_path {
+            self.current_explicit_path_base().map(|base| base.join(explicit))
+        } else {
+            let name = mod_name?;
+            self.current_default_mod_dir().map(|base| base.join(name))
         }
     }
 
@@ -1351,11 +1513,20 @@ impl<'a> HygieneVisitor<'a> {
             if (self.file_is_windows_only && win_prod)
                 || classify_cfg_group(&override_clauses, false) == CfgKind::WindowsOnly
             {
-                self.result.external_windows_mods.push(ExternalWindowsMod {
-                    line: *line,
-                    name: mod_name.to_owned(),
-                    candidates: self.external_mod_candidates(mod_name, Some(p)),
-                });
+                if let Some(candidates) = self.external_mod_candidates(mod_name, Some(p)) {
+                    self.result.external_windows_mods.push(ExternalWindowsMod {
+                        line: *line,
+                        name: mod_name.to_owned(),
+                        candidates,
+                    });
+                } else {
+                    self.push_raw_violation(
+                        *line,
+                        format!(
+                            "Windows-only external module `mod {mod_name};` inside metavariable module cannot be statically verified against .cargo/windows-only"
+                        ),
+                    );
+                }
             }
         }
 
@@ -1367,11 +1538,20 @@ impl<'a> HygieneVisitor<'a> {
         if (self.file_is_windows_only && default_win_prod)
             || classify_cfg_group(&default_clauses, false) == CfgKind::WindowsOnly
         {
-            self.result.external_windows_mods.push(ExternalWindowsMod {
-                line: fallback_line,
-                name: mod_name.to_owned(),
-                candidates: self.external_mod_candidates(mod_name, parsed.explicit_path.as_deref()),
-            });
+            if let Some(candidates) = self.external_mod_candidates(mod_name, parsed.explicit_path.as_deref()) {
+                self.result.external_windows_mods.push(ExternalWindowsMod {
+                    line: fallback_line,
+                    name: mod_name.to_owned(),
+                    candidates,
+                });
+            } else {
+                self.push_raw_violation(
+                    fallback_line,
+                    format!(
+                        "Windows-only external module `mod {mod_name};` inside metavariable module cannot be statically verified against .cargo/windows-only"
+                    ),
+                );
+            }
         }
     }
 
@@ -1392,11 +1572,19 @@ impl<'a> HygieneVisitor<'a> {
             if (self.file_is_windows_only && win_prod)
                 || classify_cfg_group(&override_clauses, false) == CfgKind::WindowsOnly
             {
-                self.result.external_windows_mods.push(ExternalWindowsMod {
-                    line: *line,
-                    name: "$metavar".to_owned(),
-                    candidates: self.external_mod_candidates("$metavar", Some(p)),
-                });
+                if let Some(candidates) = self.external_mod_candidates("$metavar", Some(p)) {
+                    self.result.external_windows_mods.push(ExternalWindowsMod {
+                        line: *line,
+                        name: "$metavar".to_owned(),
+                        candidates,
+                    });
+                } else {
+                    self.push_raw_violation(
+                        *line,
+                        "Windows-only macro external `mod $...;` cannot be statically verified against .cargo/windows-only"
+                            .to_owned(),
+                    );
+                }
             }
         }
 
@@ -1408,27 +1596,32 @@ impl<'a> HygieneVisitor<'a> {
         if (self.file_is_windows_only && default_win_prod)
             || classify_cfg_group(&default_clauses, false) == CfgKind::WindowsOnly
         {
-            if let Some(explicit) = parsed.explicit_path.as_deref() {
+            if let Some(explicit) = parsed.explicit_path.as_deref()
+                && let Some(candidates) = self.external_mod_candidates("$metavar", Some(explicit))
+            {
                 self.result.external_windows_mods.push(ExternalWindowsMod {
                     line: fallback_line,
                     name: "$metavar".to_owned(),
-                    candidates: self.external_mod_candidates("$metavar", Some(explicit)),
+                    candidates,
                 });
             } else {
-                // Fail closed even in `.cargo/windows-only`: `mod $m;` without an explicit `#[path]`
-                // cannot be statically verified against `.cargo/windows-only`.
-                self.result.violations.push(Violation {
-                    path: self.rel_path.to_owned(),
-                    line: fallback_line,
-                    reason: "Windows-only macro external `mod $...;` cannot be statically verified against .cargo/windows-only"
+                // Fail closed even in `.cargo/windows-only`: `mod $m;` without an explicit resolvable
+                // `#[path]` cannot be statically verified against `.cargo/windows-only`.
+                self.push_raw_violation(
+                    fallback_line,
+                    "Windows-only macro external `mod $...;` cannot be statically verified against .cargo/windows-only"
                         .to_owned(),
-                });
+                );
             }
         }
     }
 
     /// Computes all inline-module `(base_dir, path_selection_clauses)` entries reachable on `WIN_PROD`.
-    fn reachable_inline_mod_dirs(&self, parsed: &ParsedAttrs, mod_name: &str) -> Vec<(PathBuf, Vec<CfgClause>)> {
+    fn reachable_inline_mod_dirs(
+        &self,
+        parsed: &ParsedAttrs,
+        mod_name: Option<&str>,
+    ) -> Vec<(Option<PathBuf>, Vec<CfgClause>)> {
         let parent_path_clauses = self.current_dir_path_clauses();
         let mut active_and_item = Vec::with_capacity(self.active_clauses.len() + parsed.clauses.len());
         active_and_item.extend(self.active_clauses.iter().cloned());
@@ -1554,8 +1747,8 @@ impl<'a> HygieneVisitor<'a> {
                     }
                     self.active_clauses.extend(inner.clauses);
 
-                    let item_end = find_attributed_unit_end(tts, cursor);
                     let outer_kind = self.classify_with_active(&outer);
+                    let item_end = find_attributed_unit_end(tts, cursor, outer_kind != CfgKind::Test);
                     if outer_kind == CfgKind::Test {
                         i = item_end;
                         continue;
@@ -1584,10 +1777,9 @@ impl<'a> HygieneVisitor<'a> {
                             }
                             let outer_saved = self.active_clauses.len();
                             self.active_clauses.extend(outer.clauses.iter().cloned());
-                            let dirs = self.reachable_inline_mod_dirs(&outer, &mod_name);
+                            let dirs = self.reachable_inline_mod_dirs(&outer, Some(&mod_name));
                             for (idx, dir) in dirs.into_iter().enumerate() {
                                 self.inline_mod_dirs.push(dir);
-                                let before_v = self.result.violations.len();
                                 let before_c = self.result.cfg_attrs_seen;
                                 for tt in unit_slice {
                                     if let TokenTree::Group(g) = tt {
@@ -1595,7 +1787,35 @@ impl<'a> HygieneVisitor<'a> {
                                     }
                                 }
                                 if idx > 0 {
-                                    self.result.violations.truncate(before_v);
+                                    self.result.cfg_attrs_seen = before_c;
+                                }
+                                self.inline_mod_dirs.pop();
+                            }
+                            self.active_clauses.truncate(outer_saved);
+                            i = item_end;
+                            continue;
+                        }
+                        RawModShape::InlineMetavar => {
+                            if outer_kind == CfgKind::WindowsOnly && !self.file_is_windows_only {
+                                self.push_violation(
+                                    line,
+                                    "inline Windows-only module `mod $... { ... }` outside .cargo/windows-only",
+                                );
+                                i = item_end;
+                                continue;
+                            }
+                            let outer_saved = self.active_clauses.len();
+                            self.active_clauses.extend(outer.clauses.iter().cloned());
+                            let dirs = self.reachable_inline_mod_dirs(&outer, None);
+                            for (idx, dir) in dirs.into_iter().enumerate() {
+                                self.inline_mod_dirs.push(dir);
+                                let before_c = self.result.cfg_attrs_seen;
+                                for tt in unit_slice {
+                                    if let TokenTree::Group(g) = tt {
+                                        self.scan_macro_tokens_for_cfg(g.stream());
+                                    }
+                                }
+                                if idx > 0 {
                                     self.result.cfg_attrs_seen = before_c;
                                 }
                                 self.inline_mod_dirs.pop();
@@ -1633,15 +1853,11 @@ impl<'a> HygieneVisitor<'a> {
                     continue;
                 }
             }
-            // Also detect unattributed `mod` / `$vis mod` inside macros (e.g. `macro_rules! load { ($m:ident) => { mod $m; }; }`
-            // inside `.cargo/windows-only` or inside an inline `#[cfg_attr(..., path = "...")] mod`):
+            // Also detect unattributed `mod` / `$vis mod` / `$($vis)? mod` inside macros:
             let maybe_mod_start = matches!(&tts[i], TokenTree::Ident(id) if matches!(ident_unraw_str(id).as_str(), "mod" | "pub"))
-                || matches!(
-                    (&tts[i], tts.get(i + 1)),
-                    (TokenTree::Punct(d), Some(TokenTree::Ident(_))) if d.as_char() == '$'
-                );
+                || matches!(&tts[i], TokenTree::Punct(d) if d.as_char() == '$');
             if maybe_mod_start {
-                let item_end = find_attributed_unit_end(tts, i);
+                let item_end = find_attributed_unit_end(tts, i, false);
                 let unit_slice = &tts[i..item_end];
                 let empty_parsed = parse_attr_group(&[], false);
                 let line = tts[i].span().start().line;
@@ -1669,10 +1885,9 @@ impl<'a> HygieneVisitor<'a> {
                             i = item_end;
                             continue;
                         }
-                        let dirs = self.reachable_inline_mod_dirs(&empty_parsed, &mod_name);
+                        let dirs = self.reachable_inline_mod_dirs(&empty_parsed, Some(&mod_name));
                         for (idx, dir) in dirs.into_iter().enumerate() {
                             self.inline_mod_dirs.push(dir);
-                            let before_v = self.result.violations.len();
                             let before_c = self.result.cfg_attrs_seen;
                             for tt in unit_slice {
                                 if let TokenTree::Group(g) = tt {
@@ -1680,7 +1895,34 @@ impl<'a> HygieneVisitor<'a> {
                                 }
                             }
                             if idx > 0 {
-                                self.result.violations.truncate(before_v);
+                                self.result.cfg_attrs_seen = before_c;
+                            }
+                            self.inline_mod_dirs.pop();
+                        }
+                        i = item_end;
+                        continue;
+                    }
+                    RawModShape::InlineMetavar => {
+                        if self.classify_with_active(&empty_parsed) == CfgKind::WindowsOnly
+                            && !self.file_is_windows_only
+                        {
+                            self.push_violation(
+                                line,
+                                "inline Windows-only module `mod $... { ... }` outside .cargo/windows-only",
+                            );
+                            i = item_end;
+                            continue;
+                        }
+                        let dirs = self.reachable_inline_mod_dirs(&empty_parsed, None);
+                        for (idx, dir) in dirs.into_iter().enumerate() {
+                            self.inline_mod_dirs.push(dir);
+                            let before_c = self.result.cfg_attrs_seen;
+                            for tt in unit_slice {
+                                if let TokenTree::Group(g) = tt {
+                                    self.scan_macro_tokens_for_cfg(g.stream());
+                                }
+                            }
+                            if idx > 0 {
                                 self.result.cfg_attrs_seen = before_c;
                             }
                             self.inline_mod_dirs.pop();
@@ -1777,18 +2019,12 @@ impl<'ast> Visit<'ast> for HygieneVisitor<'_> {
                 if let Some(inner) = self.check_inner_attrs(&m.attrs, m.span().start().line) {
                     self.active_clauses.extend(inner);
                     let mod_name = ident_unraw_str(&m.ident);
-                    let dirs = self.reachable_inline_mod_dirs(&parsed, &mod_name);
+                    let dirs = self.reachable_inline_mod_dirs(&parsed, Some(&mod_name));
                     for (idx, dir) in dirs.into_iter().enumerate() {
                         self.inline_mod_dirs.push(dir);
-                        if idx == 0 {
-                            visit::visit_item_mod(self, m);
-                        } else {
-                            // Additional conditional `#[cfg_attr(..., path = "...")]` directory: collect external mods
-                            // without duplicating non-path violations.
-                            let before_v = self.result.violations.len();
-                            let before_c = self.result.cfg_attrs_seen;
-                            visit::visit_item_mod(self, m);
-                            self.result.violations.truncate(before_v);
+                        let before_c = self.result.cfg_attrs_seen;
+                        visit::visit_item_mod(self, m);
+                        if idx > 0 {
                             self.result.cfg_attrs_seen = before_c;
                         }
                         self.inline_mod_dirs.pop();
@@ -2112,7 +2348,10 @@ impl<'ast> Visit<'ast> for HygieneVisitor<'_> {
                         line,
                         "mutable Windows-only logic (conditional `if` branch) outside .cargo/windows-only",
                     );
-                } else if let Some(reason) = find_mutable_logic_expr(&arm.body) {
+                } else if let Some(reason) = find_mutable_logic_with(|f| {
+                    f.visit_pat(&arm.pat);
+                    f.visit_expr(&arm.body);
+                }) {
                     self.push_violation(line, reason);
                 }
                 return;
@@ -2123,6 +2362,91 @@ impl<'ast> Visit<'ast> for HygieneVisitor<'_> {
         self.active_clauses.extend(parsed.clauses);
         visit::visit_arm(self, arm);
         self.active_clauses.truncate(saved);
+    }
+
+    fn visit_pat(&mut self, pat: &'ast syn::Pat) {
+        let parsed = parse_attr_group(pat_attrs(pat), false);
+        self.result.cfg_attrs_seen += parsed.cfg_attrs_seen;
+        self.report_parse_errors(&parsed);
+        let line = parsed.cfg_line.unwrap_or_else(|| pat.span().start().line);
+        match self.classify_with_active(&parsed) {
+            CfgKind::Test => return,
+            CfgKind::WindowsOnly if !self.file_is_windows_only => {
+                if let Some(reason) = find_mutable_logic_with(|f| f.visit_pat(pat)) {
+                    self.push_violation(line, reason);
+                }
+                return;
+            }
+            CfgKind::WindowsOnly | CfgKind::NotCfg | CfgKind::Other => {}
+        }
+        let saved = self.active_clauses.len();
+        self.active_clauses.extend(parsed.clauses);
+        visit::visit_pat(self, pat);
+        self.active_clauses.truncate(saved);
+    }
+
+    fn visit_field_pat(&mut self, fp: &'ast syn::FieldPat) {
+        let parsed = parse_attr_group(&fp.attrs, false);
+        self.result.cfg_attrs_seen += parsed.cfg_attrs_seen;
+        self.report_parse_errors(&parsed);
+        let line = parsed.cfg_line.unwrap_or_else(|| fp.span().start().line);
+        match self.classify_with_active(&parsed) {
+            CfgKind::Test => return,
+            CfgKind::WindowsOnly if !self.file_is_windows_only => {
+                if let Some(reason) = find_mutable_logic_with(|f| f.visit_field_pat(fp)) {
+                    self.push_violation(line, reason);
+                }
+                return;
+            }
+            CfgKind::WindowsOnly | CfgKind::NotCfg | CfgKind::Other => {}
+        }
+        let saved = self.active_clauses.len();
+        self.active_clauses.extend(parsed.clauses);
+        visit::visit_field_pat(self, fp);
+        self.active_clauses.truncate(saved);
+    }
+
+    fn visit_bare_fn_arg(&mut self, arg: &'ast syn::BareFnArg) {
+        let parsed = parse_attr_group(&arg.attrs, false);
+        self.result.cfg_attrs_seen += parsed.cfg_attrs_seen;
+        self.report_parse_errors(&parsed);
+        let line = parsed.cfg_line.unwrap_or_else(|| arg.span().start().line);
+        match self.classify_with_active(&parsed) {
+            CfgKind::Test => return,
+            CfgKind::WindowsOnly if !self.file_is_windows_only => {
+                if let Some(reason) = find_mutable_logic_with(|f| f.visit_bare_fn_arg(arg)) {
+                    self.push_violation(line, reason);
+                }
+                return;
+            }
+            CfgKind::WindowsOnly | CfgKind::NotCfg | CfgKind::Other => {}
+        }
+        let saved = self.active_clauses.len();
+        self.active_clauses.extend(parsed.clauses);
+        visit::visit_bare_fn_arg(self, arg);
+        self.active_clauses.truncate(saved);
+    }
+}
+
+fn pat_attrs(pat: &syn::Pat) -> &[Attribute] {
+    match pat {
+        syn::Pat::Const(p) => &p.attrs,
+        syn::Pat::Ident(p) => &p.attrs,
+        syn::Pat::Lit(p) => &p.attrs,
+        syn::Pat::Macro(p) => &p.attrs,
+        syn::Pat::Or(p) => &p.attrs,
+        syn::Pat::Paren(p) => &p.attrs,
+        syn::Pat::Path(p) => &p.attrs,
+        syn::Pat::Range(p) => &p.attrs,
+        syn::Pat::Reference(p) => &p.attrs,
+        syn::Pat::Rest(p) => &p.attrs,
+        syn::Pat::Slice(p) => &p.attrs,
+        syn::Pat::Struct(p) => &p.attrs,
+        syn::Pat::Tuple(p) => &p.attrs,
+        syn::Pat::TupleStruct(p) => &p.attrs,
+        syn::Pat::Type(p) => &p.attrs,
+        syn::Pat::Wild(p) => &p.attrs,
+        _ => &[],
     }
 }
 

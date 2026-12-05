@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use apack_core::marks::MarksMode;
-use apack_core::session::{Replay, ReplayRecord, RestoreKeyframe, SessionEffect, SessionMachine};
+use apack_core::session::{Replay, ReplayFinish, ReplayRecord, RestoreKeyframe, SessionEffect, SessionMachine};
 use apack_core::time::WallMs;
 use apack_core::vt::VtEngine;
 use apack_proto::types::{CellPx, GridSize, ImageEncoding, MarksKey, PackedRow, ResizePolicy, SessionId};
@@ -782,10 +782,11 @@ fn finish_replay(sess: &mut LiveSession, pending: PendingReplay, effects: &mut V
         // at the end of a recording cannot swallow live shell output or stall segment 0 (`M5`).
         sess.machine.vt_mut().feed(&[0x18], &mut Vec::new());
     }
-    sess.machine.finish_replay(pending.progress, effects);
-    if let Some(mode) = pending.then_live {
-        sess.machine.prepare_for_live_after_restore(mode, now_wall_ms());
-    }
+    let finish = match pending.then_live {
+        Some(mode) => ReplayFinish::Live { mode, now: now_wall_ms() },
+        None => ReplayFinish::Historical,
+    };
+    sess.machine.finish_replay(pending.progress, finish, effects);
 }
 
 /// Ends `sess`'s pending replay where it is (a session being ended stops replaying), finishing it

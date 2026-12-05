@@ -870,4 +870,60 @@ fn audit10_cfg_attr_struct_lit_constructor_include_and_labeled_test_block() {
         scan_source("crates/demo/src/lib.rs", r3_test_generics).violations.is_empty(),
         "#[cfg(test)] generic fn in macro must not false-positive"
     );
+
+    // 10. PR #145 Round-3 adversarial suite (Findings #3-#8 + sharpenings):
+    for r3_adv_bypass in [
+        // #3: `let` / `static` / expr `{ ... } + if ...` / postfix `{ $a }[if ...]` inside `macro_rules!`:
+        "pub fn f(x: usize) -> usize {\n    macro_rules! sneaky {\n        ($v:expr) => {\n            #[cfg(windows)]\n            let res = { $v } + if $v > 0 { 1 } else { 2 };\n            #[cfg(not(windows))]\n            let res = $v;\n            res\n        };\n    }\n    sneaky!(x)\n}\n",
+        "pub fn f_idx(arr: &[usize], x: usize) -> usize {\n    macro_rules! sneaky_idx {\n        ($a:expr, $v:expr) => {\n            match $v {\n                #[cfg(windows)]\n                _ => { $a }[if $v > 0 { 1 } else { 0 }],\n                #[cfg(not(windows))]\n                _ => $a[0],\n            }\n        };\n    }\n    sneaky_idx!(arr, x)\n}\n",
+        "macro_rules! s_item { ($n:ident) => { #[cfg(windows)] pub static $n: usize = { 0 } + if true { 1 } else { 2 }; }; }\n",
+        // #4: closed-world `KeyVal` (`target_abi`, `panic`, `target_feature` baseline vs non-default, unknown `k = "v"`):
+        "#[cfg(any(windows, target_abi = \"eabihf\"))]\npub fn abi_bypass(x: usize) -> usize { x + 1 }\n",
+        "#[cfg(any(windows, panic = \"abort\"))]\npub fn panic_bypass(x: usize) -> usize { x + 1 }\n",
+        "#[cfg(any(windows, target_feature = \"crt-static\"))]\npub fn feat_bypass(x: usize) -> usize { x + 1 }\n",
+        "#[cfg(all(windows, target_feature = \"sse2\"))]\npub fn sse2_win_bypass(x: usize) -> usize { x + 1 }\n",
+        "#[cfg(all(windows, target_feature = \"neon\"))]\npub fn neon_win_bypass(x: usize) -> usize { x + 1 }\n",
+        "#[cfg(all(windows, target_has_atomic = \"128\"))]\npub fn atomic128_win_bypass(x: usize) -> usize { x + 1 }\n",
+        "#[cfg(any(windows, bogus_key = \"1\"))]\npub fn bogus_bypass(x: usize) -> usize { x + 1 }\n",
+        // #5: `visit_pat`, `visit_field_pat`, `visit_bare_fn_arg`:
+        "pub fn pat_field(s: S) -> usize {\n    match s {\n        S { #[cfg(windows)] x: const { if 1 > 0 { 1 + 2 } else { 3 } }, .. } => 1,\n        _ => 0,\n    }\n}\n",
+        "pub fn closure_pat() {\n    let _c = |#[cfg(windows)] _x: [u8; if 1 > 0 { 1 + 2 } else { 3 }]| {};\n}\n",
+        "pub type FnPtr = fn(#[cfg(windows)] [u8; if 1 > 0 { 1 + 2 } else { 3 }]);\n",
+        // #6: `InlineMetavar` (`mod $m { mod leaf; }`) & repetition prefix (`$($vis)? mod`):
+        "macro_rules! hide_mod {\n    ($m:ident) => {\n        #[cfg_attr(not(windows), path = \"unix_dir\")]\n        mod $m {\n            mod leaf;\n        }\n    };\n}\n",
+        // #7: Non-first `cfg_attr(..., path = ...)` branch metavar violation preserved (no truncate):
+        "#[cfg_attr(feature = \"alt\", path = \"alt_dir\")]\n#[cfg_attr(all(not(feature = \"alt\"), not(windows)), path = \"unix_dir\")]\nmod win_dir {\n    macro_rules! load { ($x:ident) => { mod $x; }; }\n}\n",
+        // #8 sharpening: hostile array-length expr inside turbofish still caught!
+        "pub fn hostile_tf() {\n    #[cfg(windows)]\n    tracing::debug!(?x, n = size_of::<[u8; 1 + 2]>(), \"hi\");\n}\n",
+    ] {
+        let r = scan_source("crates/demo/src/lib.rs", r3_adv_bypass);
+        assert!(!r.violations.is_empty(), "R3 adversarial bypass must be rejected:\n{r3_adv_bypass}");
+    }
+
+    // #6 repetition-prefixed external `mod` (`$($vis)? mod win_secret;`) records `win_secret.rs`:
+    let r3_rep_mod = scan_source(
+        "crates/demo/src/lib.rs",
+        "macro_rules! hide_mod2 {\n    ($($vis:vis)?) => {\n        #[cfg_attr(not(windows), path = \"unix_impl.rs\")]\n        $($vis)? mod win_secret;\n    };\n}\n",
+    );
+    assert!(
+        r3_rep_mod.external_windows_mods.iter().any(|m| m.name == "win_secret"),
+        "repetition-prefixed external mod must be recorded: {:?}",
+        r3_rep_mod.external_windows_mods
+    );
+
+    // #4 & #8 sharpenings: `target_has_atomic = "64"`, `tracing::debug!(%err, ...)`, and nested turbofish
+    // `size_of::<Option<Vec<u32>>>()` must NOT false-positive (and `target_has_atomic = "64"` must NOT skip nested `#[cfg(windows)]`):
+    for r3_clean in [
+        "pub fn log_err(err: &str) {\n    #[cfg(windows)]\n    tracing::debug!(%err, n = size_of::<Option<Vec<u32>>>(), \"windows helper failed\");\n}\n",
+        "#[cfg(target_has_atomic = \"64\")]\npub fn atomic64(x: usize) -> usize { x + 1 }\n",
+    ] {
+        let r = scan_source("crates/demo/src/lib.rs", r3_clean);
+        assert!(r.violations.is_empty(), "clean R3 case must not false-positive: {:?}\n{r3_clean}", r.violations);
+    }
+    let atomic_nested_win = "#[cfg(target_has_atomic = \"64\")]\nmod m {\n    #[cfg(windows)]\n    pub fn bad(x: usize) -> usize { x + 1 }\n}\n";
+    assert_eq!(
+        scan_source("crates/demo/src/lib.rs", atomic_nested_win).violations.len(),
+        1,
+        "target_has_atomic = \"64\" must stay live (not Test/dead) so nested #[cfg(windows)] is still checked"
+    );
 }

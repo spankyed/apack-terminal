@@ -4437,19 +4437,27 @@ mod image_source_shard_tests {
         };
         let b64_a = String::from_utf8(encoded(&make_noisy_rgba(11))).unwrap();
         let b64_b = String::from_utf8(encoded(&make_noisy_rgba(22))).unwrap();
+        let ingest_all = |runner: &mut ShardRunner, sid: SessionId, bytes: &[u8]| {
+            runner.turn = runner.turn.wrapping_add(1);
+            runner.ingest_pty_bytes(sid, bytes);
+            while !runner.sessions[&sid].vt_backlog.is_empty() {
+                runner.turn = runner.turn.wrapping_add(1);
+                runner.feed_vt_backlogs();
+            }
+        };
         let cmd_a = format!("\x1b_Ga=T,f=32,s=80,v=80,i=1,p=1,q=2,C=1;{b64_a}\x1b\\");
         let cmd_b = format!("\x1b_Ga=T,f=32,s=80,v=80,i=2,p=1,q=2,C=1;{b64_b}\x1b\\");
-        runner.ingest_pty_bytes(sid_l4, cmd_a.as_bytes());
+        ingest_all(&mut runner, sid_l4, cmd_a.as_bytes());
         // Force Segment 1 to commit with keyframe pinning A (`active.referenced_blobs = {A}`).
         runner.sessions.get_mut(&sid_l4).unwrap().pending_wal_rollover = true;
         runner.run_tier2(crate::now_monotonic_ms());
         runner.sessions[&sid_l4].wal.as_ref().unwrap().flush_barrier().unwrap();
         // Place B (refused against Segment 1's active keyframe {A}), then delete A.
-        runner.ingest_pty_bytes(sid_l4, cmd_b.as_bytes());
+        ingest_all(&mut runner, sid_l4, cmd_b.as_bytes());
         runner.sessions[&sid_l4].wal.as_ref().unwrap().flush_barrier().unwrap();
         let active_both = runner.sessions[&sid_l4].machine.vt().active_image_blobs();
         assert_eq!(active_both.len(), 2);
-        runner.ingest_pty_bytes(sid_l4, b"\x1b_Ga=d,d=I,i=1,q=2\x1b\\");
+        ingest_all(&mut runner, sid_l4, b"\x1b_Ga=d,d=I,i=1,q=2\x1b\\");
         runner.sessions[&sid_l4].wal.as_ref().unwrap().flush_barrier().unwrap();
         let active_after = runner.sessions[&sid_l4].machine.vt().active_image_blobs();
         assert_eq!(active_after.len(), 1);
@@ -4472,14 +4480,15 @@ mod image_source_shard_tests {
         let sid_l4_close = SessionId::new(210).unwrap();
         insert_image_session(&mut runner, sid_l4_close, false);
         record_session(&mut runner, sid_l4_close, &l4_close_dir, shard_cfg);
-        runner.ingest_pty_bytes(sid_l4_close, cmd_a.as_bytes());
+        ingest_all(&mut runner, sid_l4_close, cmd_a.as_bytes());
         runner.sessions.get_mut(&sid_l4_close).unwrap().pending_wal_rollover = true;
         runner.run_tier2(crate::now_monotonic_ms());
         runner.sessions[&sid_l4_close].wal.as_ref().unwrap().flush_barrier().unwrap();
-        runner.ingest_pty_bytes(sid_l4_close, cmd_b.as_bytes());
+        ingest_all(&mut runner, sid_l4_close, cmd_b.as_bytes());
         runner.sessions[&sid_l4_close].wal.as_ref().unwrap().flush_barrier().unwrap();
-        runner.ingest_pty_bytes(sid_l4_close, b"\x1b_Ga=d,d=I,i=1,q=2\x1b\\");
+        ingest_all(&mut runner, sid_l4_close, b"\x1b_Ga=d,d=I,i=1,q=2\x1b\\");
         runner.sessions[&sid_l4_close].wal.as_ref().unwrap().flush_barrier().unwrap();
+        assert_eq!(runner.sessions[&sid_l4_close].machine.vt().active_image_blobs(), vec![sole_live_hash]);
         let close_b_path =
             l4_close_dir.join("blobs").join(apack_wal::blobs::blob_filename(sole_live_hash, ImageEncoding::Png));
         assert!(!close_b_path.is_file(), "B must still be absent before close_session_wal");

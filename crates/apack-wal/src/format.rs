@@ -244,14 +244,109 @@ pub struct VisualKeyframe {
 
 impl VisualKeyframe {
     fn validate_bounds(&self) -> Result<(), WalError> {
-        check_payload_limit(self.primary_rows.len(), MAX_VISUAL_PRIMARY_ROWS, "visual primary_rows")?;
-        check_payload_limit(self.alt_rows.len(), MAX_VISUAL_ALT_ROWS, "visual alt_rows")?;
-        check_payload_limit(self.images.len(), MAX_VISUAL_IMAGES, "visual images")?;
-        if let Some(cwd) = &self.last_cwd {
+        let Self {
+            size: _,
+            cell_px: _,
+            active_alt_screen: _,
+            cursor: _,
+            modes: _,
+            palette: _,
+            primary_rows,
+            alt_rows,
+            images,
+            marks_key: _,
+            marks_last_seq: _,
+            marks_active_vouched_seq: _,
+            marks_refused: _,
+            last_cwd,
+            commands,
+        } = self;
+        check_payload_limit(primary_rows.len(), MAX_VISUAL_PRIMARY_ROWS, "visual primary_rows")?;
+        check_payload_limit(alt_rows.len(), MAX_VISUAL_ALT_ROWS, "visual alt_rows")?;
+        check_payload_limit(images.len(), MAX_VISUAL_IMAGES, "visual images")?;
+        if let Some(cwd) = last_cwd {
             check_payload_limit(cwd.len(), apack_proto::MAX_STRING_BYTES, "visual last_cwd")?;
         }
-        check_payload_limit(self.commands.len(), MAX_COMMANDS, "visual commands")?;
+        check_payload_limit(commands.len(), MAX_COMMANDS, "visual commands")?;
         Ok(())
+    }
+
+    /// Clamps every structural bound enforced by [`Self::validate_bounds`] in-place (exhaustive
+    /// destructuring ensures future fields cannot drift out of sync).
+    fn clamp_to_structural_bounds(&mut self) -> bool {
+        let Self {
+            size: _,
+            cell_px: _,
+            active_alt_screen: _,
+            cursor: _,
+            modes: _,
+            palette: _,
+            primary_rows,
+            alt_rows,
+            images,
+            marks_key: _,
+            marks_last_seq: _,
+            marks_active_vouched_seq: _,
+            marks_refused: _,
+            last_cwd,
+            commands,
+        } = self;
+        let mut degraded = false;
+        degraded |= clamp_front(primary_rows, MAX_VISUAL_PRIMARY_ROWS);
+        degraded |= clamp_front(alt_rows, MAX_VISUAL_ALT_ROWS);
+        degraded |= clamp_front(images, MAX_VISUAL_IMAGES);
+        if let Some(cwd) = last_cwd
+            && cwd.len() > apack_proto::MAX_STRING_BYTES
+        {
+            let mut cut = apack_proto::MAX_STRING_BYTES;
+            while !cwd.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            cwd.truncate(cut);
+            degraded = true;
+        }
+        degraded |= clamp_front(commands, MAX_COMMANDS);
+        degraded
+    }
+
+    fn estimated_memory_bytes(&self) -> usize {
+        let Self {
+            size: _,
+            cell_px: _,
+            active_alt_screen: _,
+            cursor: _,
+            modes: _,
+            palette: _,
+            primary_rows,
+            alt_rows,
+            images,
+            marks_key: _,
+            marks_last_seq: _,
+            marks_active_vouched_seq: _,
+            marks_refused: _,
+            last_cwd,
+            commands,
+        } = self;
+        let mut total = 128usize;
+        for row in primary_rows.iter().chain(alt_rows.iter()) {
+            total = total
+                .saturating_add(row.text.len())
+                .saturating_add(row.runs.len().saturating_mul(16))
+                .saturating_add(row.links.iter().map(|u| u.len().saturating_add(4)).sum::<usize>())
+                .saturating_add(row.pieces.len().saturating_mul(48))
+                .saturating_add(32);
+        }
+        total = total.saturating_add(images.len().saturating_mul(64));
+        if let Some(cwd) = last_cwd {
+            total = total.saturating_add(cwd.len());
+        }
+        for cmd in commands {
+            total = total
+                .saturating_add(cmd.command.as_ref().map_or(0, String::len))
+                .saturating_add(cmd.cwd.as_ref().map_or(0, String::len))
+                .saturating_add(48);
+        }
+        total
     }
 
     fn encode(&self, w: &mut Writer) {
@@ -401,22 +496,7 @@ impl KeyframeV2 {
 
     /// Estimates heap/wire memory footprint of this keyframe for async backlog accounting.
     pub fn estimated_memory_bytes(&self) -> usize {
-        let mut total = 128usize;
-        for row in self.visual.primary_rows.iter().chain(self.visual.alt_rows.iter()) {
-            total = total
-                .saturating_add(row.text.len())
-                .saturating_add(row.runs.len().saturating_mul(16))
-                .saturating_add(row.links.iter().map(|u| u.len().saturating_add(4)).sum::<usize>())
-                .saturating_add(row.pieces.len().saturating_mul(48))
-                .saturating_add(32);
-        }
-        total = total.saturating_add(self.visual.images.len().saturating_mul(64));
-        for cmd in &self.visual.commands {
-            total = total
-                .saturating_add(cmd.command.as_ref().map_or(0, String::len))
-                .saturating_add(cmd.cwd.as_ref().map_or(0, String::len))
-                .saturating_add(48);
-        }
+        let mut total = self.visual.estimated_memory_bytes();
         if let Some(engine) = &self.engine {
             total = total.saturating_add(engine.snapshot_bytes.len().saturating_add(32));
         }
@@ -450,12 +530,8 @@ impl KeyframeV2 {
     ///
     /// Returns `true` if any fields were degraded.
     pub fn degrade_to_limits(&mut self, max_uncompressed: usize, max_compressed: usize) -> bool {
-        let mut degraded = false;
         // 1. Pre-clamp structural bounds first so an oversized optional field never wipes valid rows.
-        degraded |= clamp_front(&mut self.visual.primary_rows, MAX_VISUAL_PRIMARY_ROWS);
-        degraded |= clamp_front(&mut self.visual.alt_rows, MAX_VISUAL_ALT_ROWS);
-        degraded |= clamp_front(&mut self.visual.images, MAX_VISUAL_IMAGES);
-        degraded |= clamp_front(&mut self.visual.commands, MAX_COMMANDS);
+        let mut degraded = self.visual.clamp_to_structural_bounds();
         if self.engine.as_ref().is_some_and(|e| is_oversized_engine_snapshot(e.snapshot_bytes.len())) {
             self.engine = None;
             degraded = true;
@@ -492,7 +568,7 @@ impl KeyframeV2 {
             self.visual.alt_rows.drain(..drop_n);
             fits = self.fits_limits(max_uncompressed, max_compressed);
         }
-        // 5. Trim oldest image placements / commands as a last resort.
+        // 5. Trim oldest image placements / commands / `last_cwd` as a last resort.
         while !fits && !self.visual.images.is_empty() {
             let drop_n = self.visual.images.len().div_ceil(2);
             self.visual.images.drain(..drop_n);
@@ -502,6 +578,9 @@ impl KeyframeV2 {
             let drop_n = self.visual.commands.len().div_ceil(2);
             self.visual.commands.drain(..drop_n);
             fits = self.fits_limits(max_uncompressed, max_compressed);
+        }
+        if !fits {
+            self.visual.last_cwd = None;
         }
         degraded
     }

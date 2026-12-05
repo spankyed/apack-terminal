@@ -369,6 +369,23 @@ pub struct Replay {
     emit_status_events: bool,
 }
 
+/// How [`SessionMachine::finish_replay`] finalizes marks and statuses when a replay completes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayFinish {
+    /// Historical/read-only replay (`OpenRecording` / `Seek`): keep replayed marks and verified
+    /// statuses as-is.
+    Historical,
+    /// Live session restore (`Spawn { restore_from }`): atomically finalize dead in-flight
+    /// commands, transition to the live shell's `mode`, reset `at_prompt`, and clear dead active
+    /// statuses BEFORE broadcasting status events or evaluating pending waiters.
+    Live {
+        /// Shell-marker vouching trust mode for the new live shell process.
+        mode: MarksMode,
+        /// Wall-clock timestamp for finalizing any dead in-flight command.
+        now: WallMs,
+    },
+}
+
 /// One ordered WAL tail record replayed through [`SessionMachine::restore_from_replay`].
 #[derive(Debug, Clone)]
 pub enum ReplayRecord<'a> {
@@ -687,7 +704,7 @@ impl<V: VtEngine> SessionMachine<V> {
     /// Transitions a historically restored session into a fresh live shell process:
     /// finalizes any in-flight recorded command, resets shell sequence tracking for the new shell,
     /// and clears active (`Idle`/`Working`/`Blocked`) statuses from the dead recording.
-    pub fn prepare_for_live_after_restore(&mut self, mode: MarksMode, wall: WallMs) {
+    fn prepare_for_live_after_restore(&mut self, mode: MarksMode, wall: WallMs) {
         self.marks.prepare_for_live_after_restore(mode, wall);
         let mut ignored = Vec::new();
         self.statuses.on_session_exit(&mut ignored);
@@ -717,7 +734,7 @@ impl<V: VtEngine> SessionMachine<V> {
         for rec in tail {
             machine.replay_record(rec);
         }
-        machine.finish_replay(replay, &mut ignored);
+        machine.finish_replay(replay, ReplayFinish::Historical, &mut ignored);
         machine
     }
 
@@ -748,7 +765,7 @@ impl<V: VtEngine> SessionMachine<V> {
         for rec in tail {
             self.replay_record(rec);
         }
-        self.finish_replay(replay, effects);
+        self.finish_replay(replay, ReplayFinish::Historical, effects);
     }
 
     /// [`Self::restore_from_replay`] with the tail still to be replayed ([`Self::replay_output_with`],
@@ -898,12 +915,17 @@ impl<V: VtEngine> SessionMachine<V> {
     }
 
     /// Finishes a replay begun by [`Self::replaying`] or [`Self::restore_replaying`]: settles
-    /// statuses, announces the title and statuses when asked to, keeps the epoch past the one
-    /// replaced, forces a full sync on every view, refreshes every search watch, and marks views
-    /// dirty.
-    pub fn finish_replay(&mut self, replay: Replay, effects: &mut Vec<SessionEffect>) {
+    /// statuses, atomically transitions marks/statuses into live mode when `finish` is
+    /// [`ReplayFinish::Live`], announces the title and statuses when asked to, keeps the epoch past
+    /// the one replaced, forces a full sync on every view, refreshes every search watch, marks
+    /// views dirty, and re-evaluates pending waiters.
+    pub fn finish_replay(&mut self, replay: Replay, finish: ReplayFinish, effects: &mut Vec<SessionEffect>) {
         let _ = self.vt.take_dirty_viewport();
         self.statuses.finish_replay_verification();
+
+        if let ReplayFinish::Live { mode, now } = finish {
+            self.prepare_for_live_after_restore(mode, now);
+        }
 
         if replay.emit_status_events {
             if self.title != replay.prev_title {

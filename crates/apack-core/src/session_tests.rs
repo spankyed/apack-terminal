@@ -3102,11 +3102,16 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
     max_mt.on_osc133("C", 0, wall(1), &mut mfx);
     assert_eq!(max_mt.commands().last().unwrap().id, 2, "must wrap cleanly past MAX_WIRE_U64 and skip existing id=1");
 
-    // prepare_for_live_after_restore (`B2`): finalizes stuck Running command, clears active statuses,
+    // `finish_replay(..., ReplayFinish::Live)` (`B2`): finalizes stuck Running command, clears active statuses,
     // resets last_seq unconditionally (even for SAME marks_key!), and assigns non-colliding IDs!
-    let mut live_restore = SessionMachine::from_replay(
+    let mut live_vt = StubVt::new(40, 4);
+    live_vt.next_events = vec![
+        VtEvent::ProgramStatus(crate::status::parse_osc7501("state=working").unwrap()),
+        VtEvent::ProgramStatus(crate::status::parse_osc7501("id=d;state=done").unwrap()),
+    ];
+    let (mut live_restore, live_replay) = SessionMachine::replaying(
         sid(92),
-        StubVt::new(40, 4),
+        live_vt,
         ResizePolicy::ExplicitOverride,
         RestoreKeyframe {
             cell_px: CellPx { width: 8, height: 16 },
@@ -3140,19 +3145,17 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
                 },
             ],
         },
-        &[],
     );
-    // Inject an active Working status + terminal Done status before transitioning to live.
-    live_restore.vt_mut().next_events = vec![
-        VtEvent::ProgramStatus(crate::status::parse_osc7501("state=working").unwrap()),
-        VtEvent::ProgramStatus(crate::status::parse_osc7501("id=d;state=done").unwrap()),
-    ];
-    let mut rfx = Vec::new();
-    live_restore.on_pty_output(b"x", ts(10), wall(10), &mut rfx);
+    live_restore.replay_record(&ReplayRecord::Output { at_ms: wall(10), bytes: b"x" });
     assert_eq!(live_restore.active_statuses().len(), 2);
 
-    // Transition to live with the SAME `marks_key`:
-    live_restore.prepare_for_live_after_restore(MarksMode::Keyed(key), wall(20));
+    // Atomically transition to live with the SAME `marks_key`:
+    let mut rfx = Vec::new();
+    live_restore.finish_replay(
+        live_replay,
+        crate::session::ReplayFinish::Live { mode: MarksMode::Keyed(key), now: wall(20) },
+        &mut rfx,
+    );
     assert_eq!(live_restore.marks_last_seq(), 0, "last_seq must reset unconditionally for new live shell");
     assert_eq!(
         live_restore.commands()[1].outcome,
@@ -4140,7 +4143,7 @@ fn audit_b3_a_record_replayed_in_parts_is_the_record_replayed_whole() {
     });
     assert_eq!(fed, 2);
     parts.replay_record(&tail[1]);
-    parts.finish_replay(replay, &mut Vec::new());
+    parts.finish_replay(replay, crate::session::ReplayFinish::Historical, &mut Vec::new());
 
     assert_eq!(parts.title(), whole.title());
     assert_eq!(parts.commands(), whole.commands());
@@ -5031,4 +5034,66 @@ fn audit9_b2_h3_l3_deferred_status_bounded_wait_scans_and_multiline_wait() {
         !fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, .. } if *req_id == RequestId::from_raw(33))),
         "unmatched Text waiter 33 must remain pending after finish_replay"
     );
+
+    // 12. PR #145 R3 #1: `finish_replay(..., ReplayFinish::Live)` MUST transition marks/statuses
+    //     BEFORE emitting status events or evaluating pending waiters, so a dead `Claimed`
+    //     recording ending with `OSC 133;A` + `state=working` NEVER wakes `WaitCondition::Idle`
+    //     nor broadcasts stale `Working` statuses on a `Keyed` live session!
+    let live_key = MarksKey::parse(b"0123456789abcdef0123456789abcdef").unwrap();
+    let mut live_base = SessionMachine::new(
+        sid(101),
+        StubVt::new(80, 4),
+        ResizePolicy::LatestActive,
+        MarksMode::Keyed(live_key),
+        CellPx::default(),
+    );
+    let mut r3_fx = Vec::new();
+    let k_ev = (conn(2), nz_stream(1));
+    live_base.attach_stream(k_ev, att_for(k_ev), SubFlags::from_bits(SubFlags::EVENTS).unwrap(), None, &mut r3_fx);
+    let mut dead_vt = StubVt::new(80, 4);
+    dead_vt.next_events = vec![
+        VtEvent::Osc133 { payload: "A".into(), cursor_line: 0 },
+        VtEvent::ProgramStatus(crate::status::parse_osc7501("state=working").unwrap()),
+    ];
+    let pending_live_replay = live_base.restore_replaying(
+        dead_vt,
+        crate::session::RestoreKeyframe {
+            cell_px: CellPx::default(),
+            marks_mode: MarksMode::Claimed,
+            marks_last_seq: 0,
+            marks_active_vouched_seq: None,
+            marks_refused: 0,
+            last_cwd: None,
+            commands: Vec::new(),
+        },
+        true,
+        &mut r3_fx,
+    );
+    r3_fx.clear();
+    live_base.register_wait(conn(2), RequestId::from_raw(41), WaitCondition::Idle, 5_000, ts(3), &mut r3_fx);
+    assert!(r3_fx.is_empty(), "Idle waiter must queue during pending restore replay");
+    live_base.replay_record(&crate::session::ReplayRecord::Output { at_ms: wall(10), bytes: b"dead_prompt" });
+    r3_fx.clear();
+    live_base.finish_replay(
+        pending_live_replay,
+        crate::session::ReplayFinish::Live { mode: MarksMode::Keyed(live_key), now: wall(20) },
+        &mut r3_fx,
+    );
+    assert!(
+        !r3_fx.iter().any(|e| matches!(
+            e,
+            SessionEffect::Send { req_id, msg: BrokerMsg::Waited { .. }, .. } if *req_id == RequestId::from_raw(41)
+        )),
+        "dead Claimed recording OSC 133;A must NOT wake WaitCondition::Idle on live Keyed session: {r3_fx:?}"
+    );
+    assert!(
+        !r3_fx.iter().any(|e| matches!(
+            e,
+            SessionEffect::Send { msg: BrokerMsg::ProgramStatus(rec), .. }
+                if rec.state == apack_proto::types::StatusState::Working
+        )),
+        "dead Working status must NOT be broadcast on live restore finish_replay: {r3_fx:?}"
+    );
+    assert_eq!(live_base.marks_key(), Some(live_key));
+    assert!(live_base.active_statuses().is_empty());
 }
