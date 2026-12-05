@@ -400,7 +400,7 @@ impl ShardRunner {
                 continue;
             }
             let at_ground = sess.machine.vt().at_ground();
-            super::replay::maybe_rollover_wal(
+            super::replay::flush_wal_rollover_and_blobs(
                 sess,
                 now_unix_ms(),
                 at_ground,

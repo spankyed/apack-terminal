@@ -2847,8 +2847,7 @@ fn audit_m28_a_restored_terminal_ends_a_transfer_where_the_live_one_did() {
     // The second chunk took the count past the limit; the ending waits for ground.
     assert_eq!((trailer.abort_pending, trailer.apc), ([true, false], ApcState::Kitty));
     assert_eq!(KITTY_TRAILER_LEN, 57);
-    for (at, byte) in
-        [(16, 16u8), (17, 4), (18, 14), (18, 12 << 4), (19, 5), (20, 64), (49, b'X'), (KITTY_TRAILER_LEN - 1, 0xFF)]
+    for (at, byte) in [(16, 16u8), (17, 4), (18, 12 << 4), (19, 7), (20, 64), (49, b'X'), (KITTY_TRAILER_LEN - 1, 0xFF)]
     {
         let mut bad = snap.clone();
         bad[footer_at + at] = byte;
@@ -3235,9 +3234,9 @@ fn audit7_kitty_offground_chains_alt_toggle_bitmask_delete_and_deccolm_disarm() 
     assert!(!cmd.is_final_transmit(), "reset restores Key0 (refused without `;`)");
     cmd.feed(b";");
     assert!(cmd.is_final_transmit(), "reset + `;` restores default final-transmit state");
-    for hdr in 0u8..=13 {
+    for hdr in 0u8..=15 {
         for piece_len in [0u8, 1, 11] {
-            for vs in 0u8..=4 {
+            for vs in 0u8..=6 {
                 for flags in [0u8, 1, 2, 4, 8, 16, 32, 63] {
                     let mut raw = [0u8; crate::engine::KittyCmd::ENCODED_LEN];
                     raw[0] = hdr + piece_len * 16;
@@ -3251,14 +3250,11 @@ fn audit7_kitty_offground_chains_alt_toggle_bitmask_delete_and_deccolm_disarm() 
             }
         }
     }
-    let mut bad_hdr = [0u8; crate::engine::KittyCmd::ENCODED_LEN];
-    bad_hdr[0] = 14;
-    assert!(crate::engine::KittyCmd::decode(bad_hdr).is_none());
     let mut bad_len = [0u8; crate::engine::KittyCmd::ENCODED_LEN];
     bad_len[0] = 12 << 4;
     assert!(crate::engine::KittyCmd::decode(bad_len).is_none());
     let mut bad_vs = [0u8; crate::engine::KittyCmd::ENCODED_LEN];
-    bad_vs[1] = 5;
+    bad_vs[1] = 7;
     assert!(crate::engine::KittyCmd::decode(bad_vs).is_none());
     let mut bad_flags = [0u8; crate::engine::KittyCmd::ENCODED_LEN];
     bad_flags[2] = 64;
@@ -4320,6 +4316,44 @@ fn audit10_vt_snapshot_kitty_caps_continuations_cmd_differentials_and_probe_quer
         !NamedImageProbe::parse(b"Ga=q,i=9999999999;AA==\x1b\\\x1b_".to_vec()).unwrap().is_query(),
         "refused query header must not report is_query=true"
     );
+    assert!(
+        NamedImageProbe::parse(b"Ga=q,abcdefghijkl;AA==\x1b\\\x1b_".to_vec()).unwrap().is_query(),
+        "KeyIgnored trailing key transitions to ValIgnored on AA== padding in libghostty-vt"
+    );
+    // Verifier A: Zig `std.fmt.parseInt(u32, "-0", 10) == 0` and all 1-byte keys are validated
+    // (signed i32 for `H`/`V`/`z`, unsigned u32 for all other 1-byte keys).
+    assert!(NamedImageProbe::parse(b"Ga=q,m=-0;AA==\x1b\\\x1b_".to_vec()).unwrap().is_query());
+    assert!(NamedImageProbe::parse(b"Ga=q,i=-00;AA==\x1b\\\x1b_".to_vec()).unwrap().is_query());
+    assert!(
+        NamedImageProbe::parse(b"Ga=q,z=-1,H=-2147483648,V=2147483647;AA==\x1b\\\x1b_".to_vec()).unwrap().is_query()
+    );
+    for invalid_query in [
+        &b"Ga=q,s=9999999999;AA==\x1b\\\x1b_"[..],
+        &b"Ga=q,f=bad;AA==\x1b\\\x1b_"[..],
+        &b"Ga=q,x=;AA==\x1b\\\x1b_"[..],
+        &b"Ga=q,x=-1;AA==\x1b\\\x1b_"[..],
+        &b"Ga=q,z=abc;AA==\x1b\\\x1b_"[..],
+        &b"Ga=q,z=a0;AA==\x1b\\\x1b_"[..],
+        &b"Ga=q,z=-a;AA==\x1b\\\x1b_"[..],
+        &b"Ga=q,z=-1a;AA==\x1b\\\x1b_"[..],
+        &b"Ga=q,z=-1a0;AA==\x1b\\\x1b_"[..],
+        &b"Ga=q,z=3000000000;AA==\x1b\\\x1b_"[..],
+        &b"Ga=q,z=-2147483649;AA==\x1b\\\x1b_"[..],
+    ] {
+        assert!(
+            !NamedImageProbe::parse(invalid_query.to_vec()).unwrap().is_query(),
+            "malformed 1-byte key value must not report is_query=true: {:?}",
+            String::from_utf8_lossy(invalid_query)
+        );
+    }
+    let mut cmd_neg_u = crate::engine::KittyCmd::default();
+    cmd_neg_u.feed(b"a=q,z=-1_0;");
+    assert!(cmd_neg_u.is_query());
+    for bad_neg_u in [&b"a=q,z=-1_;"[..], &b"a=q,z=-1__0;"[..]] {
+        let mut cmd = crate::engine::KittyCmd::default();
+        cmd.feed(bad_neg_u);
+        assert!(!cmd.is_query(), "bad negative underscore must be refused: {:?}", String::from_utf8_lossy(bad_neg_u));
+    }
 
     // 4. `read_decoder_u32` returns Ok(0) on NO_VALUE ONLY for `DecoderU32Key::KittyImagesAlternate`,
     //    and propagates NO_VALUE as Err for `DecoderU32Key::KittyImagesPrimary`.
