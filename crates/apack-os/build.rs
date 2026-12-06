@@ -19,8 +19,13 @@ fn main() {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets it"));
     let workspace_root =
         manifest_dir.parent().and_then(Path::parent).expect("crates/apack-os sits two levels under workspace root");
+    println!("cargo:rerun-if-changed={}", manifest_dir.join("build.rs").display());
     let conpty_root = workspace_root.join("windows/conpty");
-    println!("cargo:rerun-if-changed={}", conpty_root.display());
+    for arch in ["x64", "arm64"] {
+        for file in FILES {
+            println!("cargo:rerun-if-changed={}", conpty_root.join(arch).join(file).display());
+        }
+    }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }

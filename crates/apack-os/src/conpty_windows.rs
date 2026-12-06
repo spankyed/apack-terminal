@@ -35,8 +35,9 @@ use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
     CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
     GetExitCodeProcess, GetProcessId, INFINITE, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
-    STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+    PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
+    WaitForSingleObject,
 };
 
 use crate::OsError;
@@ -44,10 +45,14 @@ use crate::pty::{PtyMaster, PtySpawnConfig, SpawnedPty, command_for, to_pty_size
 use crate::tree::TreeGuard;
 use crate::tree_windows::JobGuard;
 
-/// The flags `portable-pty` created its pseudoconsole with, kept so the session behaves as before:
-/// `PSEUDOCONSOLE_INHERIT_CURSOR` (documented, <https://learn.microsoft.com/en-us/windows/console/createpseudoconsole>),
-/// and the bundled ConPTY's `PSEUDOCONSOLE_RESIZE_QUIRK` (`0x2`) and `PSEUDOCONSOLE_WIN32_INPUT_MODE` (`0x4`).
-const PSEUDOCONSOLE_FLAGS: u32 = 0x1 | 0x2 | 0x4;
+/// Pseudoconsole creation flags (`0`).
+///
+/// The broker is a headless daemon whose fresh VT always starts at cursor `(1, 1)`, so passing
+/// `PSEUDOCONSOLE_INHERIT_CURSOR` (`0x1`) would only make `OpenConsole.exe` emit a spurious
+/// `\x1b[6n` DSR query and stall startup output for up to 3 seconds when no reply arrives.
+/// Legacy `portable-pty` bits `0x2`/`0x4` are not recognized by the bundled Microsoft `conpty.dll`
+/// (v1.25) and are omitted so unallocated bits never collide with future ConPTY flags.
+const PSEUDOCONSOLE_FLAGS: u32 = 0;
 
 /// The ConPTY DLL shipped beside every executable that links this crate (`crates/apack-os/build.rs`).
 const BUNDLED_CONPTY: &str = "conpty.dll";
@@ -224,31 +229,35 @@ fn pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
 /// Both `storage` and `jobs` are held as raw heap pointers rather than `Vec`/`Box` fields so moving
 /// `Self` out of `new` or calling `as_ptr(&self)` never asserts unique `noalias` access over memory
 /// still referenced by the attribute list, and `Drop` deletes the list strictly before freeing them.
-struct AttributeList {
+pub(crate) struct AttributeList {
     /// `usize`-aligned heap storage for the opaque list (a `Vec<u8>` would not be pointer-aligned).
     storage: *mut [usize],
-    jobs: *mut [HANDLE; 1],
+    handles: *mut [HANDLE],
     initialized: bool,
 }
 
 impl AttributeList {
-    fn new(console: HPCON, job: HANDLE) -> io::Result<Self> {
-        const ATTRIBUTES: u32 = 2;
+    fn alloc(attributes: u32, handles: Box<[HANDLE]>) -> io::Result<Self> {
         let mut bytes: usize = 0;
         // SAFETY: the sizing call takes a null list and writes the required size to `bytes`.
-        unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), ATTRIBUTES, 0, &mut bytes) };
+        unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), attributes, 0, &mut bytes) };
         if bytes == 0 {
             return Err(io::Error::last_os_error());
         }
         let storage = Box::into_raw(vec![0usize; bytes.div_ceil(size_of::<usize>())].into_boxed_slice());
-        let jobs = Box::into_raw(Box::new([job]));
-        let mut list = Self { storage, jobs, initialized: false };
+        let handles = Box::into_raw(handles);
+        let mut list = Self { storage, handles, initialized: false };
         // SAFETY: `storage` holds at least `bytes` bytes, pointer-aligned, and is heap-allocated
         // via `Box::into_raw` so moving `list` never moves or invalidates the buffer.
-        if unsafe { InitializeProcThreadAttributeList(list.as_ptr(), ATTRIBUTES, 0, &mut bytes) } == 0 {
+        if unsafe { InitializeProcThreadAttributeList(list.as_ptr(), attributes, 0, &mut bytes) } == 0 {
             return Err(io::Error::last_os_error());
         }
         list.initialized = true;
+        Ok(list)
+    }
+
+    fn new(console: HPCON, job: HANDLE) -> io::Result<Self> {
+        let list = Self::alloc(2, Box::new([job]))?;
         // SAFETY: `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE` takes the `HPCON` value itself as `lpValue`
         // with `cbSize = sizeof(HPCON)` (<https://learn.microsoft.com/en-us/windows/console/creating-a-pseudoconsole-session>);
         // the pseudoconsole outlives the list.
@@ -267,15 +276,15 @@ impl AttributeList {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: `PROC_THREAD_ATTRIBUTE_JOB_LIST` takes a pointer to an array of job handles and its
-        // size in bytes; `jobs` is heap-allocated via `Box::into_raw` and stays valid until `Drop`
-        // deletes the list and then reclaims `jobs`.
+        // size in bytes; `handles` is heap-allocated via `Box::into_raw` and stays valid until `Drop`
+        // deletes the list and then reclaims `handles`.
         if unsafe {
             UpdateProcThreadAttribute(
                 list.as_ptr(),
                 0,
                 PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
-                list.jobs.cast_const().cast(),
-                size_of::<[HANDLE; 1]>(),
+                list.handles.cast::<HANDLE>().cast_const().cast(),
+                size_of::<HANDLE>(),
                 std::ptr::null_mut(),
                 std::ptr::null(),
             )
@@ -286,7 +295,32 @@ impl AttributeList {
         Ok(list)
     }
 
-    fn as_ptr(&self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+    /// Builds a `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` attribute list restricting child handle
+    /// inheritance strictly to `handles` (the caller must ensure each handle is valid, inheritable,
+    /// and outlives `CreateProcessW`).
+    pub(crate) fn for_handle_list(handles: &[HANDLE]) -> io::Result<Self> {
+        let list = Self::alloc(1, handles.to_vec().into_boxed_slice())?;
+        // SAFETY: `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` takes a pointer to a contiguous array of
+        // `HANDLE`s and its byte length; `list.handles` is heap-allocated via `Box::into_raw` and
+        // stays valid until `Drop` deletes the list strictly before freeing `handles`.
+        if unsafe {
+            UpdateProcThreadAttribute(
+                list.as_ptr(),
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                list.handles.cast::<HANDLE>().cast_const().cast(),
+                std::mem::size_of_val(handles),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(list)
+    }
+
+    pub(crate) fn as_ptr(&self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
         self.storage.cast()
     }
 }
@@ -295,13 +329,13 @@ impl Drop for AttributeList {
     fn drop(&mut self) {
         if self.initialized {
             // SAFETY: the list was initialized by `InitializeProcThreadAttributeList` and is deleted
-            // once, strictly before `jobs` and `storage` are freed below.
+            // once, strictly before `handles` and `storage` are freed below.
             unsafe { DeleteProcThreadAttributeList(self.as_ptr()) };
         }
-        // SAFETY: `self.jobs` came from `Box::into_raw` in `AttributeList::new`, is uniquely owned
+        // SAFETY: `self.handles` came from `Box::into_raw` in `AttributeList::alloc`, is uniquely owned
         // here, and `DeleteProcThreadAttributeList` has already released the list's pointer to it.
-        unsafe { drop(Box::from_raw(self.jobs)) };
-        // SAFETY: `self.storage` came from `Box::into_raw` in `AttributeList::new`, is uniquely owned
+        unsafe { drop(Box::from_raw(self.handles)) };
+        // SAFETY: `self.storage` came from `Box::into_raw` in `AttributeList::alloc`, is uniquely owned
         // here, and `DeleteProcThreadAttributeList` has already finished using the buffer.
         unsafe { drop(Box::from_raw(self.storage)) };
     }
@@ -383,7 +417,7 @@ fn create_in_job(launch: &mut Launch, console: &PseudoConsole, job: HANDLE) -> i
 /// instruction.
 pub(crate) fn spawn(config: &PtySpawnConfig) -> Result<SpawnedPty, OsError> {
     let size = to_pty_size(config.size, config.cell_px);
-    let cmd = command_for(config);
+    let cmd = command_for(config)?;
     let mut launch = Launch::from_command(&cmd).map_err(|err| OsError::io("building the shell command line", err))?;
     let api = conpty().map_err(|err| OsError::io("loading the bundled ConPTY", err))?;
     let (input_read, input_write) = pipe().map_err(|err| OsError::io("creating the ConPTY input pipe", err))?;
@@ -410,12 +444,10 @@ pub(crate) fn spawn(config: &PtySpawnConfig) -> Result<SpawnedPty, OsError> {
         create_in_job(&mut launch, &guard.console, job.raw())
     }
     .map_err(|err| {
+        let display_cmd = launch.command_line.strip_suffix(&[0]).unwrap_or(&launch.command_line);
         OsError::io(
             "spawning shell",
-            io::Error::new(
-                err.kind(),
-                format!("CreateProcessW `{}`: {err}", String::from_utf16_lossy(&launch.command_line)),
-            ),
+            io::Error::new(err.kind(), format!("CreateProcessW `{}`: {err}", String::from_utf16_lossy(display_cmd))),
         )
     })?;
     let killer_handle = match process.try_clone() {
@@ -827,7 +859,7 @@ fn search_path(cmd: &CommandBuilder, exe: &OsStr) -> Option<std::ffi::OsString> 
 /// Appends `arg` quoted for `CommandLineToArgvW` / the MSVC runtime, exactly as `portable-pty` did
 /// (after `ArgvQuote`): bare when it has no space, tab, newline, vertical tab or quote and is not
 /// empty; otherwise in quotes, with each run of backslashes before a quote or the closing quote doubled.
-fn append_quoted(arg: &OsStr, line: &mut Vec<u16>) {
+pub(crate) fn append_quoted(arg: &OsStr, line: &mut Vec<u16>) {
     let needs_quotes = arg.is_empty() || arg.encode_wide().any(|c| b" \t\n\x0b\"".iter().any(|&b| c == u16::from(b)));
     if !needs_quotes {
         line.extend(arg.encode_wide());
@@ -861,12 +893,16 @@ fn append_quoted(arg: &OsStr, line: &mut Vec<u16>) {
 }
 
 /// The child's environment block: `CommandBuilder`'s full environment (the process's, merged with the
-/// registry's as `portable-pty` does), in its case-insensitive key order, each `KEY=VALUE` NUL-terminated,
-/// and the block terminated by one more NUL. Rejects empty keys, interior NULs in keys or values,
-/// and `'='` after byte 0 of a key (preserving Windows per-drive `=C:` hidden variables).
+/// registry's as `portable-pty` does), sorted in Win32 case-insensitive uppercase UTF-16 order
+/// (`A`-`Z` before `_`, as `CreateProcessW`'s `CREATE_UNICODE_ENVIRONMENT` requires), each
+/// `KEY=VALUE` NUL-terminated, and the block terminated by one more NUL. Rejects empty keys,
+/// interior NULs in keys or values, and `'='` after byte 0 of a key (preserving Windows per-drive
+/// `=C:` hidden variables).
 fn environment_block(cmd: &CommandBuilder) -> io::Result<Vec<u16>> {
+    let mut entries: Vec<(&str, &str)> = cmd.iter_full_env_as_str().collect();
+    entries.sort_by(|(a, _), (b, _)| a.to_uppercase().encode_utf16().cmp(b.to_uppercase().encode_utf16()));
     let mut block = Vec::new();
-    for (key, value) in cmd.iter_full_env_as_str() {
+    for (key, value) in entries {
         if key.is_empty() || key == "=" || key.contains('\0') || key.as_bytes()[1..].contains(&b'=') {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1302,7 +1338,7 @@ mod tests {
         let (input_read, _input_write) = pipe().expect("pipe");
         let (_output_read, output_write) = pipe().expect("pipe");
         let console = PseudoConsole::new(api, COORD { X: 80, Y: 24 }, &input_read, &output_write).expect("console");
-        let mut launch = Launch::from_command(&command_for(&config(&["/C", "exit 0"]))).expect("launch");
+        let mut launch = Launch::from_command(&command_for(&config(&["/C", "exit 0"])).expect("cmd")).expect("launch");
         // SAFETY: creates an unnamed manual-reset event; the handle is closed below.
         let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
         assert!(!event.is_null());
@@ -1326,7 +1362,8 @@ mod tests {
         let console = PseudoConsole::new(api, COORD { X: 80, Y: 24 }, &input_read, &output_write).expect("console");
         // Its `KILL_ON_JOB_CLOSE` ends the child with the test, whatever happens below.
         let job = JobGuard::create().expect("job");
-        let mut launch = Launch::from_command(&command_for(&config(&["/K", "echo CONPTY_READY"]))).expect("launch");
+        let mut launch =
+            Launch::from_command(&command_for(&config(&["/K", "echo CONPTY_READY"])).expect("cmd")).expect("launch");
         let (process, _) = create_in_job(&mut launch, &console, job.raw()).expect("child");
         drop(input_read);
         drop(output_write);
@@ -1363,34 +1400,33 @@ mod tests {
         drop(job);
     }
 
-    /// The pseudoconsole is opened with `PSEUDOCONSOLE_INHERIT_CURSOR`: on start it asks where the
-    /// cursor is. (The bundled ConPTY turns win32-input-mode on with or without
-    /// `PSEUDOCONSOLE_WIN32_INPUT_MODE`, so the session's output cannot show that flag.)
+    /// Headless broker pseudoconsoles are opened with `PSEUDOCONSOLE_FLAGS == 0` (no
+    /// `PSEUDOCONSOLE_INHERIT_CURSOR`): they deliver child output immediately without emitting a
+    /// blocking `\x1b[6n` DSR cursor-position query.
     #[test]
-    fn a_session_starts_by_asking_where_the_cursor_is() {
+    fn a_session_starts_without_blocking_on_cursor_position_query() {
         let has = |seen: &[u8], seq: &[u8]| seen.windows(seq.len()).any(|w| w == seq);
-        let mut spawned = spawn(&config(&["/C", "ping -n 5 127.0.0.1 >nul"])).expect("spawn");
+        let mut spawned = spawn(&config(&["/C", "echo CONPTY_NO_DSR"])).expect("spawn");
         let mut reader = spawned.master.master.try_clone_reader().expect("reader");
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
-            // Read on after the test stops listening, so ConPTY never blocks writing.
             while let Ok(n @ 1..) = reader.read(&mut buf) {
                 let _ = tx.send(buf[..n].to_vec());
             }
         });
         let mut seen = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(15);
-        while !has(&seen, b"\x1b[6n") {
+        while !has(&seen, b"CONPTY_NO_DSR") {
             match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(chunk) => seen.extend(chunk),
                 Err(_) => break,
             }
         }
-        let _ = spawned.killer.kill();
         let _ = spawned.child.wait();
         let text = String::from_utf8_lossy(&seen);
-        assert!(has(&seen, b"\x1b[6n"), "PSEUDOCONSOLE_INHERIT_CURSOR asks where the cursor is: {text:?}");
+        assert!(has(&seen, b"CONPTY_NO_DSR"), "child output must arrive without DSR reply: {text:?}");
+        assert!(!has(&seen, b"\x1b[6n"), "headless ConPTY must not emit DSR \\x1b[6n: {text:?}");
     }
 
     #[test]

@@ -786,8 +786,10 @@ fn finish_replay(sess: &mut LiveSession, pending: PendingReplay, effects: &mut V
         sess.machine.replay_record(&ReplayRecord::Resize { size, cell_px });
     }
     if pending.then_live.is_some() && !sess.machine.vt().at_ground() {
-        // Return the restored VT to ground before attaching the live shell so an unclosed APC/OSC
-        // at the end of a recording cannot swallow live shell output or stall segment 0 (`M5`).
+        // Return the restored VT to ground before attaching the live shell (including when a
+        // replay is abandoned partway through) so an unclosed APC/OSC at the end of a recording
+        // cannot swallow live shell output or stall segment 0 (`M5`). It is replay cleanup, not
+        // shell output, so it is not recorded.
         sess.machine.vt_mut().feed(&[0x18], &mut Vec::new());
     }
     let finish = match pending.then_live {
@@ -798,17 +800,12 @@ fn finish_replay(sess: &mut LiveSession, pending: PendingReplay, effects: &mut V
 }
 
 /// Ends `sess`'s pending replay where it is (a session being ended stops replaying), finishing it
-/// on the machine with what has been fed. Returns `false` if there was none.
+/// on the machine with what has been fed (`finish_replay` grounds any interrupted escape sequence
+/// before transitioning to live). Returns `false` if there was none.
 pub(super) fn abandon_replay(sess: &mut LiveSession, effects: &mut Vec<SessionEffect>) -> bool {
     let Some(pending) = sess.replay.take() else {
         return false;
     };
-    // A replay ended part way can leave the parser inside a sequence its record went on to
-    // finish, which would take the shell's next bytes as its own: CAN ends any sequence. It is the
-    // replay's, not the shell's output, so it is not recorded.
-    if !sess.machine.vt().at_ground() {
-        sess.machine.vt_mut().feed(&[0x18], &mut Vec::new());
-    }
     finish_replay(sess, pending, effects);
     true
 }

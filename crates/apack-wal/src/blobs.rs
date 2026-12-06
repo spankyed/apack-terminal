@@ -126,13 +126,23 @@ fn decode_hex_nibble(b: u8) -> Option<u8> {
 /// verified regular file already exists, and otherwise writes atomically via temp file +
 /// `sync_data()` + rename + parent directory sync.
 pub fn write_blob(recording_dir: &Path, encoding: ImageEncoding, bytes: &[u8]) -> Result<BlobHash, WalError> {
+    write_blob_hashed(recording_dir, hash_blob(bytes), encoding, bytes)
+}
+
+/// Writes an image blob whose SHA-256 digest `hash` was already computed by the caller, avoiding a
+/// redundant second SHA-256 pass over up to 16 MiB of image data.
+pub(crate) fn write_blob_hashed(
+    recording_dir: &Path,
+    hash: BlobHash,
+    encoding: ImageEncoding,
+    bytes: &[u8],
+) -> Result<BlobHash, WalError> {
     if bytes.is_empty() {
         return Err(WalError::InvalidFormat("empty image blob"));
     }
     check_file_size(bytes.len() as u64, MAX_BLOB_FILE_BYTES, "image blob file size")?;
     verify_real_dir(recording_dir)?;
 
-    let hash = hash_blob(bytes);
     let blobs_dir = recording_dir.join("blobs");
     ensure_blobs_dir(&blobs_dir)?;
 

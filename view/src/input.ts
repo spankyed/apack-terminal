@@ -58,7 +58,7 @@ export interface FieldAppearance {
   readonly background: string
 }
 
-/** Matches any C0 or C1 control character (same range as `isControl`). */
+/** Matches any C0 or C1 control character (rejected in `isPrintableKey` and direct `sendText`). */
 const CONTROL_CHARS_RE = /[\x00-\x1f\x7f-\x9f]/
 
 /**
@@ -68,10 +68,16 @@ const CONTROL_CHARS_RE = /[\x00-\x1f\x7f-\x9f]/
  */
 const DIRECT_INPUT_TYPES = new Set(['', 'insertText', 'insertCompositionText', 'insertFromComposition'])
 
-/** Whether a string is a control character, which no key types */
-function isControl(character: string): boolean {
-  const point = character.codePointAt(0) ?? 0
-  return point < 0x20 || (point >= 0x7f && point < 0xa0)
+/** Matches W3C UI Events named keys (ASCII multi-character identifiers like `Enter`, `ArrowUp`, `F12`). */
+const NAMED_KEY_RE = /^[A-Za-z][A-Za-z0-9]+$/
+
+/**
+ * Whether `event.key` is printable text typed by a key press — including multi-codepoint outputs
+ * from non-Latin layouts (Arabic `لا`, Indic conjuncts `ज्ञ`/`क्ष`) and emoji/VS16 sequences —
+ * while excluding W3C named keys and any string containing C0/C1 control characters.
+ */
+function isPrintableKey(key: string): boolean {
+  return key !== '' && !NAMED_KEY_RE.test(key) && !CONTROL_CHARS_RE.test(key)
 }
 
 /**
@@ -230,8 +236,8 @@ export class Input {
     }
     // A key the input method is in the middle of, or one that only starts an accent
     if (this.composing || event.isComposing || event.key === 'Dead' || event.key === 'Process' || event.keyCode === 229) return null
-    // One character, and one that is typed: a control character is a key's doing, never its text
-    const character = [...event.key].length === 1 && !isControl(event.key)
+    // Printable text typed by the key (single or multi-codepoint), excluding W3C named keys & controls
+    const character = isPrintableKey(event.key)
     let modifiers = modifiersOf(event)
     let text = ''
     let composed = false

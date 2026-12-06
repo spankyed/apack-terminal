@@ -88,9 +88,4 @@ exclude_re = [
     #    DLLs or API sets) under any flags, so `0` loads exactly what the two flags load. Telling them
     #    apart needs a planted copy of an import the bundled DLL does not have.
     "crates/apack-os/src/conpty_windows.rs:.*replace \\| with & in load_conpty_from",
-    # 9. `PSEUDOCONSOLE_FLAGS`'s second `|` as `&` keeps `PSEUDOCONSOLE_INHERIT_CURSOR` alone. Windows CI
-    #    showed the bundled ConPTY asks for win32-input-mode (`ESC[?9001h`) without `0x4`, and
-    #    `PSEUDOCONSOLE_RESIZE_QUIRK` only changes how it repaints after a resize, which no test reads.
-    #    The first `|` is held by `a_session_starts_by_asking_where_the_cursor_is`.
-    "crates/apack-os/src/conpty_windows.rs:50:44: replace \\| with &$",
 ]

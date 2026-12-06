@@ -21,6 +21,8 @@ concurrency:
   group: fuzz-${{ github.ref }}
   cancel-in-progress: false
 
+permissions: {}
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -71,25 +73,27 @@ jobs:
         working-directory: fuzz
         env:
           GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ matrix.target }}
           NAME: fuzz-corpus-${{ matrix.target }}
           BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          mkdir -p corpus/${{ matrix.target }}
+          mkdir -p "corpus/$TARGET"
           id="$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$NAME&per_page=100" --jq \
             "[.artifacts[] | select(.expired | not) | select(.workflow_run.head_branch == \"$BRANCH\")]
              | sort_by(.created_at) | last | .id // empty")"
           if [ -z "$id" ]; then
-            echo "no earlier corpus for ${{ matrix.target }}: starting from the seeds"
+            echo "no earlier corpus for $TARGET: starting from the seeds"
             exit 0
           fi
           gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/corpus.zip"
-          unzip -q -o "$RUNNER_TEMP/corpus.zip" -d corpus/${{ matrix.target }}
-          echo "starting from $(find corpus/${{ matrix.target }} -type f | wc -l) inputs, artifact $id"
+          unzip -q -o "$RUNNER_TEMP/corpus.zip" -d "corpus/$TARGET"
+          echo "starting from $(find "corpus/$TARGET" -type f | wc -l) inputs, artifact $id"
 
       - name: Fuzz
         id: fuzz
         working-directory: fuzz
         env:
+          TARGET: ${{ matrix.target }}
           FUZZ_SECONDS: ${{ github.event.inputs.seconds || '1200' }}
           ASAN_OPTIONS: quarantine_size_mb=16:max_redzone=64:allocator_release_to_os_interval_ms=50
         run: |
@@ -98,25 +102,35 @@ jobs:
             exit 1
           fi
           cargo +nightly fetch --locked
+          # Build the target binary once up front so repeated chunk loops do not re-invoke cargo build.
+          cargo +nightly fuzz build --target x86_64-unknown-linux-gnu "$TARGET"
           # The run grows corpus/; seeds/ is read as well (when present) and never written, so the seeds stay tracked.
           # Named explicitly: the prebuilt cargo-fuzz defaults to the musl target, which the sanitizer cannot use
           seed_args=()
-          if [ -d "seeds/${{ matrix.target }}" ]; then
-            seed_args+=("seeds/${{ matrix.target }}")
+          if [ -d "seeds/$TARGET" ]; then
+            seed_args+=("seeds/$TARGET")
           fi
           # `v2_snapshot` grows ASan shadow memory ~19 KiB/input on Linux (plain builds stay flat; see
           # `xtask/src/fuzz_smoke.rs`). Run it in bounded per-process chunks sharing one corpus so ASan's
           # shadow memory resets between chunks instead of hitting libFuzzer's 2 GiB RSS limit.
-          if [ "${{ matrix.target }}" = "v2_snapshot" ]; then
+          if [ "$TARGET" = "v2_snapshot" ]; then
             deadline=$((SECONDS + FUZZ_SECONDS))
             while [ "$SECONDS" -lt "$deadline" ]; do
               remaining=$((deadline - SECONDS))
-              cargo +nightly fuzz run --target x86_64-unknown-linux-gnu v2_snapshot corpus/v2_snapshot "${seed_args[@]}" -- \
+              cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$TARGET" "corpus/$TARGET" "${seed_args[@]}" -- \
                 -runs=20000 -max_total_time="$remaining"
             done
           else
-            cargo +nightly fuzz run --target x86_64-unknown-linux-gnu ${{ matrix.target }} corpus/${{ matrix.target }} "${seed_args[@]}" -- \
+            cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$TARGET" "corpus/$TARGET" "${seed_args[@]}" -- \
               -max_total_time="$FUZZ_SECONDS"
+          fi
+          # Compact the persistent corpus before uploading so redundant inputs do not grow unboundedly across nights.
+          merged="$RUNNER_TEMP/corpus-merged"
+          rm -rf "$merged"
+          mkdir -p "$merged"
+          if cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$TARGET" "$merged" "corpus/$TARGET" "${seed_args[@]}" -- -merge=1; then
+            rm -rf "corpus/$TARGET"
+            mv "$merged" "corpus/$TARGET"
           fi
 
       # Also after a crash: the corpus holds the inputs that found new code, and the one that crashed is in

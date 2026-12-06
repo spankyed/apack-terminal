@@ -14,5 +14,6 @@ What each directory is for, so you know how far to trust what you're reading.
 - [views.md](architecture/views.md): differential view replication, `PackedRow` encoding, Canvas 2D & WebGL2 atlas painters, and `@apackdev/terminal-view`.
 - [windows-pipe-access.md](architecture/windows-pipe-access.md): Windows named-pipe SDDL security descriptor and owner SID verification.
 - [testing.md](architecture/testing.md): sans-IO deterministic simulation (`apack-sim`), mutation testing, ASAN, fuzzing, and cross-platform CI.
+- [benchmarks.md](architecture/benchmarks.md): throughput, frame-latency, keyframe, and WAL benchmark harnesses (`benches/v2_bench.rs` & `view/bench/`).
 
 [background.md](background.md) explains why the broker exists.

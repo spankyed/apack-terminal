@@ -708,9 +708,7 @@ pub(crate) fn run_control_reactor(
         if state.ever_connected
             && state.core.connection_count() == 0
             && !state.has_draining_conns()
-            && !state.core.has_active_broker_lease()
-            && state.session_shard.is_empty()
-            && state.pending_spawns == 0
+            && !state.has_live_work()
         {
             state.begin_shutdown();
         }
@@ -863,13 +861,20 @@ impl ReactorState {
         )
     }
 
-    /// [`start_grace_expired`] for this reactor's state.
+    fn has_live_work(&self) -> bool {
+        self.core.has_active_broker_lease() || !self.session_shard.is_empty() || self.pending_spawns > 0
+    }
+
+    /// [`start_grace_expired`] for this reactor's state (never shuts down while a kept session,
+    /// in-flight spawn, or active broker lease exists — even if only an `"apack-inspect"` client
+    /// connected before disconnecting).
     pub(crate) fn start_grace_over(&self) -> bool {
-        start_grace_expired(
-            self.ever_connected,
-            self.started_at.elapsed() >= self.start_grace,
-            self.conns.is_empty() && !self.has_draining_conns(),
-        )
+        !self.has_live_work()
+            && start_grace_expired(
+                self.ever_connected,
+                self.started_at.elapsed() >= self.start_grace,
+                self.conns.is_empty() && !self.has_draining_conns(),
+            )
     }
 
     fn has_draining_conns(&self) -> bool {
@@ -3406,6 +3411,49 @@ mod reactor_unit_tests {
         );
         assert!(!state.start_grace_over(), "a connection still draining keeps the broker up");
         state.draining_unix.clear();
+
+        // Live work (pending spawn, active session, or broker lease) keeps start_grace from shutting down.
+        state.pending_spawns = 1;
+        assert!(!state.start_grace_over(), "in-flight spawn keeps broker alive during start_grace");
+        state.pending_spawns = 0;
+        let fake_sid = SessionId::new(99).unwrap();
+        state.session_shard.insert(fake_sid, 0);
+        assert!(!state.start_grace_over(), "live session keeps broker alive during start_grace");
+        state.session_shard.remove(&fake_sid);
+        let mut lease_actions = Vec::new();
+        let conn = ConnId::new(901).unwrap();
+        let now = TimestampMs::from_millis(1);
+        state.core.open_connection(conn, [0u8; 32], now).unwrap();
+        let mut wire = Vec::new();
+        ClientMsg::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_name: String::from(apack_core::broker::INSPECT_CLIENT_NAME),
+            client_nonce: [1u8; 32],
+        }
+        .encode_to_frame(StreamId::CONTROL, RequestId::from_raw(1), &mut wire)
+        .unwrap();
+        ClientMsg::AcquireLease {
+            kind: apack_proto::types::LeaseKind::BrokerGrace {
+                grace_ms: apack_proto::types::LeaseGraceMs::new(60_000).unwrap(),
+                resume_token: apack_proto::types::ResumeToken::new([7u8; 32]).unwrap(),
+            },
+        }
+        .encode_to_frame(StreamId::CONTROL, RequestId::from_raw(2), &mut wire)
+        .unwrap();
+        state.core.feed_bytes(conn, &wire, now, &mut lease_actions);
+        state.core.close_connection(
+            conn,
+            apack_core::broker::CloseReason::TransportClosed,
+            TimestampMs::from_millis(2),
+            &mut lease_actions,
+        );
+        assert!(state.core.has_active_broker_lease());
+        assert!(!state.start_grace_over(), "active broker lease keeps broker alive during start_grace");
+        // Expire the broker lease so `ever_connected = true` is tested non-vacuously below.
+        state.core.poll_timers(TimestampMs::from_millis(70_000), &mut lease_actions);
+        assert!(!state.core.has_active_broker_lease());
+        assert!(state.start_grace_over(), "start_grace resumes once lease expires");
+
         state.ever_connected = true;
         assert!(!state.start_grace_over());
 

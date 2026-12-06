@@ -295,20 +295,26 @@ export class PointerController {
   }
 
   private pointerInput(event: MouseEvent, action: PointerInput['action'], button: number): PointerInput {
-    const { cellWidth, cellHeight } = this.host.painter.metrics
+    const metrics = this.host.painter.metrics
+    const { cellWidth, cellHeight } = metrics
     const { x, y } = this.pointIn(event)
     const maxX = this.host.columns() * cellWidth
     const maxY = this.host.rows() * cellHeight
+    // Convert CSS coordinates and cell size into the exact same integer pixel space (device pixels
+    // when snapped at `pixelRatio`, or proportional integer units for custom painters) so
+    // `floor(xPx / cellPx.width) === floor(x / cellWidth)` with zero cumulative HiDPI drift.
+    const ratio = metrics.pixelRatio && Number.isFinite(metrics.pixelRatio) && metrics.pixelRatio > 0 ? metrics.pixelRatio : 1
+    const width = Math.max(1, Math.min(256, Math.round(cellWidth * ratio)))
+    const height = Math.max(1, Math.min(256, Math.round(cellHeight * ratio)))
+    const clampedX = Math.max(0, Math.min(x, maxX))
+    const clampedY = Math.max(0, Math.min(y, maxY))
     return {
       action,
       button,
       modifiers: modifiersOf(event),
-      xPx: Math.round(Math.max(0, Math.min(x, maxX))),
-      yPx: Math.round(Math.max(0, Math.min(y, maxY))),
-      cellPx: {
-        width: Math.max(1, Math.round(cellWidth)),
-        height: Math.max(1, Math.round(cellHeight)),
-      },
+      xPx: cellWidth > 0 ? Math.round(clampedX * (width / cellWidth)) : 0,
+      yPx: cellHeight > 0 ? Math.round(clampedY * (height / cellHeight)) : 0,
+      cellPx: { width, height },
     }
   }
 

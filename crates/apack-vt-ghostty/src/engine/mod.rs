@@ -1114,6 +1114,12 @@ impl GhosttyEngine {
     }
 
     #[cfg(test)]
+    pub(crate) fn chunked_transmit_state(&self) -> (bool, u32) {
+        let s = usize::from(self.alt_screen);
+        (self.kitty.in_chunked_transmit[s], self.kitty.active_transmit_id[s])
+    }
+
+    #[cfg(test)]
     pub(crate) fn continuation_buf_for_test(&self, max_bytes: usize) -> Option<Vec<u8>> {
         ffi_queries::read_continuation_buf(self.handle, max_bytes)
     }

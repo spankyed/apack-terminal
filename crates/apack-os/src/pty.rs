@@ -140,10 +140,13 @@ pub struct SpawnedPty {
 /// Builds the command a session runs: `config`'s program (or the platform default shell) and
 /// arguments, `TERM=xterm-256color`, the marks key stripped, then `config`'s environment, unsets and
 /// working directory.
-pub(crate) fn command_for(config: &PtySpawnConfig) -> CommandBuilder {
+pub(crate) fn command_for(config: &PtySpawnConfig) -> Result<CommandBuilder, OsError> {
     let mut cmd = match &config.shell {
         Some(program) => CommandBuilder::new(program),
-        None => CommandBuilder::new_default_prog(),
+        None if config.args.is_empty() => CommandBuilder::new_default_prog(),
+        None => {
+            return Err(OsError::InvalidTarget(String::from("PTY spawn args require an explicit shell/program path")));
+        }
     };
     for arg in &config.args {
         cmd.arg(arg);
@@ -161,7 +164,7 @@ pub(crate) fn command_for(config: &PtySpawnConfig) -> CommandBuilder {
     if let Some(dir) = &config.cwd {
         cmd.cwd(dir);
     }
-    cmd
+    Ok(cmd)
 }
 
 /// Spawns a child process inside a fresh PTY with safe environment defaults and its process tree.
@@ -183,13 +186,14 @@ pub fn spawn_pty(config: &PtySpawnConfig) -> Result<SpawnedPty, OsError> {
 
 #[cfg(unix)]
 fn spawn_unix_pty(config: &PtySpawnConfig) -> Result<SpawnedPty, OsError> {
+    let cmd = command_for(config)?;
     let pair = native_pty_system()
         .openpty(to_pty_size(config.size, config.cell_px))
         .map_err(|err| OsError::io("opening pty", io::Error::other(err.to_string())))?;
 
     let mut child = pair
         .slave
-        .spawn_command(command_for(config))
+        .spawn_command(cmd)
         .map_err(|err| OsError::io("spawning shell", io::Error::other(err.to_string())))?;
     // Drop the slave handle immediately so the master sees EOF as soon as the child exits.
     drop(pair.slave);
@@ -468,5 +472,25 @@ mod tests {
 
         let status = spawned.child.wait().expect("wait");
         assert!(status.success());
+    }
+
+    #[test]
+    fn spawn_pty_refuses_args_without_explicit_shell() {
+        let default_ok = PtySpawnConfig {
+            size: GridSize::new(80, 24).expect("grid"),
+            cell_px: CellPx { width: 8, height: 16 },
+            shell: None,
+            args: Vec::new(),
+            env: Vec::new(),
+            unset: Vec::new(),
+            cwd: None,
+        };
+        assert!(command_for(&default_ok).is_ok(), "shell: None with empty args must succeed");
+        let cfg = PtySpawnConfig { args: vec![String::from("-c"), String::from("echo hi")], ..default_ok };
+        let err = match spawn_pty(&cfg) {
+            Ok(_) => panic!("shell: None with non-empty args must return Err, not panic"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, OsError::InvalidTarget(_)), "expected InvalidTarget, got: {err:?}");
     }
 }

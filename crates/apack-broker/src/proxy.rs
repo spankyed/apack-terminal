@@ -10,13 +10,15 @@
 //!   every OS (Unix and Windows) without aborting the broker-to-stdout read half.
 
 use std::io::{self, Read, Write};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use apack_os::transport::{HELD_EXIT, connect_local_stream, let_go, spawn_detached, verify_peer_is_current_user};
+use apack_os::transport::{
+    DetachedChild, HELD_EXIT, connect_local_stream, let_go, spawn_detached, verify_peer_is_current_user,
+};
 use apack_proto::FIN_FRAME;
 use interprocess::local_socket::Stream;
 
@@ -106,7 +108,7 @@ struct StderrCollector {
 }
 
 impl StderrCollector {
-    fn spawn(mut stderr: std::process::ChildStderr) -> Option<Self> {
+    fn spawn(mut stderr: Box<dyn Read + Send>) -> Option<Self> {
         let buf = Arc::new(Mutex::new(Vec::new()));
         let writer = Arc::clone(&buf);
         let handle = thread::Builder::new()
@@ -141,7 +143,8 @@ impl StderrCollector {
     }
 }
 
-pub(crate) fn reap_child_in_background(mut child: Child) {
+pub(crate) fn reap_child_in_background(child: impl Into<DetachedChild>) {
+    let mut child: DetachedChild = child.into();
     let _ = thread::Builder::new().name(String::from("apack-proxy-reaper")).spawn(move || {
         let _ = child.wait();
     });
@@ -155,7 +158,7 @@ pub(crate) fn connect_or_autostart_with<F>(
     spawn_broker: F,
 ) -> io::Result<Stream>
 where
-    F: FnMut(&str) -> io::Result<Option<Child>>,
+    F: FnMut(&str) -> io::Result<Option<DetachedChild>>,
 {
     connect_or_autostart_with_hook(socket_path, autostart, timeout, spawn_broker, |_| {})
 }
@@ -168,7 +171,7 @@ pub(crate) fn connect_or_autostart_with_hook<F, H>(
     mut on_held_poll: H,
 ) -> io::Result<Stream>
 where
-    F: FnMut(&str) -> io::Result<Option<Child>>,
+    F: FnMut(&str) -> io::Result<Option<DetachedChild>>,
     H: FnMut(usize),
 {
     match connect_verified(socket_path) {
@@ -178,8 +181,8 @@ where
     }
 
     let mut spawns = 1usize;
-    let mut child = spawn_broker(socket_path)?;
-    let mut stderr_collector = child.as_mut().and_then(|c| c.stderr.take()).and_then(StderrCollector::spawn);
+    let mut child: Option<DetachedChild> = spawn_broker(socket_path)?;
+    let mut stderr_collector = child.as_mut().and_then(DetachedChild::take_stderr).and_then(StderrCollector::spawn);
     let mut needs_respawn = false;
     let mut held_polls_left = 0usize;
     let started = Instant::now();
@@ -247,7 +250,7 @@ where
                         needs_respawn = false;
                         child = spawn_broker(socket_path)?;
                         stderr_collector =
-                            child.as_mut().and_then(|c| c.stderr.take()).and_then(StderrCollector::spawn);
+                            child.as_mut().and_then(DetachedChild::take_stderr).and_then(StderrCollector::spawn);
                         continue;
                     }
                 }
@@ -268,7 +271,7 @@ fn connect_verified(socket_path: &str) -> io::Result<Stream> {
     Ok(stream)
 }
 
-fn spawn_detached_broker(socket_path: &str) -> io::Result<Child> {
+fn spawn_detached_broker(socket_path: &str) -> io::Result<DetachedChild> {
     let exe = std::env::current_exe()?;
     let mut cmd = Command::new(exe);
     cmd.arg("serve")

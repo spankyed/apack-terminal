@@ -6,7 +6,6 @@ import {
   FIN_FRAME,
   FRAME_HEADER_LEN,
   INNER_HEADER_LEN,
-  MAX_BODY_LEN,
   MAX_FRAME_PAYLOAD,
   WireError,
 } from './codec.ts'
@@ -97,8 +96,23 @@ function fillFixed(
 /**
  * Streaming binary frame decoder invariant across arbitrary 1-byte and random chunk splits.
  */
+function clampMaxPayload(limit: number): number {
+  if (!Number.isFinite(limit)) return 0
+  return Math.min(MAX_FRAME_PAYLOAD, Math.max(0, Math.floor(limit)))
+}
+
 export class FrameDecoder {
   private state: DecoderState = { kind: 'length', buf: new Uint8Array(4), have: 0 }
+  private maxPayloadLen: number
+
+  constructor(maxPayloadLen: number = MAX_FRAME_PAYLOAD) {
+    this.maxPayloadLen = clampMaxPayload(maxPayloadLen)
+  }
+
+  /** Updates the per-frame payload limit (e.g. lifting handshake caps once mutual auth succeeds). */
+  setMaxPayloadLen(limit: number): void {
+    this.maxPayloadLen = clampMaxPayload(limit)
+  }
 
   get closed(): boolean {
     return this.state.kind === 'closed'
@@ -130,13 +144,14 @@ export class FrameDecoder {
             this.state = { kind: 'closed' }
             throw new WireError('InvalidValue', 'frame shorter than header')
           }
-          if (bodyLen > MAX_BODY_LEN) {
+          const payloadLen = bodyLen - INNER_HEADER_LEN
+          if (!(payloadLen <= this.maxPayloadLen)) {
             this.state = { kind: 'closed' }
-            throw new WireError('FrameTooLarge', `wire frame payload ${bodyLen - INNER_HEADER_LEN} bytes exceeds limit`)
+            throw new WireError('FrameTooLarge', `wire frame payload ${payloadLen} bytes exceeds limit`)
           }
           this.state = {
             kind: 'inner',
-            payloadLen: bodyLen - INNER_HEADER_LEN,
+            payloadLen,
             buf: new Uint8Array(INNER_HEADER_LEN),
             have: 0,
           }

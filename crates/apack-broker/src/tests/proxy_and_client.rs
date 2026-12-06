@@ -153,7 +153,7 @@ fn e2e_dumb_single_channel_proxy_splices_live_client() {
             c
         };
         cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
-        Ok(Some(cmd.spawn()?))
+        Ok(Some(cmd.spawn()?.into()))
     })
     .unwrap_err();
     assert!(fail_started.elapsed() < Duration::from_secs(2), "must fail fast on child exit, not wait 5s");
@@ -186,7 +186,7 @@ fn e2e_dumb_single_channel_proxy_splices_live_client() {
             c
         };
         cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
-        Ok(Some(cmd.spawn()?))
+        Ok(Some(cmd.spawn()?.into()))
     })
     .unwrap();
     drop(stream_held);
@@ -986,7 +986,7 @@ fn pr3_proxy_autostart_retries_held_exit_clean_exit_timeout_stderr_and_stdin_err
                 c.args(["/C", &format!("exit /B {}", apack_os::transport::HELD_EXIT)]);
                 c
             };
-            Ok(Some(cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?))
+            Ok(Some(cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?.into()))
         } else {
             held_listener = Some(apack_os::transport::bind_local_listener(path).expect("bind retry listener"));
             Ok(None)
@@ -1034,7 +1034,7 @@ fn pr3_proxy_autostart_retries_held_exit_clean_exit_timeout_stderr_and_stdin_err
                 c.args(["/C", &format!("exit /B {}", apack_os::transport::HELD_EXIT)]);
                 c
             };
-            Ok(Some(cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?))
+            Ok(Some(cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?.into()))
         },
         |_| {
             if !signaled_winner {
@@ -1074,7 +1074,8 @@ fn pr3_proxy_autostart_retries_held_exit_clean_exit_timeout_stderr_and_stdin_err
             c.args(["/C", "exit /B 0"]);
             c
         };
-        Ok(Some(cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?))
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+        Ok(Some(apack_os::transport::spawn_detached(&mut cmd)?))
     })
     .expect_err("exhausting retries must fail on timeout");
     assert_eq!(cap_spawns.load(Ordering::Acquire), 10, "autostart retries must stop at MAX_AUTOSTART_SPAWNS (10)");
@@ -1140,7 +1141,7 @@ fn pr3_proxy_autostart_retries_held_exit_clean_exit_timeout_stderr_and_stdin_err
                 c.args(["/C", "exit /B 0"]);
                 c
             };
-            Ok(Some(cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?))
+            Ok(Some(cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?.into()))
         } else {
             zero_listener = Some(apack_os::transport::bind_local_listener(path).expect("bind zero retry listener"));
             Ok(None)
@@ -1169,7 +1170,8 @@ fn pr3_proxy_autostart_retries_held_exit_clean_exit_timeout_stderr_and_stdin_err
             c.args(["/C", "echo PR3_TIMEOUT_DIAG 1>&2 & ping -n 3 127.0.0.1 >nul"]);
             c
         };
-        Ok(Some(cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?))
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+        Ok(Some(apack_os::transport::spawn_detached(&mut cmd)?))
     })
     .expect_err("timeout without listener must fail");
     assert!(err.to_string().contains("PR3_TIMEOUT_DIAG"), "timeout error must surface captured stderr, got: {err}");

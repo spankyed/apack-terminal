@@ -10,7 +10,8 @@
  *   `maxFrames = 0` when hidden)
  * - Pipelined `64 KiB` `GetImageBlob` chunk assembly (`window = 8` chunks in flight)
  */
-import { BULK_CHUNK_BYTES, PROTOCOL_VERSION, WireError } from '../wire/codec.ts'
+import { BULK_CHUNK_BYTES, MAX_FRAME_PAYLOAD, PROTOCOL_VERSION, WireError } from '../wire/codec.ts'
+import { MAX_HELLO_FRAME_PAYLOAD } from '../wire/constants.ts'
 import { computeClientProof, ctEq32, randomNonce32, sha256, verifyServerProof } from '../wire/auth.ts'
 import { FrameDecoder, encodeFin, type FrameHeader } from '../wire/frame.ts'
 import {
@@ -217,7 +218,7 @@ export class TerminalClient {
     const nowMs = options.nowMs ?? (() => (typeof performance !== 'undefined' ? performance.now() : Date.now()))
     const onCallbackError = options.onCallbackError ?? defaultOnCallbackError
 
-    const decoder = new FrameDecoder()
+    const decoder = new FrameDecoder(MAX_HELLO_FRAME_PAYLOAD)
     let instance: TerminalClient | null = null
     type HandshakeItem =
       | { readonly kind: 'msg'; readonly header: FrameHeader; readonly msg: BrokerMsg }
@@ -351,6 +352,8 @@ export class TerminalClient {
       }
 
       if (earlyError !== null) throw earlyError
+      // Handshake and mutual auth succeeded: lift the pre-auth 4 KiB frame cap to full `MAX_FRAME_PAYLOAD`.
+      decoder.setMaxPayloadLen(MAX_FRAME_PAYLOAD)
 
       const client = new TerminalClient(
         stream,
@@ -1343,6 +1346,19 @@ export class BrokerSessionSource implements TerminalSource {
     while (from < end) {
       const reply = await this.client.request(this.streamId, { kind: 'fetchRows', epoch, fromLine: from, count: end - from })
       if (reply.kind !== 'rows') throw new WireError('InvalidTag', `expected rows, got ${reply.kind}`)
+      if (reply.epoch !== epoch) {
+        throw new WireError('InvalidValue', `rows reply epoch ${reply.epoch} does not match requested epoch ${epoch}`)
+      }
+      let prevLine = from - 1
+      for (const row of reply.rows) {
+        if (row.line <= prevLine || row.line >= end) {
+          throw new WireError('InvalidValue', `rows reply line ${row.line} out of range [${prevLine + 1}, ${end})`)
+        }
+        prevLine = row.line
+      }
+      if (rows.length + reply.rows.length > count) {
+        throw new WireError('LimitExceeded', `rows reply exceeded requested count ${count}`)
+      }
       rows.push(...reply.rows)
       if (!reply.truncated) break
       const next = (reply.rows.at(-1)?.line ?? from - 1) + 1

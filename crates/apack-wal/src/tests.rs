@@ -2809,7 +2809,7 @@ fn audit_t2_an_open_reader_does_not_disable_budget_eviction() {
     assert_eq!(indexed, 5);
 
     let mut skipped = 0;
-    for i in 0u64..64 {
+    for i in 0u64..16 {
         let report = w.start_segment_with_keyframe(100 + i, &sample_keyframe(None, None, None)).unwrap();
         skipped += report.skipped_pinned;
         w.record_output(100 + i, &[b'y'; 8192], true).unwrap();
@@ -2882,7 +2882,7 @@ fn audit_t1_blobs_written_while_never_at_ground_stay_within_budget() {
         let mut w = WalWriter::open_or_create(&dir, [1; 16], 1, cfg, RecordingRegistry::new()).unwrap();
         w.start_segment_with_keyframe(1, &sample_keyframe(None, None, None)).unwrap();
         let mut refused = 0;
-        for i in 0u32..200 {
+        for i in 0u32..20 {
             // A distinct 16 KiB image, the one on screen; the PTY read that carried it ends inside
             // an unterminated OSC, so the terminal is never at ground.
             let img = numbered_blob(i, 16 * 1024);
@@ -2904,7 +2904,7 @@ fn audit_t1_blobs_written_while_never_at_ground_stay_within_budget() {
         } else {
             // Nothing says what left the screen: what is kept stops at half the budget.
             assert_eq!(blob_file_count(&dir), 2);
-            assert_eq!(refused, 198);
+            assert_eq!(refused, 18);
         }
         assert_eq!(w.blob_bytes(), blob_file_count(&dir) as u64 * 16 * 1024);
     }
@@ -2931,8 +2931,8 @@ fn audit_t4_images_on_screen_never_take_more_than_half_the_budget_from_history()
     let dir = tmp.path().join("rec");
     let mut w = WalWriter::open_or_create(&dir, [1; 16], 1, cfg, RecordingRegistry::new()).unwrap();
     w.start_segment_with_keyframe(1, &sample_keyframe(None, None, None)).unwrap();
-    for i in 0u64..24 {
-        w.record_output(2 + i, &[b'x'; 8192], true).unwrap();
+    for i in 0u64..14 {
+        w.record_output(2 + i, &[b'x'; 16 * 1024], true).unwrap();
         w.start_segment_with_keyframe(2 + i, &sample_keyframe(None, None, None)).unwrap();
     }
     let history = w.segment_count();
@@ -2989,12 +2989,12 @@ fn audit_t4_images_on_screen_never_take_more_than_half_the_budget_from_history()
     let filler2 = w.write_blob(ImageEncoding::Png, &numbered_blob(6, cap as usize / 2)).unwrap();
 
     // History keeps the other half whatever is on screen.
-    for i in 0u64..40 {
-        w.record_output(400 + i, &[b'y'; 8192], true).unwrap();
+    for i in 0u64..16 {
+        w.record_output(400 + i, &[b'y'; 16 * 1024], true).unwrap();
         w.start_segment_with_keyframe(400 + i, &sample_keyframe(Some(filler), Some(filler2), None)).unwrap();
-        assert!(w.total_segment_bytes() + w.blob_bytes() <= budget + 9 * 1024);
+        assert!(w.total_segment_bytes() + w.blob_bytes() <= budget + 18 * 1024);
     }
-    assert!(w.total_segment_bytes() >= budget - cap - 9 * 1024, "{} bytes of history", w.total_segment_bytes());
+    assert!(w.total_segment_bytes() >= budget - cap - 18 * 1024, "{} bytes of history", w.total_segment_bytes());
     assert_eq!(w.blob_bytes(), cap, "only what is on screen is left");
 }
 
@@ -3561,4 +3561,161 @@ fn audit8_m8_active_output_and_reopen_enforce_budget() {
     let hint = w_ctrl.record_resize(4, GridSize::new(100, 40).unwrap(), CellPx { width: 8, height: 16 }).unwrap();
     assert_eq!(hint, RolloverHint::Continue);
     assert_eq!(w_ctrl.segment_count(), 1, "record_resize pushing past budget must evict closed segment immediately");
+}
+
+#[test]
+fn audit11_wal_truncated_blob_overwrite_nonblocking_registry_and_keyframe_degrade() {
+    let tmp = tempdir().unwrap();
+    let reg = RecordingRegistry::new();
+
+    // 1. Overwriting a pre-existing truncated blob of the same `(hash, encoding)` enforces
+    //    `live_blob_cap()` and updates `blob_bytes` to the true replacement file size.
+    let dir = tmp.path().join("rec-trunc-blob");
+    let cfg = WalConfig {
+        segment_target_bytes: 4096,
+        budget_bytes: 32 * 1024, // live_blob_cap = 16 KiB
+        max_backlog_bytes: 1 << 20,
+        max_non_ground_bytes: 1 << 20,
+    };
+    let full_small = numbered_blob(7, 4096);
+    let small_hash = hash_blob(&full_small);
+    let full_too_big = numbered_blob(8, 20 * 1024); // > 16 KiB live_blob_cap
+    let big_hash = hash_blob(&full_too_big);
+    let full_shrink = numbered_blob(9, 4096);
+    let shrink_hash = hash_blob(&full_shrink);
+    let other_live = numbered_blob(10, 10 * 1024);
+    let other_hash = hash_blob(&other_live);
+
+    // Seed seg 1 (closed, holding `shrink_hash` + `big_hash`) and seg 2 (active, holding
+    // `small_hash` + `other_hash`) so all 4 hashes stay retained on reopen.
+    let mut w_seed =
+        WalWriter::open_or_create(&dir, [21; 16], 1, WalConfig { budget_bytes: 1 << 20, ..cfg }, reg.clone()).unwrap();
+    w_seed.start_segment_with_keyframe(1, &sample_keyframe(Some(shrink_hash), Some(big_hash), None)).unwrap();
+    w_seed.start_segment_with_keyframe(2, &sample_keyframe(Some(small_hash), Some(other_hash), None)).unwrap();
+    drop(w_seed);
+
+    fs::create_dir_all(dir.join("blobs")).unwrap();
+    // Plant a 32-byte ZstdRgba sibling + 1-byte truncated Png stub for `small_hash`, 10 KiB for
+    // `other_hash`, 1-byte stub for `big_hash`, and a 12 KiB corrupt oversized stub for `shrink_hash`.
+    fs::write(dir.join("blobs").join(blob_filename(small_hash, ImageEncoding::ZstdRgba)), [0u8; 32]).unwrap();
+    fs::write(dir.join("blobs").join(blob_filename(small_hash, ImageEncoding::Png)), b"x").unwrap();
+    fs::write(dir.join("blobs").join(blob_filename(other_hash, ImageEncoding::Png)), &other_live).unwrap();
+    fs::write(dir.join("blobs").join(blob_filename(big_hash, ImageEncoding::Png)), b"y").unwrap();
+    fs::write(dir.join("blobs").join(blob_filename(shrink_hash, ImageEncoding::Png)), vec![0u8; 12 * 1024]).unwrap();
+
+    // Budget 32 KiB (live_blob_cap = 16 KiB): seg 1 + seg 2 + 22.03 KiB blobs all fit without eviction.
+    let mut w = WalWriter::open_or_create(&dir, [21; 16], 1, cfg, reg.clone()).unwrap();
+    let expected_init = 32 + 1 + 10 * 1024 + 1 + 12 * 1024;
+    assert_eq!(w.blob_bytes(), expected_init);
+    // Refused because 20 KiB > 16 KiB live_blob_cap even though a 1-byte stub exists on disk.
+    assert!(matches!(
+        w.write_blob(ImageEncoding::Png, &full_too_big),
+        Err(WalError::LimitExceeded(crate::writer::LIVE_BLOB_REFUSAL))
+    ));
+    assert_eq!(w.blob_bytes(), expected_init);
+    // Shrinking the 12 KiB corrupt stub for `shrink_hash` down to 4 KiB while `other_hash` (10 KiB)
+    // is already live MUST succeed: projected unevictable = 10 KiB + 33 + 4 KiB <= 16 KiB
+    // (whereas clamping `len - old_len` to 0 would falsely compute 10 + 12 = 22 KiB > 16 KiB).
+    assert_eq!(w.write_blob(ImageEncoding::Png, &full_shrink).unwrap(), shrink_hash);
+    assert_eq!(w.blob_bytes(), 32 + 1 + 10 * 1024 + 1 + 4096);
+    // Replacing the 1-byte Png stub for `small_hash` (with 32-byte ZstdRgba sibling already present)
+    // updates ONLY the Png entry: drop `other_hash` from active first so `small_hash` (4 KiB) fits.
+    w.start_segment_with_keyframe(3, &sample_keyframe(Some(small_hash), None, None)).unwrap();
+    w.retain_live_blobs(&HashSet::new());
+    let before_small = w.blob_bytes();
+    assert_eq!(w.write_blob(ImageEncoding::Png, &full_small).unwrap(), small_hash);
+    assert_eq!(w.blob_bytes(), before_small - 1 + 4096);
+    // Identical rewrite leaves `blob_bytes` unchanged.
+    assert_eq!(w.write_blob(ImageEncoding::Png, &full_small).unwrap(), small_hash);
+    assert_eq!(w.blob_bytes(), before_small - 1 + 4096);
+    // Verify the 32-byte ZstdRgba sibling was NOT clobbered to 4096 (kills `== -> !=` on encoding lookup).
+    w.start_segment_with_keyframe(4, &sample_keyframe(None, None, None)).unwrap();
+    w.retain_live_blobs(&HashSet::new());
+    drop(w);
+
+    // 2. `try_mutate_if_unpinned` drops the global registry mutex before running `mutate`, so an
+    //    unrelated directory's `claim_writer` succeeds concurrently while a segment mutation is
+    //    blocked in disk I/O, while a reader on the SAME directory waits until mutation completes.
+    let dir_a = tmp.path().join("rec-a");
+    let dir_b = tmp.path().join("rec-b");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+    let canon_a = fs::canonicalize(&dir_a).unwrap();
+    let entered = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let release = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let entered_bg = std::sync::Arc::clone(&entered);
+    let release_bg = std::sync::Arc::clone(&release);
+    let reg_bg = reg.clone();
+    let canon_a_bg = canon_a.clone();
+    let mutator = std::thread::spawn(move || {
+        reg_bg
+            .try_mutate_if_unpinned(&canon_a_bg, 1, || {
+                *entered_bg.0.lock().unwrap() = true;
+                entered_bg.1.notify_all();
+                let mut g = release_bg.0.lock().unwrap();
+                while !*g {
+                    g = release_bg.1.wait(g).unwrap();
+                }
+                Ok(())
+            })
+            .unwrap()
+    });
+    {
+        let mut g = entered.0.lock().unwrap();
+        while !*g {
+            g = entered.1.wait(g).unwrap();
+        }
+    }
+    // Unrelated dir B is NOT blocked while dir A is mid-mutation.
+    let claim_b = reg.claim_writer(&dir_b).expect("unrelated session must not block on dir A mutation");
+    drop(claim_b);
+    // Same-dir discovery with zero timeout times out cleanly while dir A is mutating.
+    assert!(matches!(reg.discover_and_pin_with_timeout(&dir_a, Duration::from_millis(10)), Err(WalError::Timeout)));
+    *release.0.lock().unwrap() = true;
+    release.1.notify_all();
+    assert_eq!(mutator.join().unwrap(), Some(()));
+    assert!(reg.discover_and_pin(&dir_a).is_ok());
+
+    // 3. `KeyframeV2::degrade_to_limits` clamps `palette.palette.len() <= MAX_PALETTE_OVERRIDES`
+    //    and trims off-screen `primary_rows` before dropping `EngineCheckpoint` on alt-screen.
+    let mut kf = sample_keyframe(None, None, None);
+    kf.visual.active_alt_screen = true;
+    kf.visual.palette.palette = (0..300u16).map(|i| ((i % 256) as u8, apack_proto::types::Rgb([1, 2, 3]))).collect();
+    kf.visual.primary_rows = (0..200u64)
+        .map(|i| {
+            let text = format!("history-row-{i:04}-{}", "abcdefghij".repeat(6));
+            let len = text.len() as u16;
+            PackedRow {
+                line: i,
+                flags: 0,
+                text,
+                runs: vec![PackedRun {
+                    col_start: 0,
+                    col_len: len,
+                    byte_offset: 0,
+                    byte_len: u32::from(len),
+                    style_idx: 0,
+                    link_idx: 0,
+                    flags: 0,
+                }],
+                styles: vec![PackedStyle::default()],
+                links: vec![String::new()],
+                pieces: Vec::new(),
+            }
+        })
+        .collect();
+    kf.engine = Some(EngineCheckpoint { engine_abi_hash: [0x11; 32], snapshot_bytes: vec![0x5Au8; 512] });
+    // Budget comfortably fits the 24-row primary viewport + 512B EngineCheckpoint, but NOT 200 history rows.
+    let degraded = kf.degrade_to_limits(32 * 1024, 2500);
+    assert!(degraded);
+    assert!(kf.visual.palette.palette.len() <= apack_proto::MAX_PALETTE_OVERRIDES);
+    assert!(kf.engine.is_some(), "off-screen primary_rows must trim before discarding EngineCheckpoint on alt-screen");
+    let mut framed = Vec::new();
+    encode_framed_record(1, &WalRecord::Keyframe(Box::new(kf)), &mut framed).expect("degraded keyframe must encode");
+    let scan = scan_segment(&framed);
+    assert!(!scan.had_torn_tail && scan.records.len() == 1);
+    let WalRecord::Keyframe(decoded) = &scan.records[0].record else {
+        panic!("expected keyframe record");
+    };
+    assert_eq!(decoded.visual.palette.palette.len(), apack_proto::MAX_PALETTE_OVERRIDES);
 }

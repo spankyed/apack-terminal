@@ -247,38 +247,39 @@ Everything written into a PTY is treated as **hostile untrusted bytes**:
   command written at ground; off ground the next slice stops at ground first), then the next most, until
   under it. The library's own work per placement grows with the placements kept, so the cap is what bounds
   it (about `130 µs` per placement command at the cap).
-- **Unplaced Kitty images (needs upstream):** images transmitted without any placement (`a=t`) are
-  bounded only by the `64 MiB` pixel storage limit, which does not charge an image's own overhead
-  (about 400 bytes of resident memory each: a million 1×1 images hold about 400 MB). Nothing the
-  library exposes counts or evicts them without reading the commands' keys: the placement and
-  render-state image iterators list placements only, the storage generation comes from one counter
-  shared by every terminal in the process (so its steps do not count one terminal's images), the
-  memory figures count pixels only, and the only deletion that reaches them without an id is an id
-  range (`a=d,d=R`) that deletes every image. Bounding them needs an image-count limit, or overhead
-  charged to the storage limit, in `libghostty-vt`.
+- **Unplaced Kitty image-count cap (`MAX_STORED_IMAGES_PER_SCREEN = 8192`):** images transmitted without
+  any placement (`a=t`, `a=T`, `a=f`) are bounded not only by `libghostty-vt`'s `64 MiB` pixel storage
+  limit, but also by deterministic per-screen image-count tracking in `GhosttyEngine`
+  (`engine/mod.rs`, `engine/render.rs`): explicit IDs are tracked in `stored_image_gens[screen]`
+  (verifying `img_gen > prev_gen` against `libghostty-vt` on deduplication so poisoned chunked IDs cannot
+  freeze the count) and auto-assigned / frame / refused commits increment `stored_images_auto[screen]`.
+  Once `stored_images_total(screen)` exceeds `MAX_STORED_IMAGES_PER_SCREEN` (`8192`, ~8 MiB of metadata
+  overhead per screen), `enforce_placement_cap` prunes stored images via `a=d,d=R,x=1,y=4294967295,q=2` at ground.
 - **Chunked Kitty transfers & zlib/allocation caps:** `libghostty-vt` buffers a chunked transfer (`m=1`)
   without charging it to the storage limit and exposes neither its size nor a limit for it (it keeps about
   400 MB per screen). The engine always stops its writes at APC starts and ends, streams each Kitty APC's
-  `a=` and `m=` control keys through `KittyCmd`, tracks per-screen Kitty transfer bytes, and aborts
-  transfers that exceed `KITTY_TRANSFER_MAX_BYTES` (about `90.7 MiB`: the base64 size of the `64 MiB`
-  storage limit plus a sixteenth for keys) by writing an empty final chunk (`m=0`) at ground so the library
-  releases its buffer. A screen switch does not end the other screen's load in the library, so each screen
-  keeps its own count. Each live terminal allocates through its own `CappedAllocator` (`engine/alloc.rs`,
-  no `remap`) bounded by `LIVE_TERMINAL_MAX_BYTES` (`512 MiB`) total and `LIVE_ALLOC_MAX_BYTES` (`112 MiB`)
-  per allocation, so `o=z` zlib bombs or large allocations fail cleanly instead of spiking RSS and ended
-  transfer buffers are reused, while `decode_png_into` (`image_store.rs`) enforces PNG pixel and byte
-  limits before decoding.
+  `a=`, `i=`, `m=`, `t=`, and numeric control keys through `KittyCmd`, tracks per-screen Kitty transfer
+  bytes, and aborts transfers that exceed `KITTY_TRANSFER_MAX_BYTES` (about `90.7 MiB`: the base64 size
+  of the `64 MiB` storage limit plus a sixteenth for keys) by writing an empty final chunk (`m=0`) at
+  ground so the library releases its buffer. A screen switch does not end the other screen's load in the
+  library, so each screen keeps its own count. Each live terminal allocates through its own
+  `CappedAllocator` (`engine/alloc.rs`, no `remap`) bounded by `LIVE_TERMINAL_MAX_BYTES` (`512 MiB`) total
+  and `LIVE_ALLOC_MAX_BYTES` (`112 MiB`) per allocation, so `o=z` zlib bombs or large allocations fail
+  cleanly instead of spiking RSS and ended transfer buffers are reused, while `decode_png_into`
+  (`image_store.rs`) enforces PNG pixel and byte limits before decoding.
 - **The engine's own Kitty commands replay as they were written:** a recording holds what the engine was
   fed, not the deletes and endings it writes itself; replaying recomputes them, and lands them at the same
   place in the output however it is cut into feeds and slices (a recording joins and cuts output its own
   way): every Kitty command ends a slice (APC starts and ends are always stops), so each check runs right
   after the command that can pass a limit, and what waits for ground is written at the first ground after
-  it. What the engine counts of a transfer in flight is engine state the library's snapshot does not
-  hold, so `export_snapshot` appends a fixed `KITTY_TRAILER_LEN = 30`-byte `KittyTrailer` (both screens'
-  transfer byte counts, a per-screen `abort_pending` mask, `ApcState`, the in-flight `KittyCmd`
-  header-parser state, and magic `APKKTX2\0`), and `restore_snapshot` counts on from it: a terminal
-  restored from a keyframe ends a transfer where the live one did. A snapshot without the trailer restores
-  with nothing counted.
+  it. What the engine counts of in-flight transfers and stored images is engine state the library's snapshot
+  does not hold, so `export_snapshot` appends a variable-length `KittyTrailer` (`engine/snapshot.rs`):
+  `stored_id_lens[0] + stored_id_lens[1]` little-endian `u32` explicit stored-image IDs followed by a fixed
+  `KITTY_TRAILER_LEN = 57`-byte footer (both screens' transfer byte counts, `abort_pending` +
+  `in_chunked_transmit` masks, `ApcState`, the 11-byte `KittyCmd` header-parser state, both screens'
+  `active_transmit_id`, `stored_images_auto`, `stored_id_lens`, and magic `APKKTX3\0`), and
+  `restore_snapshot` counts on from it: a terminal restored from a keyframe ends a transfer where the live
+  one did. A snapshot without the trailer restores with nothing counted.
 - **Lazily synced image cache & content-addressed `ImageStore` (`256 MiB` LRU cap):** `GhosttyEngine` syncs
   decoded Kitty image metadata into its bounded local cache when images, rows or blobs are next read after
   an image changed (once per frame or `images()` call, not per feed), reading placements through the

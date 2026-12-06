@@ -667,10 +667,49 @@ pub fn configure_detached_command(cmd: &mut std::process::Command) {
     }
 }
 
+#[cfg(windows)]
+pub use crate::transport_windows::DetachedChild;
+
+/// A detached background child process spawned by [`spawn_detached`] (or wrapped from
+/// [`std::process::Child`]).
+#[cfg(unix)]
+pub struct DetachedChild(std::process::Child);
+
+#[cfg(unix)]
+impl From<std::process::Child> for DetachedChild {
+    fn from(child: std::process::Child) -> Self {
+        Self(child)
+    }
+}
+
+#[cfg(unix)]
+impl DetachedChild {
+    /// Takes the child's captured startup `stderr` reader, if any.
+    pub fn take_stderr(&mut self) -> Option<Box<dyn io::Read + Send>> {
+        self.0.stderr.take().map(|s| Box::new(s) as Box<dyn io::Read + Send>)
+    }
+
+    /// Non-blocking poll for child exit.
+    pub fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+        self.0.try_wait()
+    }
+
+    /// Blocks until the child exits and returns its exit status.
+    pub fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
+        self.0.wait()
+    }
+
+    /// Terminates the child process.
+    pub fn kill(&mut self) -> io::Result<()> {
+        self.0.kill()
+    }
+}
+
 /// Spawns a background broker detached as [`configure_detached_command`] does, and on Windows also out
-/// of the caller's job where that job allows breakaway (falling back to staying in it), so the broker
-/// does not die with the terminal or IDE that started the proxy.
-pub fn spawn_detached(cmd: &mut std::process::Command) -> io::Result<std::process::Child> {
+/// of the caller's job where that job allows breakaway (falling back to staying in it), with
+/// `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` ensuring only `[NUL stdin, NUL stdout, startup stderr pipe]`
+/// are inherited.
+pub fn spawn_detached(cmd: &mut std::process::Command) -> io::Result<DetachedChild> {
     configure_detached_command(cmd);
     #[cfg(windows)]
     {
@@ -678,7 +717,7 @@ pub fn spawn_detached(cmd: &mut std::process::Command) -> io::Result<std::proces
     }
     #[cfg(unix)]
     {
-        cmd.spawn()
+        cmd.spawn().map(DetachedChild)
     }
 }
 
@@ -1395,6 +1434,34 @@ mod tests {
                 pid,
                 "configure_detached_command must create a new POSIX session via setsid()"
             );
+
+            // Exercise `DetachedChild` (`take_stderr`, `try_wait`, `wait`, `kill`) directly inside `apack-os`.
+            let mut msg_cmd = std::process::Command::new("/bin/sh");
+            msg_cmd
+                .args(["-c", "echo DETACHED_ERR >&2; exit 7"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped());
+            let mut dc = spawn_detached(&mut msg_cmd).expect("spawn detached stderr child");
+            let mut err_reader = dc.take_stderr().expect("detached stderr pipe");
+            let mut err_text = String::new();
+            std::io::Read::read_to_string(&mut err_reader, &mut err_text).expect("read stderr");
+            assert_eq!(err_text.trim(), "DETACHED_ERR");
+            let st = dc.wait().expect("wait detached");
+            assert_eq!(st.code(), Some(7));
+            assert_eq!(dc.try_wait().expect("try_wait after exit").and_then(|s| s.code()), Some(7));
+
+            let mut sleep_cmd = std::process::Command::new("/bin/sh");
+            sleep_cmd
+                .args(["-c", "sleep 30"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            let mut sleeper = spawn_detached(&mut sleep_cmd).expect("spawn detached sleeper");
+            assert!(sleeper.try_wait().expect("try_wait running").is_none());
+            sleeper.kill().expect("kill detached sleeper");
+            let killed_status = sleeper.wait().expect("wait killed sleeper");
+            assert!(!killed_status.success());
         }
     }
 }

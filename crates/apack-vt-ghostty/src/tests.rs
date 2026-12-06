@@ -3965,13 +3965,20 @@ fn audit9_r3_vt_kitty_anim_delete_frame_and_parser_fixes() {
     assert_eq!(vt.stored_images_tracked(), 2);
     for round in 0..5u32 {
         let frame = if round % 2 == 0 { 2 } else { 1 };
-        // Use `a=t,i=1,x=bad,m=1` to poison `in_chunked_transmit = true, active_transmit_id = 1`
-        // while keeping stored image `i=1` alive so `query_image_generation_by_id(1)` returns
-        // `Some(G_anim) == Some(prev_gen)` (directly exercising `img_gen > prev_gen`!).
-        let attack = format!(
-            "\x1b_Ga=a,i=1,c={frame},q=2\x1b\\\x1b_Ga=t,i=1,x=bad,m=1,q=2;\x1b\\\x1b_Ga=t,f=32,s=1,v=1,q=2;{px}\x1b\\"
+        // Use `a=t,o=x,i=1,m=1` (valid 1-char `o=` in `KittyCmd`, rejected by `libghostty-vt`
+        // `Transmission.parse` BEFORE touching `ImageStorage`) to poison
+        // `in_chunked_transmit = true, active_transmit_id = 1` while keeping stored image `i=1`
+        // alive so `query_image_generation_by_id(1)` returns `Some(G_anim) == Some(prev_gen)`
+        // (directly exercising `img_gen > prev_gen`!).
+        let poison = format!("\x1b_Ga=a,i=1,c={frame},q=2\x1b\\\x1b_Ga=t,o=x,i=1,m=1,q=2;\x1b\\");
+        vt.feed(poison.as_bytes(), &mut ev);
+        assert_eq!(
+            vt.chunked_transmit_state(),
+            (true, 1),
+            "poison sequence must enter in_chunked_transmit with active_transmit_id=1 (non-vacuous H1 precondition)"
         );
-        vt.feed(attack.as_bytes(), &mut ev);
+        let auto_commit = format!("\x1b_Ga=t,f=32,s=1,v=1,q=2;{px}\x1b\\");
+        vt.feed(auto_commit.as_bytes(), &mut ev);
     }
     assert_eq!(
         vt.stored_images_tracked(),
@@ -4025,14 +4032,15 @@ fn audit9_r3_vt_kitty_anim_delete_frame_and_parser_fixes() {
     assert_eq!(vt_pcap.kitty_transfer_bytes(), 0, "enforce_placement_cap d=I must reset kitty_transfer_bytes");
 
     // 3. MEDIUM: Explicit single-chunk `a=f` must resolve `eff_id = 0` even when `in_chunked_transmit` is set!
-    // Use `a=t,i=1,x=bad,m=1` to poison `in_chunked_transmit = true, active_transmit_id = 1`
+    // Use `a=t,o=x,i=1,m=1` to poison `in_chunked_transmit = true, active_transmit_id = 1`
     // without touching stored image `i=1`, then send single-chunk `a=f` targeting `i=1` (which
     // bumps `image[1].generation` via frame addition and MUST charge `stored_images_auto`).
     let mut vt_f = mk_vt();
     vt_f.set_max_stored_images(20);
     vt_f.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=1,q=2;{px}\x1b\\").as_bytes(), &mut ev);
     assert_eq!(vt_f.stored_images_tracked(), 1);
-    vt_f.feed(b"\x1b_Ga=t,i=1,x=bad,m=1,q=2;\x1b\\", &mut ev);
+    vt_f.feed(b"\x1b_Ga=t,o=x,i=1,m=1,q=2;\x1b\\", &mut ev);
+    assert_eq!(vt_f.chunked_transmit_state(), (true, 1), "non-vacuous H1 precondition");
     vt_f.feed(format!("\x1b_Ga=f,f=32,s=1,v=1,i=1,q=2;{px}\x1b\\").as_bytes(), &mut ev);
     assert_eq!(vt_f.stored_images_tracked(), 2, "explicit single-chunk a=f must always charge stored_images_auto");
 
@@ -4305,7 +4313,8 @@ fn audit10_vt_snapshot_kitty_caps_continuations_cmd_differentials_and_probe_quer
     vt_af.set_max_stored_images(20);
     vt_af.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=1,q=2;{px}\x1b\\").as_bytes(), &mut ev);
     assert_eq!(vt_af.stored_images_tracked(), 1);
-    vt_af.feed(b"\x1b_Ga=t,i=1,x=bad,m=1,q=2;\x1b\\", &mut ev);
+    vt_af.feed(b"\x1b_Ga=t,o=x,i=1,m=1,q=2;\x1b\\", &mut ev);
+    assert_eq!(vt_af.chunked_transmit_state(), (true, 1), "non-vacuous H1 precondition");
     vt_af.feed(b"\x1b_Ga=f,f=32,s=1,v=1,i=1,r=1,m=1,q=2;AQ==\x1b\\\x1b_Gm=0,q=2;AgME\x1b\\", &mut ev);
     assert_eq!(
         vt_af.stored_images_tracked(),

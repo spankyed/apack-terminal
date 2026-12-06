@@ -1906,4 +1906,32 @@ pub fn fp_paren_expr_after_win_block(x: usize) -> usize {
         let r = scan_source("crates/demo/src/lib.rs", r5_clean);
         assert!(r.violations.is_empty(), "clean R5 case must not false-positive: {:?}\n{r5_clean}", r.violations);
     }
+
+    // Audit-11: production (non-#[cfg(test)]) external `mod` resolving to a skipped test/bench/target
+    // file/directory, escaping ROOTS, or using an unresolvable macro `mod $m;` must be rejected.
+    for smuggle in [
+        "mod sneaky_tests;",
+        "mod tests;",
+        "mod benches;",
+        "#[path = \"tests/sneaky.rs\"] mod sneaky;",
+        "#[path = \"benches/sneaky.rs\"] mod sneaky;",
+        "#[path = \"target/sneaky.rs\"] mod sneaky;",
+        "#[path = \"../../../outside.rs\"] mod outside;",
+        "#[cfg_attr(windows, path = \"foo_tests.rs\")] mod platform;",
+        "macro_rules! load { ($m:ident) => { mod $m; }; }",
+        "macro_rules! load { ($m:ident) => { #[path = \"tests/sneaky.rs\"] mod $m; }; }",
+        "macro_rules! wrap { ($outer:ident) => { mod $outer { mod sneaky_tests; } }; }",
+    ] {
+        let r = scan_source("crates/demo/src/lib.rs", smuggle);
+        assert!(!r.violations.is_empty(), "must reject non-#[cfg(test)] skipped-path mod: {smuggle}");
+    }
+    for ok_test_mod in [
+        "#[cfg(test)] mod sneaky_tests;",
+        "#[cfg(test)] mod tests;",
+        "#[cfg(test)] #[path = \"tests/helper.rs\"] mod helper;",
+        "macro_rules! load { ($m:ident) => { #[cfg(test)] mod $m; }; }",
+    ] {
+        let r = scan_source("crates/demo/src/lib.rs", ok_test_mod);
+        assert!(r.violations.is_empty(), "legitimate #[cfg(test)] mod must pass: {:?}\n{ok_test_mod}", r.violations);
+    }
 }

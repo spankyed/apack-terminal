@@ -166,7 +166,7 @@ fn collect_prod_rs_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Res
             collect_prod_rs_files(root, &path, out)?;
         } else if path.extension().is_some_and(|ext| ext == "rs") {
             let rel = normalize_rel_path(path.strip_prefix(root).unwrap_or(&path));
-            if is_test_only_filename(name) || rel.contains("/tests/") {
+            if is_skipped_filename_or_dir(&rel) {
                 continue;
             }
             out.push(path);
@@ -177,6 +177,19 @@ fn collect_prod_rs_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Res
 
 fn is_test_only_filename(name: &str) -> bool {
     name == "tests.rs" || name.ends_with("_tests.rs")
+}
+
+/// Returns `true` when `rel` has a skipped test filename (`tests.rs`, `*_tests.rs`) or traverses
+/// any directory skipped by `collect_prod_rs_files` (`tests/`, `benches/`, `target/`).
+fn is_skipped_filename_or_dir(rel: &str) -> bool {
+    let file_name = rel.rsplit('/').next().unwrap_or(rel);
+    is_test_only_filename(file_name) || rel.split('/').any(|seg| matches!(seg, "tests" | "benches" | "target"))
+}
+
+/// Returns `true` when a resolved external-module relative path `rel` would be skipped by
+/// `collect_prod_rs_files` (either via a skipped test/bench/target name or by escaping `ROOTS`).
+fn is_skipped_prod_rel_path(rel: &str) -> bool {
+    is_skipped_filename_or_dir(rel) || (!rel.starts_with("src/") && !rel.starts_with("crates/"))
 }
 
 /// Lexically normalizes `/` and `\` separators as well as `.` and `..` segments without touching the filesystem.
@@ -2661,6 +2674,44 @@ impl<'a> HygieneVisitor<'a> {
         }
     }
 
+    fn check_prod_mod_skipped_path(&mut self, line: usize, mod_name: &str, explicit_path: Option<&str>) {
+        if let Some(candidates) = self.external_mod_candidates(mod_name, explicit_path) {
+            if let Some(skipped) =
+                candidates.iter().map(|c| normalize_rel_path(c)).find(|c| is_skipped_prod_rel_path(c))
+            {
+                self.push_raw_violation(
+                    line,
+                    format!(
+                        "production module `mod {mod_name};` resolves to skipped path `{skipped}` without #[cfg(test)]"
+                    ),
+                );
+            }
+        } else {
+            // Inside a metavariable inline module (`mod $outer { mod ...; }`): check the static
+            // module name and any explicit `#[path]` directly so skipped targets still fail closed.
+            let bad_explicit = explicit_path
+                .map(|p| normalize_rel_path(Path::new(p)))
+                .filter(|p| is_skipped_filename_or_dir(p) || p.starts_with("..") || p.starts_with('/'));
+            if let Some(skipped) = bad_explicit {
+                self.push_raw_violation(
+                    line,
+                    format!(
+                        "production module `mod {mod_name};` targets skipped path `{skipped}` without #[cfg(test)]"
+                    ),
+                );
+            } else if is_test_only_filename(&format!("{mod_name}.rs"))
+                || matches!(mod_name, "tests" | "benches" | "target")
+            {
+                self.push_raw_violation(
+                    line,
+                    format!(
+                        "production module `mod {mod_name};` targets a skipped test/bench/target module without #[cfg(test)]"
+                    ),
+                );
+            }
+        }
+    }
+
     fn record_external_mod(&mut self, parsed: &ParsedAttrs, fallback_line: usize, mod_name: &str) {
         let dir_clauses = self.current_dir_path_clauses();
         let mut base_clauses = Vec::with_capacity(self.active_clauses.len() + dir_clauses.len() + parsed.clauses.len());
@@ -2675,6 +2726,9 @@ impl<'a> HygieneVisitor<'a> {
             let mut override_clauses = base_clauses.clone();
             override_clauses.extend(preds.iter().cloned().map(CfgClause::Direct));
             let win_prod = possible_on_win_prod(&override_clauses);
+            if win_prod {
+                self.check_prod_mod_skipped_path(*line, mod_name, Some(p));
+            }
             if (self.file_is_windows_only && win_prod)
                 || classify_cfg_group(&override_clauses, false) == CfgKind::WindowsOnly
             {
@@ -2700,6 +2754,9 @@ impl<'a> HygieneVisitor<'a> {
             default_clauses.push(CfgClause::Direct(CfgPred::Not(Box::new(CfgPred::All(preds.clone())))));
         }
         let default_win_prod = possible_on_win_prod(&default_clauses);
+        if default_win_prod {
+            self.check_prod_mod_skipped_path(fallback_line, mod_name, parsed.explicit_path.as_deref());
+        }
         if (self.file_is_windows_only && default_win_prod)
             || classify_cfg_group(&default_clauses, false) == CfgKind::WindowsOnly
         {
@@ -2734,6 +2791,9 @@ impl<'a> HygieneVisitor<'a> {
             let mut override_clauses = base_clauses.clone();
             override_clauses.extend(preds.iter().cloned().map(CfgClause::Direct));
             let win_prod = possible_on_win_prod(&override_clauses);
+            if win_prod {
+                self.check_prod_mod_skipped_path(*line, "$metavar", Some(p));
+            }
             if (self.file_is_windows_only && win_prod)
                 || classify_cfg_group(&override_clauses, false) == CfgKind::WindowsOnly
             {
@@ -2758,6 +2818,19 @@ impl<'a> HygieneVisitor<'a> {
             default_clauses.push(CfgClause::Direct(CfgPred::Not(Box::new(CfgPred::All(preds.clone())))));
         }
         let default_win_prod = possible_on_win_prod(&default_clauses);
+        if default_win_prod {
+            if let Some(explicit) = parsed.explicit_path.as_deref() {
+                self.check_prod_mod_skipped_path(fallback_line, "$metavar", Some(explicit));
+            } else {
+                // Bare `mod $m;` in production code (without `#[cfg(test)]`) could expand to a
+                // skipped test/bench/target module name and cannot be statically verified.
+                self.push_raw_violation(
+                    fallback_line,
+                    "production macro external `mod $...;` cannot be statically verified against skipped test/bench paths"
+                        .to_owned(),
+                );
+            }
+        }
         if (self.file_is_windows_only && default_win_prod)
             || classify_cfg_group(&default_clauses, false) == CfgKind::WindowsOnly
         {

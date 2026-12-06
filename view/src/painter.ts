@@ -14,6 +14,8 @@ export interface Metrics {
   readonly cellHeight: number
   /** From the top of a cell down to where a character sits */
   readonly baseline: number
+  /** Device pixel ratio `cellWidth`/`cellHeight` were snapped at (optional for custom painters). */
+  readonly pixelRatio?: number
 }
 
 /** Everything one frame of drawing needs */
@@ -125,5 +127,6 @@ export function measure(context: CanvasRenderingContext2D, font: Font, pixelRati
     cellWidth: snap(width),
     cellHeight: snap(ascent + descent),
     baseline: snap(ascent),
+    pixelRatio: ratio,
   }
 }

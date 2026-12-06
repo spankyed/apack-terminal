@@ -111,7 +111,8 @@ export function quoteCmdArg(value) {
 }
 
 function npmPack(directory, out) {
-  const args = ['pack', '--json', '--pack-destination', out];
+  const dest = path.resolve(out);
+  const args = ['pack', '--json', '--pack-destination', dest];
   let packed;
   if (process.platform === 'win32') {
     const envCli = process.env.npm_execpath;
@@ -140,7 +141,7 @@ function npmPack(directory, out) {
   if (packed.error) throw new Error(`npm pack in ${directory} failed to start: ${packed.error.message}`);
   if (packed.status !== 0) throw new Error(`npm pack in ${directory} failed: ${packed.stderr}`);
   const [{ filename }] = JSON.parse(packed.stdout);
-  return path.join(out, filename);
+  return path.join(dest, filename);
 }
 
 function stage(prefix) {

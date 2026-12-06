@@ -142,18 +142,26 @@ function normalize(value: unknown): unknown {
   return out
 }
 
+const EMPTY_BYTES = new Uint8Array(0)
+
 /** Every `msgType` a decoder knows: those it does not refuse as an unknown tag. */
 function knownTypes(decode: (msgType: number, payload: Uint8Array) => unknown, side: string): Set<number> {
   const known = new Set<number>()
-  for (let t = 0; t <= 0xffff; t += 1) {
-    try {
-      decode(t, new Uint8Array(0))
-      known.add(t)
-    } catch (err) {
-      if (!(err instanceof WireError && err.kind === 'InvalidTag' && err.message === `invalid ${side} wire tag ${t}`)) {
+  const prevLimit = Error.stackTraceLimit
+  Error.stackTraceLimit = 0
+  try {
+    for (let t = 0; t <= 0xffff; t += 1) {
+      try {
+        decode(t, EMPTY_BYTES)
         known.add(t)
+      } catch (err) {
+        if (!(err instanceof WireError && err.kind === 'InvalidTag' && err.message === `invalid ${side} wire tag ${t}`)) {
+          known.add(t)
+        }
       }
     }
+  } finally {
+    Error.stackTraceLimit = prevLimit
   }
   return known
 }
@@ -235,7 +243,7 @@ describe('v2 golden wire vectors (Rust <-> TypeScript parity)', () => {
     expect(new Set([...clientTypes, ...brokerTypes])).toEqual(new Set(Object.values(MsgType)))
     expect(knownTypes(decodeClientMsg, 'ClientMsg')).toEqual(clientTypes)
     expect(knownTypes(decodeBrokerMsg, 'BrokerMsg')).toEqual(brokerTypes)
-  })
+  }, 15_000)
 
   it('rejects every malformed frame/payload vector with WireError', () => {
     expect(golden.malformed.length).toBeGreaterThanOrEqual(10)

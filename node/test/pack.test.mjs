@@ -201,6 +201,11 @@ test('packs @apackdev/terminal-view with gitHead stamped and refuses missing bui
   const out = mktemp(t, 'apack-terminal-view-packed-');
   const viewTarball = packView({ commit: COMMIT, viewDir: fakeView, out });
   assert.equal(path.basename(viewTarball), tarballName('@apackdev/terminal-view', MAIN.version));
+
+  // Relative `out` path must resolve against `process.cwd()` (not the temp staging dir deleted in `finally`).
+  const relOut = path.relative(process.cwd(), path.join(out, 'rel-sub'));
+  const relTarball = packView({ commit: COMMIT, viewDir: fakeView, out: relOut });
+  assert.ok(fs.existsSync(relTarball), `relative out tarball must exist after staging cleanup: ${relTarball}`);
   const unpacked = unpack(t, viewTarball);
   const manifest = JSON.parse(fs.readFileSync(path.join(unpacked, 'package.json'), 'utf8'));
   assert.equal(manifest.gitHead, COMMIT);
