@@ -3141,6 +3141,19 @@ impl<'a> HygieneVisitor<'a> {
 
                     let outer_saved = self.active_clauses.len();
                     self.active_clauses.extend(outer.clauses);
+                    // Fail closed if `#[path = ...]` / `#[cfg_attr(..., path = ...)]` appeared
+                    // before a non-module or macro-interleaved token sequence (e.g.
+                    // `#[path = "tests/x.rs"] $(#[$meta])* #[allow(...)] mod secret;`) so path
+                    // overrides can never be silently dropped on recursion.
+                    if (outer.explicit_path.is_some() || !outer.cfg_attr_paths.is_empty())
+                        && possible_on_win_prod(&self.active_clauses)
+                    {
+                        self.push_raw_violation(
+                            line,
+                            "#[path] / #[cfg_attr(..., path = ...)] separated from its `mod` by macro/attribute tokens cannot be statically verified without #[cfg(test)]"
+                                .to_string(),
+                        );
+                    }
                     // Recurse across the full `unit_slice` (strictly smaller since `cursor > i`)
                     // so top-level `#[cfg(...)]` after `$(#[$meta])*` or inside `<...>` generics is never dropped.
                     self.scan_token_slice_for_cfg_inner(unit_slice, in_generic_params);

@@ -39,7 +39,7 @@ class CustomMetricsPainter implements Painter {
 
 describe('Audit-11 view pointer, input, paging, and wire parity', () => {
   it('HiDPI pointer reporting has zero drift and reaches rightmost/bottom cells at dpr=2 (8.5x16.5)', () => {
-    const hiDpiPainter = new CustomMetricsPainter({ cellWidth: 8.5, cellHeight: 16.5, baseline: 13, pixelRatio: 2 })
+    const hiDpiPainter = new CustomMetricsPainter({ cellWidth: 8.5, cellHeight: 16.5, baseline: 13 })
     const { source, view, painted } = mountedView({ painter: () => hiDpiPainter })
     source.send(
       frame({
@@ -108,10 +108,9 @@ describe('Audit-11 view pointer, input, paging, and wire parity', () => {
     expect(Math.floor(pBorder.xPx / pBorder.cellPx.width)).toBe(119)
     expect(Math.floor(pBorder.yPx / pBorder.cellPx.height)).toBe(39)
 
-    // `ViewportHint.cellPx` (when sent) agrees with `PointerInput.cellPx`.
-    if (source.hints.length > 0) {
-      expect(source.hints.at(-1)!.cellPx).toEqual(p115.cellPx)
-    }
+    // `ViewportHint.cellPx` agrees with `PointerInput.cellPx`.
+    expect(source.hints.length).toBeGreaterThan(0)
+    expect(source.hints.at(-1)!.cellPx).toEqual(p115.cellPx)
   })
 
   it('Input preserves multi-codepoint printable keys (Arabic, Indic, emoji, lowercase ASCII digraphs) while excluding W3C named keys & controls', () => {
@@ -281,6 +280,37 @@ describe('Audit-11 view pointer, input, paging, and wire parity', () => {
     const coalescedClient = await TerminalClient.connect(coalescedStream, { clientName: 'test' })
     expect(coalescedClient.isClosed).toBe(false)
     coalescedClient.close()
+
+    // 1c. Synchronous `BrokerMsg::Error` immediately followed by `stream.close()` (matching Rust
+    //     `fail_and_close()`) must surface typed `BrokerError`, never swallow it as `DisconnectedError`.
+    const errCloseListeners = new Set<(chunk: Uint8Array) => void>()
+    const errCloseCloses = new Set<() => void>()
+    const errCloseStream: ByteStream = {
+      write: () => {
+        const errFrame = encodeBrokerFrame(CONTROL_STREAM_ID, 1, {
+          kind: 'error',
+          code: 'unauthorized',
+          message: 'bad token',
+        })
+        for (const fn of errCloseListeners) fn(errFrame)
+        for (const fn of errCloseCloses) fn()
+      },
+      close: () => {
+        for (const fn of errCloseCloses) fn()
+      },
+      onData: (fn) => {
+        errCloseListeners.add(fn)
+        return () => errCloseListeners.delete(fn)
+      },
+      onClose: (fn) => {
+        errCloseCloses.add(fn)
+        return () => errCloseCloses.delete(fn)
+      },
+    }
+    await expect(TerminalClient.connect(errCloseStream, { clientName: 'test' })).rejects.toMatchObject({
+      name: 'BrokerError',
+      code: 'unauthorized',
+    })
 
     // 2. fetchRows rejects mismatched reply.epoch and non-monotonic/overflow duplicate rows.
     const dec = new FrameDecoder()

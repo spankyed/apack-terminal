@@ -1929,6 +1929,9 @@ pub fn fp_paren_expr_after_win_block(x: usize) -> usize {
         "macro_rules! load { ($m:ident) => { #[path = \"tests/sneaky.rs\"] mod $m; }; }",
         "macro_rules! wrap { ($outer:ident) => { mod $outer { mod sneaky_tests; } }; }",
         "macro_rules! wrap { ($outer:ident) => { mod $outer { mod sneaky; } }; }",
+        "macro_rules! load_smuggled { ($(#[$m:meta])*) => { #[path = \"tests/win_secret.rs\"] $(#[$m])* #[allow(dead_code)] mod secret; }; }",
+        "macro_rules! load_win { ($(#[$m:meta])*) => { #[cfg_attr(windows, path = \"win_secret.rs\")] $(#[$m])* #[allow(dead_code)] mod unix_impl; }; }",
+        "macro_rules! wrap_dir { ($(#[$m:meta])*) => { #[path = \"tests\"] $(#[$m])* #[allow(dead_code)] mod clean_dir { mod secret; } }; }",
     ] {
         let r = scan_source("crates/demo/src/lib.rs", smuggle);
         assert!(!r.violations.is_empty(), "must reject non-#[cfg(test)] skipped-path mod: {smuggle}");

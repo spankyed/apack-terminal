@@ -314,7 +314,6 @@ export class TerminalClient {
         }
         return item.msg
       }
-      if (earlyError !== null) return Promise.reject(earlyError)
       try {
         const immediate = stepOneHandshakeItem()
         if (immediate !== null) {
@@ -326,6 +325,7 @@ export class TerminalClient {
         safeCloseTransport(stream)
         return Promise.reject(e)
       }
+      if (earlyError !== null) return Promise.reject(earlyError)
       return new Promise((resolve, reject) => {
         handshakeWaiter = (item) => {
           try {

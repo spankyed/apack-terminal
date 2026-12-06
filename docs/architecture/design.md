@@ -216,14 +216,14 @@ hang-up cannot spare anything there.
 
 ### Windows ConPTY
 
-Windows sessions run against the bundled Microsoft ConPTY (`windows/conpty/conpty.dll` + `OpenConsole.exe`),
+Windows sessions run against the bundled Microsoft ConPTY (`windows/conpty/<arch>/conpty.dll` + `OpenConsole.exe`),
 copied beside built binaries and test executables by `crates/apack-os/build.rs`. `crates/apack-os/src/conpty_windows.rs`
 owns the spawn: it loads that `conpty.dll` by its full path (never by bare name, and never falling back to the
 inbox ConPTY), opens the pseudoconsole and calls `CreateProcessW` itself, keeping `portable-pty`'s command-line
 quoting, program search and environment. Before it binds, the broker restricts every later DLL load to its own
 directory and System32 (`SetDefaultDllDirectories`) and loads the bundled ConPTY, failing at start, by name, if it
 is missing. `crates/apack-os/src/pty_windows.rs` handles ConPTY-specific quirks
-explicitly: `ClosePseudoConsole` teardown sequencing, input `\r\n` normalization, and bounded drain behavior
+explicitly: `ClosePseudoConsole` teardown sequencing and bounded drain behavior
 without hanging on missing EOF.
 
 ## VT Core, Graphics & Hostile-PTY Security Boundary (`apack-vt-ghostty`)
@@ -389,7 +389,8 @@ through `safe_fs` (`O_NOFOLLOW | O_NONBLOCK` + regular-file verification):
      The decoder and the terminal it builds allocate through the engine's allocator, capped: whatever sizes a
      snapshot declares, its decode holds at most `448 MiB` (what a live session's terminal may hold:
      scrollback, both screens' images, and `64 MiB` more), and one that would hold more fails like any
-     other bad checkpoint. The cap is lifted once the snapshot is decoded.
+     other bad checkpoint. Once the snapshot is decoded, `set_live_caps()` switches the allocator to the
+     live session limits (`512 MiB` total, `112 MiB` per allocation).
 - **Principled overload accounting:** Continuous non-ground escape runs (`DEFAULT_MAX_NON_GROUND_BYTES = 4 MiB`)
   or slow-disk backlogs (`DEFAULT_MAX_BACKLOG_BYTES = 16 MiB`) emit explicit `WalRecord::Gap` records rather
   than silently dropping bytes or stalling PTY ingestion.

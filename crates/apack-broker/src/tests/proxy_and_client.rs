@@ -1168,8 +1168,10 @@ fn pr3_proxy_autostart_retries_held_exit_clean_exit_timeout_stderr_and_stdin_err
     let sentinel = tmp.path().join("pr3-timeout-stay-alive");
     std::fs::write(&sentinel, b"1").unwrap();
     let timeout_budget = if cfg!(windows) { Duration::from_millis(1500) } else { Duration::from_millis(800) };
+    let timeout_spawns = AtomicUsize::new(0);
     let t_started = std::time::Instant::now();
     let err = crate::proxy::connect_or_autostart_with(&sock_timeout, true, timeout_budget, |_| {
+        timeout_spawns.fetch_add(1, Ordering::AcqRel);
         #[cfg(unix)]
         let mut cmd = {
             let mut c = apack_os::transport::DetachedCommand::new("/bin/sh");
@@ -1186,11 +1188,16 @@ fn pr3_proxy_autostart_retries_held_exit_clean_exit_timeout_stderr_and_stdin_err
             let sys = std::env::var_os("SystemRoot")
                 .map_or_else(|| std::path::PathBuf::from(r"C:\Windows"), std::path::PathBuf::from);
             let mut c = apack_os::transport::DetachedCommand::new(sys.join("System32").join("cmd.exe"));
+            // Keep quotes inside the env value rather than `/C` so MSVC `append_quoted` does not
+            // escape them to `\"` (which `cmd.exe /C` does not unescape).
+            let mut quoted_sentinel = std::ffi::OsString::from("\"");
+            quoted_sentinel.push(&sentinel);
+            quoted_sentinel.push("\"");
             c.args([
                 "/C",
-                "echo PR3_TIMEOUT_DIAG 1>&2 & for /L %i in (1,1,5) do @if exist \"%APACK_STAY_ALIVE%\" ping -n 2 127.0.0.1 >nul",
+                "echo PR3_TIMEOUT_DIAG 1>&2 & for /L %i in (1,1,5) do @if exist %APACK_STAY_ALIVE% ping -n 2 127.0.0.1 >nul",
             ]);
-            c.env("APACK_STAY_ALIVE", &sentinel);
+            c.env("APACK_STAY_ALIVE", quoted_sentinel);
             c
         };
         cmd.capture_stderr(true);
@@ -1199,6 +1206,11 @@ fn pr3_proxy_autostart_retries_held_exit_clean_exit_timeout_stderr_and_stdin_err
     .expect_err("timeout without listener must fail");
     let timeout_elapsed = t_started.elapsed();
     let _ = std::fs::remove_file(&sentinel);
+    assert_eq!(
+        timeout_spawns.load(Ordering::Acquire),
+        1,
+        "timeout child must stay alive instead of exiting 0 and respawning"
+    );
     assert!(
         timeout_elapsed < timeout_budget + Duration::from_secs(2),
         "timeout must not block waiting on live child stderr EOF (elapsed {timeout_elapsed:?})"
