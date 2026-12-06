@@ -269,6 +269,7 @@ export class WebGL2AtlasPainter implements Painter {
   private readonly scratch: HTMLCanvasElement
   private readonly scratchCtx: CanvasRenderingContext2D
   private readonly maxImageTexBytes: number
+  private readonly maxTextureSize: number
   private readonly onContextLostCallback: (() => void) | undefined
 
   private font: Font
@@ -352,6 +353,7 @@ export class WebGL2AtlasPainter implements Painter {
     const requested = Number.isFinite(options.atlasSize) ? options.atlasSize! : DEFAULT_ATLAS_SIZE
     const maxTexRaw = Number(gl.getParameter(gl.MAX_TEXTURE_SIZE))
     const maxTex = Number.isFinite(maxTexRaw) && maxTexRaw > 0 ? maxTexRaw : DEFAULT_ATLAS_SIZE
+    this.maxTextureSize = maxTex
     this.atlasSize = Math.max(MIN_ATLAS_SIZE, Math.min(Math.floor(requested), maxTex))
     this.packer = new ShelfPacker(this.atlasSize)
 
@@ -406,6 +408,7 @@ export class WebGL2AtlasPainter implements Painter {
     const ratioChanged = ratio !== this.pixelRatio
     const prevW = this.metrics.cellWidth
     const prevH = this.metrics.cellHeight
+    const prevBaseline = this.metrics.baseline
 
     this.columns = columns
     this.rows = rows
@@ -424,7 +427,12 @@ export class WebGL2AtlasPainter implements Painter {
       this.gl.viewport(0, 0, this.canvas.width, this.canvas.height)
     }
 
-    if (ratioChanged || this.metrics.cellWidth !== prevW || this.metrics.cellHeight !== prevH) {
+    if (
+      ratioChanged
+      || this.metrics.cellWidth !== prevW
+      || this.metrics.cellHeight !== prevH
+      || this.metrics.baseline !== prevBaseline
+    ) {
       this.resetAtlas()
     }
   }
@@ -1052,6 +1060,7 @@ export class WebGL2AtlasPainter implements Painter {
     }
     if (typeof SVGImageElement !== 'undefined' && picture instanceof SVGImageElement) return null
     if (dims.width <= 0 || dims.height <= 0) return null
+    if (dims.width > this.maxTextureSize || dims.height > this.maxTextureSize) return null
 
     // Reclaim any closed or GC'd image textures before allocating/evicting live GPU textures.
     this.sweepDeadImageTextures()

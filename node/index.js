@@ -59,13 +59,25 @@ function brokerBinaryPath() {
  * since the Windows broker requires its bundled ConPTY (`conpty.dll` and `OpenConsole.exe`) beside the
  * executable and refuses to start without it.
  */
+function isSafePackageFile(directory, file) {
+  if (typeof file !== 'string' || file.length === 0 || path.isAbsolute(file)) return false;
+  const root = path.resolve(directory);
+  const full = path.resolve(root, file);
+  if (!full.startsWith(root + path.sep)) return false;
+  try {
+    return fs.statSync(full).isFile();
+  } catch {
+    return false;
+  }
+}
+
 function brokerBinary() {
   const found = installed();
   if (found === undefined) return undefined;
   const fallback = process.platform === 'win32' ? [BINARY_NAME, 'conpty.dll', 'OpenConsole.exe'] : [BINARY_NAME];
   const files = Array.isArray(found.manifest.files) ? found.manifest.files : fallback;
   if (!files.includes(BINARY_NAME)) return undefined;
-  return files.every((file) => fs.existsSync(path.join(found.directory, file)))
+  return files.every((file) => isSafePackageFile(found.directory, file))
     ? path.join(found.directory, BINARY_NAME)
     : undefined;
 }

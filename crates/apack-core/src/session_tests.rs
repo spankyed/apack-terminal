@@ -4193,9 +4193,9 @@ fn rows_reply_says_truncated_exactly_when_the_broker_stopped_short() {
     // The engine stopped for the byte budget with rows left: truncated.
     assert_eq!(reply_to(Some((small, true))), (3, true));
     // The session's own frame-budget cut, for an engine that ignored `max_bytes`: truncated.
-    let third = apack_proto::MAX_FRAME_PAYLOAD / 3;
-    let big: Vec<PackedRow> = (0..3).map(|l| row(l, "y".repeat(third))).collect();
-    assert_eq!(reply_to(Some((big, false))), (2, true));
+    let big: Vec<PackedRow> = (0..145u64).map(|l| row(l, "y".repeat(60_000))).collect();
+    let (kept, truncated) = reply_to(Some((big, false)));
+    assert!(kept > 0 && kept < 145 && truncated, "expected budget cut, got ({kept}, {truncated})");
 }
 
 #[test]

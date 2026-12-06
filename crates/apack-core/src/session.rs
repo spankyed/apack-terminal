@@ -2662,15 +2662,51 @@ pub(crate) fn estimate_packed_row_bytes(row: &PackedRow) -> usize {
     w.as_slice().len()
 }
 
+/// Progressively strips optional metadata (`pieces`, `links`, `styles`/`runs`, then UTF-8 text)
+/// from a single oversized [`PackedRow`] so it encodes within `max_row_bytes` without ever dropping
+/// row 0 and producing an empty `full_sync: true, rows: []` viewport wipe.
+pub(crate) fn degrade_packed_row_to_budget(row: &mut PackedRow, max_row_bytes: usize) {
+    if estimate_packed_row_bytes(row) <= max_row_bytes {
+        return;
+    }
+    row.pieces.clear();
+    row.flags &= !PackedRow::FLAG_HAS_PLACEHOLDER;
+    if estimate_packed_row_bytes(row) <= max_row_bytes {
+        return;
+    }
+    row.links.clear();
+    for run in &mut row.runs {
+        run.link_idx = 0;
+    }
+    if estimate_packed_row_bytes(row) <= max_row_bytes {
+        return;
+    }
+    row.styles.clear();
+    row.runs.clear();
+    row.flags &= !PackedRow::FLAG_HAS_BLINK;
+    let overflow = estimate_packed_row_bytes(row).saturating_sub(max_row_bytes);
+    let keep = row.text.len().saturating_sub(overflow);
+    row.text.truncate(row.text.floor_char_boundary(keep));
+}
+
 pub(crate) fn budget_frame_rows(rows: &mut Vec<PackedRow>, first_active_line: u64, max_rows_bytes: usize) -> Vec<u16> {
+    if let Some(first) = rows.first_mut() {
+        degrade_packed_row_to_budget(first, max_rows_bytes.saturating_sub(32));
+    }
     let mut used_bytes = 32usize;
+    let mut used_links = 0usize;
     let mut keep_count = 0usize;
     for row in rows.iter() {
         let row_bytes = estimate_packed_row_bytes(row);
-        if keep_count > 0 && used_bytes.saturating_add(row_bytes) > max_rows_bytes {
+        let row_links = row.links.len();
+        if keep_count > 0
+            && (used_bytes.saturating_add(row_bytes) > max_rows_bytes
+                || used_links.saturating_add(row_links) > apack_proto::MAX_TOTAL_PACKED_LINKS)
+        {
             break;
         }
         used_bytes = used_bytes.saturating_add(row_bytes);
+        used_links = used_links.saturating_add(row_links);
         keep_count += 1;
     }
     let deferred: Vec<u16> = rows[keep_count..]
@@ -2684,14 +2720,23 @@ pub(crate) fn budget_frame_rows(rows: &mut Vec<PackedRow>, first_active_line: u6
 /// Keeps the longest prefix of `rows` that fits `max_rows_bytes` (always at least one row),
 /// answering whether any row was dropped.
 pub(crate) fn truncate_rows_to_budget(rows: &mut Vec<PackedRow>, max_rows_bytes: usize) -> bool {
+    if let Some(first) = rows.first_mut() {
+        degrade_packed_row_to_budget(first, max_rows_bytes.saturating_sub(32));
+    }
     let mut used_bytes = 32usize;
+    let mut used_links = 0usize;
     let mut keep_count = 0usize;
     for row in rows.iter() {
         let row_bytes = estimate_packed_row_bytes(row);
-        if keep_count > 0 && used_bytes.saturating_add(row_bytes) > max_rows_bytes {
+        let row_links = row.links.len();
+        if keep_count > 0
+            && (used_bytes.saturating_add(row_bytes) > max_rows_bytes
+                || used_links.saturating_add(row_links) > apack_proto::MAX_TOTAL_PACKED_LINKS)
+        {
             break;
         }
         used_bytes = used_bytes.saturating_add(row_bytes);
+        used_links = used_links.saturating_add(row_links);
         keep_count += 1;
     }
     let cut = keep_count < rows.len();

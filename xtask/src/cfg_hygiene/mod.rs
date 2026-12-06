@@ -3118,6 +3118,14 @@ impl<'a> HygieneVisitor<'a> {
                     }
 
                     if outer_kind == CfgKind::WindowsOnly && !self.file_is_windows_only {
+                        if unit_slice.is_empty() {
+                            self.push_violation(
+                                line,
+                                "dangling Windows-only attribute with no target unit outside .cargo/windows-only",
+                            );
+                            i = item_end;
+                            continue;
+                        }
                         if contains_opaque_metavariable(unit_slice) {
                             self.push_violation(
                                 line,
@@ -3243,6 +3251,19 @@ impl<'a> HygieneVisitor<'a> {
                     RawModShape::NotMod => {}
                 }
             }
+            if !self.file_is_windows_only
+                && possible_on_win_prod(&self.active_clauses)
+                && let TokenTree::Ident(id) = &tts[i]
+                && ident_unraw_str(id) == "include"
+                && let Some(TokenTree::Punct(bang)) = tts.get(i + 1)
+                && bang.as_char() == '!'
+                && matches!(tts.get(i + 2), Some(TokenTree::Group(_)))
+            {
+                self.push_violation(
+                    id.span().start().line,
+                    "production `include!` macro outside .cargo/windows-only (cannot be statically cfg-verified)",
+                );
+            }
             if !in_generic_params && let Some((lt_idx, gt_idx)) = try_match_generic_params_span(tts, i) {
                 self.scan_token_slice_for_cfg_inner(&tts[lt_idx + 1..gt_idx], true);
                 i = gt_idx + 1;
@@ -3269,6 +3290,12 @@ impl<'ast> Visit<'ast> for HygieneVisitor<'_> {
     }
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        if !self.file_is_windows_only && is_include_macro(mac) && possible_on_win_prod(&self.active_clauses) {
+            self.push_violation(
+                mac.path.span().start().line,
+                "production `include!` macro outside .cargo/windows-only (cannot be statically cfg-verified)",
+            );
+        }
         self.scan_macro_tokens_for_cfg(mac.tokens.clone());
         visit::visit_macro(self, mac);
     }
@@ -3374,6 +3401,13 @@ impl<'ast> Visit<'ast> for HygieneVisitor<'_> {
                 }
             }
             Item::Macro(m) => {
+                if !self.file_is_windows_only && is_include_macro(&m.mac) && possible_on_win_prod(&self.active_clauses)
+                {
+                    self.push_violation(
+                        m.mac.path.span().start().line,
+                        "production `include!` macro outside .cargo/windows-only (cannot be statically cfg-verified)",
+                    );
+                }
                 self.scan_macro_tokens_for_cfg(m.mac.tokens.clone());
             }
             _ => visit::visit_item(self, item),

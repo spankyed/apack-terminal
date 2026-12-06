@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use portable_pty::{Child, ChildKiller, CommandBuilder, ExitStatus, MasterPty, PtySize};
-use windows_sys::Win32::Foundation::{HANDLE, HMODULE, INVALID_HANDLE_VALUE, S_OK, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{FreeLibrary, HANDLE, HMODULE, INVALID_HANDLE_VALUE, S_OK, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Console::{COORD, HPCON};
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
@@ -114,8 +114,16 @@ fn load_conpty_from(path: &Path) -> Result<ConPtyApi, String> {
     if module.is_null() {
         return Err(format!("loading {}: {}", path.display(), io::Error::last_os_error()));
     }
+    struct ModuleGuard(HMODULE);
+    impl Drop for ModuleGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` was returned by `LoadLibraryExW` above and is freed once on error.
+            unsafe { FreeLibrary(self.0) };
+        }
+    }
+    let guard = ModuleGuard(module);
     let resolve = |name: &'static [u8]| {
-        // SAFETY: `module` is a loaded module that is never freed, and `name` is a NUL-terminated
+        // SAFETY: `module` is a live loaded module guarded until return, and `name` is a NUL-terminated
         // ASCII export name.
         unsafe { GetProcAddress(module, name.as_ptr()) }.ok_or_else(|| {
             format!("{} does not export {}", path.display(), String::from_utf8_lossy(&name[..name.len() - 1]))
@@ -124,6 +132,8 @@ fn load_conpty_from(path: &Path) -> Result<ConPtyApi, String> {
     let create = resolve(b"CreatePseudoConsole\0")?;
     let resize = resolve(b"ResizePseudoConsole\0")?;
     let close = resolve(b"ClosePseudoConsole\0")?;
+    // All three symbols resolved; keep the DLL loaded for the lifetime of the process.
+    std::mem::forget(guard);
     // SAFETY: each pointer is the export of that name, whose signature is documented
     // (<https://learn.microsoft.com/en-us/windows/console/createpseudoconsole>, `resizepseudoconsole`,
     // `closepseudoconsole`): `HRESULT(COORD, HANDLE, HANDLE, DWORD, HPCON*)`, `HRESULT(HPCON, COORD)`

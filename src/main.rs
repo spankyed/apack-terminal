@@ -13,7 +13,16 @@ use apack_os::transport::{HELD_EXIT, START_GRACE_ENV, prepare_detached_daemon, t
 use apack_proto::PROTOCOL_VERSION;
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args = Vec::new();
+    for raw in std::env::args_os().skip(1) {
+        match raw.into_string() {
+            Ok(s) => args.push(s),
+            Err(bad) => {
+                eprintln!("apack-terminal: invalid non-UTF-8 CLI argument: {}", bad.to_string_lossy());
+                return ExitCode::from(2);
+            }
+        }
+    }
     let cmd = match parse_cli(&args) {
         Ok(c) => c,
         Err(msg) => {

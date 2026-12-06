@@ -562,6 +562,8 @@ impl GhosttyEngine {
         // SAFETY: decode all remaining history/image records while both `decoder` and `new_handle` are live.
         let mut finished = false;
         let mut decode_err: Option<GhosttyError> = None;
+        let base_imgs = [primary_imgs, alt_imgs];
+        let mut extra_frames = [0u32; 2];
         for _ in 0..=snapshot.len() {
             // SAFETY: `decoder` and the `new_handle` it restores into are both live until the free below.
             let next_res = unsafe { sys::ghostty_snapshot_decoder_next(decoder) };
@@ -572,6 +574,48 @@ impl GhosttyEngine {
             if next_res != sys::Result::SUCCESS {
                 decode_err = Some(GhosttyError { call: "ghostty_snapshot_decoder_next", code: next_res });
                 break;
+            }
+            let mut kind: sys::SnapshotDecoderProgressKind::Type = 0;
+            // SAFETY: `decoder` just returned `SUCCESS`; `kind` is initialized to `0` (`HEADER`)
+            // and is a valid out-pointer for `PROGRESS_KIND`.
+            let _ = unsafe {
+                sys::ghostty_snapshot_decoder_get(
+                    decoder,
+                    sys::SnapshotDecoderData::PROGRESS_KIND,
+                    (&raw mut kind).cast(),
+                )
+            };
+            if kind == sys::SnapshotDecoderProgressKind::IMAGE {
+                let mut frame: u32 = 0;
+                let mut screen: sys::TerminalScreen::Type = 0;
+                // SAFETY: `PROGRESS_KIND == IMAGE` guarantees `PROGRESS_IMAGE_FRAME` and `PROGRESS_SCREEN` are valid.
+                let (frame_res, scr_res) = unsafe {
+                    (
+                        sys::ghostty_snapshot_decoder_get(
+                            decoder,
+                            sys::SnapshotDecoderData::PROGRESS_IMAGE_FRAME,
+                            (&raw mut frame).cast(),
+                        ),
+                        sys::ghostty_snapshot_decoder_get(
+                            decoder,
+                            sys::SnapshotDecoderData::PROGRESS_SCREEN,
+                            (&raw mut screen).cast(),
+                        ),
+                    )
+                };
+                if frame_res == sys::Result::SUCCESS && scr_res == sys::Result::SUCCESS && frame >= 2 {
+                    let idx = usize::from(screen == sys::TerminalScreen::ALTERNATE);
+                    extra_frames[idx] = extra_frames[idx].saturating_add(1);
+                    if usize::try_from(base_imgs[idx].saturating_add(extra_frames[idx])).unwrap_or(usize::MAX)
+                        > max_restored
+                    {
+                        decode_err = Some(GhosttyError {
+                            call: "restore_snapshot(kitty_image_frames)",
+                            code: sys::Result::INVALID_VALUE,
+                        });
+                        break;
+                    }
+                }
             }
         }
         // SAFETY: decoder is no longer needed once all records are decoded or failed.
@@ -617,7 +661,13 @@ impl GhosttyEngine {
             crate::input::set_mode(new_handle, super::SYNC_OUTPUT_MODE, true);
         }
 
-        Ok((new_handle, new_mark, new_size, trailer, [primary_imgs, alt_imgs]))
+        Ok((
+            new_handle,
+            new_mark,
+            new_size,
+            trailer,
+            [primary_imgs.saturating_add(extra_frames[0]), alt_imgs.saturating_add(extra_frames[1])],
+        ))
     }
 
     pub(super) fn configure_handle(&self, handle: sys::Terminal, preserve_blink: bool) -> Result<(), GhosttyError> {

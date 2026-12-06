@@ -142,6 +142,8 @@ fn render_constants_ts() -> String {
     writeln!(out, "export const MAX_PACKED_RUNS = {}", apack_proto::MAX_PACKED_RUNS).unwrap();
     writeln!(out, "export const MAX_PACKED_STYLES = {}", apack_proto::MAX_PACKED_STYLES).unwrap();
     writeln!(out, "export const MAX_PACKED_LINKS = {}", apack_proto::MAX_PACKED_LINKS).unwrap();
+    writeln!(out, "export const MAX_PACKED_ROW_LINK_BYTES = {}", apack_proto::MAX_PACKED_ROW_LINK_BYTES).unwrap();
+    writeln!(out, "export const MAX_TOTAL_PACKED_LINKS = {}", apack_proto::MAX_TOTAL_PACKED_LINKS).unwrap();
     writeln!(out, "export const MAX_PACKED_PIECES = {}", apack_proto::MAX_PACKED_PIECES).unwrap();
     writeln!(out, "export const MAX_WAIT_STATUSES = {}", apack_proto::MAX_WAIT_STATUSES).unwrap();
     writeln!(out, "export const MAX_EXIT_SURVIVORS = {}", apack_proto::MAX_EXIT_SURVIVORS).unwrap();
@@ -250,6 +252,7 @@ enum FieldCodec {
     VecBounded { max_expr: &'static str, label: &'static str, item: Box<FieldCodec> },
     EnvPairs { max_expr: &'static str, label: &'static str },
     PaletteEntries { max_expr: &'static str, label: &'static str },
+    PackedRows { max_expr: &'static str, label: &'static str },
     Custom { ts_type: &'static str, encode_fn: &'static str, decode_fn: &'static str },
     Tuple2VarU32,
     Tuple4VarU32,
@@ -274,6 +277,7 @@ impl FieldCodec {
             Self::VecBounded { item, .. } => format!("readonly {}[]", item.ts_type()),
             Self::EnvPairs { .. } => "ReadonlyArray<readonly [string, string]>".to_owned(),
             Self::PaletteEntries { .. } => "ReadonlyArray<{ readonly index: number; readonly rgb: Rgb24 }>".to_owned(),
+            Self::PackedRows { .. } => "readonly PackedRow[]".to_owned(),
             Self::Custom { ts_type, .. } => (*ts_type).to_owned(),
             Self::Tuple2VarU32 | Self::Tuple2U16 => "readonly [number, number]".to_owned(),
             Self::Tuple4VarU32 => "readonly [number, number, number, number]".to_owned(),
@@ -292,7 +296,8 @@ impl FieldCodec {
             Self::BytesCopyBounded(max_expr, label)
             | Self::VecBounded { max_expr, label, .. }
             | Self::EnvPairs { max_expr, label }
-            | Self::PaletteEntries { max_expr, label } => {
+            | Self::PaletteEntries { max_expr, label }
+            | Self::PackedRows { max_expr, label } => {
                 writeln!(
                     out,
                     "{indent}if ({expr}.length > {max_expr}) throw new WireError('LimitExceeded', 'wire limit exceeded: {label}')"
@@ -365,6 +370,9 @@ impl FieldCodec {
                 )
                 .unwrap();
             }
+            Self::PackedRows { .. } => {
+                writeln!(out, "{indent}encodePackedRows({w}, {expr})").unwrap();
+            }
             Self::Custom { encode_fn, .. } => writeln!(out, "{indent}{encode_fn}({w}, {expr})").unwrap(),
             Self::Tuple2VarU32 => {
                 writeln!(out, "{indent}{w}.varU32({expr}[0])").unwrap();
@@ -411,6 +419,9 @@ impl FieldCodec {
             Self::PaletteEntries { max_expr, label } => {
                 format!("{r}.vecBounded({max_expr}, '{label}', (rd) => ({{ index: rd.u8(), rgb: decodeRgb24(rd) }}))")
             }
+            Self::PackedRows { max_expr, label } => {
+                format!("decodePackedRows({r}, {max_expr}, '{label}')")
+            }
             Self::Custom { decode_fn, .. } => format!("{decode_fn}({r})"),
             Self::Tuple2VarU32 => format!("[{r}.varU32(), {r}.varU32()] as const"),
             Self::Tuple4VarU32 => format!("[{r}.varU32(), {r}.varU32(), {r}.varU32(), {r}.varU32()] as const"),
@@ -444,6 +455,12 @@ impl FieldCodec {
             Self::VecBounded { max_expr, item, .. } => {
                 consts.insert(*max_expr);
                 item.collect_refs(types_vals, types_only, consts);
+            }
+            Self::PackedRows { max_expr, .. } => {
+                consts.insert(*max_expr);
+                types_vals.insert("encodePackedRows");
+                types_vals.insert("decodePackedRows");
+                types_only.insert("PackedRow");
             }
             Self::Custom { ts_type, encode_fn, decode_fn } => {
                 types_vals.insert(*encode_fn);
@@ -1276,9 +1293,14 @@ export function encodePackedRow(w: WireWriter, row: PackedRow): void {
     if (row.links.length > 0 && row.links[0] !== '') {
       throw new WireError('InvalidValue', 'links[0] must be empty')
     }
+    let totalLinkBytes = 0
     for (let i = 1; i < row.links.length; i += 1) {
       if (row.links[i] === '') {
         throw new WireError('InvalidValue', 'non-zero link entry must be non-empty')
+      }
+      totalLinkBytes += encodeUtf8(row.links[i]!).length
+      if (totalLinkBytes > MAX_PACKED_ROW_LINK_BYTES) {
+        throw new WireError('LimitExceeded', 'wire limit exceeded: packed row links')
       }
     }
     const pieces = row.pieces ?? []
@@ -1366,6 +1388,26 @@ export function encodePackedRow(w: WireWriter, row: PackedRow): void {
 }
 
 export function decodePackedRow(r: WireReader): PackedRow {
+  return decodePackedRowWithBudget(r, { remainingLinks: MAX_PACKED_LINKS })
+}
+
+export function encodePackedRows(w: WireWriter, rows: readonly PackedRow[]): void {
+  let totalLinks = 0
+  for (let i = 0; i < rows.length; i += 1) {
+    totalLinks += rows[i]!.links.length
+    if (totalLinks > MAX_TOTAL_PACKED_LINKS) {
+      throw new WireError('LimitExceeded', 'wire limit exceeded: total packed links')
+    }
+  }
+  w.slice(rows, encodePackedRow)
+}
+
+export function decodePackedRows(r: WireReader, maxRows: number, label: string): PackedRow[] {
+  const budget = { remainingLinks: MAX_TOTAL_PACKED_LINKS }
+  return r.vecBounded(maxRows, label, (rd) => decodePackedRowWithBudget(rd, budget))
+}
+
+function decodePackedRowWithBudget(r: WireReader, budget: { remainingLinks: number }): PackedRow {
   const line = r.varU64()
   const flags = r.u8()
   if (flags > RowFlag.ALL_MASK) throw new WireError('InvalidValue', 'unknown PackedRow flag bits')
@@ -1444,14 +1486,32 @@ export function decodePackedRow(r: WireReader): PackedRow {
     styles[base + 3] = sf
   }
 
-  const links = r.vecBounded(MAX_PACKED_LINKS, 'packed links', (rd) => rd.str())
-  if (links.length > 0 && links[0] !== '') {
-    throw new WireError('InvalidValue', 'links[0] must be empty')
+  const linkCount = r.varU32()
+  if (linkCount > MAX_PACKED_LINKS) {
+    throw new WireError('LimitExceeded', 'wire limit exceeded: packed links')
   }
-  for (let i = 1; i < links.length; i += 1) {
-    if (links[i] === '') {
+  if (linkCount > budget.remainingLinks) {
+    throw new WireError('LimitExceeded', 'wire limit exceeded: total packed links')
+  }
+  budget.remainingLinks -= linkCount
+  if (linkCount > r.remaining) {
+    throw new WireError('UnexpectedEof', 'truncated packed links')
+  }
+  const links: string[] = new Array(linkCount)
+  let totalLinkBytes = 0
+  for (let i = 0; i < linkCount; i += 1) {
+    const remainingBytes = MAX_PACKED_ROW_LINK_BYTES - totalLinkBytes
+    const linkBytes = r.bytesBounded(remainingBytes, 'packed row links')
+    const link = decodeUtf8Strict(linkBytes)
+    if (i === 0) {
+      if (link !== '') {
+        throw new WireError('InvalidValue', 'links[0] must be empty')
+      }
+    } else if (link === '') {
       throw new WireError('InvalidValue', 'non-zero link entry must be non-empty')
     }
+    totalLinkBytes += linkBytes.length
+    links[i] = link
   }
 
   const pieces = r.vecBounded(MAX_PACKED_PIECES, 'image pieces', decodeImagePiece)
@@ -1750,12 +1810,14 @@ import {
   MAX_LEASE_GRACE_MS,
   MAX_PACKED_LINKS,
   MAX_PACKED_PIECES,
+  MAX_PACKED_ROW_LINK_BYTES,
   MAX_PACKED_ROW_TEXT_BYTES,
   MAX_PACKED_RUNS,
   MAX_PACKED_STYLES,
   MAX_PALETTE_OVERRIDES,
   MAX_PROGRESS_PERCENT,
   MAX_SEARCH_NEEDLE_BYTES,
+  MAX_TOTAL_PACKED_LINKS,
   MAX_WAIT_STATUSES,
 } from './constants.ts'
 import {
@@ -1960,18 +2022,7 @@ fn message_structs() -> Vec<StructSchema> {
                         decode_fn: "decodePaletteOverrides",
                     })),
                 ),
-                f(
-                    "rows",
-                    FieldCodec::VecBounded {
-                        max_expr: "MAX_ROWS_PER_FETCH",
-                        label: "frame rows",
-                        item: Box::new(FieldCodec::Custom {
-                            ts_type: "PackedRow",
-                            encode_fn: "encodePackedRow",
-                            decode_fn: "decodePackedRow",
-                        }),
-                    },
-                ),
+                f("rows", FieldCodec::PackedRows { max_expr: "MAX_ROWS_PER_FETCH", label: "frame rows" }),
                 f("imagesGen", FieldCodec::VarU64),
                 f("fullSync", FieldCodec::Bool),
             ],
@@ -2435,18 +2486,7 @@ fn broker_msg_variants() -> Vec<MsgVariant> {
             tag: msg_type::ROWS,
             fields: vec![
                 f("epoch", FieldCodec::VarU64),
-                f(
-                    "rows",
-                    FieldCodec::VecBounded {
-                        max_expr: "MAX_ROWS_PER_FETCH",
-                        label: "rows reply",
-                        item: Box::new(FieldCodec::Custom {
-                            ts_type: "PackedRow",
-                            encode_fn: "encodePackedRow",
-                            decode_fn: "decodePackedRow",
-                        }),
-                    },
-                ),
+                f("rows", FieldCodec::PackedRows { max_expr: "MAX_ROWS_PER_FETCH", label: "rows reply" }),
                 f("truncated", FieldCodec::Bool),
             ],
         },

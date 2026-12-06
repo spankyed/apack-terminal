@@ -140,6 +140,11 @@ impl FrameDecoder {
         self.max_payload_len
     }
 
+    /// Updates the maximum frame payload size accepted by this decoder (clamped to [`MAX_FRAME_PAYLOAD`]).
+    pub fn set_max_payload(&mut self, max_payload_len: usize) {
+        self.max_payload_len = max_payload_len.min(MAX_FRAME_PAYLOAD);
+    }
+
     /// Feeds bytes from `input` into the decoder, returning either:
     /// - `Ok((consumed, Some(frame)))`: a complete frame (or `Fin`) was decoded after consuming `consumed` bytes.
     /// - `Ok((consumed, None))`: all of `input` was consumed and more bytes are needed.

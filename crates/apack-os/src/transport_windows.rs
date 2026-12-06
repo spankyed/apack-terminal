@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 use interprocess::local_socket::Stream;
 use widestring::U16CString;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, ERROR_SEM_TIMEOUT, GENERIC_READ, GENERIC_WRITE, HANDLE,
-    HANDLE_FLAG_INHERIT, HLOCAL, INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, ERROR_SEM_TIMEOUT, GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT,
+    HLOCAL, INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT};
 use windows_sys::Win32::Security::{OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES};
@@ -29,8 +29,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
 };
 use windows_sys::Win32::System::Console::{
-    CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT, GetConsoleCP, GetStdHandle, STD_ERROR_HANDLE,
-    STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler, SetStdHandle,
+    CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT, GetConsoleCP, SetConsoleCtrlHandler,
 };
 use windows_sys::Win32::System::IO::CancelIoEx;
 use windows_sys::Win32::System::Pipes::{CreatePipe, DisconnectNamedPipe, WaitNamedPipeW};
@@ -318,7 +317,25 @@ fn build_detached_env_block(spec: &crate::transport::DetachedCommand) -> io::Res
 /// (<https://learn.microsoft.com/en-us/windows/win32/procthread/process-creation-flags>), and
 /// `CreateProcess` refuses with `ERROR_ACCESS_DENIED` when it does not. Then the broker is started as
 /// before, inside the job.
+/// Rejects `.bat` / `.cmd` scripts (including Windows trailing-dot/space variants and ill-formed
+/// UTF-16 filenames containing unpaired surrogates) before `CreateProcessW` can implicitly route
+/// them through `cmd.exe` (CVE-2024-24576 / BatBadBut).
+fn is_batch_script_path(path: &std::path::Path) -> bool {
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    let lossy = name.to_string_lossy();
+    let trimmed = lossy.trim_end_matches(['.', ' ']);
+    trimmed.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"))
+}
+
 pub fn spawn_detached(spec: &crate::transport::DetachedCommand) -> io::Result<DetachedChild> {
+    if is_batch_script_path(&spec.program) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to spawn Windows batch script (.bat/.cmd) via CreateProcessW",
+        ));
+    }
     let program = spec.program.as_os_str();
     let application = wide_os_no_nul(program)?;
     let mut base_cmd_line = Vec::<u16>::new();
@@ -414,13 +431,18 @@ pub fn spawn_detached(spec: &crate::transport::DetachedCommand) -> io::Result<De
     Ok(DetachedChild(DetachedInner::Direct { process, stderr: stderr_read.map(std::fs::File::from), status: None }))
 }
 
-fn should_close_old_stderr(old: HANDLE, stdin: HANDLE, stdout: HANDLE, new_handle: HANDLE) -> bool {
-    !old.is_null() && old != INVALID_HANDLE_VALUE && old != stdin && old != stdout && old != new_handle
+// SAFETY: `_open_osfhandle`, `_dup2`, and `_close` are standard Microsoft UCRT C runtime symbols
+// linked into every Windows target binary.
+unsafe extern "C" {
+    fn _open_osfhandle(osfhandle: isize, flags: i32) -> i32;
+    fn _dup2(fd1: i32, fd2: i32) -> i32;
+    fn _close(fd: i32) -> i32;
 }
 
-/// Redirects `STD_ERROR_HANDLE` to `NUL` and closes the inherited startup stderr pipe write handle
-/// once a detached background broker (`--detached`) has finished binding, so the proxy's stderr
-/// collector sees EOF cleanly and post-bind `eprintln!` calls cannot panic with `ERROR_BROKEN_PIPE`.
+/// Redirects CRT `fd 2` and Win32 `STD_ERROR_HANDLE` atomically to `NUL` via UCRT `_dup2` once a
+/// detached background broker (`--detached`) has finished binding, closing the inherited startup
+/// stderr pipe write handle cleanly through UCRT (never behind `_pioinfo`'s back) so the proxy's
+/// stderr collector sees EOF and post-bind `eprintln!` calls cannot panic with `ERROR_BROKEN_PIPE`.
 pub fn prepare_detached_daemon(redirect_stderr: bool) {
     if !redirect_stderr {
         return;
@@ -431,19 +453,17 @@ pub fn prepare_detached_daemon(redirect_stderr: bool) {
     }
     if let Ok(nul) = std::fs::OpenOptions::new().write(true).open("NUL") {
         use std::os::windows::io::IntoRawHandle;
-        // SAFETY: `GetStdHandle` fetches the inherited std handles; `SetStdHandle` installs `nul`'s
-        // handle as process stderr before transferring ownership via `into_raw_handle()`, and we
-        // only close `old` when it is valid and not shared with stdin/stdout/new_handle.
+        let raw = nul.as_raw_handle() as isize;
+        // SAFETY: `raw` is a freshly opened writable `NUL` handle; on success (non-negative fd),
+        // UCRT takes sole ownership of `raw` (so `into_raw_handle()` prevents double-close),
+        // `_dup2(nul_fd, 2)` atomically replaces CRT `fd 2` and `STD_ERROR_HANDLE`, and
+        // `_close(nul_fd)` releases the temporary descriptor.
         unsafe {
-            let old = GetStdHandle(STD_ERROR_HANDLE);
-            let stdin = GetStdHandle(STD_INPUT_HANDLE);
-            let stdout = GetStdHandle(STD_OUTPUT_HANDLE);
-            let new_handle = nul.as_raw_handle() as HANDLE;
-            if SetStdHandle(STD_ERROR_HANDLE, new_handle) != 0 {
+            if let Ok(fd) = u32::try_from(_open_osfhandle(raw, 0)) {
+                let nul_fd = fd as i32;
                 let _ = nul.into_raw_handle();
-                if should_close_old_stderr(old, stdin, stdout, new_handle) {
-                    CloseHandle(old);
-                }
+                let _ = _dup2(nul_fd, 2);
+                let _ = _close(nul_fd);
             }
         }
     }
@@ -512,7 +532,15 @@ pub fn map_bind_error(socket: &str, err: io::Error) -> crate::OsError {
 /// Returns `true` iff `path` is a strictly local Windows named pipe (`\\.\pipe\<name>`) with a
 /// non-empty single-segment name (no remote UNC host, no `..`/`.`/trailing dots or spaces stripped
 /// by Win32 `\\.\` normalization, no alternate slashes, and no NUL).
-fn is_local_pipe_path(path: &str) -> bool {
+/// Rejects any Windows pipe path that does not target a local pipe under `\\.\pipe\`.
+pub(crate) fn validate_local_pipe_path(path: &str) -> Result<(), crate::OsError> {
+    if !is_local_pipe_path(path) {
+        return Err(crate::OsError::UnsafePath(format!("refusing non-local Windows pipe path {path:?}")));
+    }
+    Ok(())
+}
+
+pub(crate) fn is_local_pipe_path(path: &str) -> bool {
     const PREFIX: &str = r"\\.\pipe\";
     if path.len() <= PREFIX.len() || !path.as_bytes()[..PREFIX.len()].eq_ignore_ascii_case(PREFIX.as_bytes()) {
         return false;
@@ -1078,7 +1106,7 @@ mod tests {
     /// Impersonates the client of `pipe` on this thread just long enough to read the impersonation
     /// level its token carries, and reverts. `Err` holds the Win32 error of the step that failed.
     fn client_impersonation_level(pipe: &impl AsHandle) -> Result<i32, u32> {
-        use windows_sys::Win32::Foundation::GetLastError;
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
         use windows_sys::Win32::Security::{GetTokenInformation, RevertToSelf, TOKEN_QUERY, TokenImpersonationLevel};
         use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
         use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
@@ -1518,16 +1546,16 @@ mod tests {
             let _ = std::io::stdin().read_to_end(&mut sink);
             return;
         }
-        let h1 = 4usize as HANDLE;
-        let h2 = 8usize as HANDLE;
-        let h3 = 12usize as HANDLE;
-        let h4 = 16usize as HANDLE;
-        assert!(!should_close_old_stderr(std::ptr::null_mut(), h2, h3, h4));
-        assert!(!should_close_old_stderr(INVALID_HANDLE_VALUE, h2, h3, h4));
-        assert!(!should_close_old_stderr(h1, h1, h3, h4));
-        assert!(!should_close_old_stderr(h1, h2, h1, h4));
-        assert!(!should_close_old_stderr(h1, h2, h3, h1));
-        assert!(should_close_old_stderr(h1, h2, h3, h4));
+        for bad in ["foo.bat", "foo.CMD", "C:\\tmp\\evil.bat.", "C:\\tmp\\evil.cmd. ", "a\\b.BaT "] {
+            assert!(is_batch_script_path(std::path::Path::new(bad)), "must reject batch script {bad:?}");
+        }
+        for ok in ["C:\\Windows\\System32\\cmd.exe", "C:\\tmp\\apack.exe", "C:\\tmp\\noext", "C:\\tmp\\a.bat.exe"] {
+            assert!(!is_batch_script_path(std::path::Path::new(ok)), "must allow non-batch {ok:?}");
+        }
+        assert!(matches!(
+            crate::transport::bind_local_listener(r"\\evil\pipe\apack"),
+            Err(crate::OsError::UnsafePath(_))
+        ));
 
         let exe = std::env::current_exe().expect("current_exe");
         let mut cmd = std::process::Command::new(exe);
@@ -1673,6 +1701,25 @@ mod tests {
             let s2 = OsString::from_wide(&[u16::from(b'a'), 0xD801]);
             assert_eq!(uppercase_utf16_key(&s1), vec![u16::from(b'A'), 0xD800]);
             assert_ne!(uppercase_utf16_key(&s1), uppercase_utf16_key(&s2));
+
+            // BatBadBut guard: `.bat`/`.cmd` (including trailing dots/spaces and unpaired UTF-16
+            // surrogates in the stem) must be rejected before `CreateProcessW`.
+            assert!(is_batch_script_path(std::path::Path::new(r"C:\tmp\run.bat")));
+            assert!(is_batch_script_path(std::path::Path::new(r"C:\tmp\run.CMD.. ")));
+            assert!(!is_batch_script_path(std::path::Path::new(r"C:\tmp\apack-terminal.exe")));
+            let ill_bat = std::path::PathBuf::from(OsString::from_wide(&[
+                u16::from(b'C'),
+                u16::from(b':'),
+                u16::from(b'\\'),
+                0xD800,
+                u16::from(b'.'),
+                u16::from(b'b'),
+                u16::from(b'a'),
+                u16::from(b't'),
+            ]));
+            assert!(is_batch_script_path(&ill_bat));
+            let err = spawn_detached(&DetachedCommand::new(&ill_bat)).err().expect("batch script must be rejected");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         }
 
         let plain_cmd = DetachedCommand::new(sys32("cmd.exe"));

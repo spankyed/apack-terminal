@@ -673,6 +673,7 @@ struct SafetyCollector<'a> {
     unit_stack: Vec<UnitFrame>,
     seen_sites: HashSet<(usize, usize)>,
     sites: Vec<UnsafeSite>,
+    include_lines: Vec<usize>,
 }
 
 impl<'a> SafetyCollector<'a> {
@@ -697,6 +698,7 @@ impl<'a> SafetyCollector<'a> {
             unit_stack: Vec::new(),
             seen_sites: HashSet::new(),
             sites: Vec::new(),
+            include_lines: Vec::new(),
         }
     }
 
@@ -1278,7 +1280,14 @@ impl<'ast> Visit<'ast> for SafetyCollector<'_> {
     }
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-        let is_macro_rules = mac.path.segments.last().is_some_and(|s| s.ident == "macro_rules");
+        let last_name = mac.path.segments.last().map(|s| {
+            let s = s.ident.to_string();
+            s.strip_prefix("r#").unwrap_or(&s).to_owned()
+        });
+        if last_name.as_deref() == Some("include") {
+            self.include_lines.push(mac.path.span().start().line);
+        }
+        let is_macro_rules = last_name.as_deref() == Some("macro_rules");
         let is_braced = matches!(mac.delimiter, syn::MacroDelimiter::Brace(_));
         let open_line = mac.delimiter.span().open().start().line;
         let close_line = mac.delimiter.span().close().end().line;
@@ -2200,20 +2209,43 @@ fn collect_raw_unsafe_positions(stream: TokenStream, out: &mut Vec<(usize, usize
     }
 }
 
-fn collect_all_sites(
+fn collect_raw_include_lines(stream: TokenStream, out: &mut Vec<usize>) {
+    let tts: Vec<TokenTree> = stream.into_iter().collect();
+    for (i, tt) in tts.iter().enumerate() {
+        match tt {
+            TokenTree::Ident(id)
+                if {
+                    let s = id.to_string();
+                    s.strip_prefix("r#").unwrap_or(&s) == "include"
+                } && matches!(tts.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!')
+                    && matches!(tts.get(i + 2), Some(TokenTree::Group(_))) =>
+            {
+                let line = id.span().start().line;
+                if !out.contains(&line) {
+                    out.push(line);
+                }
+            }
+            TokenTree::Group(g) => collect_raw_include_lines(g.stream(), out),
+            _ => {}
+        }
+    }
+}
+
+fn collect_all_sites_with_includes(
     file: &syn::File,
     stream: TokenStream,
     lines: &[&str],
     line_info: &[LineInfo<'_>],
-) -> Vec<UnsafeSite> {
+) -> (Vec<UnsafeSite>, Vec<usize>) {
     let mut collector = SafetyCollector::new(stream.clone(), lines, line_info);
     collector.visit_file(file);
 
-    // Fail-closed cross-check: any `unsafe` identifier token in `rustc`'s lexer stream that was
-    // not recorded by the AST visitor (e.g., future grammar / `Verbatim` nodes) is synthesized as
-    // a strict site requiring an immediate `// SAFETY:` justification on/above its own line.
+    // Fail-closed cross-check: any `unsafe` identifier token or `include!` invocation in `rustc`'s
+    // lexer stream that was not recorded by the AST visitor (e.g., `macro_rules!`, `cfg_if!`,
+    // single-line braced macros, or `Verbatim` nodes) is caught directly here.
     let mut raw_positions = Vec::new();
-    collect_raw_unsafe_positions(stream, &mut raw_positions);
+    collect_raw_unsafe_positions(stream.clone(), &mut raw_positions);
+    collect_raw_include_lines(stream, &mut collector.include_lines);
     for (line, col) in raw_positions {
         if !collector.seen_sites.contains(&(line, col)) {
             collector.push_site(UnsafeSite {
@@ -2226,7 +2258,17 @@ fn collect_all_sites(
             });
         }
     }
-    collector.sites
+    (collector.sites, collector.include_lines)
+}
+
+#[cfg(test)]
+fn collect_all_sites(
+    file: &syn::File,
+    stream: TokenStream,
+    lines: &[&str],
+    line_info: &[LineInfo<'_>],
+) -> Vec<UnsafeSite> {
+    collect_all_sites_with_includes(file, stream, lines, line_info).0
 }
 
 fn check_file_source(source: &str) -> Result<(usize, Vec<(usize, String)>), String> {
@@ -2234,7 +2276,7 @@ fn check_file_source(source: &str) -> Result<(usize, Vec<(usize, String)>), Stri
     let stream = source.parse::<TokenStream>().map_err(|e| e.to_string())?;
     let lines: Vec<&str> = source.lines().collect();
     let line_info = analyze_lines(&lines, stream.clone());
-    let sites = collect_all_sites(&file, stream, &lines, &line_info);
+    let (sites, include_lines) = collect_all_sites_with_includes(&file, stream, &lines, &line_info);
 
     let mut unsafe_count_on_line: HashMap<usize, usize> = HashMap::new();
     let mut unsafe_lines: HashSet<usize> = HashSet::new();
@@ -2245,6 +2287,12 @@ fn check_file_source(source: &str) -> Result<(usize, Vec<(usize, String)>), Stri
 
     let mut missing = Vec::new();
     let mut reported_lines = HashSet::new();
+    for line in include_lines {
+        if reported_lines.insert(line) {
+            let snippet = lines.get(line.saturating_sub(1)).copied().unwrap_or("").trim().to_owned();
+            missing.push((line, format!("forbidden `include!` macro (bypasses .rs safety scan): {snippet}")));
+        }
+    }
     for site in &sites {
         if !check_site_justified(site, &line_info, &unsafe_count_on_line, &unsafe_lines)
             && reported_lines.insert(site.line)
@@ -3755,6 +3803,19 @@ mod tests {
 
         // `ROOTS` includes `benches`.
         assert!(ROOTS.contains(&"benches"));
+
+        // Audit-12: `include!` / `core::include!` / `r#include!` (including inside `macro_rules!`
+        // and custom braced macros) fail closed in check-safety.
+        for src in [
+            "include!(\"evil.inc\");\n",
+            "core::include!(\"evil.txt\");\n",
+            "fn f() { std::r#include!(\"evil.inc\"); }\n",
+            "macro_rules! load { () => { include!(\"evil.inc\"); }; }\nload!();\n",
+            "foo! { include!(\"evil.inc\"); }\n",
+        ] {
+            let (_, missing) = check_file_source(src).expect("parse include test");
+            assert!(!missing.is_empty(), "check-safety must reject include!: {src}");
+        }
     }
 
     #[test]

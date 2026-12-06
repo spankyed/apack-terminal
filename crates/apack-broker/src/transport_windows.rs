@@ -16,7 +16,9 @@ use apack_proto::types::{NonZeroStreamId, RequestId, StreamId};
 use interprocess::local_socket::traits::Listener as _;
 use interprocess::local_socket::{Listener, Stream};
 
-use crate::transport_loop::{ConnState, MAX_CONNECTIONS, ReactorState, drain_deadline_expired};
+use crate::transport_loop::{
+    ConnState, MAX_CONNECTIONS, ReactorState, can_accept_pre_auth_conn, drain_deadline_expired,
+};
 use crate::{fill_random, now_monotonic_ms};
 
 const WIN_CONN_READ_BUF_BYTES: usize = 32_768;
@@ -68,10 +70,16 @@ pub(crate) struct DrainingWinConn {
     pub(crate) deadline: Instant,
 }
 
-/// Returns `true` when a newly accepted Windows named-pipe connection satisfies shutdown and
-/// connection-capacity checks.
-pub(crate) fn can_accept_win_conn(shutting_down: bool, active_conns: usize) -> bool {
-    !shutting_down && active_conns < MAX_CONNECTIONS
+/// Returns `true` when a newly accepted Windows named-pipe connection satisfies shutdown,
+/// total-connection, and pre-auth connection-capacity checks.
+pub(crate) fn can_accept_win_conn(shutting_down: bool, active_conns: usize, pre_auth_conns: usize) -> bool {
+    !shutting_down && active_conns < MAX_CONNECTIONS && can_accept_pre_auth_conn(pre_auth_conns)
+}
+
+/// Returns `true` when a bounded Windows write flush hit its per-turn frame cap with more outbound
+/// data still waiting so the reactor re-arms `WriteReady` for the next turn.
+pub(crate) fn win_write_needs_reschedule(hit_cap: bool, has_pending: bool, has_outbound: bool) -> bool {
+    hit_cap && (has_pending || has_outbound)
 }
 
 /// Returns `true` when closing a Windows named-pipe connection should flush gracefully (`let_go`)
@@ -316,7 +324,7 @@ impl ReactorState {
         match ev {
             WinTransportEvent::Accepted(stream) => {
                 let active_total = self.conns.len().saturating_add(self.draining_win.len());
-                if !can_accept_win_conn(self.shutting_down, active_total) {
+                if !can_accept_win_conn(self.shutting_down, active_total, self.core.pre_auth_connection_count()) {
                     let _ = hang_up(&stream);
                     return;
                 }
@@ -469,11 +477,27 @@ impl ReactorState {
         }
     }
 
+    /// Maximum outbound frames pushed per connection in one Windows reactor flush so one fast
+    /// connection cannot starve sibling connections on the same turn.
+    const WIN_WRITE_FRAMES_PER_TURN: usize = 64;
+
     pub(crate) fn flush_win_writes(&mut self, conn: ConnId) {
         if !self.flushing_conns.insert(conn) {
             return;
         }
-        while self.push_next_win_frame(conn) {}
+        let mut hit_cap = true;
+        for _ in 0..Self::WIN_WRITE_FRAMES_PER_TURN {
+            if !self.push_next_win_frame(conn) {
+                hit_cap = false;
+                break;
+            }
+        }
+        if self.conns.get(&conn).is_some_and(|c| {
+            win_write_needs_reschedule(hit_cap, c.win.pending_chunk.is_some(), self.core.has_outbound(conn))
+        }) {
+            let _ = self.win_ev_tx.try_send(WinTransportEvent::WriteReady(conn));
+            (self.win_wake)();
+        }
         self.flushing_conns.remove(&conn);
     }
 

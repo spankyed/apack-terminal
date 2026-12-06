@@ -129,9 +129,15 @@ jobs:
           merged="$RUNNER_TEMP/corpus-merged"
           rm -rf "$merged"
           mkdir -p "$merged"
-          if cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$TARGET" "$merged" "corpus/$TARGET" "${seed_args[@]}" -- -merge=1; then
+          merge_args=(-merge=1)
+          if [ "$TARGET" = "v2_snapshot" ]; then
+            merge_args+=(-rss_limit_mb=4096)
+          fi
+          if cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$TARGET" "$merged" "corpus/$TARGET" "${seed_args[@]}" -- "${merge_args[@]}"; then
             rm -rf "corpus/$TARGET"
             mv "$merged" "corpus/$TARGET"
+          else
+            echo "::warning::corpus compaction (-merge=1) failed for $TARGET; retaining uncompacted corpus"
           fi
 
       # Also after a crash: the corpus holds the inputs that found new code, and the one that crashed is in

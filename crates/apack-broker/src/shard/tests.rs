@@ -1640,8 +1640,10 @@ mod image_source_shard_tests {
             runner.shared.wal_registry.clone(),
         )
         .unwrap();
+        let mut bad_kf = crate::shard::replay::capture_keyframe(&runner.sessions[&sid_fail].machine, &[0u8; 32]);
+        bad_kf.visual.last_cwd = Some("x".repeat(apack_proto::MAX_STRING_BYTES + 1));
         let handle = WalWorker::spawn(w);
-        assert!(handle.write_output(100, b"no-active-segment".to_vec(), true));
+        assert!(handle.start_segment(100, bad_kf.clone()));
         assert!(handle.flush_barrier().is_err());
         assert!(handle.is_failed());
         {
@@ -1669,7 +1671,7 @@ mod image_source_shard_tests {
         )
         .unwrap();
         let handle2 = WalWorker::spawn(w2);
-        assert!(handle2.write_output(100, b"boom".to_vec(), true));
+        assert!(handle2.start_segment(100, bad_kf.clone()));
         assert!(handle2.flush_barrier().is_err());
         {
             let sess = runner.sessions.get_mut(&sid_fail).unwrap();
@@ -1701,7 +1703,7 @@ mod image_source_shard_tests {
         )
         .unwrap();
         let handle3 = WalWorker::spawn(w3);
-        assert!(handle3.write_output(100, b"boom".to_vec(), true));
+        assert!(handle3.start_segment(100, bad_kf));
         assert!(handle3.flush_barrier().is_err());
         {
             let sess = runner.sessions.get_mut(&sid_fail).unwrap();
@@ -1958,7 +1960,9 @@ mod image_source_shard_tests {
         )
         .unwrap();
         let m5_fh = WalWorker::spawn(m5_fw);
-        assert!(m5_fh.write_output(100, b"no-active-segment".to_vec(), true));
+        let mut bad_m5_kf = crate::shard::replay::capture_keyframe(&runner.sessions[&sid_m5].machine, &[0u8; 32]);
+        bad_m5_kf.visual.last_cwd = Some("x".repeat(apack_proto::MAX_STRING_BYTES + 1));
+        assert!(m5_fh.start_segment(100, bad_m5_kf));
         assert!(m5_fh.flush_barrier().is_err());
         assert!(m5_fh.is_failed());
         {
@@ -3330,8 +3334,8 @@ mod image_source_shard_tests {
         runner.handle_rewind(rewound, a, RequestId::from_raw(1), rec.to_str().unwrap(), None, None);
         assert!(runner.sessions[&rewound].replay.is_some());
         let missing = SessionId::new(99).unwrap();
-        let owns = |conn, n| ShardCmd::Owns {
-            session_id: missing,
+        let owns = |session_id, conn, n| ShardCmd::Owns {
+            session_id,
             conn,
             req_id: RequestId::from_raw(n),
             pid: SignalTarget::new(1234).unwrap(),
@@ -3349,8 +3353,11 @@ mod image_source_shard_tests {
                 },
                 None,
             );
-            mb.push_back(owns(a, 3), None);
-            mb.push_back(owns(b, 4), None);
+            // Same-session follow-up on `a` waits behind `Wait(rewound)`, while sibling-session
+            // command on `a` (req 5) and other-connection command on `b` (req 4) proceed immediately!
+            mb.push_back(owns(rewound, a, 3), None);
+            mb.push_back(owns(missing, a, 5), None);
+            mb.push_back(owns(missing, b, 4), None);
         }
         // Each turn: commands, then the replay's share of the VT budget.
         let mut answered: Vec<(RequestId, bool, BrokerMsg)> = Vec::new();
@@ -3372,13 +3379,17 @@ mod image_source_shard_tests {
             assert!(turn < 99_999, "the replay must end");
         }
         let order: Vec<u32> = answered.iter().map(|(r, _, _)| r.raw()).collect();
-        assert_eq!(order.len(), 3, "{order:?}");
+        assert_eq!(order.len(), 4, "{order:?}");
         assert!(
             answered.iter().find(|(r, _, _)| r.raw() == 4).is_some_and(|(_, replaying, _)| *replaying),
             "another connection is answered while the replay runs"
         );
+        assert!(
+            answered.iter().find(|(r, _, _)| r.raw() == 5).is_some_and(|(_, replaying, _)| *replaying),
+            "a sibling tab on the same connection is answered while the replay runs"
+        );
         let pos = |n: u32| order.iter().position(|&r| r == n).unwrap();
-        assert!(pos(2) < pos(3), "the connection's later request waits behind the held one: {order:?}");
+        assert!(pos(2) < pos(3), "the same session's later request waits behind the held one: {order:?}");
         let (_, replaying, waited) = answered.iter().find(|(r, _, _)| r.raw() == 2).unwrap();
         assert!(!replaying, "the wait is answered once the replay is over");
         assert!(matches!(waited, BrokerMsg::Waited { outcome: WaitOutcome::Met }), "{waited:?}");
@@ -4784,5 +4795,59 @@ mod image_source_shard_tests {
             replayed_tail.contains("TAIL_IN_NEW_SEGMENT"),
             "tail output after shed named-source image must survive WAL replay: {replayed_tail:?}"
         );
+    }
+
+    #[test]
+    fn audit12_mailbox_view_slot_free_priority_and_per_session_replay_isolation() {
+        let c1 = ConnId::new(1).unwrap();
+        let s_replay = SessionId::new(10).unwrap();
+        let s_live = SessionId::new(20).unwrap();
+        let nz1 = NonZeroStreamId::new(1).unwrap();
+        let nz2 = NonZeroStreamId::new(2).unwrap();
+        let att1 = StreamAttachmentId::new(100).unwrap();
+
+        // 1. `ViewSlotFree` rides `Lane::Priority` so reactor flow control never stalls behind client commands.
+        let vsf = ShardCmd::ViewSlotFree {
+            session_id: s_live,
+            conn: c1,
+            stream_id: nz2,
+            attachment_id: att1,
+            force_full_sync: false,
+        };
+        assert_eq!(vsf.lane(), super::super::protocol::Lane::Priority);
+
+        // 2. Per-`(conn, session_id)` replay isolation: a command targeting replaying `s_replay`
+        //    holds later commands on `s_replay` in FIFO order while commands for sibling `s_live`
+        //    on the same connection proceed immediately!
+        let mut mb = ShardMailboxState::default();
+        mb.push_back(
+            ShardCmd::Seek { session_id: s_replay, conn: c1, req_id: RequestId::from_raw(1), at_ms: 10 },
+            None,
+        );
+        mb.push_back(ShardCmd::Kill { session_id: s_replay, conn: c1, req_id: RequestId::from_raw(2) }, None);
+        mb.push_back(
+            ShardCmd::StreamMsg {
+                session_id: s_live,
+                conn: c1,
+                stream_id: nz2,
+                attachment_id: att1,
+                req_id: RequestId::from_raw(3),
+                msg: apack_proto::messages::ClientMsg::Focus { focused: true },
+            },
+            None,
+        );
+        // While `s_replay` is replaying, `s_live` runs immediately and `s_replay` commands stay queued in order.
+        let first = mb.pop_client_unblocked(|sid| sid == s_replay).expect("sibling tab must not be blocked");
+        assert!(matches!(first.0, ShardCmd::StreamMsg { session_id, .. } if session_id == s_live));
+        assert!(
+            mb.pop_client_unblocked(|sid| sid == s_replay).is_none(),
+            "both s_replay commands (Seek and later Kill) must remain held while s_replay replays"
+        );
+        // Once `s_replay` finishes replaying, its queued commands drain in strict FIFO order (Seek before Kill).
+        let second = mb.pop_client_unblocked(|_| false).expect("Seek unblocked");
+        assert!(matches!(second.0, ShardCmd::Seek { session_id, .. } if session_id == s_replay));
+        let third = mb.pop_client_unblocked(|_| false).expect("Kill unblocked after Seek");
+        assert!(matches!(third.0, ShardCmd::Kill { session_id, .. } if session_id == s_replay));
+        let _ = nz1;
     }
 }

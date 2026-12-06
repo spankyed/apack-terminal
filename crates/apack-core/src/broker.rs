@@ -412,6 +412,11 @@ impl BrokerCore {
         self.conns.get(&conn).map(|c| c.outbound.scan_steps())
     }
 
+    /// Returns `true` when `conn` still has at least one queued outbound message in `BrokerCore`.
+    pub fn has_outbound(&self, conn: ConnId) -> bool {
+        self.conns.get(&conn).is_some_and(|c| !c.outbound.is_empty())
+    }
+
     /// Returns how many stream ids `conn` holds: attached streams plus closed streams whose final
     /// messages are still queued. Both count against [`MAX_STREAMS_PER_CONN`].
     pub fn held_stream_count(&self, conn: ConnId) -> Option<usize> {
@@ -480,6 +485,11 @@ impl BrokerCore {
     /// Returns `true` iff `conn` is authenticated and is a normal lifecycle client (not `apack-inspect`).
     pub fn is_lifecycle_client_ready(&self, conn: ConnId) -> bool {
         self.conns.get(&conn).is_some_and(|c| matches!(c.phase, ConnPhase::Ready { .. }) && !c.is_inspect)
+    }
+
+    /// Returns the number of currently open connections that have not yet completed authentication.
+    pub fn pre_auth_connection_count(&self) -> usize {
+        self.conns.values().filter(|c| !matches!(c.phase, ConnPhase::Ready { .. })).count()
     }
 
     /// Returns `true` when at least one live or in-grace broker-wide lease is active.
@@ -2054,11 +2064,13 @@ fn varint_extra_bytes(len: usize) -> usize {
     w.as_slice().len() - 1
 }
 
-/// Ensures `frame` encodes within [`MAX_WIRE_FRAME_BYTES`] by degrading oversized frames to a
-/// truncated `full_sync` prefix so they can never stall a stream indefinitely.
+/// Ensures `frame` encodes within [`MAX_WIRE_FRAME_BYTES`] (and [`apack_proto::MAX_TOTAL_PACKED_LINKS`])
+/// by degrading oversized frames to a truncated `full_sync` prefix so they can never stall a stream
+/// indefinitely, without ever emptying `frame.rows` when row 0 alone exceeds the wire cap.
 fn degrade_frame_to_wire_cap(frame: &mut FrameUpdate) -> usize {
+    let total_links: usize = frame.rows.iter().map(|r| r.links.len()).fold(0usize, usize::saturating_add);
     let encoded = estimate_frame_encoded_bytes(frame);
-    if encoded <= MAX_WIRE_FRAME_BYTES {
+    if encoded <= MAX_WIRE_FRAME_BYTES && total_links <= apack_proto::MAX_TOTAL_PACKED_LINKS {
         return encoded;
     }
     frame.full_sync = true;
@@ -2066,8 +2078,13 @@ fn degrade_frame_to_wire_cap(frame: &mut FrameUpdate) -> usize {
     let all_rows = core::mem::take(&mut frame.rows);
     let base_bytes = estimate_frame_encoded_bytes(frame);
     let mut used = 0usize;
+    let mut used_links = 0usize;
     let mut scratch = Writer::new();
-    for row in all_rows {
+    for mut row in all_rows {
+        if frame.rows.is_empty() {
+            let row_budget = MAX_WIRE_FRAME_BYTES.saturating_sub(base_bytes);
+            crate::session::degrade_packed_row_to_budget(&mut row, row_budget);
+        }
         scratch.clear();
         row.encode(&mut scratch);
         let row_len = scratch.as_slice().len();
@@ -2075,10 +2092,12 @@ fn degrade_frame_to_wire_cap(frame: &mut FrameUpdate) -> usize {
             .saturating_add(varint_extra_bytes(frame.rows.len() + 1))
             .saturating_add(used)
             .saturating_add(row_len);
-        if next_total > MAX_WIRE_FRAME_BYTES {
+        let next_links = used_links.saturating_add(row.links.len());
+        if next_total > MAX_WIRE_FRAME_BYTES || next_links > apack_proto::MAX_TOTAL_PACKED_LINKS {
             break;
         }
         used += row_len;
+        used_links = next_links;
         frame.rows.push(row);
     }
     estimate_frame_encoded_bytes(frame)

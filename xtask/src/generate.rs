@@ -32,12 +32,18 @@ fn format_output(output: &Output) -> String {
 pub fn update(root: &Path) -> Result<(), String> {
     // Render all TS files in memory first so any generator invariant error aborts before writing.
     let rendered = wire_codegen::render_all();
-    let output = Command::new(env!("CARGO"))
-        .args(["test", "--locked", "-p", "apack-broker", "--test", "wire_vectors_v2"])
+    let mut cmd = Command::new(env!("CARGO"));
+    cmd.args(["test", "--locked", "-p", "apack-broker", "--test", "wire_vectors_v2"])
         .env("UPDATE_VECTORS", "1")
-        .current_dir(root)
-        .output()
-        .map_err(|e| format!("cargo test wire_vectors_v2 didn't run: {e}"))?;
+        .current_dir(root);
+    for &(k, v) in crate::pre_push::platform_default_env(
+        std::env::consts::OS,
+        "cargo",
+        std::env::var_os("GHOSTTY_VT_RS_SYS_OPTIMIZE").is_some(),
+    ) {
+        cmd.env(k, v);
+    }
+    let output = cmd.output().map_err(|e| format!("cargo test wire_vectors_v2 didn't run: {e}"))?;
     if !output.status.success() {
         return Err(format!("regenerating {COMMITTED_DIR}/{GENERATED} failed:\n{}", format_output(&output)));
     }
@@ -55,12 +61,18 @@ pub fn check(root: &Path) -> Result<(), String> {
     if let Err(err) = wire_codegen::check_all(root) {
         errors.push(err);
     }
-    match Command::new(env!("CARGO"))
-        .args(["test", "--locked", "-p", "apack-broker", "--test", "wire_vectors_v2"])
+    let mut cmd = Command::new(env!("CARGO"));
+    cmd.args(["test", "--locked", "-p", "apack-broker", "--test", "wire_vectors_v2"])
         .env_remove("UPDATE_VECTORS")
-        .current_dir(root)
-        .output()
-    {
+        .current_dir(root);
+    for &(k, v) in crate::pre_push::platform_default_env(
+        std::env::consts::OS,
+        "cargo",
+        std::env::var_os("GHOSTTY_VT_RS_SYS_OPTIMIZE").is_some(),
+    ) {
+        cmd.env(k, v);
+    }
+    match cmd.output() {
         Ok(output) if output.status.success() => {}
         Ok(output) => errors.push(format!(
             "{COMMITTED_DIR}/{GENERATED} drifted from apack-proto/apack-core; run `cargo xtask generate` and \

@@ -191,6 +191,12 @@ export function packAll({ commit, files, out, repo, viewDir }) {
       .readdirSync(files)
       .filter((file) => file.startsWith(prefix))
       .map((file) => file.slice(prefix.length));
+    for (const name of names) {
+      if (name.length === 0) throw new Error(`${files} has empty suffix for ${prefix}`);
+      if (name.toLowerCase() === 'package.json') {
+        throw new Error(`${files} has ${prefix}${name} which collides with generated package.json`);
+      }
+    }
     for (const required of [target.binary, ...target.beside, 'LICENSE-MIT', 'LICENSE-APACHE']) {
       if (!names.includes(required)) throw new Error(`${files} has no ${prefix}${required}`);
     }

@@ -99,8 +99,10 @@ Windows runner for `.cargo/windows-only` files (`.github/workflows/mutants.yml`)
   macOS/Linux (using an isolated metadata-only `ghostty-vt-rs-sys` stub under `target/windows-check` so no
   MSVC SDK is required for type/lint checks; pass `--xwin`, `--target`, `--check-only`, or `--no-stub` as
   needed). Requires `rustup target add x86_64-pc-windows-msvc`.
-- **Process-control safety:** `SignalTarget` and `KillTarget` make `kill(0)`/`kill(-1)` uncompileable under
-  mutation, and the OS kill guard is explicitly excluded in `.cargo/mutants.toml`.
+- **Process-control safety:** `SignalTarget` and sealed `KillTarget` make `kill(0)` / `kill(-1)` / `kill(1)`
+  unrepresentable; their selection guards (`KillTarget::at`, `kill_target`, `find_descendant_leader`,
+  `still_running`) are excluded from the live-teardown mutation run in `.cargo/mutants.toml` and mutation-tested
+  in isolation against the signal-free `signal::selection_tests` suite via `cargo xtask mutants-selection`.
 
 ## 5. AddressSanitizer, Fuzz Corpora & Continuous Fuzzing
 

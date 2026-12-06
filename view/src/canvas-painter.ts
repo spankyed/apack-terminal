@@ -85,6 +85,7 @@ export class CanvasPainter implements Painter {
     const ratioChanged = ratio !== this.pixelRatio
     const prevWidth = this.metrics.cellWidth
     const prevHeight = this.metrics.cellHeight
+    const prevBaseline = this.metrics.baseline
 
     this.columns = columns
     this.rows = rows
@@ -96,6 +97,7 @@ export class CanvasPainter implements Painter {
       ratioChanged
       || this.metrics.cellWidth !== prevWidth
       || this.metrics.cellHeight !== prevHeight
+      || this.metrics.baseline !== prevBaseline
 
     const width = columns * this.metrics.cellWidth + gutter
     const height = rows * this.metrics.cellHeight

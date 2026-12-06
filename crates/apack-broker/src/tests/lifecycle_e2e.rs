@@ -636,10 +636,15 @@ fn e2e_leases_kept_pinning_tier2_compression_foreground_verify_and_kill_escalati
 fn windows_edge_helpers_and_natural_child_exit() {
     use std::sync::{Arc, Condvar, Mutex};
 
-    // 1. is_graceful_win_close + can_accept_win_conn + wait_for_win_wake resets *woken = false and returns immediately
-    assert!(crate::transport_windows::can_accept_win_conn(false, 0));
-    assert!(!crate::transport_windows::can_accept_win_conn(true, 0));
-    assert!(!crate::transport_windows::can_accept_win_conn(false, crate::transport_loop::MAX_CONNECTIONS));
+    // 1. is_graceful_win_close + can_accept_win_conn + win_write_needs_reschedule + wait_for_win_wake
+    assert!(crate::transport_windows::can_accept_win_conn(false, 0, 0));
+    assert!(!crate::transport_windows::can_accept_win_conn(true, 0, 0));
+    assert!(!crate::transport_windows::can_accept_win_conn(false, crate::transport_loop::MAX_CONNECTIONS, 0));
+    assert!(!crate::transport_windows::can_accept_win_conn(false, 0, crate::transport_loop::MAX_PRE_AUTH_CONNECTIONS));
+    assert!(!crate::transport_windows::win_write_needs_reschedule(false, true, true));
+    assert!(!crate::transport_windows::win_write_needs_reschedule(true, false, false));
+    assert!(crate::transport_windows::win_write_needs_reschedule(true, true, false));
+    assert!(crate::transport_windows::win_write_needs_reschedule(true, false, true));
     assert!(crate::transport_windows::is_graceful_win_close(apack_core::broker::CloseReason::ClientFin, false));
     assert!(crate::transport_windows::is_graceful_win_close(apack_core::broker::CloseReason::SlowReader, true));
     assert!(!crate::transport_windows::is_graceful_win_close(apack_core::broker::CloseReason::SlowReader, false));

@@ -4,7 +4,6 @@ use std::ffi::CString;
 use std::fs::File;
 use std::ops::Range;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 
 use super::{CHUNK_BYTES, Refused};
@@ -70,16 +69,10 @@ pub fn open_file(path: &[u8]) -> Option<File> {
 }
 
 fn open_file_bounded(path: &[u8], max_depth: usize) -> Option<File> {
-    let owned;
-    let combined = if path.starts_with(b"/") {
-        path
-    } else {
-        let Ok(cwd) = std::env::current_dir() else {
-            return None;
-        };
-        owned = [cwd.as_os_str().as_bytes(), b"/", path].concat();
-        &owned
-    };
+    if !path.starts_with(b"/") {
+        // Require absolute paths (matching Windows) so image loads never resolve against broker CWD.
+        return None;
+    }
 
     if path.ends_with(b"/") {
         // A trailing slash names a directory, never a regular file (`ENOTDIR`).
@@ -87,7 +80,7 @@ fn open_file_bounded(path: &[u8], max_depth: usize) -> Option<File> {
     }
 
     let mut pending: std::collections::VecDeque<Vec<u8>> =
-        combined.split(|&byte| byte == b'/').filter(|s| !s.is_empty()).map(ToOwned::to_owned).collect();
+        path.split(|&byte| byte == b'/').filter(|s| !s.is_empty()).map(ToOwned::to_owned).collect();
     if pending.is_empty() {
         return None;
     }
@@ -341,18 +334,42 @@ pub fn mounted_at(paths: &[&str]) -> Vec<Device> {
     paths.iter().filter_map(|path| device_of(path)).filter(|mounted| Some(*mounted) != root).collect()
 }
 
-/// Parses `/proc/self/mountinfo` lines for mounts under `/proc`, `/sys`, or `/dev` (not `/dev/shm`).
+const REFUSED_FS_TYPES: [&str; 14] = [
+    "proc",
+    "sysfs",
+    "devtmpfs",
+    "devpts",
+    "debugfs",
+    "tracefs",
+    "securityfs",
+    "cgroup",
+    "cgroup2",
+    "pstore",
+    "bpf",
+    "configfs",
+    "fusectl",
+    "mqueue",
+];
+
+/// Parses `/proc/self/mountinfo` lines for mounts under `/proc`, `/sys`, or `/dev` (not `/dev/shm`),
+/// or any mount anywhere in the namespace whose filesystem type is a kernel/pseudo filesystem.
 pub fn mounted_beneath(table: &str) -> Vec<Device> {
     let within =
         |path: &str, root: &str| path.strip_prefix(root).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
     table
         .lines()
         .filter_map(|line| {
-            let mut fields = line.split(' ');
+            let (before_sep, after_sep) = match line.split_once(" - ") {
+                Some((b, a)) => (b, Some(a)),
+                None => (line, None),
+            };
+            let mut fields = before_sep.split(' ');
             let (major, minor) = fields.nth(2)?.split_once(':')?;
             let point = fields.nth(1)?;
-            let refused = REFUSED_MOUNTS.iter().any(|root| within(point, root)) && !within(point, TAKEN_MOUNT);
-            refused.then_some((major.parse().ok()?, minor.parse().ok()?))
+            let fs_type = after_sep.and_then(|s| s.split(' ').next());
+            let refused_by_path = REFUSED_MOUNTS.iter().any(|root| within(point, root)) && !within(point, TAKEN_MOUNT);
+            let refused_by_fs = fs_type.is_some_and(|ft| REFUSED_FS_TYPES.contains(&ft));
+            (refused_by_path || refused_by_fs).then_some((major.parse().ok()?, minor.parse().ok()?))
         })
         .collect()
 }
@@ -514,7 +531,7 @@ impl Drop for MappedGuard {
 }
 
 /// Maps only the page-aligned window covering `range` and copies bytes via volatile reads.
-pub fn read_mapped_range(object: OwnedFd, range: Range<u64>) -> Result<Vec<Vec<u8>>, Refused> {
+fn read_mapped_range(object: OwnedFd, range: Range<u64>) -> Result<Vec<Vec<u8>>, Refused> {
     read_mapped_range_chunked(object, range, CHUNK_BYTES)
 }
 
@@ -554,6 +571,7 @@ fn read_mapped_range_chunked(object: OwnedFd, range: Range<u64>, chunk_bytes: us
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::ffi::OsStrExt;
 
     #[test]
     fn copy_volatile_all_alignments_and_lengths() {
@@ -743,17 +761,23 @@ mod tests {
         let escaped = shm_link.join(format!("../fd/{}", keep_fd.as_raw_fd()));
         assert!(open_file(escaped.as_os_str().as_bytes()).is_none());
 
-        // Relative path climbing to `/dev/fd/<N>` is refused; valid relative path works.
+        // Relative paths are always refused (matching Windows) so image loads never depend on broker CWD.
         let cwd = std::env::current_dir().expect("cwd");
         let depth = cwd.as_os_str().as_bytes().split(|&b| b == b'/').filter(|s| !s.is_empty()).count();
         assert!(depth >= 1);
         let to_root_fd = format!("{}dev/fd/{}", "../".repeat(depth), keep_fd.as_raw_fd());
         assert!(open_file(to_root_fd.as_bytes()).is_none());
         assert!(open_file(b"nonexistent_apack_v2_rel.bin").is_none());
-        // Relative path to `Cargo.toml` inside workspace succeeds.
         if cwd.join("Cargo.toml").is_file() {
-            assert!(open_file(b"./Cargo.toml").is_some());
+            assert!(open_file(b"./Cargo.toml").is_none(), "relative path must be refused");
         }
+        // `mounted_beneath` also rejects kernel pseudo-filesystems bind-mounted outside /proc,/sys,/dev.
+        let mount_table = "\
+            10 1 0:4 / /tmp/bind-proc rw - proc proc rw\n\
+            11 1 0:9 / /mnt/custom-sys rw - sysfs sysfs rw\n\
+            12 1 0:15 / /dev/shm rw - tmpfs tmpfs rw\n\
+            13 1 8:1 / /data rw - ext4 /dev/sda1 rw\n";
+        assert_eq!(mounted_beneath(mount_table), vec![(0, 4), (0, 9)]);
 
         // Non-directory prefix fails closed.
         assert!(open_file(real.join("child").as_os_str().as_bytes()).is_none());

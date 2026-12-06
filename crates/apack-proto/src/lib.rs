@@ -110,6 +110,12 @@ pub const MAX_PACKED_STYLES: usize = 4_096;
 /// Maximum hyperlink entries in a single `PackedRow`.
 pub const MAX_PACKED_LINKS: usize = 1_024;
 
+/// Maximum total UTF-8 bytes across all hyperlink URIs in a single `PackedRow` (`64 KiB`).
+pub const MAX_PACKED_ROW_LINK_BYTES: usize = 65_536;
+
+/// Maximum aggregate hyperlink table entries across all `PackedRow`s in a single message or keyframe.
+pub const MAX_TOTAL_PACKED_LINKS: usize = 65_536;
+
 /// Maximum Kitty placeholder image pieces in a single `PackedRow`.
 pub const MAX_PACKED_PIECES: usize = 1_024;
 

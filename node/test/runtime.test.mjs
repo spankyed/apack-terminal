@@ -108,3 +108,15 @@ test('the manifest ships the runtime entry beside the types', () => {
   assert.ok(MAIN.files.includes('index.js'));
   assert.ok(MAIN.files.includes('index.d.ts'));
 });
+
+test('brokerBinary rejects path traversal, absolute paths, and directories in platform manifest files', (t) => {
+  for (const bad of ['../package.json', '/etc/passwd', 'subdir', '']) {
+    const { module, directory } = install(t);
+    if (bad === 'subdir') fs.mkdirSync(path.join(directory, 'subdir'), { recursive: true });
+    const manifestPath = path.join(directory, 'package.json');
+    const pkg = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    pkg.files = [module.BINARY_NAME, bad];
+    fs.writeFileSync(manifestPath, `${JSON.stringify(pkg)}\n`);
+    assert.equal(module.brokerBinary(), undefined, `must reject manifest file entry ${JSON.stringify(bad)}`);
+  }
+});

@@ -513,15 +513,33 @@ impl ShardCmd {
         }
     }
 
+    /// The session targeted by this client command, if any, used to preserve per-`(conn, session_id)`
+    /// FIFO ordering while allowing unrelated sibling tabs on the same connection to run ahead of a
+    /// replaying session.
+    pub(crate) fn target_session(&self) -> Option<SessionId> {
+        match self {
+            Self::Seek { session_id, .. }
+            | Self::Kill { session_id, .. }
+            | Self::Signal { session_id, .. }
+            | Self::Owns { session_id, .. }
+            | Self::Wait { session_id, .. }
+            | Self::Attach { session_id, .. }
+            | Self::StreamMsg { session_id, .. } => Some(*session_id),
+            _ => None,
+        }
+    }
+
     /// The mailbox lane this command waits in.
     ///
     /// A client's requests wait in its own lane, in the order it sent them: round-robin across
     /// connections already serves another client's `Kill` in the first round of a turn, so a request
     /// gains nothing from overtaking its own client's earlier ones and the client would see its
     /// pipelined requests answered out of order (a `Kill` before the `ListSessions` sent ahead of it).
-    /// Two of a client's requests are exceptions. `SetKept` rides the priority lane so a client's "keep this" can never be overtaken by the
-    /// teardown its own disconnect triggers; `Detach` does so that a client leaving a stream stops
-    /// its queued work at once (`ShardRunner::detach` handles a `Detach` that overtakes its `Attach`).
+    /// Exceptions: `SetKept` rides the priority lane so a client's "keep this" can never be overtaken
+    /// by the teardown its own disconnect triggers; `Detach` does so that a client leaving a stream
+    /// stops its queued work at once (`ShardRunner::detach` handles a `Detach` that overtakes its
+    /// `Attach`); and `ViewSlotFree` is internal flow-control feedback from the reactor, not a
+    /// client request, so it never head-of-line blocks behind client commands.
     pub(crate) fn lane(&self) -> Lane {
         match self {
             Self::Spawn { conn, .. }
@@ -532,11 +550,11 @@ impl ShardCmd {
             | Self::Wait { conn, .. }
             | Self::Attach { conn, .. }
             | Self::StreamMsg { conn, .. }
-            | Self::ViewSlotFree { conn, .. }
             | Self::ListSessions { conn, .. }
             | Self::Kill { conn, .. } => Lane::Client(*conn),
             Self::SetKept { .. }
             | Self::Detach { .. }
+            | Self::ViewSlotFree { .. }
             | Self::CancelConnWaiters { .. }
             | Self::PtyInflightDrained
             | Self::SetPtyPaused { .. }
@@ -617,40 +635,51 @@ impl ShardMailboxState {
         None
     }
 
-    /// Takes the next client command, round-robin across connections, from a connection not in
-    /// `held` (one whose next command waits for its session's replay this turn).
-    pub(crate) fn pop_client_except(&mut self, held: &HashSet<ConnId>) -> Option<QueuedCmd> {
+    /// Takes the next runnable client command, round-robin across connections, skipping only
+    /// commands blocked on a replaying session (`is_replaying(sid)`) while preserving strict FIFO
+    /// order within each `(conn, session_id)` so a replaying tab never freezes sibling tabs on the
+    /// same connection.
+    pub(crate) fn pop_client_unblocked(
+        &mut self,
+        mut is_replaying: impl FnMut(SessionId) -> bool,
+    ) -> Option<QueuedCmd> {
         for _ in 0..self.client_order.len() {
             let conn = self.client_order.pop_front()?;
-            if held.contains(&conn) {
-                self.client_order.push_back(conn);
-                continue;
-            }
             let Some(queue) = self.clients.get_mut(&conn) else {
                 continue;
             };
-            let entry = queue.pop_front();
-            if queue.is_empty() {
-                self.clients.remove(&conn);
+            let mut blocked_sessions = HashSet::new();
+            let mut pick_idx = None;
+            for (idx, (cmd, _)) in queue.iter().enumerate() {
+                if let Some(sid) = cmd.reads_session()
+                    && is_replaying(sid)
+                {
+                    blocked_sessions.insert(sid);
+                    continue;
+                }
+                if let Some(sid) = cmd.target_session()
+                    && blocked_sessions.contains(&sid)
+                {
+                    continue;
+                }
+                pick_idx = Some(idx);
+                break;
+            }
+            if let Some(idx) = pick_idx {
+                let entry = queue.remove(idx);
+                if queue.is_empty() {
+                    self.clients.remove(&conn);
+                } else {
+                    self.client_order.push_back(conn);
+                }
+                if entry.is_some() {
+                    return entry;
+                }
             } else {
                 self.client_order.push_back(conn);
             }
-            if entry.is_some() {
-                return entry;
-            }
         }
         None
-    }
-
-    /// Puts a client command back at the head of its connection's lane, ahead of what that
-    /// connection sent after it: a command that reads a session still replaying waits there, and
-    /// the connection's later commands wait behind it, so its requests keep their order.
-    pub(crate) fn push_front_client(&mut self, conn: ConnId, entry: QueuedCmd) {
-        let queue = self.clients.entry(conn).or_default();
-        if queue.is_empty() {
-            self.client_order.push_back(conn);
-        }
-        queue.push_front(entry);
     }
 
     /// Takes the next command in the order a turn runs them: priority lane first, then clients.

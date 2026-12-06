@@ -1946,4 +1946,20 @@ pub fn fp_paren_expr_after_win_block(x: usize) -> usize {
         let r = scan_source("crates/demo/src/lib.rs", ok_test_mod);
         assert!(r.violations.is_empty(), "legitimate #[cfg(test)] mod must pass: {:?}\n{ok_test_mod}", r.violations);
     }
+
+    // Audit-12: ungated production `include!` (including inside macro bodies) and dangling
+    // `#[cfg(windows)]` macro args fail closed.
+    for bad in [
+        "include!(\"win_hidden.rs\");\n",
+        "fn f() { core::include!(\"win_hidden.rs\"); }\n",
+        "macro_rules! load { () => { include!(\"win_hidden.rs\"); }; }\nload!();\n",
+        "cfg_if::cfg_if! { if #[cfg(not(test))] { include!(\"win_hidden.rs\"); } }\n",
+        "macro_rules! m { () => { #[cfg(windows)] }; }\n",
+    ] {
+        let r = scan_source("crates/demo/src/lib.rs", bad);
+        assert!(!r.violations.is_empty(), "must reject audit-12 cfg-hygiene bypass: {bad}");
+    }
+    let test_inc = "#[cfg(test)]\nmod tests { include!(\"ok_in_test.rs\"); }\n";
+    let r_ok = scan_source("crates/demo/src/lib.rs", test_inc);
+    assert!(r_ok.violations.is_empty(), "test-only include! stays allowed: {:?}", r_ok.violations);
 }

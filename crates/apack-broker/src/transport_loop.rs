@@ -57,6 +57,10 @@ use crate::{engine_abi_hash, now_monotonic_ms};
 /// Hard cap on simultaneous client connections accepted by the broker.
 pub(crate) const MAX_CONNECTIONS: usize = 1024;
 
+/// Dedicated cap on simultaneous unauthenticated (pre-`Hello`/`AuthProof`) connections so a burst
+/// of idle unauthenticated clients cannot exhaust `MAX_CONNECTIONS` and lock out ready clients.
+pub(crate) const MAX_PRE_AUTH_CONNECTIONS: usize = 64;
+
 /// Maximum shard events drained from `reactor_rx` per reactor turn before servicing sockets & timers.
 pub(crate) const MAX_SHARD_EVENTS_PER_TURN: usize = 256;
 
@@ -276,6 +280,11 @@ pub(crate) fn should_fast_poll(shutting_down: bool, has_draining: bool) -> bool 
 
 pub(crate) fn drain_deadline_expired(now: Instant, deadline: Instant) -> bool {
     now >= deadline
+}
+
+/// Returns `true` when the unauthenticated pre-auth connection pool has headroom for another client.
+pub(crate) fn can_accept_pre_auth_conn(pre_auth_conns: usize) -> bool {
+    pre_auth_conns < MAX_PRE_AUTH_CONNECTIONS
 }
 
 /// Returns `true` when a newly accepted Unix socket satisfies shutdown, capacity, peer, and mode checks.
@@ -741,6 +750,9 @@ pub(crate) fn run_control_reactor(
             hit_unix_accept_cap = false;
             let polled = state.poller.poll(&mut poll_events, Some(wait_for));
             if polled.is_ok() {
+                // Start a fresh turn right after `poller.poll()` returns so `POLLOUT` wakeups are
+                // never discarded by a `TurnWriteBudget` already exhausted during pre-poll events.
+                state.begin_turn();
                 hit_unix_accept_cap = state.handle_unix_events(&poll_events);
             } else if let Some(pause) = poll_error_backoff(&polled) {
                 std::thread::sleep(pause);
@@ -1070,7 +1082,9 @@ impl ReactorState {
                     let peer_ok = matches!(verify_peer_is_current_user(&stream), Ok(true));
                     let nonblock_ok = set_stream_nonblocking(&stream, true).is_ok();
                     let active_total = self.conns.len().saturating_add(self.draining_unix.len());
-                    if !can_accept_unix_conn(self.shutting_down, active_total, peer_ok, nonblock_ok) {
+                    if !can_accept_unix_conn(self.shutting_down, active_total, peer_ok, nonblock_ok)
+                        || !can_accept_pre_auth_conn(self.core.pre_auth_connection_count())
+                    {
                         let _ = hang_up(&stream);
                         continue;
                     }
@@ -1406,14 +1420,29 @@ impl ReactorState {
         // its reserved `MemoryBudget` bytes never count against this replacement frame or leak on Ok.
         let _ = self.take_stalled_frame(conn, attachment_id);
         let mut actions = Vec::new();
-        match self.core.try_publish_frame(conn, stream_id, attachment_id, frame, now, &mut actions) {
+        let mut publish_res = self.core.try_publish_frame(conn, stream_id, attachment_id, frame, now, &mut actions);
+        let mut evicted_pacer = Vec::new();
+        if let Err((retry_frame, FrameStallReason::OutboundOrBudget, encoded_bytes)) = publish_res {
+            if encoded_bytes > 0 {
+                evicted_pacer = self.evict_pacer_buffered_stalled_frames(conn, encoded_bytes);
+            }
+            if !evicted_pacer.is_empty() {
+                publish_res =
+                    self.core.try_publish_frame(conn, stream_id, attachment_id, retry_frame, now, &mut actions);
+            } else {
+                publish_res = Err((retry_frame, FrameStallReason::OutboundOrBudget, encoded_bytes));
+            }
+        }
+        match publish_res {
             Ok(()) => {
                 if let Some(c) = self.conns.get_mut(&conn) {
                     c.queued_frame_streams.insert(attachment_id, (stream_id, session));
                 }
+                self.finish_evicted_stalled_frames(conn, &evicted_pacer);
                 self.execute_actions(actions, now);
             }
             Err((frame, reason, encoded_bytes)) => {
+                self.finish_evicted_stalled_frames(conn, &evicted_pacer);
                 if reason == FrameStallReason::Stale {
                     return;
                 }
@@ -1442,6 +1471,45 @@ impl ReactorState {
                 }
             }
         }
+    }
+
+    /// Evicts `Pacer`-stalled `StalledFrame::Buffered` frames (belonging to paused/unacked sibling
+    /// tabs) into lightweight `DeferredResync` markers so a foreground tab never freezes behind a
+    /// paused background tab's parked frame bytes.
+    fn evict_pacer_buffered_stalled_frames(&mut self, conn: ConnId, needed_bytes: usize) -> Vec<StreamAttachmentId> {
+        let max_queue_bytes = self.core.max_queue_bytes();
+        let reserve = apack_core::flow::MemoryBudget::control_reserve(max_queue_bytes);
+        let target = needed_bytes.saturating_add(reserve).min(max_queue_bytes);
+        let mut evicted = Vec::new();
+        while self.core.connection_budget_remaining(conn) < target {
+            let next_pacer = self.conns.get(&conn).and_then(|c| {
+                c.stalled_frames.iter().find_map(|(&att, sf)| {
+                    matches!(sf, StalledFrame::Buffered { reason: FrameStallReason::Pacer, .. }).then_some(att)
+                })
+            });
+            let Some(att) = next_pacer else {
+                break;
+            };
+            let Some(StalledFrame::Buffered { stream_id, session, charged_bytes, reason, .. }) =
+                self.take_stalled_frame(conn, att)
+            else {
+                continue;
+            };
+            if let Some(c) = self.conns.get_mut(&conn) {
+                c.stalled_frames.insert(
+                    att,
+                    StalledFrame::DeferredResync {
+                        stream_id,
+                        session,
+                        reason,
+                        needed_bytes: charged_bytes.min(max_queue_bytes),
+                        stalled_remaining: 0,
+                    },
+                );
+                evicted.push(att);
+            }
+        }
+        evicted
     }
 
     fn evict_buffered_stalled_frames(&mut self, conn: ConnId, needed_bytes: usize) -> Vec<StreamAttachmentId> {
@@ -1508,6 +1576,9 @@ impl ReactorState {
             self.ever_connected = true;
         }
         self.execute_actions(actions, now);
+        if !evicted.is_empty() {
+            self.retry_budget_stalled_frames(conn, None, now);
+        }
     }
 
     fn evict_buffered_for_session(
@@ -1753,10 +1824,15 @@ impl ReactorState {
                 let evicted_by_conn = self.evict_buffered_for_session(session, true, per_stream);
                 let mut actions = Vec::new();
                 self.core.publish_raw_output(session, &bytes, now, &mut actions);
-                for (cid, evicted) in evicted_by_conn {
-                    self.finish_evicted_stalled_frames(cid, &evicted);
+                for (cid, evicted) in &evicted_by_conn {
+                    self.finish_evicted_stalled_frames(*cid, evicted);
                 }
                 self.execute_actions(actions, now);
+                for (cid, evicted) in evicted_by_conn {
+                    if !evicted.is_empty() {
+                        self.retry_budget_stalled_frames(cid, None, now);
+                    }
+                }
                 // The bytes are now in the connections' outbound queues, under their budgets.
                 drop(credit);
             }
@@ -2992,12 +3068,19 @@ mod reactor_unit_tests {
         // Oversized PUSH (> MAX_WIRE_FRAME_BYTES) is dropped without touching sibling parked frames,
         // while an exact `MAX_WIRE_FRAME_BYTES` PUSH still passes the guard (test with a fresh conn so
         // `conn_thrash`'s 512B budget isn't SlowReader-closed).
+        let make_blob_msg = |len: usize| BrokerMsg::ImageBlobChunk {
+            blob: apack_proto::types::BlobHash([0x55; 32]),
+            encoding: apack_proto::types::ImageEncoding::Png,
+            total_bytes: len as u32,
+            offset: 0,
+            data: vec![0x42; len],
+        };
         state.enqueue_message_evicting(
             conn_thrash,
             StreamId::CONTROL,
             RequestId::PUSH,
             OutboundPriority::Bulk,
-            BrokerMsg::Output { text: "x".repeat(apack_core::broker::MAX_WIRE_FRAME_BYTES + 1) },
+            make_blob_msg(apack_core::broker::MAX_WIRE_FRAME_BYTES + 1),
             now,
         );
         assert!(matches!(
@@ -3007,9 +3090,8 @@ mod reactor_unit_tests {
         let (conn_cap, _st_cap, _att_cap, p_cap) =
             attach_conn_stream(&sock, &mut state, sid_keep, FrameCredit { max_frames: 1, max_bytes: 65_536 });
         let probe_len = apack_core::broker::MAX_WIRE_FRAME_BYTES - 128;
-        let probe_est = apack_core::broker::estimate_encoded_bytes(&BrokerMsg::Output { text: "x".repeat(probe_len) });
-        let exact_max_msg =
-            BrokerMsg::Output { text: "x".repeat(probe_len + (apack_core::broker::MAX_WIRE_FRAME_BYTES - probe_est)) };
+        let probe_est = apack_core::broker::estimate_encoded_bytes(&make_blob_msg(probe_len));
+        let exact_max_msg = make_blob_msg(probe_len + (apack_core::broker::MAX_WIRE_FRAME_BYTES - probe_est));
         assert_eq!(
             apack_core::broker::estimate_encoded_bytes(&exact_max_msg),
             apack_core::broker::MAX_WIRE_FRAME_BYTES
@@ -3322,7 +3404,7 @@ mod reactor_unit_tests {
                 reason: FrameStallReason::Pacer,
             },
         );
-        let huge_reply = BrokerMsg::TextReply { text: "x".repeat(apack_core::broker::MAX_WIRE_FRAME_BYTES) };
+        let huge_reply = make_blob_msg(apack_core::broker::MAX_WIRE_FRAME_BYTES);
         state.enqueue_message_evicting(
             conn_split,
             st_s.as_stream_id(),
@@ -3603,6 +3685,17 @@ mod reactor_unit_tests {
             "handle_unix_events must return hit_accept_cap=true when accept burst exceeds MAX_ACCEPTS_PER_TURN"
         );
         assert!(!state.handle_unix_events(&listener_ev), "second turn drains the remaining peer");
+        assert_eq!(
+            state.conns.len(),
+            MAX_PRE_AUTH_CONNECTIONS,
+            "unauthenticated burst must be capped at MAX_PRE_AUTH_CONNECTIONS"
+        );
+        // Close excess pre-auth burst connections (keeping `conn1`) so `_fin_peer` below fits under the pre-auth cap.
+        let keep_conn = *state.conns.keys().next().unwrap();
+        let drop_conns: Vec<ConnId> = state.conns.keys().copied().filter(|&id| id != keep_conn).collect();
+        for id in drop_conns {
+            state.on_transport_closed(id);
+        }
 
         // 2. Audit-10 #9: `drain_unix_queue_bounded` enforces both `max_bytes` and `max_calls`.
         let make_iov_queue = |chunks: usize, chunk_len: usize| -> VecDeque<(Vec<u8>, usize)> {
@@ -3850,5 +3943,187 @@ mod reactor_unit_tests {
                 !b.would_block
             }
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit12_pacer_eviction_and_post_evict_budget_wakeup() {
+        let (_tmp, sock, mut state, mb) = make_test_reactor(1024);
+        let now = TimestampMs::from_millis(10);
+        let sid_bg = SessionId::new(91).unwrap();
+        let sid_fg = SessionId::new(92).unwrap();
+        let sid_raw = SessionId::new(93).unwrap();
+        let mut actions = Vec::new();
+        for sid in [sid_bg, sid_fg, sid_raw] {
+            state.core.register_session(sid, SessionLifetime::Kept, false, &mut actions);
+            state.session_shard.insert(sid, 0);
+        }
+        let (conn, st_bg, att_bg, _peer) =
+            attach_conn_stream(&sock, &mut state, sid_bg, FrameCredit { max_frames: 0, max_bytes: 0 });
+        let st_fg = NonZeroStreamId::new(2).unwrap();
+        let st_raw = NonZeroStreamId::new(3).unwrap();
+        let mut attach_wire = Vec::new();
+        ClientMsg::Attach {
+            session: sid_fg,
+            stream_id: st_fg,
+            flags: SubFlags::from_bits(SubFlags::VIEW | SubFlags::EVENTS).unwrap(),
+            initial_viewport: None,
+            initial_output_credit: 0,
+            initial_frame_credit: FrameCredit { max_frames: 4, max_bytes: 65_536 },
+        }
+        .encode_to_frame(StreamId::CONTROL, RequestId::from_raw(3), &mut attach_wire)
+        .unwrap();
+        ClientMsg::Attach {
+            session: sid_raw,
+            stream_id: st_raw,
+            flags: SubFlags::from_bits(SubFlags::RAW_OUTPUT | SubFlags::BACKPRESSURE_PTY).unwrap(),
+            initial_viewport: None,
+            initial_output_credit: 0,
+            initial_frame_credit: FrameCredit { max_frames: 0, max_bytes: 0 },
+        }
+        .encode_to_frame(StreamId::CONTROL, RequestId::from_raw(4), &mut attach_wire)
+        .unwrap();
+        actions.clear();
+        state.core.feed_bytes(conn, &attach_wire, now, &mut actions);
+        while state.core.pop_outbound(conn).is_some() {}
+        let att_fg = state.core.stream_attachment(conn, st_fg).expect("att_fg");
+        let att_raw = state.core.stream_attachment(conn, st_raw).expect("att_raw");
+        assert!(state.core.confirm_attach(conn, st_raw, att_raw));
+
+        // 1. Park a Pacer-stalled buffered frame on `att_bg` consuming 640B of the 1024B budget
+        //    (control_reserve = 256B, leaving 384B remaining). Exact boundary `needed == 128`
+        //    (target = 128 + 256 = 384 == remaining) must NOT evict `att_bg`.
+        assert!(state.core.reserve_stalled_frame_bytes(conn, 640));
+        state.conns.get_mut(&conn).unwrap().stalled_frames.insert(
+            att_bg,
+            StalledFrame::Buffered {
+                stream_id: st_bg,
+                session: sid_bg,
+                frame: make_frame("bg"),
+                charged_bytes: 640,
+                reason: FrameStallReason::Pacer,
+            },
+        );
+        assert_eq!(state.core.connection_budget_remaining(conn), 384);
+        assert!(state.evict_pacer_buffered_stalled_frames(conn, 128).is_empty());
+        assert!(matches!(state.conns[&conn].stalled_frames.get(&att_bg), Some(StalledFrame::Buffered { .. })));
+
+        // 2. Foreground tab (`att_fg`) publishing a >384B incompressible frame exceeds remaining
+        //    384B (while fitting easily once `att_bg`'s 640B is evicted): `try_publish_or_stall_frame`
+        //    must evict `att_bg` to `DeferredResync` and publish `att_fg` immediately!
+        let fg_text: String = (0u32..500)
+            .map(|i| char::from(b'!' + ((i.wrapping_mul(37).wrapping_add(i / 5) ^ (i >> 2)) % 90) as u8))
+            .collect();
+        state.try_publish_or_stall_frame(conn, st_fg, att_fg, sid_fg, make_frame(&fg_text), now);
+        assert!(
+            matches!(state.conns[&conn].stalled_frames.get(&att_bg), Some(StalledFrame::DeferredResync { .. })),
+            "paused background tab must yield to foreground tab"
+        );
+        assert!(
+            !state.conns[&conn].stalled_frames.contains_key(&att_fg),
+            "foreground tab must publish immediately after evicting paused sibling"
+        );
+
+        // Re-park `att_bg` as Buffered leaving `< control_reserve` (200B < 256B) so even
+        // `evict_pacer_buffered_stalled_frames(conn, 0)` would evict it, and verify
+        // `has_pending_frame` (`encoded_bytes == 0`) does NOT call eviction at all.
+        while state.core.pop_outbound(conn).is_some() {}
+        state.conns.get_mut(&conn).unwrap().queued_frame_streams.clear();
+        let _ = state.take_stalled_frame(conn, att_bg);
+        let _ = state.take_stalled_frame(conn, att_fg);
+        actions.clear();
+        assert!(state.core.try_publish_frame(conn, st_fg, att_fg, make_frame("hold"), now, &mut actions).is_ok());
+        let rem_before = state.core.connection_budget_remaining(conn);
+        let bg_charge = rem_before.saturating_sub(256);
+        assert!(state.core.reserve_stalled_frame_bytes(conn, bg_charge));
+        // Spend ~80B from `control_reserve` via an Event so `remaining < 256`; calling
+        // `evict_pacer_buffered_stalled_frames(conn, 0)` would now evict `att_bg`!
+        state.core.enqueue_message(
+            conn,
+            StreamId::CONTROL,
+            RequestId::PUSH,
+            OutboundPriority::Event,
+            BrokerMsg::Title { title: "x".repeat(64) },
+            now,
+            &mut actions,
+        );
+        assert!(state.core.connection_budget_remaining(conn) < 256);
+        state.conns.get_mut(&conn).unwrap().stalled_frames.insert(
+            att_bg,
+            StalledFrame::Buffered {
+                stream_id: st_bg,
+                session: sid_bg,
+                frame: make_frame("bg2"),
+                charged_bytes: bg_charge,
+                reason: FrameStallReason::Pacer,
+            },
+        );
+        state.try_publish_or_stall_frame(conn, st_fg, att_fg, sid_fg, make_frame("fg_pending"), now);
+        assert!(
+            matches!(state.conns[&conn].stalled_frames.get(&att_bg), Some(StalledFrame::Buffered { .. })),
+            "has_pending_frame (encoded_bytes == 0) must NOT evict sibling Pacer Buffered frame"
+        );
+
+        // 3. `feed_conn_bytes` and `PublishRawOutput` wake an `OutboundOrBudget` `DeferredResync` tab
+        //    after evicting a `Pacer` buffered sibling (with zero outbound frames flushed).
+        let drain_vsf_for = |mb: &Arc<Mutex<crate::shard::ShardMailboxState>>, target: StreamAttachmentId| -> bool {
+            let mut m = mb.lock().unwrap();
+            let mut found = false;
+            while let Some((cmd, _)) = m.pop_front() {
+                if matches!(
+                    cmd,
+                    ShardCmd::ViewSlotFree { attachment_id, force_full_sync: true, .. } if attachment_id == target
+                ) {
+                    found = true;
+                }
+            }
+            found
+        };
+        let reset_and_stall = |state: &mut ReactorState| {
+            while state.core.pop_outbound(conn).is_some() {}
+            state.conns.get_mut(&conn).unwrap().queued_frame_streams.clear();
+            let _ = state.take_stalled_frame(conn, att_bg);
+            let _ = state.take_stalled_frame(conn, att_fg);
+            let _ = drain_vsf_for(&mb, att_fg);
+            let rem = state.core.connection_budget_remaining(conn);
+            let charge = rem.saturating_sub(260);
+            assert!(state.core.reserve_stalled_frame_bytes(conn, charge));
+            let c = state.conns.get_mut(&conn).unwrap();
+            c.stalled_frames.insert(
+                att_bg,
+                StalledFrame::Buffered {
+                    stream_id: st_bg,
+                    session: sid_bg,
+                    frame: make_frame("bg3"),
+                    charged_bytes: charge,
+                    reason: FrameStallReason::Pacer,
+                },
+            );
+            c.stalled_frames.insert(
+                att_fg,
+                StalledFrame::DeferredResync {
+                    stream_id: st_fg,
+                    session: sid_fg,
+                    reason: FrameStallReason::OutboundOrBudget,
+                    needed_bytes: 128,
+                    stalled_remaining: 260,
+                },
+            );
+        };
+
+        reset_and_stall(&mut state);
+        state.feed_conn_bytes(conn, &[0u8; 1], now);
+        assert!(drain_vsf_for(&mb, att_fg), "feed_conn_bytes post-evict must wake budget-stalled sibling");
+
+        reset_and_stall(&mut state);
+        let noop_wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let (credit, _) = crate::shard::InflightCredit::charge(
+            1,
+            &Arc::new(AtomicUsize::new(0)),
+            &Arc::new(AtomicUsize::new(0)),
+            &noop_wake,
+        );
+        state.handle_shard_event(ReactorEvent::PublishRawOutput { session: sid_raw, bytes: b"x".to_vec(), credit });
+        assert!(drain_vsf_for(&mb, att_fg), "PublishRawOutput post-evict must wake budget-stalled sibling");
     }
 }

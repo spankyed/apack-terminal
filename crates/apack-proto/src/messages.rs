@@ -316,7 +316,10 @@ impl FrameUpdate {
             cursor: CursorState::decode(r)?,
             modes: ViewModes::decode(r)?,
             palette: r.opt(PaletteOverrides::decode)?,
-            rows: r.vec_bounded(MAX_ROWS_PER_FETCH as usize, "frame rows", PackedRow::decode)?,
+            rows: {
+                let mut remaining_links = crate::MAX_TOTAL_PACKED_LINKS;
+                PackedRow::decode_vec_bounded(r, MAX_ROWS_PER_FETCH as usize, "frame rows", &mut remaining_links)?
+            },
             images_gen: r.var_u64()?,
             full_sync: r.bool()?,
         })
@@ -1272,11 +1275,17 @@ impl BrokerMsg {
             }
             msg_type::WAITED => Self::Waited { outcome: WaitOutcome::decode(&mut r)? },
             msg_type::FRAME => Self::Frame(Box::new(FrameUpdate::decode(&mut r)?)),
-            msg_type::ROWS => Self::Rows {
-                epoch: r.var_u64()?,
-                rows: r.vec_bounded(MAX_ROWS_PER_FETCH as usize, "rows reply", PackedRow::decode)?,
-                truncated: r.bool()?,
-            },
+            msg_type::ROWS => {
+                let epoch = r.var_u64()?;
+                let mut remaining_links = crate::MAX_TOTAL_PACKED_LINKS;
+                let rows = PackedRow::decode_vec_bounded(
+                    &mut r,
+                    MAX_ROWS_PER_FETCH as usize,
+                    "rows reply",
+                    &mut remaining_links,
+                )?;
+                Self::Rows { epoch, rows, truncated: r.bool()? }
+            }
             msg_type::PASTED => Self::Pasted { outcome: PasteOutcome::decode(&mut r)? },
             msg_type::SPAN_REPLY => Self::SpanReply { span: r.opt(CellSpan::decode)? },
             msg_type::TEXT_REPLY => Self::TextReply { text: r.str()? },

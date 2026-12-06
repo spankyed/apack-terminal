@@ -101,6 +101,12 @@ pub fn fuzz_v2_wal(data: &[u8]) {
             assert_eq!(re_consumed, reencoded.len());
             assert_eq!(reparsed, timed);
         }
+        if let apack_wal::format::WalRecord::Keyframe(mut kf) = timed.record {
+            let _ = kf.estimated_memory_bytes();
+            let _ = kf.degrade_to_limits(8_192, 4_096);
+            let mut deg_buf = Vec::new();
+            let _ = encode_framed_record(timed.at_ms, &apack_wal::format::WalRecord::Keyframe(kf), &mut deg_buf);
+        }
     }
 
     let scan = scan_segment(data);

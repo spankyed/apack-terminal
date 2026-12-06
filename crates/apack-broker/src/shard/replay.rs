@@ -347,7 +347,8 @@ pub(crate) fn close_session_wal_with(
     if sess.wal.as_ref().is_some_and(WalHandle::take_rollover_needed) {
         sess.pending_wal_rollover = true;
     }
-    if sess.pending_wal_rollover && !detach_failed_wal(sess, wal_reaper) && sess.wal.is_some() {
+    if sess.pending_wal_rollover && sess.replay.is_none() && !detach_failed_wal(sess, wal_reaper) && sess.wal.is_some()
+    {
         let completed = sess.wal.as_ref().map_or(0, WalHandle::completed_blob_seq);
         drain_refused_wal_blobs(sess);
         let now_ms = now_unix_ms();

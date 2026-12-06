@@ -299,8 +299,15 @@ export class Input {
   /** A release is sent for a key whose press was: one the host kept, or the app's, never went down for the program */
   private readonly keyUp = (event: KeyboardEvent) => {
     if (!this.down.delete(event.code)) return
-    const key = this.read(event, 'release')
-    if (key) this.source.sendKey(key)
+    const key = this.read(event, 'release') ?? {
+      action: 'release' as const,
+      code: event.code,
+      modifiers: modifiersOf(event),
+      text: '',
+      unshiftedCodepoint: this.unshifted(event.code),
+      composed: false,
+    }
+    this.source.sendKey(key)
   }
 
   private readonly compositionStart = () => {

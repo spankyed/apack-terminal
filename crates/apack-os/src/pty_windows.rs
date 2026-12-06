@@ -169,7 +169,7 @@ pub struct ConPtyBridge {
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     input: Arc<InputQueue>,
     pause: Arc<PauseGate>,
-    output_rx: mpsc::Receiver<ConPtyOutput>,
+    output_rx: Option<mpsc::Receiver<ConPtyOutput>>,
     closed: AtomicBool,
 }
 
@@ -261,7 +261,13 @@ impl ConPtyBridge {
             return Err((PtyMaster { master: raw_master }, OsError::io("spawning conpty writer thread", err)));
         }
 
-        Ok(Self { master: Mutex::new(Some(raw_master)), input, pause, output_rx, closed: AtomicBool::new(false) })
+        Ok(Self {
+            master: Mutex::new(Some(raw_master)),
+            input,
+            pause,
+            output_rx: Some(output_rx),
+            closed: AtomicBool::new(false),
+        })
     }
 
     /// Resizes the ConPTY dimensions if still open.
@@ -298,7 +304,7 @@ impl ConPtyBridge {
 
     /// Drains the next available output chunk without blocking.
     pub fn try_recv_output(&self) -> Option<ConPtyOutput> {
-        self.output_rx.try_recv().ok()
+        self.output_rx.as_ref()?.try_recv().ok()
     }
 }
 
@@ -363,6 +369,10 @@ impl ConPtyBridge {
 
 impl Drop for ConPtyBridge {
     fn drop(&mut self) {
+        // Disconnect `output_rx` BEFORE closing the ConPTY master so a full `sync_channel` unblocks
+        // the reader thread into its drain loop before synchronous `ClosePseudoConsole` can run if
+        // `conpty_reaper_tx()` is unavailable (prevents AB-BA deadlock).
+        drop(self.output_rx.take());
         self.close_master_async();
     }
 }

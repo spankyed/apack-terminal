@@ -251,3 +251,19 @@ test('quoteCmdArg safely escapes Windows trailing backslashes and %VAR% and reje
     assert.throws(() => quoteCmdArg(bad), /unsafe Windows cmd\.exe argument/);
   }
 });
+
+test('packAll rejects empty suffix and package.json collision in --files', (t) => {
+  const dir1 = assets(t);
+  fs.writeFileSync(path.join(dir1, `${PLATFORMS[0].platform}__`), 'empty-suffix');
+  assert.throws(
+    () => packAll({ commit: COMMIT, files: dir1, out: mktemp(t, 'apack-terminal-out-'), repo: REPO }),
+    /empty suffix/,
+  );
+
+  const dir2 = assets(t);
+  fs.writeFileSync(path.join(dir2, `${PLATFORMS[0].platform}__package.json`), '{}');
+  assert.throws(
+    () => packAll({ commit: COMMIT, files: dir2, out: mktemp(t, 'apack-terminal-out-'), repo: REPO }),
+    /collides with generated package\.json/,
+  );
+});

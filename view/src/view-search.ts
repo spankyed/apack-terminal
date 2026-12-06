@@ -115,6 +115,7 @@ export class SearchController {
     this.currentMatch = (this.currentMatch + direction + this.matches.length) % this.matches.length
     this.matchVersion += 1
     this.host.showMatch(this.matches[this.currentMatch])
+    this.host.onFound(this.found)
   }
 
   applySnapshot(snapshot: SearchSnapshot): void {

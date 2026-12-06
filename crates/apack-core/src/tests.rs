@@ -1626,26 +1626,27 @@ fn broker_fin_drain_filters_frames_and_oversized_messages_enforced() {
         links: Vec::new(),
         pieces: Vec::new(),
     };
-    let row0 = make_row(0, 3_000_000);
-    let mut r0w = apack_proto::codec::Writer::new();
-    row0.encode(&mut r0w);
-    let row0_len = r0w.as_slice().len();
-
-    // Size row1 so empty_frame_bytes + row0_len + row1_len == MAX_WIRE_FRAME_BYTES exactly!
-    let probe_row1 = make_row(1, 3_000_000);
-    let mut r1w = apack_proto::codec::Writer::new();
-    probe_row1.encode(&mut r1w);
-    let row1_overhead = r1w.as_slice().len() - 3_000_000;
-    let exact_row1_text_len = MAX_WIRE_FRAME_BYTES - empty_frame_bytes - row0_len - row1_overhead;
-    let row1 = make_row(1, exact_row1_text_len);
-    let row2 = make_row(2, 1_000_000);
-
+    // Build 139 valid 60_000B rows + 1 exact-fit row (~47_000B <= 65_535B) so total == MAX_WIRE_FRAME_BYTES,
+    // plus 1 overflowing tail row that must be dropped!
+    let mut prefix_rows_bytes = 0usize;
     let mut huge_frame = sample_frame();
     huge_frame.full_sync = false;
     huge_frame.scroll_delta = 5;
-    huge_frame.rows.push(row0);
-    huge_frame.rows.push(row1);
-    huge_frame.rows.push(row2);
+    for i in 0..139u64 {
+        let r = make_row(i, 60_000);
+        let mut rw = apack_proto::codec::Writer::new();
+        r.encode(&mut rw);
+        prefix_rows_bytes += rw.as_slice().len();
+        huge_frame.rows.push(r);
+    }
+    let probe_row = make_row(139, 40_000);
+    let mut r1w = apack_proto::codec::Writer::new();
+    probe_row.encode(&mut r1w);
+    let row_overhead = r1w.as_slice().len() - 40_000;
+    // 140 rows uses a 2-byte varint (+1 over empty frame's 1-byte 0x00).
+    let exact_tail_len = MAX_WIRE_FRAME_BYTES - empty_frame_bytes - 1 - prefix_rows_bytes - row_overhead;
+    huge_frame.rows.push(make_row(139, exact_tail_len));
+    huge_frame.rows.push(make_row(140, 10_000));
     assert!(broker.try_publish_frame(conn(1), nz_stream(1), s1_att, huge_frame, ts(6), &mut actions).is_ok());
     let degraded = broker.pop_outbound(conn(1)).expect("degraded frame queued");
     assert_eq!(
@@ -1656,9 +1657,9 @@ fn broker_fin_drain_filters_frames_and_oversized_messages_enforced() {
         BrokerMsg::Frame(f) => {
             assert!(f.full_sync, "degraded oversized frame must force full_sync=true");
             assert_eq!(f.scroll_delta, 0, "degraded full_sync frame must clear scroll_delta");
-            assert_eq!(f.rows.len(), 2, "must keep both exact-fit rows and drop the overflowing 3rd row");
-            assert_eq!(f.rows[0].text.len(), 3_000_000);
-            assert_eq!(f.rows[1].text.len(), exact_row1_text_len);
+            assert_eq!(f.rows.len(), 140, "must keep all 140 exact-fit rows and drop the overflowing 141st row");
+            assert_eq!(f.rows[0].text.len(), 60_000);
+            assert_eq!(f.rows[139].text.len(), exact_tail_len);
         }
         other => panic!("expected degraded Frame, got {other:?}"),
     }
@@ -1712,24 +1713,25 @@ fn broker_fin_drain_filters_frames_and_oversized_messages_enforced() {
     );
     broker.feed_bytes(conn(1), &ack2, ts(6), &mut actions);
 
-    // Construct a frame whose encoded_bytes == MAX_WIRE_FRAME_BYTES
+    // Construct a frame whose encoded_bytes == MAX_WIRE_FRAME_BYTES using valid <=65535B rows.
     let mut probe_f = sample_frame();
     probe_f.seq = 3;
-    let base_text = 8_000_000usize;
-    probe_f.rows.push(apack_proto::types::PackedRow {
-        line: 0,
-        flags: 0,
-        text: "a".repeat(base_text),
-        runs: Vec::new(),
-        styles: Vec::new(),
-        links: Vec::new(),
-        pieces: Vec::new(),
-    });
-    let mut wf = apack_proto::codec::Writer::new();
-    BrokerMsg::Frame(probe_f.clone()).encode(&mut wf);
-    let f_overhead = apack_proto::FRAME_HEADER_LEN + wf.as_slice().len() - base_text;
-    let exact_text = MAX_WIRE_FRAME_BYTES - f_overhead;
-    probe_f.rows[0].text = "a".repeat(exact_text);
+    let mut probe_rows_bytes = 0usize;
+    for i in 0..139u64 {
+        let r = make_row(i, 60_000);
+        let mut rw = apack_proto::codec::Writer::new();
+        r.encode(&mut rw);
+        probe_rows_bytes += rw.as_slice().len();
+        probe_f.rows.push(r);
+    }
+    let tail_probe = make_row(139, 40_000);
+    let mut tw = apack_proto::codec::Writer::new();
+    tail_probe.encode(&mut tw);
+    let tail_overhead = tw.as_slice().len() - 40_000;
+    // 140 rows uses a 2-byte varint (+1 over empty frame's 1-byte 0x00).
+    let exact_tail_text = MAX_WIRE_FRAME_BYTES - empty_frame_bytes - 1 - probe_rows_bytes - tail_overhead;
+    probe_f.rows.push(make_row(139, exact_tail_text));
+    assert_eq!(crate::broker::estimate_frame_encoded_bytes(&probe_f), MAX_WIRE_FRAME_BYTES);
     assert!(broker.try_publish_frame(conn(1), nz_stream(1), s1_att, probe_f, ts(7), &mut actions).is_ok());
 
     // 3. ClientFin drains queued ordered replies while dropping queued Frame!
@@ -3071,4 +3073,147 @@ fn audit9_l2_pending_budget_accounts_for_chunk_framing_overhead() {
     let wire2: usize =
         chunks2.iter().map(|c| crate::broker::estimate_encoded_bytes(&BrokerMsg::Output { text: c.clone() })).sum();
     assert!(wire2 <= charged2, "200B chunk wire ({wire2}) must fit released budget ({charged2})");
+}
+
+#[test]
+fn audit12_single_oversized_row_degrades_in_place_without_empty_full_sync_wipe() {
+    let mut row = apack_proto::types::PackedRow {
+        line: 42,
+        flags: apack_proto::types::PackedRow::FLAG_HAS_PLACEHOLDER | apack_proto::types::PackedRow::FLAG_HAS_BLINK,
+        text: "hello-world-".repeat(200),
+        runs: vec![apack_proto::types::PackedRun {
+            col_start: 0,
+            col_len: 10,
+            byte_offset: 0,
+            byte_len: 10,
+            style_idx: 1,
+            link_idx: 1,
+            flags: 0,
+        }],
+        styles: vec![
+            apack_proto::types::PackedStyle::default(),
+            apack_proto::types::PackedStyle {
+                fg: 1,
+                bg: 0,
+                underline_color: 0,
+                flags: apack_proto::types::PackedStyle::FLAG_BLINK,
+            },
+        ],
+        links: vec![String::new(), "https://example.test/very-long-link".repeat(40)],
+        pieces: vec![apack_proto::types::ImagePiece {
+            blob: apack_proto::types::BlobHash([0xAA; 32]),
+            col_start: 0,
+            col_len: 1,
+            src_rect: [0, 0, 1, 1],
+            dst_px: [8, 16],
+        }],
+    };
+    let mut rows = vec![row.clone()];
+    let deferred = crate::session::budget_frame_rows(&mut rows, 42, 512);
+    assert!(deferred.is_empty());
+    assert_eq!(rows.len(), 1, "oversized row 0 must be degraded in place rather than dropped");
+    assert_eq!(rows[0].line, 42);
+    assert!(rows[0].validate().is_ok(), "degraded row must remain wire-valid");
+    assert!(crate::session::estimate_packed_row_bytes(&rows[0]) <= 512 - 32);
+
+    // Direct test of `degrade_packed_row_to_budget` stepping through pieces -> links -> styles -> text.
+    crate::session::degrade_packed_row_to_budget(&mut row, 64);
+    assert!(row.pieces.is_empty() && row.links.is_empty() && row.styles.is_empty() && row.runs.is_empty());
+    assert_eq!(row.flags & apack_proto::types::PackedRow::FLAG_HAS_PLACEHOLDER, 0);
+    assert_eq!(row.flags & apack_proto::types::PackedRow::FLAG_HAS_BLINK, 0);
+    let exact_len = crate::session::estimate_packed_row_bytes(&row);
+    assert!(exact_len <= 64);
+    assert!(row.validate().is_ok());
+    let text_at_exact = row.text.clone();
+    crate::session::degrade_packed_row_to_budget(&mut row, exact_len);
+    assert_eq!(row.text, text_at_exact, "exact-fit row must not truncate text");
+
+    // Aggregate `MAX_TOTAL_PACKED_LINKS` exact boundary in `budget_frame_rows`, `truncate_rows_to_budget`,
+    // and `degrade_frame_to_wire_cap` (64 * 1024 == 65_536 exact fit vs 66 * 1024 overflow).
+    let mut link_vec = Vec::with_capacity(1_024);
+    link_vec.push(String::new());
+    for _ in 1..1_024 {
+        link_vec.push("a".to_owned());
+    }
+    let mk_link_rows = |n: u64| -> Vec<apack_proto::types::PackedRow> {
+        (0..n)
+            .map(|line| apack_proto::types::PackedRow {
+                line,
+                flags: 0,
+                text: String::new(),
+                runs: Vec::new(),
+                styles: Vec::new(),
+                links: link_vec.clone(),
+                pieces: Vec::new(),
+            })
+            .collect()
+    };
+    let mut exact_rows = mk_link_rows(64);
+    assert!(crate::session::budget_frame_rows(&mut exact_rows, 0, usize::MAX).is_empty());
+    assert_eq!(exact_rows.len(), 64);
+    assert!(!crate::session::truncate_rows_to_budget(&mut exact_rows, usize::MAX));
+    assert_eq!(exact_rows.len(), 64);
+
+    let mut over_rows_a = mk_link_rows(66);
+    assert_eq!(crate::session::budget_frame_rows(&mut over_rows_a, 0, usize::MAX), vec![64, 65]);
+    assert_eq!(over_rows_a.len(), 64);
+    let mut over_rows_b = mk_link_rows(66);
+    assert!(crate::session::truncate_rows_to_budget(&mut over_rows_b, usize::MAX));
+    assert_eq!(over_rows_b.len(), 64);
+
+    // Verify `BrokerCore::pre_auth_connection_count`, `BrokerCore::has_outbound`, and
+    // `degrade_frame_to_wire_cap` aggregate link boundary (64 exact vs 66 degraded).
+    let mut broker = BrokerCore::new(AuthConfig::None);
+    assert_eq!(broker.pre_auth_connection_count(), 0);
+    assert!(!broker.has_outbound(conn(1)));
+    let mut actions = Vec::new();
+    broker.open_connection(conn(1), [1; 32], ts(1)).unwrap();
+    broker.open_connection(conn(2), [2; 32], ts(1)).unwrap();
+    assert_eq!(broker.pre_auth_connection_count(), 2);
+    broker.register_session(sid(1), crate::broker::SessionLifetime::Kept, false, &mut actions);
+    let hello = encode_client(
+        StreamId::CONTROL,
+        1,
+        &ClientMsg::Hello {
+            protocol_version: apack_proto::PROTOCOL_VERSION,
+            client_nonce: [7; 32],
+            client_name: "audit12".to_owned(),
+        },
+    );
+    broker.feed_bytes(conn(1), &hello, ts(2), &mut actions);
+    assert_eq!(broker.pre_auth_connection_count(), 1);
+    assert!(broker.has_outbound(conn(1)));
+    while broker.pop_outbound(conn(1)).is_some() {}
+    assert!(!broker.has_outbound(conn(1)));
+    broker.feed_bytes(
+        conn(1),
+        &encode_client(
+            StreamId::CONTROL,
+            2,
+            &ClientMsg::Attach {
+                session: sid(1),
+                stream_id: nz_stream(1),
+                flags: SubFlags::from_bits(SubFlags::VIEW).unwrap(),
+                initial_viewport: None,
+                initial_output_credit: 0,
+                initial_frame_credit: FrameCredit { max_frames: 4, max_bytes: 16 * 1024 * 1024 },
+            },
+        ),
+        ts(3),
+        &mut actions,
+    );
+    let att = broker.stream_attachment(conn(1), nz_stream(1)).expect("att");
+    let mut f_exact = sample_frame();
+    f_exact.full_sync = false;
+    f_exact.rows = mk_link_rows(64);
+    assert!(broker.try_publish_frame(conn(1), nz_stream(1), att, f_exact, ts(4), &mut actions).is_ok());
+    let out_exact = broker.pop_outbound(conn(1)).expect("exact-links frame");
+    assert!(matches!(out_exact.msg, BrokerMsg::Frame(ref f) if !f.full_sync && f.rows.len() == 64));
+    let mut f_over = sample_frame();
+    f_over.seq = 2;
+    f_over.full_sync = false;
+    f_over.rows = mk_link_rows(66);
+    assert!(broker.try_publish_frame(conn(1), nz_stream(1), att, f_over, ts(5), &mut actions).is_ok());
+    let out_over = broker.pop_outbound(conn(1)).expect("over-links frame degraded");
+    assert!(matches!(out_over.msg, BrokerMsg::Frame(ref f) if f.full_sync && f.rows.len() == 64));
 }

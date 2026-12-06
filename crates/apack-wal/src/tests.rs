@@ -1158,11 +1158,13 @@ fn worker_backlog_accounting_failure_propagation_and_drop_cleanup() {
     assert!(slice.tail_records.iter().any(|r| matches!(r.record, WalRecord::Resize { .. })));
     assert!(slice.tail_records.iter().any(|r| matches!(r.record, WalRecord::Marks { last_seq: 5, .. })));
 
-    // Worker sticky failure propagation
+    // Worker sticky failure propagation (invalid keyframe past validate_bounds fails worker cleanly).
     let rec2 = tmp.path().join("worker-fail");
     let writer2 = WalWriter::open_or_create(&rec2, [12; 16], 100, WalConfig::default(), registry.clone()).unwrap();
     let h2 = WalWorker::spawn(writer2);
-    assert!(h2.write_output(100, b"boom".to_vec(), true));
+    let mut bad_kf = sample_keyframe(None, None, None);
+    bad_kf.visual.last_cwd = Some("x".repeat(apack_proto::MAX_STRING_BYTES + 1));
+    assert!(h2.start_segment(100, bad_kf));
     assert!(h2.flush_barrier_timeout(Duration::from_secs(2)).is_err());
     assert!(h2.is_failed());
     assert!(!h2.write_output(110, b"no".to_vec(), true));
@@ -2060,7 +2062,9 @@ fn pr4_async_close_reaper_panic_guard_backlog_atomic_degrade_and_security() {
     let fcw =
         WalWriter::open_or_create(&fail_close_dir, [47; 16], 100, WalConfig::default(), registry.clone()).unwrap();
     let fch = WalWorker::spawn(fcw);
-    assert!(fch.write_output(100, b"boom".to_vec(), true));
+    let mut bad_fc_kf = sample_keyframe(None, None, None);
+    bad_fc_kf.visual.last_cwd = Some("x".repeat(apack_proto::MAX_STRING_BYTES + 1));
+    assert!(fch.start_segment(100, bad_fc_kf));
     assert!(fch.flush_barrier().is_err());
     assert!(!fch.start_segment_on_close(101, sample_keyframe(None, None, None)));
     fch.close_async();
@@ -2454,7 +2458,9 @@ fn pr114_round3_wal_finishing_handoff_non_tail_cap_gap_carryover_and_hygiene() {
     let fail_dir = tmp.path().join("m5-failed-preflight");
     let fw = WalWriter::open_or_create(&fail_dir, [0x83; 16], 100, WalConfig::default(), reg.clone()).unwrap();
     let failed_h = WalWorker::spawn(fw);
-    assert!(failed_h.write_output(100, b"no-active-segment".to_vec(), true));
+    let mut bad_preflight_kf = sample_keyframe(None, None, None);
+    bad_preflight_kf.visual.last_cwd = Some("x".repeat(apack_proto::MAX_STRING_BYTES + 1));
+    assert!(failed_h.start_segment(100, bad_preflight_kf));
     assert!(failed_h.flush_barrier().is_err());
     assert!(failed_h.is_failed());
     assert!(!failed_h.can_accept_segment(), "failed handle rejects segment preflight");
@@ -2642,8 +2648,23 @@ fn audit_wal_timestamps_past_2_pow_53_are_refused_and_never_written() {
         out
     };
     assert_eq!(decode_one_record(&record(max)).unwrap().0.at_ms, max);
-    assert!(matches!(decode_one_record(&record(max + 1)), Err(WalError::InvalidFormat(_))));
-    assert!(matches!(decode_one_record(&record(u64::MAX)), Err(WalError::InvalidFormat(_))));
+    let mut rejected = Vec::new();
+    assert!(matches!(
+        encode_framed_record(max + 1, &WalRecord::Output(b"x".to_vec()), &mut rejected),
+        Err(WalError::InvalidFormat(_))
+    ));
+    let mut patched_over = record(max);
+    patched_over[4..12].copy_from_slice(&(max + 1).to_le_bytes());
+    let crc_over = crc32c(&patched_over[..patched_over.len() - 4]);
+    let tail_over = patched_over.len() - 4;
+    patched_over[tail_over..].copy_from_slice(&crc_over.to_le_bytes());
+    assert!(matches!(decode_one_record(&patched_over), Err(WalError::InvalidFormat(_))));
+    let mut patched_max = record(max);
+    patched_max[4..12].copy_from_slice(&u64::MAX.to_le_bytes());
+    let crc_max = crc32c(&patched_max[..patched_max.len() - 4]);
+    let tail_max = patched_max.len() - 4;
+    patched_max[tail_max..].copy_from_slice(&crc_max.to_le_bytes());
+    assert!(matches!(decode_one_record(&patched_max), Err(WalError::InvalidFormat(_))));
 
     // A writer given a clock past the bound writes the bound, and its recording reads back.
     let tmp = tempdir().unwrap();
@@ -3151,7 +3172,11 @@ fn audit_h2_live_blob_sets_through_the_worker() {
         !dir.join("blobs").join(blob_filename(overflow_hash_b, ImageEncoding::Png)).exists(),
         "filter_segment_blobs must enforce cumulative live_blob_cap before queuing"
     );
-    assert_eq!(h.take_refused_live_blobs(), crate::RefusedLiveBlobs::Hashes(Vec::new()));
+    assert_eq!(
+        h.take_refused_live_blobs(),
+        crate::RefusedLiveBlobs::Hashes(vec![overflow_hash_b]),
+        "valid-sized blob dropped by cumulative cap in filter_segment_blobs must be reported in refused_live_blobs"
+    );
     // Now with `overflow_hash_a` already on disk and pinned by the incoming keyframe, bundling
     // `overflow_blob_b` (`20 KiB <= 32 KiB`) triggers worker-side `LIVE_BLOB_REFUSAL` (`20+20 > 32 KiB`).
     assert!(h.start_segment_with_blobs(
@@ -3751,4 +3776,141 @@ fn audit11_wal_truncated_blob_overwrite_nonblocking_registry_and_keyframe_degrad
         panic!("expected keyframe record");
     };
     assert_eq!(decoded.visual.palette.palette.len(), apack_proto::MAX_PALETTE_OVERRIDES);
+}
+
+#[test]
+fn audit12_wal_visibility_first_degrade_styles_accounting_blob_self_heal_and_pre_segment_worker() {
+    use crate::blobs::{blob_filename, hash_blob, read_blob, write_blob};
+
+    // 1. Visibility-first `degrade_to_limits`: when `!active_alt_screen`, inactive `alt_rows`
+    //    must be dropped BEFORE visible `primary_rows`.
+    let make_dense_row = |line: u64, tag: &str| {
+        let text = format!("{tag}-{line:04}-{}", "abcdefghij".repeat(4));
+        let len = text.len() as u16;
+        PackedRow {
+            line,
+            flags: 0,
+            text,
+            runs: vec![PackedRun {
+                col_start: 0,
+                col_len: len,
+                byte_offset: 0,
+                byte_len: u32::from(len),
+                style_idx: 0,
+                link_idx: 0,
+                flags: 0,
+            }],
+            styles: vec![PackedStyle::default()],
+            links: vec![String::new()],
+            pieces: Vec::new(),
+        }
+    };
+    let mut kf = sample_keyframe(None, None, None);
+    kf.visual.active_alt_screen = false;
+    kf.visual.primary_rows = (0..10u64).map(|i| make_dense_row(i, "pri")).collect();
+    kf.visual.alt_rows = (0..20u64).map(|i| make_dense_row(i, "alt")).collect();
+    // Estimate exact size of primary-only keyframe so budget fits primary_rows + overhead, not alt_rows.
+    let mut pri_only = kf.clone();
+    pri_only.visual.alt_rows.clear();
+    let pri_raw = pri_only.encode_uncompressed().len();
+    assert!(kf.degrade_to_limits(pri_raw + 64, pri_raw + 128));
+    assert!(kf.visual.alt_rows.len() < 20, "inactive alt_rows must be trimmed first");
+    assert_eq!(kf.visual.primary_rows.len(), 10, "visible primary_rows must remain intact");
+
+    // 2. `estimated_memory_bytes` accounts for `row.styles` (16 B/entry).
+    let base_mem = pri_only.estimated_memory_bytes();
+    pri_only.visual.primary_rows[0].styles.resize(101, PackedStyle::default());
+    let after_mem = pri_only.estimated_memory_bytes();
+    assert_eq!(after_mem - base_mem, 100 * 16, "estimated_memory_bytes must account for row.styles");
+
+    // 3. `write_blob` deduplicates an intact file in-place (preserving inode) AND self-heals a
+    //    same-length corrupted blob file on disk instead of trusting `meta.len()`.
+    let tmp = tempdir().unwrap();
+    let data = b"authentic-png-blob-payload-1234";
+    let hash = write_blob(tmp.path(), ImageEncoding::Png, data).expect("write initial blob");
+    let blob_path = tmp.path().join("blobs").join(blob_filename(hash, ImageEncoding::Png));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let ino_before = std::fs::metadata(&blob_path).unwrap().ino();
+        write_blob(tmp.path(), ImageEncoding::Png, data).expect("intact dedup must keep existing file");
+        assert_eq!(std::fs::metadata(&blob_path).unwrap().ino(), ino_before, "intact blob rewrite must dedup in place");
+    }
+    std::fs::write(&blob_path, vec![0xFFu8; data.len()]).expect("corrupt blob with same length");
+    assert!(matches!(read_blob(tmp.path(), hash, ImageEncoding::Png), Err(WalError::CorruptBlob)));
+    write_blob(tmp.path(), ImageEncoding::Png, data).expect("rewrite must detect hash mismatch and heal");
+    assert_eq!(read_blob(tmp.path(), hash, ImageEncoding::Png).unwrap(), data);
+
+    // 3b. `clamp_to_structural_bounds` repairs invalid `PackedRow` flags/tables and strips aggregate links > MAX_TOTAL_PACKED_LINKS.
+    let mut bad_row_kf = sample_keyframe(None, None, None);
+    bad_row_kf.visual.primary_rows = vec![PackedRow {
+        line: 0,
+        flags: 0xFF,
+        text: "ok".to_owned(),
+        runs: vec![],
+        styles: vec![],
+        links: vec![],
+        pieces: vec![],
+    }];
+    assert!(bad_row_kf.degrade_to_limits(1 << 24, 1 << 24), "invalid row must report degraded=true");
+    assert_eq!(bad_row_kf.visual.primary_rows[0].flags, PackedRow::FLAG_WRAPPED | PackedRow::FLAG_PROMPT);
+    let mut many_links_kf = sample_keyframe(None, None, None);
+    let mut row_links = Vec::with_capacity(1_024);
+    row_links.push(String::new());
+    for _ in 1..1_024 {
+        row_links.push("a".to_owned());
+    }
+    many_links_kf.visual.primary_rows = (0..65u64)
+        .map(|i| PackedRow {
+            line: i,
+            flags: 0,
+            text: String::new(),
+            runs: vec![],
+            styles: vec![],
+            links: row_links.clone(),
+            pieces: vec![],
+        })
+        .collect();
+    assert!(many_links_kf.degrade_to_limits(1 << 24, 1 << 24));
+    assert_eq!(
+        many_links_kf.visual.primary_rows.len(),
+        65,
+        "clamp_to_structural_bounds must strip excess links without dropping rows"
+    );
+    let remaining_links_total: usize = many_links_kf.visual.primary_rows.iter().map(|r| r.links.len()).sum();
+    assert!(remaining_links_total <= apack_proto::MAX_TOTAL_PACKED_LINKS);
+
+    // 4. `WalWorker` pre-segment `Output`/`Resize`/`Marks` do not poison `sticky_error` (arms rollover instead),
+    //    and `filter_segment_blobs` records dropped blobs into `refused_live_blobs`.
+    let rec_dir = tmp.path().join("worker_rec");
+    let reg = RecordingRegistry::new();
+    let cfg = WalConfig { budget_bytes: 32, ..WalConfig::default() };
+    let writer = WalWriter::open_or_create(&rec_dir, [9; 16], 1, cfg, reg).unwrap();
+    let handle = WalWorker::spawn(writer);
+    let _ = handle.write_output(2, b"early-output".to_vec(), true);
+    let _ = handle.write_resize(3, GridSize::new(80, 24).unwrap(), CellPx::default());
+    let _ = handle.write_marks(4, None, 1);
+    handle.flush_barrier().expect("pre-segment Output/Resize/Marks must not fail WalWorker");
+    assert!(!handle.is_failed());
+    assert!(handle.take_rollover_needed(), "pre-segment records must arm rollover_needed");
+
+    let b1 = vec![1u8; 12];
+    let b2 = vec![2u8; 12];
+    let h2 = hash_blob(&b2);
+    assert!(handle.start_segment_with_blobs(
+        5,
+        sample_keyframe(None, None, None),
+        vec![(ImageEncoding::Png, b1), (ImageEncoding::Png, b2)],
+    ));
+    let refused = handle.take_refused_live_blobs();
+    match refused {
+        crate::RefusedLiveBlobs::Hashes(hashes) => {
+            assert!(
+                hashes.contains(&h2),
+                "blob dropped by filter_segment_blobs must be reported in refused_live_blobs"
+            );
+        }
+        other => panic!("expected Hashes, got {other:?}"),
+    }
+    handle.shutdown().unwrap();
 }
