@@ -1,9 +1,11 @@
 //! User-private local socket / Windows named-pipe transport, exclusive broker locking, peer
 //! verification, non-blocking configuration, and scatter-gather `writev` framing helpers.
 
+use std::ffi::{OsStr, OsString};
 use std::io::{self, IoSlice, Write};
 #[cfg(unix)]
 use std::path::Path;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use interprocess::local_socket::traits::{Listener as _, Stream as _};
@@ -703,20 +705,141 @@ impl DetachedChild {
     pub fn kill(&mut self) -> io::Result<()> {
         self.0.kill()
     }
+
+    /// Detaches the child process so it keeps running independently, reaping it in a background
+    /// thread on Unix so it never lingers as a zombie while this process stays alive.
+    pub fn detach_and_reap(mut self) {
+        let _ = std::thread::Builder::new().name(String::from("apack-proxy-reaper")).spawn(move || {
+            let _ = self.wait();
+        });
+    }
 }
 
-/// Spawns a background broker detached as [`configure_detached_command`] does, and on Windows also out
-/// of the caller's job where that job allows breakaway (falling back to staying in it), with
-/// `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` ensuring only `[NUL stdin, NUL stdout, startup stderr pipe]`
-/// are inherited.
-pub fn spawn_detached(cmd: &mut std::process::Command) -> io::Result<DetachedChild> {
-    configure_detached_command(cmd);
+/// Explicit, cross-platform specification for spawning a detached background daemon via
+/// [`spawn_detached`].
+///
+/// Unlike [`std::process::Command`] (whose `env_clear`, stdio, and platform flags are opaque on
+/// Windows), every field here is honored identically on Unix and Windows:
+/// - `program` must be an **absolute** path (preventing Windows `CreateProcessW(NULL, ...)` CWD
+///   search hijacking).
+/// - `stdin` and `stdout` are always bound to the null device (`/dev/null` or `NUL`).
+/// - `capture_stderr` defaults to `false` (binding `stderr` to the null device so callers that do
+///   not drain [`DetachedChild::take_stderr`] can never deadlock on an undrained pipe buffer).
+/// - `env_clear` clears the inherited environment on both Unix and Windows.
+#[derive(Debug, Clone)]
+pub struct DetachedCommand {
+    pub(crate) program: PathBuf,
+    pub(crate) args: Vec<OsString>,
+    pub(crate) cwd: Option<PathBuf>,
+    pub(crate) env_clear: bool,
+    pub(crate) envs: Vec<(OsString, Option<OsString>)>,
+    pub(crate) capture_stderr: bool,
+}
+
+impl DetachedCommand {
+    /// Creates a detached command specification for `program` (must be an absolute path).
+    pub fn new(program: impl Into<PathBuf>) -> Self {
+        Self {
+            program: program.into(),
+            args: Vec::new(),
+            cwd: None,
+            env_clear: false,
+            envs: Vec::new(),
+            capture_stderr: false,
+        }
+    }
+
+    /// Appends a single argument.
+    pub fn arg(&mut self, arg: impl AsRef<OsStr>) -> &mut Self {
+        self.args.push(arg.as_ref().to_os_string());
+        self
+    }
+
+    /// Appends multiple arguments.
+    pub fn args<I, S>(&mut self, args: I) -> &mut Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        for arg in args {
+            self.args.push(arg.as_ref().to_os_string());
+        }
+        self
+    }
+
+    /// Sets the child's working directory.
+    pub fn current_dir(&mut self, dir: impl Into<PathBuf>) -> &mut Self {
+        self.cwd = Some(dir.into());
+        self
+    }
+
+    /// Sets or overrides an environment variable for the child.
+    pub fn env(&mut self, key: impl AsRef<OsStr>, val: impl AsRef<OsStr>) -> &mut Self {
+        self.envs.push((key.as_ref().to_os_string(), Some(val.as_ref().to_os_string())));
+        self
+    }
+
+    /// Removes an environment variable from the child's environment.
+    pub fn env_remove(&mut self, key: impl AsRef<OsStr>) -> &mut Self {
+        self.envs.push((key.as_ref().to_os_string(), None));
+        self
+    }
+
+    /// Clears the entire inherited environment (subsequent [`Self::env`] calls add back entries).
+    pub fn env_clear(&mut self) -> &mut Self {
+        self.env_clear = true;
+        self.envs.clear();
+        self
+    }
+
+    /// Configures whether the child's `stderr` is captured via a pipe (readable with
+    /// [`DetachedChild::take_stderr`]) or redirected to the null device (`false`, the default).
+    pub fn capture_stderr(&mut self, capture: bool) -> &mut Self {
+        self.capture_stderr = capture;
+        self
+    }
+}
+
+/// Spawns a background daemon from an explicit [`DetachedCommand`] specification: detached from
+/// the caller's controlling session/console, and on Windows also out of the caller's job where
+/// that job allows breakaway (falling back to staying in it), with
+/// `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` ensuring only `[NUL stdin, NUL stdout]` (plus the optional
+/// startup stderr pipe when `capture_stderr(true)`) are inherited.
+pub fn spawn_detached(spec: &DetachedCommand) -> io::Result<DetachedChild> {
+    if !spec.program.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("spawn_detached requires an absolute program path, got {:?}", spec.program),
+        ));
+    }
     #[cfg(windows)]
     {
-        crate::transport_windows::spawn_detached(cmd)
+        crate::transport_windows::spawn_detached(spec)
     }
     #[cfg(unix)]
     {
+        let mut cmd = std::process::Command::new(&spec.program);
+        cmd.args(&spec.args);
+        if let Some(dir) = &spec.cwd {
+            cmd.current_dir(dir);
+        }
+        if spec.env_clear {
+            cmd.env_clear();
+        }
+        for (k, v) in &spec.envs {
+            match v {
+                Some(val) => {
+                    cmd.env(k, val);
+                }
+                None => {
+                    cmd.env_remove(k);
+                }
+            }
+        }
+        cmd.stdin(std::process::Stdio::null());
+        cmd.stdout(std::process::Stdio::null());
+        cmd.stderr(if spec.capture_stderr { std::process::Stdio::piped() } else { std::process::Stdio::null() });
+        configure_detached_command(&mut cmd);
         cmd.spawn().map(DetachedChild)
     }
 }
@@ -1435,33 +1558,79 @@ mod tests {
                 "configure_detached_command must create a new POSIX session via setsid()"
             );
 
-            // Exercise `DetachedChild` (`take_stderr`, `try_wait`, `wait`, `kill`) directly inside `apack-os`.
-            let mut msg_cmd = std::process::Command::new("/bin/sh");
+            // Exercise `DetachedCommand` & `DetachedChild` (`arg`, `args`, `current_dir`, `env`,
+            // `env_remove`, `env_clear`, `capture_stderr`, `take_stderr`, `try_wait`, `wait`, `kill`).
+            let rel_err = spawn_detached(&DetachedCommand::new("sh")).err().expect("relative program must fail");
+            assert_eq!(rel_err.kind(), io::ErrorKind::InvalidInput);
+
+            let mut msg_cmd = DetachedCommand::new("/bin/sh");
             msg_cmd
-                .args(["-c", "echo DETACHED_ERR >&2; exit 7"])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::piped());
-            let mut dc = spawn_detached(&mut msg_cmd).expect("spawn detached stderr child");
+                .arg("-c")
+                .args([r#"printf '%s|%s|%s\n' "$APACK_DET_KEEP" "${APACK_DET_DROP:-gone}" "$(pwd -P)" >&2; exit 7"#])
+                .current_dir(std::env::temp_dir())
+                .env("APACK_DET_KEEP", "ok")
+                .env("APACK_DET_DROP", "temp")
+                .env_remove("APACK_DET_DROP")
+                .capture_stderr(true);
+            let mut dc = spawn_detached(&msg_cmd).expect("spawn detached stderr child");
             let mut err_reader = dc.take_stderr().expect("detached stderr pipe");
             let mut err_text = String::new();
             std::io::Read::read_to_string(&mut err_reader, &mut err_text).expect("read stderr");
-            assert_eq!(err_text.trim(), "DETACHED_ERR");
+            let expected_cwd = std::fs::canonicalize(std::env::temp_dir()).expect("canon temp");
+            assert_eq!(err_text.trim(), format!("ok|gone|{}", expected_cwd.display()));
             let st = dc.wait().expect("wait detached");
             assert_eq!(st.code(), Some(7));
             assert_eq!(dc.try_wait().expect("try_wait after exit").and_then(|s| s.code()), Some(7));
 
-            let mut sleep_cmd = std::process::Command::new("/bin/sh");
-            sleep_cmd
-                .args(["-c", "sleep 30"])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null());
-            let mut sleeper = spawn_detached(&mut sleep_cmd).expect("spawn detached sleeper");
+            // `env_clear()` must wipe inherited environment variables on Unix (matching Windows).
+            assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some(), "cargo test sets CARGO_MANIFEST_DIR");
+            let mut cleared = DetachedCommand::new("/bin/sh");
+            cleared
+                .env("APACK_CLEARED_BEFORE", "stale")
+                .env_clear()
+                .env("APACK_CLEARED_AFTER", "fresh")
+                .args([
+                    "-c",
+                    r#"printf '%s|%s|%s\n' "${CARGO_MANIFEST_DIR:-no_parent}" "${APACK_CLEARED_BEFORE:-gone}" "$APACK_CLEARED_AFTER" >&2"#,
+                ])
+                .capture_stderr(true);
+            let mut dc_clear = spawn_detached(&cleared).expect("spawn env_clear child");
+            let mut clear_err = String::new();
+            std::io::Read::read_to_string(&mut dc_clear.take_stderr().expect("stderr"), &mut clear_err).unwrap();
+            assert_eq!(clear_err.trim(), "no_parent|gone|fresh");
+            assert!(dc_clear.wait().expect("wait env_clear").success());
+
+            let mut sleep_cmd = DetachedCommand::new("/bin/sh");
+            sleep_cmd.args(["-c", "sleep 30"]).capture_stderr(false);
+            let mut sleeper = spawn_detached(&sleep_cmd).expect("spawn detached sleeper");
+            assert!(sleeper.take_stderr().is_none(), "capture_stderr(false) must not open a stderr pipe");
             assert!(sleeper.try_wait().expect("try_wait running").is_none());
             sleeper.kill().expect("kill detached sleeper");
             let killed_status = sleeper.wait().expect("wait killed sleeper");
             assert!(!killed_status.success());
+
+            // Exercise `DetachedChild::detach_and_reap` directly inside `apack-os` so it reaps the
+            // child process without leaving a zombie (`NotChild` once reaped).
+            let reap_child = std::process::Command::new("/bin/sh")
+                .args(["-c", "exit 0"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn child to reap");
+            let reap_pid = reap_child.id();
+            DetachedChild::from(reap_child).detach_and_reap();
+            let reap_deadline = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if crate::signal::probe_child_exit_unreaped(reap_pid) == crate::signal::ChildExitProbe::NotChild {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < reap_deadline,
+                    "DetachedChild::detach_and_reap must reap exited child {reap_pid}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
     }
 }

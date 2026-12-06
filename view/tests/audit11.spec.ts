@@ -71,11 +71,11 @@ describe('Audit-11 view pointer, input, paging, and wire parity', () => {
         toJSON: () => ({}),
       }) as DOMRect
 
-    const sendClick = (col: number, rowIdx: number) => {
+    const sendAt = (clientX: number, clientY: number) => {
       const init = {
         button: 0,
-        clientX: (col + 0.5) * 8.5,
-        clientY: (rowIdx + 0.5) * 16.5,
+        clientX,
+        clientY,
         bubbles: true,
         cancelable: true,
       }
@@ -89,17 +89,32 @@ describe('Audit-11 view pointer, input, paging, and wire parity', () => {
       return pressed
     }
 
-    const p115 = sendClick(115, 38)
-    expect(p115.cellPx).toEqual({ width: 17, height: 33 })
+    // Unified integer CSS-pixel grid matches `ViewportHint.cellPx` (`DECSET 1016` / `TIOCGWINSZ` / `CSI 16t`),
+    // has zero cumulative HiDPI drift at centers AND trailing 0.5px cell edges, and clamps strictly to `0..cols-1`.
+    const p115 = sendAt((115 + 0.5) * 8.5, (38 + 0.5) * 16.5)
+    expect(p115.cellPx).toEqual({ width: 9, height: 17 })
     expect(Math.floor(p115.xPx / p115.cellPx.width)).toBe(115)
     expect(Math.floor(p115.yPx / p115.cellPx.height)).toBe(38)
 
-    const pEdge = sendClick(119, 39)
-    expect(Math.floor(pEdge.xPx / pEdge.cellPx.width)).toBe(119)
-    expect(Math.floor(pEdge.yPx / pEdge.cellPx.height)).toBe(39)
+    // Trailing cell edge (`x = 8.4` is inside col 0 since `floor(8.4 / 8.5) === 0`; `Math.round` would shift to col 1).
+    const pTrailing = sendAt(8.4, 16.4)
+    expect(Math.floor(pTrailing.xPx / pTrailing.cellPx.width)).toBe(0)
+    expect(Math.floor(pTrailing.yPx / pTrailing.cellPx.height)).toBe(0)
+
+    // Right/bottom border (`x >= cols * cellWidth`) stays strictly inside `0..cols-1` (never col 120 / row 40).
+    const pBorder = sendAt(120 * 8.5 + 50, 40 * 16.5 + 50)
+    expect(pBorder.xPx).toBe(120 * 9 - 1)
+    expect(pBorder.yPx).toBe(40 * 17 - 1)
+    expect(Math.floor(pBorder.xPx / pBorder.cellPx.width)).toBe(119)
+    expect(Math.floor(pBorder.yPx / pBorder.cellPx.height)).toBe(39)
+
+    // `ViewportHint.cellPx` (when sent) agrees with `PointerInput.cellPx`.
+    if (source.hints.length > 0) {
+      expect(source.hints.at(-1)!.cellPx).toEqual(p115.cellPx)
+    }
   })
 
-  it('Input preserves multi-codepoint printable keys (Arabic, Indic, emoji) while excluding W3C named keys & controls', () => {
+  it('Input preserves multi-codepoint printable keys (Arabic, Indic, emoji, lowercase ASCII digraphs) while excluding W3C named keys & controls', () => {
     const source = new FakeSource()
     const input = new Input(source, {
       mac: false,
@@ -117,6 +132,8 @@ describe('Audit-11 view pointer, input, paging, and wire parity', () => {
       expect(press('لا', 'KeyB').text).toBe('لا')
       expect(press('ज्ञ', 'Digit5').text).toBe('ज्ञ')
       expect(press('❤️', 'Unidentified').text).toBe('❤️')
+      expect(press('ij', 'KeyI').text).toBe('ij')
+      expect(press('ch', 'KeyC').text).toBe('ch')
       expect(press('Enter', 'Enter').text).toBe('')
       expect(press('ArrowUp', 'ArrowUp').text).toBe('')
       expect(press('F12', 'F12').text).toBe('')
@@ -192,17 +209,15 @@ describe('Audit-11 view pointer, input, paging, and wire parity', () => {
 
   it('FrameDecoder enforces pre-auth MAX_HELLO_FRAME_PAYLOAD and fetchRows validates epoch & row count bounds', async () => {
     // 1. Pre-auth oversized frame (> MAX_HELLO_FRAME_PAYLOAD) is rejected by TerminalClient.connect(),
-    //    and non-finite `NaN` limits fail closed rather than disabling the `MAX_FRAME_PAYLOAD` cap.
+    //    and non-finite / negative limits fail closed even on 0-byte payload frames (`Ok`).
     const nanDec = new FrameDecoder(Number.NaN)
-    const tinyFrame = encodeBrokerFrame(CONTROL_STREAM_ID, 1, {
-      kind: 'error',
-      code: 'unauthorized',
-      message: 'x',
-    })
-    expect(() => nanDec.push(tinyFrame)).toThrow(WireError)
+    const zeroPayloadFrame = encodeBrokerFrame(CONTROL_STREAM_ID, 1, { kind: 'ok' })
+    expect(() => nanDec.push(zeroPayloadFrame)).toThrow(WireError)
     const dec2 = new FrameDecoder()
     dec2.setMaxPayloadLen(Number.NaN)
-    expect(() => dec2.push(tinyFrame)).toThrow(WireError)
+    expect(() => dec2.push(zeroPayloadFrame)).toThrow(WireError)
+    const negDec = new FrameDecoder(-5)
+    expect(() => negDec.push(zeroPayloadFrame)).toThrow(WireError)
 
     const listeners = new Set<(chunk: Uint8Array) => void>()
     const closeListeners = new Set<() => void>()
@@ -226,6 +241,46 @@ describe('Audit-11 view pointer, input, paging, and wire parity', () => {
       },
     }
     await expect(TerminalClient.connect(stream, { clientName: 'test' })).rejects.toThrow(WireError)
+
+    // 1b. Coalesced `HelloOk` + a >4 KiB post-handshake frame in the SAME read chunk must succeed
+    //     because `connect()` steps one handshake frame at a time and lifts the cap before decoding
+    //     trailing bytes.
+    const coalescedListeners = new Set<(chunk: Uint8Array) => void>()
+    const coalescedClose = new Set<() => void>()
+    const coalescedStream: ByteStream = {
+      write: () => {
+        const helloOk = encodeBrokerFrame(CONTROL_STREAM_ID, 1, {
+          kind: 'helloOk',
+          protocolVersion: PROTOCOL_VERSION,
+          serverNonce: new Uint8Array(32),
+          authRequired: false,
+          capabilities: 0,
+          wordDelimiters: '',
+        })
+        const largePostHandshake = encodeBrokerFrame(CONTROL_STREAM_ID, 99, {
+          kind: 'textReply',
+          text: 'A'.repeat(MAX_HELLO_FRAME_PAYLOAD + 256),
+        })
+        const combined = new Uint8Array(helloOk.length + largePostHandshake.length)
+        combined.set(helloOk, 0)
+        combined.set(largePostHandshake, helloOk.length)
+        for (const fn of coalescedListeners) fn(combined)
+      },
+      close: () => {
+        for (const fn of coalescedClose) fn()
+      },
+      onData: (fn) => {
+        coalescedListeners.add(fn)
+        return () => coalescedListeners.delete(fn)
+      },
+      onClose: (fn) => {
+        coalescedClose.add(fn)
+        return () => coalescedClose.delete(fn)
+      },
+    }
+    const coalescedClient = await TerminalClient.connect(coalescedStream, { clientName: 'test' })
+    expect(coalescedClient.isClosed).toBe(false)
+    coalescedClient.close()
 
     // 2. fetchRows rejects mismatched reply.epoch and non-monotonic/overflow duplicate rows.
     const dec = new FrameDecoder()

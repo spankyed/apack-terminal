@@ -223,7 +223,8 @@ export class TerminalClient {
     type HandshakeItem =
       | { readonly kind: 'msg'; readonly header: FrameHeader; readonly msg: BrokerMsg }
       | { readonly kind: 'fin' }
-    const handshakeQueue: HandshakeItem[] = []
+    const pendingChunks: Uint8Array[] = []
+    let pendingOffset = 0
     let handshakeWaiter: ((item: HandshakeItem) => void) | null = null
     let handshakeReject: ((err: Error) => void) | null = null
     let earlyError: Error | null = null
@@ -239,14 +240,45 @@ export class TerminalClient {
       }
     }
 
-    const pushHandshakeItem = (item: HandshakeItem) => {
-      if (handshakeWaiter) {
-        const w = handshakeWaiter
-        handshakeWaiter = null
-        handshakeReject = null
-        w(item)
-      } else {
-        handshakeQueue.push(item)
+    /**
+     * Decodes at most ONE handshake frame via `decoder.step()` from `pendingChunks` so any
+     * post-handshake frames coalesced into the same read chunk remain untouched in `pendingChunks`
+     * until `decoder.setMaxPayloadLen(MAX_FRAME_PAYLOAD)` lifts the 4 KiB pre-auth cap.
+     */
+    const stepOneHandshakeItem = (): HandshakeItem | null => {
+      while (pendingChunks.length > 0) {
+        const head = pendingChunks[0]!
+        const slice = pendingOffset === 0 ? head : head.subarray(pendingOffset)
+        const res = decoder.step(slice)
+        pendingOffset += res.consumed
+        if (pendingOffset >= head.length) {
+          pendingChunks.shift()
+          pendingOffset = 0
+        }
+        if (res.frame !== null) {
+          if (res.frame.kind === 'fin') {
+            return { kind: 'fin' }
+          }
+          const msg = decodeBrokerMsg(res.frame.header.msgType, res.frame.payload)
+          return { kind: 'msg', header: res.frame.header, msg }
+        }
+      }
+      return null
+    }
+
+    const pumpHandshake = () => {
+      if (handshakeWaiter === null || earlyError !== null) return
+      try {
+        const item = stepOneHandshakeItem()
+        if (item !== null) {
+          const w = handshakeWaiter
+          handshakeWaiter = null
+          handshakeReject = null
+          w(item)
+        }
+      } catch (err) {
+        failEarly(err instanceof Error ? err : new Error(String(err)))
+        safeCloseTransport(stream)
       }
     }
 
@@ -255,20 +287,10 @@ export class TerminalClient {
         instance.onBytes(chunk)
         return
       }
-      try {
-        const frames = decoder.push(chunk)
-        for (const f of frames) {
-          if (f.kind === 'fin') {
-            pushHandshakeItem({ kind: 'fin' })
-            return
-          }
-          const msg = decodeBrokerMsg(f.header.msgType, f.payload)
-          pushHandshakeItem({ kind: 'msg', header: f.header, msg })
-        }
-      } catch (err) {
-        failEarly(err instanceof Error ? err : new Error(String(err)))
-        safeCloseTransport(stream)
+      if (chunk.length > 0) {
+        pendingChunks.push(chunk)
       }
+      pumpHandshake()
     })
 
     const unsubClose = stream.onClose(() => {
@@ -292,15 +314,18 @@ export class TerminalClient {
         }
         return item.msg
       }
-      const queued = handshakeQueue.shift()
-      if (queued) {
-        try {
-          return Promise.resolve(consume(queued))
-        } catch (err) {
-          return Promise.reject(err)
-        }
-      }
       if (earlyError !== null) return Promise.reject(earlyError)
+      try {
+        const immediate = stepOneHandshakeItem()
+        if (immediate !== null) {
+          return Promise.resolve(consume(immediate))
+        }
+      } catch (err) {
+        const e = err instanceof Error ? err : new Error(String(err))
+        failEarly(e)
+        safeCloseTransport(stream)
+        return Promise.reject(e)
+      }
       return new Promise((resolve, reject) => {
         handshakeWaiter = (item) => {
           try {
@@ -352,7 +377,8 @@ export class TerminalClient {
       }
 
       if (earlyError !== null) throw earlyError
-      // Handshake and mutual auth succeeded: lift the pre-auth 4 KiB frame cap to full `MAX_FRAME_PAYLOAD`.
+      // Handshake and mutual auth succeeded: lift the pre-auth 4 KiB frame cap to full
+      // `MAX_FRAME_PAYLOAD` BEFORE decoding any coalesced post-handshake trailing bytes.
       decoder.setMaxPayloadLen(MAX_FRAME_PAYLOAD)
 
       const client = new TerminalClient(
@@ -366,16 +392,15 @@ export class TerminalClient {
         unsubClose,
       )
       client.nextReqId = 3
-      // Frames or a FIN that arrived in the same read chunk right after HelloOk/AuthOk go through the
-      // same queue as every later chunk, ahead of anything that arrives while they are dispatched.
-      for (const extra of handshakeQueue.splice(0)) {
-        client.inbox.push(
-          extra.kind === 'fin'
-            ? extra
-            : { kind: 'msg', streamId: extra.header.streamId, reqId: extra.header.reqId, msg: extra.msg },
-        )
-      }
       instance = client
+      while (pendingChunks.length > 0) {
+        const head = pendingChunks.shift()!
+        const rem = pendingOffset === 0 ? head : head.subarray(pendingOffset)
+        pendingOffset = 0
+        if (rem.length > 0) {
+          client.onBytes(rem)
+        }
+      }
       client.pump()
       return client
     } catch (err) {

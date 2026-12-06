@@ -68,8 +68,8 @@ const CONTROL_CHARS_RE = /[\x00-\x1f\x7f-\x9f]/
  */
 const DIRECT_INPUT_TYPES = new Set(['', 'insertText', 'insertCompositionText', 'insertFromComposition'])
 
-/** Matches W3C UI Events named keys (ASCII multi-character identifiers like `Enter`, `ArrowUp`, `F12`). */
-const NAMED_KEY_RE = /^[A-Za-z][A-Za-z0-9]+$/
+/** Matches W3C UI Events named keys (ASCII multi-character identifiers starting with `[A-Z]`, e.g. `Enter`, `ArrowUp`, `F12`). */
+const NAMED_KEY_RE = /^[A-Z][A-Za-z0-9]+$/
 
 /**
  * Whether `event.key` is printable text typed by a key press — including multi-codepoint outputs

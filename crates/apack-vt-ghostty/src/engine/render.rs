@@ -645,6 +645,7 @@ impl GhosttyEngine {
             self.kitty.bytes = [0, 0];
             self.kitty.abort_pending = [false; 2];
             self.kitty.in_chunked_transmit = [false; 2];
+            self.kitty.chunked_saw_frame = [false; 2];
             self.kitty.active_transmit_id = [0, 0];
             self.stored_image_gens = [std::collections::HashMap::new(), std::collections::HashMap::new()];
             self.stored_images_auto = [0, 0];
@@ -659,8 +660,12 @@ impl GhosttyEngine {
                 // Only direct (`t=d`) `m=1` chunks open or continue a chunked transfer; non-direct
                 // (`t != d`) transmits force `more_chunks = false` and abort `storage.loading` in
                 // `libghostty-vt` so `outcome()` routes them through `FinalTransmit { non_direct: true }`.
-                // If an explicit `a=f` arrives while `in_chunked_transmit` was poisoned, clear
-                // `active_transmit_id` so the closing `m=0` cannot alias an explicit image ID.
+                // Latch `chunked_saw_frame` whenever an explicit `a=f` chunk arrives so no
+                // parser-differential command (`o=x`, `d=x`, `f=99`) can downgrade a still-open
+                // `storage.loading` frame transfer into an explicit `i=` overwrite (`H1`).
+                if is_frame {
+                    self.kitty.chunked_saw_frame[cmd_screen] = true;
+                }
                 if self.kitty.in_chunked_transmit[cmd_screen] {
                     if is_frame {
                         self.kitty.active_transmit_id[cmd_screen] = 0;
@@ -676,8 +681,9 @@ impl GhosttyEngine {
                 // `images_generation`) so a failed `m=0`, `t != d` abort, or `NAMED_PROBE_ABANDON`
                 // can never leak a stale `i=` onto a later commit (`H1`). Non-direct (`t != d`)
                 // commands abort `storage.loading` in `libghostty-vt` and execute with their own
-                // `id` rather than `active_transmit_id`; explicit `a=f` frames always resolve to `0`.
-                let eff_id = if is_frame {
+                // `id` rather than `active_transmit_id`; explicit `a=f` frames (or any commit
+                // while `chunked_saw_frame` is latched) always resolve to `0`.
+                let eff_id = if is_frame || self.kitty.chunked_saw_frame[cmd_screen] {
                     0
                 } else if !non_direct && self.kitty.in_chunked_transmit[cmd_screen] {
                     self.kitty.active_transmit_id[cmd_screen]
@@ -691,8 +697,9 @@ impl GhosttyEngine {
             Some((cmd_screen, super::KittyCmdOutcome::Delete)) => {
                 // `libghostty-vt` unconditionally aborts `storage.loading` on valid `a=d` commands;
                 // clear chunked-transmit ID tracking (fail-closed if `a=d` was malformed) while
-                // keeping `kitty.bytes` monotonic until a real commit or internal abort/delete so
-                // malformed `a=d` cannot reset `KITTY_TRANSFER_MAX_BYTES`.
+                // keeping `kitty.bytes` and `chunked_saw_frame` monotonic until a real commit or
+                // internal abort/delete so malformed `a=d` (or unrelated deletes) cannot reset
+                // `KITTY_TRANSFER_MAX_BYTES` or clear a live `a=f` latch.
                 self.kitty.in_chunked_transmit[cmd_screen] = false;
                 self.kitty.active_transmit_id[cmd_screen] = 0;
             }
@@ -709,6 +716,7 @@ impl GhosttyEngine {
                 Some((cmd_screen, eff_id)) => {
                     self.kitty.bytes[cmd_screen] = 0;
                     self.kitty.abort_pending[cmd_screen] = false;
+                    self.kitty.chunked_saw_frame[cmd_screen] = false;
                     // Ground-truth explicit `i=` deduplication against `libghostty-vt`'s
                     // `KittyGraphicsImageData::GENERATION` (`H1`): only deduplicate when `eff_id`
                     // actually exists AND its generation was bumped by THIS commit (`img_gen > prev_gen`,
@@ -741,6 +749,7 @@ impl GhosttyEngine {
             self.kitty.bytes[screen] = 0;
             self.kitty.abort_pending[screen] = false;
             self.kitty.in_chunked_transmit[screen] = false;
+            self.kitty.chunked_saw_frame[screen] = false;
             self.kitty.active_transmit_id[screen] = 0;
             self.kitty.aborted = self.kitty.aborted.saturating_add(1);
             self.kitty.generation[screen] = query_images_generation(self.handle);
@@ -775,6 +784,7 @@ impl GhosttyEngine {
             unsafe { sys::ghostty_terminal_vt_write(self.handle, delete_all.as_ptr(), delete_all.len()) };
             self.callbacks.with_mut(|cb| cb.events.clear());
             self.kitty.in_chunked_transmit[screen] = false;
+            self.kitty.chunked_saw_frame[screen] = false;
             self.kitty.active_transmit_id[screen] = 0;
             self.kitty.bytes[screen] = 0;
             self.kitty.abort_pending[screen] = false;
@@ -847,6 +857,7 @@ impl GhosttyEngine {
         }
         if deleted_any {
             self.kitty.in_chunked_transmit[screen] = false;
+            self.kitty.chunked_saw_frame[screen] = false;
             self.kitty.active_transmit_id[screen] = 0;
             self.kitty.bytes[screen] = 0;
             self.kitty.abort_pending[screen] = false;

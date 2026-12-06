@@ -396,7 +396,7 @@ fn create_in_job(launch: &mut Launch, console: &PseudoConsole, job: HANDLE) -> i
             EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
             launch.environment.as_ptr().cast(),
             current_directory,
-            &startup.StartupInfo,
+            (&raw const startup).cast(),
             &mut info,
         )
     };
@@ -1082,14 +1082,15 @@ mod tests {
         let mut env_cmd = CommandBuilder::new("cmd.exe");
         env_cmd.env_clear();
         assert_eq!(environment_block(&env_cmd).expect("empty"), vec![0, 0], "an empty block is two NULs");
+        env_cmd.env("_VAR", "3");
         env_cmd.env("B_VAR", "2");
         env_cmd.env("a_var", "1");
         env_cmd.env("A_VAR", "one");
         env_cmd.env("=C:", r"C:\");
         let block = String::from_utf16(&environment_block(&env_cmd).expect("block")).expect("utf-16");
         assert_eq!(
-            block, "=C:=C:\\\0A_VAR=one\0B_VAR=2\0\0",
-            "case-insensitive keys, drive vars kept, last write wins, sorted, double NUL"
+            block, "=C:=C:\\\0A_VAR=one\0B_VAR=2\0_VAR=3\0\0",
+            "case-insensitive keys, drive vars kept, last write wins, uppercase UTF-16 sorted (A-Z before _), double NUL"
         );
 
         for (k, v) in [("", "v"), ("=", "v"), ("A\0B", "v"), ("A=B", "v"), ("OK", "v\0x")] {

@@ -97,8 +97,8 @@ function fillFixed(
  * Streaming binary frame decoder invariant across arbitrary 1-byte and random chunk splits.
  */
 function clampMaxPayload(limit: number): number {
-  if (!Number.isFinite(limit)) return 0
-  return Math.min(MAX_FRAME_PAYLOAD, Math.max(0, Math.floor(limit)))
+  if (!Number.isFinite(limit) || limit < 0) return -1
+  return Math.min(MAX_FRAME_PAYLOAD, Math.floor(limit))
 }
 
 export class FrameDecoder {

@@ -102,7 +102,8 @@ jobs:
             exit 1
           fi
           cargo +nightly fetch --locked
-          # Build the target binary once up front so repeated chunk loops do not re-invoke cargo build.
+          # Build the target binary once up front so cold compile time is not charged against
+          # `v2_snapshot`'s `FUZZ_SECONDS` deadline before the chunk loop starts.
           cargo +nightly fuzz build --target x86_64-unknown-linux-gnu "$TARGET"
           # The run grows corpus/; seeds/ is read as well (when present) and never written, so the seeds stay tracked.
           # Named explicitly: the prebuilt cargo-fuzz defaults to the musl target, which the sanitizer cannot use

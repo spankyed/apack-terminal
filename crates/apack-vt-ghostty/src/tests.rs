@@ -2848,34 +2848,41 @@ fn audit_m28_a_restored_terminal_ends_a_transfer_where_the_live_one_did() {
     assert_eq!((trailer.abort_pending, trailer.apc), ([true, false], ApcState::Kitty));
     assert_eq!(KITTY_TRAILER_LEN, 57);
     for (at, byte) in
-        [(16, 16u8), (17, 4), (18, 12 << 4), (19, 7), (20, 128), (49, b'X'), (KITTY_TRAILER_LEN - 1, 0xFF)]
+        [(16, 64u8), (17, 4), (18, 12 << 4), (19, 7), (20, 128), (49, b'X'), (KITTY_TRAILER_LEN - 1, 0xFF)]
     {
         let mut bad = snap.clone();
         bad[footer_at + at] = byte;
         let (whole, nothing) = KittyTrailer::split(&bad);
         assert!(whole.len() == bad.len() && nothing == KittyTrailer::default(), "byte {at} = {byte}");
     }
-    for (at, byte, abort, chunked, apc) in [
-        (16, 0u8, [false, false], [false, false], ApcState::Kitty),
-        (16, 2, [false, true], [false, false], ApcState::Kitty),
-        (16, 3, [true, true], [false, false], ApcState::Kitty),
-        (16, 4, [false, false], [true, false], ApcState::Kitty),
-        (16, 8, [false, false], [false, true], ApcState::Kitty),
-        (16, 15, [true, true], [true, true], ApcState::Kitty),
-        (17, 0, [true, false], [true, false], ApcState::Outside),
-        (17, 1, [true, false], [true, false], ApcState::Opened),
-        (17, 3, [true, false], [true, false], ApcState::Other),
+    for (at, byte, abort, chunked, saw_frame, apc) in [
+        (16, 0u8, [false, false], [false, false], [false, false], ApcState::Kitty),
+        (16, 2, [false, true], [false, false], [false, false], ApcState::Kitty),
+        (16, 3, [true, true], [false, false], [false, false], ApcState::Kitty),
+        (16, 4, [false, false], [true, false], [false, false], ApcState::Kitty),
+        (16, 8, [false, false], [false, true], [false, false], ApcState::Kitty),
+        (16, 15, [true, true], [true, true], [false, false], ApcState::Kitty),
+        (16, 16, [false, false], [false, false], [true, false], ApcState::Kitty),
+        (16, 32, [false, false], [false, false], [false, true], ApcState::Kitty),
+        (16, 63, [true, true], [true, true], [true, true], ApcState::Kitty),
+        (17, 0, [true, false], [true, false], [false, false], ApcState::Outside),
+        (17, 1, [true, false], [true, false], [false, false], ApcState::Opened),
+        (17, 3, [true, false], [true, false], [false, false], ApcState::Other),
     ] {
         let mut other = snap.clone();
         other[footer_at + at] = byte;
         let (_, t) = KittyTrailer::split(&other);
-        assert_eq!((t.abort_pending, t.in_chunked_transmit, t.apc), (abort, chunked, apc), "byte {at} = {byte}");
+        assert_eq!(
+            (t.abort_pending, t.in_chunked_transmit, t.chunked_saw_frame, t.apc),
+            (abort, chunked, saw_frame, apc),
+            "byte {at} = {byte}"
+        );
         let mut reencoded = library.to_vec();
         reencoded.extend_from_slice(&t.encode());
         let (_, rt) = KittyTrailer::split(&reencoded);
         assert_eq!(rt, t, "KittyTrailer encode/split roundtrip failed for byte {at} = {byte}");
     }
-    // Round-trip explicit `stored_image_ids`, `in_chunked_transmit`, and `is_frame` across both screens.
+    // Round-trip explicit `stored_image_ids`, `in_chunked_transmit`, `chunked_saw_frame`, and `is_frame` across both screens.
     let mut frame_cmd = crate::engine::KittyCmd::default();
     frame_cmd.feed(b"a=f,i=7,m=1;");
     assert_eq!(crate::engine::KittyCmd::decode(frame_cmd.encode()), Some(frame_cmd));
@@ -2883,6 +2890,7 @@ fn audit_m28_a_restored_terminal_ends_a_transfer_where_the_live_one_did() {
         bytes: [11, 22],
         abort_pending: [true, false],
         in_chunked_transmit: [true, true],
+        chunked_saw_frame: [true, false],
         apc: ApcState::Kitty,
         cmd: frame_cmd,
         active_transmit_id: [7, 9],
@@ -4321,6 +4329,49 @@ fn audit10_vt_snapshot_kitty_caps_continuations_cmd_differentials_and_probe_quer
         2,
         "chunked a=f after poisoned in_chunked_transmit must clear active_transmit_id and charge stored_images_auto"
     );
+    // (b2) PR #146 adversarial bypass: chunked `a=f,m=1` followed by rejected `o=x`/`d=x` commands
+    //      that clear `in_chunked_transmit` and re-poison `active_transmit_id=1` (even across a
+    //      snapshot/restore boundary) must NOT downgrade the closing `m=0` into an uncounted `i=1`
+    //      overwrite — sticky `chunked_saw_frame` forces `eff_id = 0` until the commit advances
+    //      `images_generation`, after which normal `i=1` overwrites deduplicate again.
+    {
+        let mut vt_bypass = mk_vt();
+        vt_bypass.set_max_stored_images(20);
+        vt_bypass.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=1,q=2;{px}\x1b\\").as_bytes(), &mut ev);
+        assert_eq!(vt_bypass.stored_images_tracked(), 1);
+        for round in 0..3 {
+            vt_bypass.feed(b"\x1b_Ga=f,f=32,s=1,v=1,i=1,m=1,q=2;AQ==\x1b\\", &mut ev);
+            vt_bypass.feed(b"\x1b_Ga=t,o=x,m=0,q=2;\x1b\\", &mut ev);
+            vt_bypass.feed(b"\x1b_Ga=d,d=j,q=2\x1b\\", &mut ev);
+            vt_bypass.feed(b"\x1b_Ga=t,o=x,i=1,m=1,q=2;\x1b\\", &mut ev);
+            assert_eq!(vt_bypass.chunked_transmit_state(), (true, 1));
+            if round == 1 {
+                let snap = vt_bypass.export_snapshot(4 * 1024 * 1024).expect("export mid-a=f snapshot");
+                let mut restored = mk_vt();
+                restored.set_max_stored_images(20);
+                restored.restore_snapshot(&snap).expect("restore mid-a=f snapshot");
+                vt_bypass = restored;
+            }
+            vt_bypass.feed(b"\x1b_Gm=0,q=2;AgME\x1b\\", &mut ev);
+            assert_eq!(
+                vt_bypass.stored_images_tracked(),
+                2 + round,
+                "round {round}: sticky chunked_saw_frame must charge stored_images_auto on a=f commit"
+            );
+        }
+        // Once the frame commit cleared `chunked_saw_frame`, normal `a=t,i=1` overwrites deduplicate.
+        vt_bypass.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=1,q=2;{px}\x1b\\").as_bytes(), &mut ev);
+        assert_eq!(vt_bypass.stored_images_tracked(), 4, "normal i=1 overwrite after committed a=f must deduplicate");
+        // After `a=f,m=1` latches `chunked_saw_frame` and `a=d,d=i,i=999` aborts `storage.loading`
+        // (clearing `in_chunked_transmit`), a subsequent `a=t,i=1,m=0` still fails closed (`eff_id = 0`,
+        // charging +1 and clearing the latch), after which the next `a=t,i=1` deduplicates normally.
+        vt_bypass.feed(b"\x1b_Ga=f,f=32,s=1,v=1,i=1,m=1,q=2;AQ==\x1b\\", &mut ev);
+        vt_bypass.feed(b"\x1b_Ga=d,d=i,i=999,q=2\x1b\\", &mut ev);
+        vt_bypass.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=1,q=2;{px}\x1b\\").as_bytes(), &mut ev);
+        assert_eq!(vt_bypass.stored_images_tracked(), 5, "latched chunked_saw_frame must fail closed on a=t,i=1");
+        vt_bypass.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=1,q=2;{px}\x1b\\").as_bytes(), &mut ev);
+        assert_eq!(vt_bypass.stored_images_tracked(), 5, "committed a=t must clear chunked_saw_frame");
+    }
     // (c) Single-char `i=a` (= 97) and consecutive-underscore integers (`1__0`, `-1__0`, `-0__0`)
     //     must match `libghostty-vt`'s Zig `std.fmt.parseInt` live!
     let mut cmd_ia = KittyCmd::default();

@@ -18,6 +18,26 @@ export interface Metrics {
   readonly pixelRatio?: number
 }
 
+/**
+ * Single source of truth for the integer CSS-pixel cell dimensions reported on the wire
+ * (`ViewportHint.cellPx`, `PointerInput.cellPx`, and unmount mouse releases).
+ *
+ * Clamped to `[1, 256]` and safe under non-finite painter metrics so `TIOCGWINSZ`, `CSI 14t`/
+ * `CSI 16t`, Kitty image geometry, and SGR-Pixels (`DECSET 1016`) mouse reporting all agree on
+ * the exact same integer CSS-pixel coordinate grid.
+ */
+export function integerCellPx(metrics: Pick<Metrics, 'cellWidth' | 'cellHeight'>): {
+  readonly width: number
+  readonly height: number
+} {
+  const rawW = Number.isFinite(metrics.cellWidth) && metrics.cellWidth > 0 ? Math.round(metrics.cellWidth) : 1
+  const rawH = Number.isFinite(metrics.cellHeight) && metrics.cellHeight > 0 ? Math.round(metrics.cellHeight) : 1
+  return {
+    width: Math.max(1, Math.min(256, rawW)),
+    height: Math.max(1, Math.min(256, rawH)),
+  }
+}
+
 /** Everything one frame of drawing needs */
 export interface Scene {
   readonly theme: Theme

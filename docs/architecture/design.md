@@ -276,10 +276,13 @@ Everything written into a PTY is treated as **hostile untrusted bytes**:
   does not hold, so `export_snapshot` appends a variable-length `KittyTrailer` (`engine/snapshot.rs`):
   `stored_id_lens[0] + stored_id_lens[1]` little-endian `u32` explicit stored-image IDs followed by a fixed
   `KITTY_TRAILER_LEN = 57`-byte footer (both screens' transfer byte counts, `abort_pending` +
-  `in_chunked_transmit` masks, `ApcState`, the 11-byte `KittyCmd` header-parser state, both screens'
-  `active_transmit_id`, `stored_images_auto`, `stored_id_lens`, and magic `APKKTX3\0`), and
-  `restore_snapshot` counts on from it: a terminal restored from a keyframe ends a transfer where the live
-  one did. A snapshot without the trailer restores with nothing counted.
+  `in_chunked_transmit` + sticky `chunked_saw_frame` masks, `ApcState`, the 11-byte `KittyCmd` header-parser
+  state, both screens' `active_transmit_id`, `stored_images_auto`, `stored_id_lens`, and magic `APKKTX3\0`),
+  and `restore_snapshot` counts on from it: a terminal restored from a keyframe ends a transfer where the
+  live one did. A snapshot without the trailer starts with zero in-flight transfer byte counts and empty
+  explicit IDs, while still flooring `stored_images_auto[screen]` against the snapshot's decoded
+  `KITTY_IMAGES_PRIMARY`/`KITTY_IMAGES_ALTERNATE` counts (`hydrate_restored_screen`) and reconciling
+  `ApcState`/`KittyCmd` from `libghostty-vt`'s retained continuation buffer (`derive_continuation_kitty_state`).
 - **Lazily synced image cache & content-addressed `ImageStore` (`256 MiB` LRU cap):** `GhosttyEngine` syncs
   decoded Kitty image metadata into its bounded local cache when images, rows or blobs are next read after
   an image changed (once per frame or `images()` call, not per feed), reading placements through the

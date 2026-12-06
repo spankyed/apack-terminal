@@ -372,6 +372,23 @@ impl RecordingRegistry {
         self.discover_and_pin_with_timeout(dir, WRITER_SETTLE_TIMEOUT)
     }
 
+    fn wait_until_unmutated<'a>(
+        &'a self,
+        mut inner: std::sync::MutexGuard<'a, RegistryInner>,
+        deadline: Instant,
+        mut is_mutating: impl FnMut(&RegistryInner) -> bool,
+    ) -> Result<std::sync::MutexGuard<'a, RegistryInner>, WalError> {
+        while is_mutating(&inner) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(WalError::Timeout);
+            }
+            let (woken, _) = self.inner.1.wait_timeout(inner, left).unwrap_or_else(|e| e.into_inner());
+            inner = woken;
+        }
+        Ok(inner)
+    }
+
     pub(crate) fn discover_and_pin_with_timeout(
         &self,
         dir: &Path,
@@ -381,15 +398,10 @@ impl RecordingRegistry {
         let deadline = Instant::now() + timeout;
         for _ in 0..16 {
             let finishing = {
-                let mut inner = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
-                while inner.mutating_segments.iter().any(|(d, _)| d == &canonical) {
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        return Err(WalError::Timeout);
-                    }
-                    let (woken, _) = self.inner.1.wait_timeout(inner, left).unwrap_or_else(|e| e.into_inner());
-                    inner = woken;
-                }
+                let inner = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+                let mut inner = self.wait_until_unmutated(inner, deadline, |i| {
+                    i.mutating_segments.iter().any(|(d, _)| d == &canonical)
+                })?;
                 if let Some(held) = inner.active_writers.get(&canonical)
                     && held.stage() != WriterStage::Recording
                 {
@@ -417,18 +429,28 @@ impl RecordingRegistry {
 
     /// Pins `(canonical_dir, seg_id)` if its file at `path` is still there, checked under the same
     /// lock eviction unlinks under, so a segment pinned here cannot vanish until the guard drops.
-    /// `Ok(None)` when it has already been evicted.
+    /// `Ok(None)` when it has already been evicted; `Err(WalError::Timeout)` if a background
+    /// mutation on `(canonical_dir, seg_id)` does not finish within [`WRITER_SETTLE_TIMEOUT`].
     pub(crate) fn pin_if_present(
         &self,
         canonical_dir: &Path,
         seg_id: u64,
         path: &Path,
     ) -> Result<Option<PinGuard>, WalError> {
+        self.pin_if_present_with_timeout(canonical_dir, seg_id, path, WRITER_SETTLE_TIMEOUT)
+    }
+
+    pub(crate) fn pin_if_present_with_timeout(
+        &self,
+        canonical_dir: &Path,
+        seg_id: u64,
+        path: &Path,
+        timeout: Duration,
+    ) -> Result<Option<PinGuard>, WalError> {
         let key = (canonical_dir.to_path_buf(), seg_id);
-        let mut inner = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
-        while inner.mutating_segments.contains(&key) {
-            inner = self.inner.1.wait(inner).unwrap_or_else(|e| e.into_inner());
-        }
+        let deadline = Instant::now() + timeout;
+        let inner = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.wait_until_unmutated(inner, deadline, |i| i.mutating_segments.contains(&key))?;
         match fs::symlink_metadata(path) {
             Ok(_) => {}
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),

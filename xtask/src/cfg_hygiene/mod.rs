@@ -164,12 +164,11 @@ fn collect_prod_rs_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Res
                 continue;
             }
             collect_prod_rs_files(root, &path, out)?;
-        } else if path.extension().is_some_and(|ext| ext == "rs") {
+        } else {
             let rel = normalize_rel_path(path.strip_prefix(root).unwrap_or(&path));
-            if is_skipped_filename_or_dir(&rel) {
-                continue;
+            if is_scanned_prod_rs_rel_path(&rel) {
+                out.push(path);
             }
-            out.push(path);
         }
     }
     Ok(())
@@ -186,10 +185,26 @@ fn is_skipped_filename_or_dir(rel: &str) -> bool {
     is_test_only_filename(file_name) || rel.split('/').any(|seg| matches!(seg, "tests" | "benches" | "target"))
 }
 
-/// Returns `true` when a resolved external-module relative path `rel` would be skipped by
-/// `collect_prod_rs_files` (either via a skipped test/bench/target name or by escaping `ROOTS`).
+/// Single source of truth for whether a normalized repo-relative path is scanned by
+/// `collect_prod_rs_files`: must live under `ROOTS` (`src/` or `crates/`), carry an exact
+/// lowercase `.rs` extension, and avoid every skipped test/bench/target file or directory.
+fn is_scanned_prod_rs_rel_path(rel: &str) -> bool {
+    (rel.starts_with("src/") || rel.starts_with("crates/"))
+        && Path::new(rel).extension().and_then(|e| e.to_str()) == Some("rs")
+        && !is_skipped_filename_or_dir(rel)
+}
+
+/// Returns `true` when a resolved external-module relative path `rel` would NOT be scanned by
+/// `collect_prod_rs_files` (exact complement of [`is_scanned_prod_rs_rel_path`]).
 fn is_skipped_prod_rel_path(rel: &str) -> bool {
-    is_skipped_filename_or_dir(rel) || (!rel.starts_with("src/") && !rel.starts_with("crates/"))
+    !is_scanned_prod_rs_rel_path(rel)
+}
+
+/// Returns `true` when `raw` is absolute or drive-prefixed on ANY host OS (Unix `/...`, Windows
+/// drive-rooted `\...`, UNC `\\...`, or Windows drive letter `C:...`), preventing Linux CI from
+/// mis-joining Windows-rooted `#[path = "..."]` attributes onto a relative `crates/...` base.
+fn is_cross_platform_abs_path(raw: &str) -> bool {
+    raw.starts_with('/') || raw.starts_with('\\') || raw.as_bytes().get(1) == Some(&b':')
 }
 
 /// Lexically normalizes `/` and `\` separators as well as `.` and `..` segments without touching the filesystem.
@@ -2658,6 +2673,9 @@ impl<'a> HygieneVisitor<'a> {
 
     fn external_mod_candidates(&self, mod_name: &str, explicit_path: Option<&str>) -> Option<Vec<PathBuf>> {
         if let Some(explicit) = explicit_path {
+            if is_cross_platform_abs_path(explicit) {
+                return Some(vec![PathBuf::from(format!("/{explicit}"))]);
+            }
             self.current_explicit_path_base().map(|base| vec![base.join(explicit)])
         } else {
             self.current_default_mod_dir()
@@ -2667,6 +2685,9 @@ impl<'a> HygieneVisitor<'a> {
 
     fn inline_mod_dir_for(&self, mod_name: Option<&str>, explicit_path: Option<&str>) -> Option<PathBuf> {
         if let Some(explicit) = explicit_path {
+            if is_cross_platform_abs_path(explicit) {
+                return Some(PathBuf::from(format!("/{explicit}")));
+            }
             self.current_explicit_path_base().map(|base| base.join(explicit))
         } else {
             let name = mod_name?;
@@ -2687,28 +2708,15 @@ impl<'a> HygieneVisitor<'a> {
                 );
             }
         } else {
-            // Inside a metavariable inline module (`mod $outer { mod ...; }`): check the static
-            // module name and any explicit `#[path]` directly so skipped targets still fail closed.
-            let bad_explicit = explicit_path
-                .map(|p| normalize_rel_path(Path::new(p)))
-                .filter(|p| is_skipped_filename_or_dir(p) || p.starts_with("..") || p.starts_with('/'));
-            if let Some(skipped) = bad_explicit {
-                self.push_raw_violation(
-                    line,
-                    format!(
-                        "production module `mod {mod_name};` targets skipped path `{skipped}` without #[cfg(test)]"
-                    ),
-                );
-            } else if is_test_only_filename(&format!("{mod_name}.rs"))
-                || matches!(mod_name, "tests" | "benches" | "target")
-            {
-                self.push_raw_violation(
-                    line,
-                    format!(
-                        "production module `mod {mod_name};` targets a skipped test/bench/target module without #[cfg(test)]"
-                    ),
-                );
-            }
+            // Inside a metavariable inline module (`mod $outer { mod ...; }`): `$outer`'s directory
+            // is statically unknown (e.g. `wrap!(tests)` would load `tests/sneaky.rs`), so any
+            // non-`#[cfg(test)]` external `mod` inside it must fail closed unconditionally.
+            self.push_raw_violation(
+                line,
+                format!(
+                    "production module `mod {mod_name};` inside metavariable inline module cannot be statically verified as a scanned production file without #[cfg(test)]"
+                ),
+            );
         }
     }
 

@@ -1917,10 +1917,18 @@ pub fn fp_paren_expr_after_win_block(x: usize) -> usize {
         "#[path = \"benches/sneaky.rs\"] mod sneaky;",
         "#[path = \"target/sneaky.rs\"] mod sneaky;",
         "#[path = \"../../../outside.rs\"] mod outside;",
+        "#[path = \"win_secret.inc\"] mod win_secret;",
+        "#[path = \"win_secret.RS\"] mod win_secret;",
+        "#[path = \"win_secret\"] mod win_secret;",
+        "#[path = \"\\\\pty_windows.rs\"] mod win_root;",
+        "#[path = \"C:/outside.rs\"] mod win_drive_fwd;",
+        "#[path = \"C:\\\\outside.rs\"] mod win_drive_back;",
+        "#[path = \"C:rel_drive.rs\"] mod win_drive_rel;",
         "#[cfg_attr(windows, path = \"foo_tests.rs\")] mod platform;",
         "macro_rules! load { ($m:ident) => { mod $m; }; }",
         "macro_rules! load { ($m:ident) => { #[path = \"tests/sneaky.rs\"] mod $m; }; }",
         "macro_rules! wrap { ($outer:ident) => { mod $outer { mod sneaky_tests; } }; }",
+        "macro_rules! wrap { ($outer:ident) => { mod $outer { mod sneaky; } }; }",
     ] {
         let r = scan_source("crates/demo/src/lib.rs", smuggle);
         assert!(!r.violations.is_empty(), "must reject non-#[cfg(test)] skipped-path mod: {smuggle}");
@@ -1930,6 +1938,7 @@ pub fn fp_paren_expr_after_win_block(x: usize) -> usize {
         "#[cfg(test)] mod tests;",
         "#[cfg(test)] #[path = \"tests/helper.rs\"] mod helper;",
         "macro_rules! load { ($m:ident) => { #[cfg(test)] mod $m; }; }",
+        "macro_rules! wrap { ($outer:ident) => { #[cfg(test)] mod $outer { mod sneaky; } }; }",
     ] {
         let r = scan_source("crates/demo/src/lib.rs", ok_test_mod);
         assert!(r.violations.is_empty(), "legitimate #[cfg(test)] mod must pass: {:?}\n{ok_test_mod}", r.violations);

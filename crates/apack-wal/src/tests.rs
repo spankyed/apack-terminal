@@ -3625,21 +3625,21 @@ fn audit11_wal_truncated_blob_overwrite_nonblocking_registry_and_keyframe_degrad
     let before_small = w.blob_bytes();
     assert_eq!(w.write_blob(ImageEncoding::Png, &full_small).unwrap(), small_hash);
     assert_eq!(w.blob_bytes(), before_small - 1 + 4096);
-    // Identical rewrite leaves `blob_bytes` unchanged.
+    // Identical rewrite leaves `blob_bytes` unchanged (and preserves sibling encoding's size).
     assert_eq!(w.write_blob(ImageEncoding::Png, &full_small).unwrap(), small_hash);
     assert_eq!(w.blob_bytes(), before_small - 1 + 4096);
-    // Verify the 32-byte ZstdRgba sibling was NOT clobbered to 4096 (kills `== -> !=` on encoding lookup).
-    w.start_segment_with_keyframe(4, &sample_keyframe(None, None, None)).unwrap();
-    w.retain_live_blobs(&HashSet::new());
     drop(w);
 
     // 2. `try_mutate_if_unpinned` drops the global registry mutex before running `mutate`, so an
-    //    unrelated directory's `claim_writer` succeeds concurrently while a segment mutation is
-    //    blocked in disk I/O, while a reader on the SAME directory waits until mutation completes.
+    //    unrelated directory's `claim_writer` and `discover_and_pin` succeed concurrently while a
+    //    segment mutation is blocked in disk I/O, while readers/mutators on the SAME segment are
+    //    bounded by timeout / excluded cleanly.
     let dir_a = tmp.path().join("rec-a");
     let dir_b = tmp.path().join("rec-b");
     fs::create_dir_all(&dir_a).unwrap();
     fs::create_dir_all(&dir_b).unwrap();
+    let seg1_path = dir_a.join("seg-000001.wal");
+    fs::write(&seg1_path, b"stub").unwrap();
     let canon_a = fs::canonicalize(&dir_a).unwrap();
     let entered = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
     let release = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
@@ -3669,15 +3669,48 @@ fn audit11_wal_truncated_blob_overwrite_nonblocking_registry_and_keyframe_degrad
     // Unrelated dir B is NOT blocked while dir A is mid-mutation.
     let claim_b = reg.claim_writer(&dir_b).expect("unrelated session must not block on dir A mutation");
     drop(claim_b);
-    // Same-dir discovery with zero timeout times out cleanly while dir A is mutating.
+    assert!(reg.discover_and_pin(&dir_b).is_ok(), "unrelated discovery must not block on dir A mutation");
+    // Same-segment concurrent mutation is rejected immediately (`Ok(None)`), and both
+    // `discover_and_pin_with_timeout` and `pin_if_present_with_timeout` bound waiting cleanly.
+    assert_eq!(reg.try_mutate_if_unpinned(&canon_a, 1, || Ok(())).unwrap(), None);
     assert!(matches!(reg.discover_and_pin_with_timeout(&dir_a, Duration::from_millis(10)), Err(WalError::Timeout)));
-    *release.0.lock().unwrap() = true;
-    release.1.notify_all();
+    assert!(matches!(
+        reg.pin_if_present_with_timeout(&canon_a, 1, &seg1_path, Duration::from_millis(10)),
+        Err(WalError::Timeout)
+    ));
+    // Release `mutator` while `pin_if_present_with_timeout` is waiting on the condvar (exercises
+    // the wake path and kills `+ -> -` deadline mutation).
+    let releaser = {
+        let release_t = std::sync::Arc::clone(&release);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            *release_t.0.lock().unwrap() = true;
+            release_t.1.notify_all();
+        })
+    };
+    let pinned_after_wait = reg
+        .pin_if_present_with_timeout(&canon_a, 1, &seg1_path, Duration::from_secs(2))
+        .expect("pin_if_present_with_timeout must wake and succeed when mutation finishes")
+        .expect("segment file exists");
+    drop(pinned_after_wait);
+    releaser.join().unwrap();
     assert_eq!(mutator.join().unwrap(), Some(()));
     assert!(reg.discover_and_pin(&dir_a).is_ok());
+    assert!(reg.pin_if_present(&canon_a, 1, &seg1_path).unwrap().is_some());
 
-    // 3. `KeyframeV2::degrade_to_limits` clamps `palette.palette.len() <= MAX_PALETTE_OVERRIDES`
-    //    and trims off-screen `primary_rows` before dropping `EngineCheckpoint` on alt-screen.
+    // 3. `VisualKeyframe::validate_bounds` rejects `palette.len() > MAX_PALETTE_OVERRIDES`,
+    //    standalone palette-only `degrade_to_limits` returns `true` and clamps, and alt-screen
+    //    off-screen `primary_rows` trim before dropping `EngineCheckpoint`.
+    let mut palette_only = sample_keyframe(None, None, None);
+    palette_only.visual.palette.palette = (0..=apack_proto::MAX_PALETTE_OVERRIDES)
+        .map(|i| ((i % 256) as u8, apack_proto::types::Rgb([1, 2, 3])))
+        .collect();
+    let mut reject_buf = Vec::new();
+    let reject_err = encode_framed_record(1, &WalRecord::Keyframe(Box::new(palette_only.clone())), &mut reject_buf)
+        .expect_err("un-degraded oversized palette must fail validate_bounds");
+    assert!(matches!(reject_err, WalError::LimitExceeded("visual palette overrides")), "got: {reject_err:?}");
+    assert!(palette_only.degrade_to_limits(1 << 24, 1 << 24), "palette-only pre-clamp must report degraded=true");
+    assert_eq!(palette_only.visual.palette.palette.len(), apack_proto::MAX_PALETTE_OVERRIDES);
     let mut kf = sample_keyframe(None, None, None);
     kf.visual.active_alt_screen = true;
     kf.visual.palette.palette = (0..300u16).map(|i| ((i % 256) as u8, apack_proto::types::Rgb([1, 2, 3]))).collect();
