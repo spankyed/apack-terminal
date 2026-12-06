@@ -1145,6 +1145,9 @@ impl PackedRow {
     pub const FLAG_HAS_PLACEHOLDER: u8 = 0x08;
     /// Mask of all defined row flag bits.
     pub const ALL_FLAGS_MASK: u8 = 0x0F;
+    /// Mask of row flag bits that remain valid when runs, styles, links, and pieces are cleared
+    /// (`FLAG_WRAPPED | FLAG_PROMPT`).
+    pub const PLAIN_FLAGS_MASK: u8 = 0x03;
 
     /// Safely resolves `style_idx`, returning [`PackedStyle::default`] for index `0` even when `styles` is omitted.
     pub fn style(&self, idx: u16) -> PackedStyle {
@@ -1207,6 +1210,22 @@ impl PackedRow {
             run.validate()?;
         }
         self.validate_tables_and_runs()
+    }
+
+    /// Ensures this row satisfies [`Self::validate`] in-place, degrading invalid or over-cap rows
+    /// to a valid plain-text row clamped to [`crate::MAX_PACKED_ROW_TEXT_BYTES`] on a UTF-8
+    /// boundary. Returns `true` iff any field was modified.
+    pub fn sanitize_structural(&mut self) -> bool {
+        if self.validate().is_ok() {
+            return false;
+        }
+        self.text.truncate(self.text.floor_char_boundary(crate::MAX_PACKED_ROW_TEXT_BYTES));
+        self.runs.clear();
+        self.styles.clear();
+        self.links.clear();
+        self.pieces.clear();
+        self.flags &= Self::PLAIN_FLAGS_MASK;
+        true
     }
 
     fn validate_tables_and_runs(&self) -> Result<(), WireError> {

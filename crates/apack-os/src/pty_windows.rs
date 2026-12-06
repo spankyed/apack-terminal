@@ -169,7 +169,7 @@ pub struct ConPtyBridge {
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     input: Arc<InputQueue>,
     pause: Arc<PauseGate>,
-    output_rx: Option<mpsc::Receiver<ConPtyOutput>>,
+    output_rx: Mutex<Option<mpsc::Receiver<ConPtyOutput>>>,
     closed: AtomicBool,
 }
 
@@ -265,7 +265,7 @@ impl ConPtyBridge {
             master: Mutex::new(Some(raw_master)),
             input,
             pause,
-            output_rx: Some(output_rx),
+            output_rx: Mutex::new(Some(output_rx)),
             closed: AtomicBool::new(false),
         })
     }
@@ -304,7 +304,7 @@ impl ConPtyBridge {
 
     /// Drains the next available output chunk without blocking.
     pub fn try_recv_output(&self) -> Option<ConPtyOutput> {
-        self.output_rx.as_ref()?.try_recv().ok()
+        self.output_rx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref()?.try_recv().ok()
     }
 }
 
@@ -349,6 +349,28 @@ fn conpty_reaper_tx() -> Option<mpsc::Sender<Box<dyn MasterPty + Send>>> {
     Some(tx)
 }
 
+fn close_master_with_reaper<T>(
+    master: Option<T>,
+    output_rx: &Mutex<Option<mpsc::Receiver<ConPtyOutput>>>,
+    reaper_tx: Option<&mpsc::Sender<T>>,
+) {
+    let Some(master) = master else {
+        return;
+    };
+    let unsent = match reaper_tx {
+        Some(tx) => match tx.send(master) {
+            Ok(()) => return,
+            Err(err) => err.0,
+        },
+        None => master,
+    };
+    // Synchronous fallback: disconnect `output_rx` STRICTLY BEFORE dropping `unsent`
+    // (`ClosePseudoConsole`) so a full `sync_channel(16)` unblocks the reader thread into its
+    // drain loop regardless of whether teardown arrived via `close_master_async` or `Drop`.
+    drop(output_rx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take());
+    drop(unsent);
+}
+
 impl ConPtyBridge {
     /// Releases the ConPTY master handle on the pre-spawned background reaper thread so closing
     /// the pseudo-console flushes remaining output without stalling the calling shard thread.
@@ -359,20 +381,14 @@ impl ConPtyBridge {
         self.input.close();
         self.pause.begin_drain();
         let master = self.master.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-        if let Some(master) = master
-            && let Some(tx) = conpty_reaper_tx()
-        {
-            let _ = tx.send(master);
-        }
+        let tx = conpty_reaper_tx();
+        close_master_with_reaper(master, &self.output_rx, tx.as_ref());
     }
 }
 
 impl Drop for ConPtyBridge {
     fn drop(&mut self) {
-        // Disconnect `output_rx` BEFORE closing the ConPTY master so a full `sync_channel` unblocks
-        // the reader thread into its drain loop before synchronous `ClosePseudoConsole` can run if
-        // `conpty_reaper_tx()` is unavailable (prevents AB-BA deadlock).
-        drop(self.output_rx.take());
+        drop(self.output_rx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take());
         self.close_master_async();
     }
 }
@@ -588,5 +604,46 @@ mod tests {
         drop(quick_bridge);
         assert!(quick_input.push(b"x".to_vec()).is_err(), "Drop must close ConPtyBridge input queue");
         let _ = quick_spawn.child.wait();
+
+        // Audit-12: `close_master_with_reaper` keeps `output_rx` alive on async reaper success,
+        // and strictly disconnects `output_rx` BEFORE dropping `master` on synchronous fallback
+        // (both `reaper_tx == None` and disconnected `reaper_tx`).
+        struct AssertRxDisconnectedOnDrop {
+            tx: mpsc::SyncSender<ConPtyOutput>,
+            was_disconnected: Arc<AtomicBool>,
+        }
+        impl Drop for AssertRxDisconnectedOnDrop {
+            fn drop(&mut self) {
+                let disconnected =
+                    matches!(self.tx.try_send(ConPtyOutput::Eof), Err(mpsc::TrySendError::Disconnected(_)));
+                self.was_disconnected.store(disconnected, Ordering::SeqCst);
+            }
+        }
+        // 1. Live reaper: master transferred, `output_rx` stays `Some` for exit draining.
+        let (reaper_tx, reaper_rx) = mpsc::channel::<usize>();
+        let (_out_tx, out_rx) = mpsc::sync_channel::<ConPtyOutput>(1);
+        let rx_slot = Mutex::new(Some(out_rx));
+        close_master_with_reaper(Some(42usize), &rx_slot, Some(&reaper_tx));
+        assert_eq!(reaper_rx.recv().unwrap(), 42);
+        assert!(rx_slot.lock().unwrap().is_some(), "async reaper handoff must keep output_rx open for draining");
+
+        // 2. `reaper_tx == None` and disconnected `reaper_tx`: `output_rx` drops BEFORE `master`.
+        for use_dead_tx in [false, true] {
+            let (out_tx, out_rx) = mpsc::sync_channel::<ConPtyOutput>(1);
+            let rx_slot = Mutex::new(Some(out_rx));
+            let was_disconnected = Arc::new(AtomicBool::new(false));
+            let probe = AssertRxDisconnectedOnDrop { tx: out_tx, was_disconnected: Arc::clone(&was_disconnected) };
+            let dead_tx = {
+                let (tx, rx) = mpsc::channel::<AssertRxDisconnectedOnDrop>();
+                drop(rx);
+                tx
+            };
+            close_master_with_reaper(Some(probe), &rx_slot, use_dead_tx.then_some(&dead_tx));
+            assert!(
+                was_disconnected.load(Ordering::SeqCst),
+                "output_rx must be disconnected BEFORE synchronous master drop (use_dead_tx={use_dead_tx})"
+            );
+            assert!(rx_slot.lock().unwrap().is_none());
+        }
     }
 }

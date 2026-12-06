@@ -29,7 +29,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
 };
 use windows_sys::Win32::System::Console::{
-    CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT, GetConsoleCP, SetConsoleCtrlHandler,
+    CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT, GetConsoleCP, STD_ERROR_HANDLE, SetConsoleCtrlHandler,
+    SetStdHandle,
 };
 use windows_sys::Win32::System::IO::CancelIoEx;
 use windows_sys::Win32::System::Pipes::{CreatePipe, DisconnectNamedPipe, WaitNamedPipeW};
@@ -439,6 +440,21 @@ unsafe extern "C" {
     fn _close(fd: i32) -> i32;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StderrRedirectPlan {
+    Failed,
+    AlreadyFd2,
+    DupAndClose(i32),
+}
+
+fn plan_stderr_redirect(nul_fd: i32) -> StderrRedirectPlan {
+    match u32::try_from(nul_fd) {
+        Err(_) => StderrRedirectPlan::Failed,
+        Ok(2) => StderrRedirectPlan::AlreadyFd2,
+        Ok(fd) => StderrRedirectPlan::DupAndClose(fd as i32),
+    }
+}
+
 /// Redirects CRT `fd 2` and Win32 `STD_ERROR_HANDLE` atomically to `NUL` via UCRT `_dup2` once a
 /// detached background broker (`--detached`) has finished binding, closing the inherited startup
 /// stderr pipe write handle cleanly through UCRT (never behind `_pioinfo`'s back) so the proxy's
@@ -454,16 +470,23 @@ pub fn prepare_detached_daemon(redirect_stderr: bool) {
     if let Ok(nul) = std::fs::OpenOptions::new().write(true).open("NUL") {
         use std::os::windows::io::IntoRawHandle;
         let raw = nul.as_raw_handle() as isize;
-        // SAFETY: `raw` is a freshly opened writable `NUL` handle; on success (non-negative fd),
-        // UCRT takes sole ownership of `raw` (so `into_raw_handle()` prevents double-close),
-        // `_dup2(nul_fd, 2)` atomically replaces CRT `fd 2` and `STD_ERROR_HANDLE`, and
+        // SAFETY: `raw` is a freshly opened writable `NUL` handle; when `_open_osfhandle` succeeds,
+        // UCRT takes sole ownership of `raw` (`into_raw_handle()` prevents double-close). If UCRT
+        // directly allocated `fd 2` (`AlreadyFd2`), we sync `STD_ERROR_HANDLE` without closing `2`;
+        // otherwise `_dup2(nul_fd, 2)` atomically replaces CRT `fd 2` and `STD_ERROR_HANDLE` and
         // `_close(nul_fd)` releases the temporary descriptor.
         unsafe {
-            if let Ok(fd) = u32::try_from(_open_osfhandle(raw, 0)) {
-                let nul_fd = fd as i32;
-                let _ = nul.into_raw_handle();
-                let _ = _dup2(nul_fd, 2);
-                let _ = _close(nul_fd);
+            match plan_stderr_redirect(_open_osfhandle(raw, 0)) {
+                StderrRedirectPlan::Failed => {}
+                StderrRedirectPlan::AlreadyFd2 => {
+                    let _ = nul.into_raw_handle();
+                    let _ = SetStdHandle(STD_ERROR_HANDLE, raw as HANDLE);
+                }
+                StderrRedirectPlan::DupAndClose(nul_fd) => {
+                    let _ = nul.into_raw_handle();
+                    let _ = _dup2(nul_fd, 2);
+                    let _ = _close(nul_fd);
+                }
             }
         }
     }
@@ -1720,6 +1743,10 @@ mod tests {
             assert!(is_batch_script_path(&ill_bat));
             let err = spawn_detached(&DetachedCommand::new(&ill_bat)).err().expect("batch script must be rejected");
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(plan_stderr_redirect(-1), StderrRedirectPlan::Failed);
+            assert_eq!(plan_stderr_redirect(0), StderrRedirectPlan::DupAndClose(0));
+            assert_eq!(plan_stderr_redirect(2), StderrRedirectPlan::AlreadyFd2);
+            assert_eq!(plan_stderr_redirect(3), StderrRedirectPlan::DupAndClose(3));
         }
 
         let plain_cmd = DetachedCommand::new(sys32("cmd.exe"));

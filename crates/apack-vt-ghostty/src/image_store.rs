@@ -261,10 +261,12 @@ pub(crate) fn png_rgba_pixel_count(width: u32, height: u32, max_bytes: u64) -> O
 
 /// Maximum metadata/ancillary bytes `png` may allocate while parsing pre-`IDAT` chunks.
 ///
-/// Legitimate non-ignored chunks (`IHDR`, `PLTE` <= 768 B, `tRNS` <= 256 B, `acTL`/`fcTL`/color)
-/// fit well inside 64 KiB, whereas `png 0.18`'s default 64 MiB limit would let a hostile `eXIf`
-/// chunk allocate ~128 MiB on Rust's global heap outside `CappedAllocator`.
-const MAX_PNG_METADATA_BYTES: usize = 65_536;
+/// `png 0.18`'s `Limits::bytes` is shared by both power-of-2 chunk buffer doubling (a standard
+/// 64 KiB `eXIf` chunk doubles `raw_bytes` to 128 KiB, reserving ~128 KiB) and the output scanline
+/// reservation (`MAX_PNG_DIMENSION * 4 = 40_000 B`), totaling ~168 KiB. Capping at 256 KiB accepts
+/// legitimate full-width EXIF-bearing PNGs while cutting peak global-heap amplification 500x below
+/// `png 0.18`'s 128 MiB default.
+const MAX_PNG_METADATA_BYTES: usize = 262_144;
 
 fn decode_png_into<'a>(encoded: &[u8], allocate: impl FnOnce(usize) -> Option<&'a mut [u8]>) -> Option<(u32, u32)> {
     let mut decoder = png::Decoder::new(Cursor::new(encoded));

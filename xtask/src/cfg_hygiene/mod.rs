@@ -1056,6 +1056,10 @@ impl MutableLogicFinder {
                         self.flag("`include!` macro");
                         break;
                     }
+                    if raw == "use" && raw_use_imports_include(&tts[i..]).is_some() {
+                        self.flag("`use ...::include` import");
+                        break;
+                    }
                     let after_lifetime_tick =
                         i > 0 && matches!(&tts[i - 1], TokenTree::Punct(p) if p.as_char() == '\'');
                     match raw.as_str() {
@@ -1501,6 +1505,11 @@ impl<'ast> Visit<'ast> for MutableLogicFinder {
                 }
             }
             Item::ForeignMod(fm) => visit::visit_item_foreign_mod(self, fm),
+            Item::Use(u) => {
+                if use_tree_imports_include(&u.tree).is_some() {
+                    self.flag("`use ...::include` import");
+                }
+            }
             Item::Macro(m) => {
                 if m.ident.is_some() {
                     self.scan_macro_rules_rhs(m.mac.tokens.clone());
@@ -3118,7 +3127,8 @@ impl<'a> HygieneVisitor<'a> {
                     }
 
                     if outer_kind == CfgKind::WindowsOnly && !self.file_is_windows_only {
-                        if unit_slice.is_empty() {
+                        let is_dangling = unit_slice.iter().all(|tt| matches!(tt, TokenTree::Punct(_)));
+                        if is_dangling {
                             self.push_violation(
                                 line,
                                 "dangling Windows-only attribute with no target unit outside .cargo/windows-only",
@@ -3251,18 +3261,25 @@ impl<'a> HygieneVisitor<'a> {
                     RawModShape::NotMod => {}
                 }
             }
-            if !self.file_is_windows_only
-                && possible_on_win_prod(&self.active_clauses)
-                && let TokenTree::Ident(id) = &tts[i]
-                && ident_unraw_str(id) == "include"
-                && let Some(TokenTree::Punct(bang)) = tts.get(i + 1)
-                && bang.as_char() == '!'
-                && matches!(tts.get(i + 2), Some(TokenTree::Group(_)))
-            {
-                self.push_violation(
-                    id.span().start().line,
-                    "production `include!` macro outside .cargo/windows-only (cannot be statically cfg-verified)",
-                );
+            if !self.file_is_windows_only && possible_on_win_prod(&self.active_clauses) {
+                if let TokenTree::Ident(id) = &tts[i]
+                    && ident_unraw_str(id) == "include"
+                    && let Some(TokenTree::Punct(bang)) = tts.get(i + 1)
+                    && bang.as_char() == '!'
+                    && matches!(tts.get(i + 2), Some(TokenTree::Group(_)))
+                {
+                    self.push_violation(
+                        id.span().start().line,
+                        "production `include!` macro outside .cargo/windows-only (cannot be statically cfg-verified)",
+                    );
+                } else if is_raw_kw(tts.get(i), "use")
+                    && let Some(inc_line) = raw_use_imports_include(&tts[i..])
+                {
+                    self.push_violation(
+                        inc_line,
+                        "production `use ...::include` import outside .cargo/windows-only (cannot be statically cfg-verified)",
+                    );
+                }
             }
             if !in_generic_params && let Some((lt_idx, gt_idx)) = try_match_generic_params_span(tts, i) {
                 self.scan_token_slice_for_cfg_inner(&tts[lt_idx + 1..gt_idx], true);
@@ -3276,6 +3293,60 @@ impl<'a> HygieneVisitor<'a> {
         }
         self.active_clauses.truncate(entry_saved);
     }
+}
+
+/// Returns the line of an imported `include` / `r#include` leaf in a `syn::UseTree`
+/// (blocking `use core::include as load;` / `use std::{include as f};` aliasing).
+fn use_tree_imports_include(tree: &syn::UseTree) -> Option<usize> {
+    match tree {
+        syn::UseTree::Path(p) => use_tree_imports_include(&p.tree),
+        syn::UseTree::Name(n) => (ident_unraw_str(&n.ident) == "include").then(|| n.ident.span().start().line),
+        syn::UseTree::Rename(r) => (ident_unraw_str(&r.ident) == "include").then(|| r.ident.span().start().line),
+        syn::UseTree::Group(g) => g.items.iter().find_map(use_tree_imports_include),
+        syn::UseTree::Glob(_) => None,
+    }
+}
+
+/// Scans a raw token slice starting at a `use` keyword up to `;` for any leaf `include` /
+/// `r#include` import (catches `use core::include as load;` inside macro bodies while ignoring
+/// Rust 2024 `impl Trait + use<...>` precise-capturing bounds).
+fn raw_use_imports_include(tts: &[TokenTree]) -> Option<usize> {
+    fn scan_use_tokens(slice: &[TokenTree], top_level: bool) -> Option<usize> {
+        let mut i = 0usize;
+        while i < slice.len() {
+            match &slice[i] {
+                TokenTree::Punct(p) if p.as_char() == ';' => break,
+                TokenTree::Group(g) if g.delimiter() == Delimiter::Brace => {
+                    let inner: Vec<TokenTree> = g.stream().into_iter().collect();
+                    if let Some(line) = scan_use_tokens(&inner, false) {
+                        return Some(line);
+                    }
+                    if top_level {
+                        break;
+                    }
+                }
+                TokenTree::Ident(id) if ident_unraw_str(id) == "include" => {
+                    // Leaf import if not followed by `::` (i.e. followed by `;`, `,`, `as`, or EOL).
+                    let followed_by_path = matches!(
+                        (slice.get(i + 1), slice.get(i + 2)),
+                        (Some(TokenTree::Punct(p1)), Some(TokenTree::Punct(p2)))
+                            if p1.as_char() == ':' && p2.as_char() == ':'
+                    );
+                    if !followed_by_path {
+                        return Some(id.span().start().line);
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        None
+    }
+    let rest = tts.get(1..)?;
+    if matches!(rest.first(), Some(TokenTree::Punct(p)) if p.as_char() == '<') {
+        return None;
+    }
+    scan_use_tokens(rest, true)
 }
 
 impl<'ast> Visit<'ast> for HygieneVisitor<'_> {
@@ -3399,6 +3470,18 @@ impl<'ast> Visit<'ast> for HygieneVisitor<'_> {
                     self.active_clauses.extend(inner);
                     visit::visit_item_foreign_mod(self, fm);
                 }
+            }
+            Item::Use(u) => {
+                if !self.file_is_windows_only
+                    && possible_on_win_prod(&self.active_clauses)
+                    && let Some(inc_line) = use_tree_imports_include(&u.tree)
+                {
+                    self.push_violation(
+                        inc_line,
+                        "production `use ...::include` import outside .cargo/windows-only (cannot be statically cfg-verified)",
+                    );
+                }
+                visit::visit_item_use(self, u);
             }
             Item::Macro(m) => {
                 if !self.file_is_windows_only && is_include_macro(&m.mac) && possible_on_win_prod(&self.active_clauses)

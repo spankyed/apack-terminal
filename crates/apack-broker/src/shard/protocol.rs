@@ -502,7 +502,7 @@ pub(crate) enum Lane {
 
 impl ShardCmd {
     /// The session whose screen this command reads or moves, if it does: what it must not be run
-    /// against while that session is replaying a recording part way ([`ShardMailboxState::push_front_client`]).
+    /// against while that session is replaying a recording part way ([`ShardMailboxState::pop_client_unblocked`]).
     pub(crate) fn reads_session(&self) -> Option<SessionId> {
         match self {
             Self::Seek { session_id, .. }

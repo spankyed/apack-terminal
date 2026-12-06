@@ -1947,14 +1947,21 @@ pub fn fp_paren_expr_after_win_block(x: usize) -> usize {
         assert!(r.violations.is_empty(), "legitimate #[cfg(test)] mod must pass: {:?}\n{ok_test_mod}", r.violations);
     }
 
-    // Audit-12: ungated production `include!` (including inside macro bodies) and dangling
-    // `#[cfg(windows)]` macro args fail closed.
+    // Audit-12: ungated production `include!` (including inside macro bodies and `use ... as`
+    // aliases) and dangling `#[cfg(windows)]` macro args (empty or `,`/`;`-terminated) fail closed.
     for bad in [
         "include!(\"win_hidden.rs\");\n",
         "fn f() { core::include!(\"win_hidden.rs\"); }\n",
+        "use core::include as load;\nfn f() { load!(\"win_hidden.rs\"); }\n",
+        "use std::{include as load};\n",
         "macro_rules! load { () => { include!(\"win_hidden.rs\"); }; }\nload!();\n",
+        "macro_rules! alias { () => { use core::include as load; load!(\"win_hidden.rs\"); }; }\n",
+        "#[cfg(windows)]\nemit_after_tag!(go => use core::include as load; load!(\"win_hidden.rs\"););\n",
         "cfg_if::cfg_if! { if #[cfg(not(test))] { include!(\"win_hidden.rs\"); } }\n",
         "macro_rules! m { () => { #[cfg(windows)] }; }\n",
+        "macro_rules! m { () => { #[cfg(windows)]; }; }\n",
+        "apply_attr!(#[cfg(windows)], fn win_only() { loop {} });\n",
+        "apply!(#[cfg(windows)] =>, fn win_only() { loop {} });\n",
     ] {
         let r = scan_source("crates/demo/src/lib.rs", bad);
         assert!(!r.violations.is_empty(), "must reject audit-12 cfg-hygiene bypass: {bad}");
@@ -1962,4 +1969,7 @@ pub fn fp_paren_expr_after_win_block(x: usize) -> usize {
     let test_inc = "#[cfg(test)]\nmod tests { include!(\"ok_in_test.rs\"); }\n";
     let r_ok = scan_source("crates/demo/src/lib.rs", test_inc);
     assert!(r_ok.violations.is_empty(), "test-only include! stays allowed: {:?}", r_ok.violations);
+    let r2024_use = "fn f(include: bool) -> impl Copy + use<> { include }\nstruct S { include: bool }\n";
+    let r_2024 = scan_source("crates/demo/src/lib.rs", r2024_use);
+    assert!(r_2024.violations.is_empty(), "Rust 2024 use<...> must not false-positive: {:?}", r_2024.violations);
 }

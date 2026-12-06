@@ -37,10 +37,10 @@ describe('Audit-12 View regressions', () => {
     const sent: unknown[] = []
     const input = new Input(
       {
-        sendKey: (k) => sent.push(k),
+        sendKey: (k: unknown) => sent.push(k),
         sendText: () => {},
-      },
-      { mac: true, copy: () => {}, paste: () => {} },
+      } as never,
+      { mac: true, copy: () => {}, paste: () => {}, focused: () => {} },
     )
     const field = input.field
     field.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyA', key: 'a', bubbles: true }))

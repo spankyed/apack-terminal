@@ -178,6 +178,25 @@ export function packView({ commit, viewDir, out }) {
   }
 }
 
+const WINDOWS_RESERVED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i;
+
+export function assertPortablePackageFilename(files, prefix, name) {
+  if (name.length === 0) throw new Error(`${files} has empty suffix for ${prefix}`);
+  if (
+    name === '.' ||
+    name === '..' ||
+    /[<>:"/\\|?*\x00-\x1f\x7f]/.test(name) ||
+    name.endsWith('.') ||
+    name.endsWith(' ') ||
+    WINDOWS_RESERVED_NAME.test(name)
+  ) {
+    throw new Error(`${files} has unsafe filename ${prefix}${name}`);
+  }
+  if (name.toLowerCase() === 'package.json') {
+    throw new Error(`${files} has ${prefix}${name} which collides with generated package.json`);
+  }
+}
+
 /** Packs every platform's package, `@apackdev/terminal`, and optionally `@apackdev/terminal-view` into `out`. */
 export function packAll({ commit, files, out, repo, viewDir }) {
   const main = JSON.parse(fs.readFileSync(path.join(NODE_DIR, 'package.json'), 'utf8'));
@@ -191,10 +210,16 @@ export function packAll({ commit, files, out, repo, viewDir }) {
       .readdirSync(files)
       .filter((file) => file.startsWith(prefix))
       .map((file) => file.slice(prefix.length));
+    const seenLower = new Set();
     for (const name of names) {
-      if (name.length === 0) throw new Error(`${files} has empty suffix for ${prefix}`);
-      if (name.toLowerCase() === 'package.json') {
-        throw new Error(`${files} has ${prefix}${name} which collides with generated package.json`);
+      assertPortablePackageFilename(files, prefix, name);
+      const lower = name.toLowerCase();
+      if (seenLower.has(lower)) {
+        throw new Error(`${files} has case-insensitive duplicate filename ${prefix}${name}`);
+      }
+      seenLower.add(lower);
+      if (!fs.lstatSync(path.join(files, prefix + name)).isFile()) {
+        throw new Error(`${files} entry ${prefix}${name} is not a regular file`);
       }
     }
     for (const required of [target.binary, ...target.beside, 'LICENSE-MIT', 'LICENSE-APACHE']) {

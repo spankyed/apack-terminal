@@ -2666,6 +2666,10 @@ pub(crate) fn estimate_packed_row_bytes(row: &PackedRow) -> usize {
 /// from a single oversized [`PackedRow`] so it encodes within `max_row_bytes` without ever dropping
 /// row 0 and producing an empty `full_sync: true, rows: []` viewport wipe.
 pub(crate) fn degrade_packed_row_to_budget(row: &mut PackedRow, max_row_bytes: usize) {
+    // Enforce all structural wire bounds (`MAX_PACKED_ROW_TEXT_BYTES`, `MAX_PACKED_LINKS`,
+    // `MAX_PACKED_ROW_LINK_BYTES`, run/style/piece invariants) first so row 0 is always
+    // structurally decodable and within `MAX_TOTAL_PACKED_LINKS` before byte-budget clamping.
+    row.sanitize_structural();
     if estimate_packed_row_bytes(row) <= max_row_bytes {
         return;
     }

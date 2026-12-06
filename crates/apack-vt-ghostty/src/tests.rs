@@ -4526,19 +4526,27 @@ fn audit12_png_exif_cap_image_store_encoding_and_snapshot_anim_frames() {
         GhosttyEngine::new(cfg).unwrap()
     };
 
-    // 1. Oversized PNG `eXIf` metadata chunk (> 64 KiB) is rejected before global-heap amplification.
+    // 1. Standard 40 KiB `eXIf` metadata chunk on a 64x1 PNG succeeds (no false rejection under
+    //    `png 0.18` buffer-doubling + scanline reservation), while a hostile 300 KiB `eXIf` chunk
+    //    is rejected before global-heap amplification.
+    let splice_exif = |png_bytes: &[u8], payload_len: usize| {
+        let mut out = Vec::with_capacity(png_bytes.len() + payload_len + 12);
+        out.extend_from_slice(&png_bytes[..33]);
+        let payload = vec![0u8; payload_len];
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(b"eXIf");
+        out.extend_from_slice(&payload);
+        out.extend_from_slice(&ieee_crc32(&[b"eXIf", &payload]).to_be_bytes());
+        out.extend_from_slice(&png_bytes[33..]);
+        out
+    };
     let valid_png = encode_png_rgba(1, 1, &[1, 2, 3, 255]).expect("encode 1x1 png");
     assert!(decode_png_rgba(&valid_png).is_some());
-    // Splice a 128 KiB `eXIf` chunk right after the 8-byte PNG signature + 25-byte IHDR chunk.
-    let mut exif_png = Vec::with_capacity(valid_png.len() + 128 * 1024 + 12);
-    exif_png.extend_from_slice(&valid_png[..33]);
-    let exif_payload = vec![0u8; 128 * 1024];
-    exif_png.extend_from_slice(&(exif_payload.len() as u32).to_be_bytes());
-    exif_png.extend_from_slice(b"eXIf");
-    exif_png.extend_from_slice(&exif_payload);
-    exif_png.extend_from_slice(&ieee_crc32(&[b"eXIf", &exif_payload]).to_be_bytes());
-    exif_png.extend_from_slice(&valid_png[33..]);
-    assert!(decode_png_rgba(&exif_png).is_none(), "oversized eXIf chunk must be rejected by tight png::Limits");
+    let wide_png = encode_png_rgba(64, 1, &vec![255u8; 64 * 4]).expect("encode 64x1 png");
+    let ok_exif_png = splice_exif(&wide_png, 40 * 1024);
+    assert!(decode_png_rgba(&ok_exif_png).is_some(), "standard 40 KiB eXIf on 64px PNG must decode cleanly");
+    let bad_exif_png = splice_exif(&valid_png, 300 * 1024);
+    assert!(decode_png_rgba(&bad_exif_png).is_none(), "oversized eXIf chunk must be rejected by tight png::Limits");
 
     // 2. `ImageStore::insert_encoded` rejects encoding mismatch on identical content hash.
     let mut store = ImageStore::new(1024 * 1024);

@@ -3216,4 +3216,42 @@ fn audit12_single_oversized_row_degrades_in_place_without_empty_full_sync_wipe()
     assert!(broker.try_publish_frame(conn(1), nz_stream(1), att, f_over, ts(5), &mut actions).is_ok());
     let out_over = broker.pop_outbound(conn(1)).expect("over-links frame degraded");
     assert!(matches!(out_over.msg, BrokerMsg::Frame(ref f) if f.full_sync && f.rows.len() == 64));
+
+    // Row 0 with > MAX_STRING_BYTES text or > MAX_TOTAL_PACKED_LINKS short links MUST sanitize
+    // structurally rather than leaving oversized text or emitting `full_sync: true, rows: []`.
+    let mut mega_text_row = apack_proto::types::PackedRow {
+        line: 7,
+        flags: 0,
+        text: "a".repeat(apack_proto::MAX_STRING_BYTES + 200_000),
+        runs: Vec::new(),
+        styles: Vec::new(),
+        links: Vec::new(),
+        pieces: Vec::new(),
+    };
+    crate::session::degrade_packed_row_to_budget(&mut mega_text_row, 8_000_000);
+    assert!(mega_text_row.validate().is_ok());
+    assert_eq!(mega_text_row.text.len(), apack_proto::MAX_PACKED_ROW_TEXT_BYTES);
+
+    let row0_many_links = apack_proto::types::PackedRow {
+        line: 8,
+        flags: 0,
+        text: "keep".to_owned(),
+        runs: Vec::new(),
+        styles: Vec::new(),
+        links: std::iter::once(String::new())
+            .chain(std::iter::repeat_n("x".to_owned(), apack_proto::MAX_TOTAL_PACKED_LINKS))
+            .collect(),
+        pieces: Vec::new(),
+    };
+    assert!(row0_many_links.links.len() > apack_proto::MAX_TOTAL_PACKED_LINKS);
+    let mut f_row0_links = sample_frame();
+    f_row0_links.seq = 3;
+    f_row0_links.full_sync = false;
+    f_row0_links.rows = vec![row0_many_links];
+    assert!(broker.try_publish_frame(conn(1), nz_stream(1), att, f_row0_links, ts(6), &mut actions).is_ok());
+    let out_row0 = broker.pop_outbound(conn(1)).expect("row0-links frame degraded");
+    assert!(matches!(
+        out_row0.msg,
+        BrokerMsg::Frame(ref f) if f.full_sync && f.rows.len() == 1 && f.rows[0].validate().is_ok() && f.rows[0].text == "keep"
+    ));
 }

@@ -157,11 +157,9 @@ impl Writer {
         self.buf.extend_from_slice(bytes);
     }
 
-    /// Writes a length-prefixed UTF-8 string, truncating on a UTF-8 char boundary to
-    /// [`MAX_STRING_BYTES`] so the encoder cannot emit a string that [`Reader::str`] would refuse.
+    /// Writes a length-prefixed UTF-8 string.
     pub fn str(&mut self, text: &str) {
-        let clamped = &text[..text.floor_char_boundary(MAX_STRING_BYTES)];
-        self.bytes(clamped.as_bytes());
+        self.bytes(text.as_bytes());
     }
 
     /// Writes an optional value as a presence byte (`0`/`1`) followed by the encoded value.

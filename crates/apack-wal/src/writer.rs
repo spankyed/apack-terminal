@@ -1434,13 +1434,14 @@ impl WalHandle {
         state.control_queued += 1;
         state.next_blob_seq = state.next_blob_seq.saturating_add(1);
         let seq = state.next_blob_seq;
+        // Record refused dropped blobs BEFORE making `StartSegment { seq }` visible to the worker
+        // so `completed_blob_seq.store(seq, Release)` strictly happens-after `refused_live_blobs`.
+        self.record_dropped_segment_blobs(&dropped_hashes);
         self.submitted_blob_seq.store(seq, Ordering::Release);
         state
             .queue
             .push_back((cost, WorkerCmd::StartSegment { seq, at_ms, keyframe: Box::new(keyframe), blobs: wal_blobs }));
         cv.notify_one();
-        drop(state);
-        self.record_dropped_segment_blobs(&dropped_hashes);
         true
     }
 
@@ -1475,13 +1476,14 @@ impl WalHandle {
         state.control_queued += 1;
         state.next_blob_seq = state.next_blob_seq.saturating_add(1);
         let seq = state.next_blob_seq;
+        // Record refused dropped blobs BEFORE making `StartSegment { seq }` visible to the worker
+        // so `completed_blob_seq.store(seq, Release)` strictly happens-after `refused_live_blobs`.
+        self.record_dropped_segment_blobs(&dropped_hashes);
         self.submitted_blob_seq.store(seq, Ordering::Release);
         state
             .queue
             .push_back((cost, WorkerCmd::StartSegment { seq, at_ms, keyframe: Box::new(keyframe), blobs: wal_blobs }));
         cv.notify_one();
-        drop(state);
-        self.record_dropped_segment_blobs(&dropped_hashes);
         true
     }
 

@@ -250,22 +250,6 @@ fn truncate_utf8_to_max(s: &mut String, max_bytes: usize) -> bool {
     true
 }
 
-// Disjoint single-bit flags (`0x01` + `0x02` == `0x03`).
-const SAFE_ROW_FLAGS: u8 = PackedRow::FLAG_WRAPPED + PackedRow::FLAG_PROMPT;
-
-fn clamp_packed_row_structural(row: &mut PackedRow) -> bool {
-    if row.validate().is_ok() {
-        return false;
-    }
-    truncate_utf8_to_max(&mut row.text, apack_proto::MAX_PACKED_ROW_TEXT_BYTES);
-    row.runs.clear();
-    row.styles.clear();
-    row.links.clear();
-    row.pieces.clear();
-    row.flags &= SAFE_ROW_FLAGS;
-    true
-}
-
 impl VisualKeyframe {
     fn validate_bounds(&self) -> Result<(), WalError> {
         let Self {
@@ -335,7 +319,7 @@ impl VisualKeyframe {
         degraded |= clamp_front(primary_rows, MAX_VISUAL_PRIMARY_ROWS);
         degraded |= clamp_front(alt_rows, MAX_VISUAL_ALT_ROWS);
         for row in primary_rows.iter_mut().chain(alt_rows.iter_mut()) {
-            degraded |= clamp_packed_row_structural(row);
+            degraded |= row.sanitize_structural();
         }
         // Enforce aggregate `MAX_TOTAL_PACKED_LINKS` by stripping links from inactive/oldest rows first.
         let mut remaining_links = apack_proto::MAX_TOTAL_PACKED_LINKS;

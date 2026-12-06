@@ -60,12 +60,23 @@ function brokerBinaryPath() {
  * executable and refuses to start without it.
  */
 function isSafePackageFile(directory, file) {
-  if (typeof file !== 'string' || file.length === 0 || path.isAbsolute(file)) return false;
-  const root = path.resolve(directory);
-  const full = path.resolve(root, file);
-  if (!full.startsWith(root + path.sep)) return false;
+  if (
+    typeof file !== 'string' ||
+    file.length === 0 ||
+    file.includes('\0') ||
+    file.includes('\\') ||
+    path.isAbsolute(file) ||
+    file.split('/').some((seg) => seg === '..')
+  ) {
+    return false;
+  }
   try {
-    return fs.statSync(full).isFile();
+    const realRoot = fs.realpathSync(directory);
+    const full = path.resolve(realRoot, file);
+    if (!fs.lstatSync(full).isFile()) return false;
+    const realFull = fs.realpathSync(full);
+    const rel = path.relative(realRoot, realFull);
+    return rel.length > 0 && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
   } catch {
     return false;
   }

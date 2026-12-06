@@ -737,4 +737,99 @@ mod tests {
             drop(rebound);
         }
     }
+
+    #[test]
+    fn audit12_flush_win_writes_batches_multiple_frames_and_reschedules_at_cap() {
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, mpsc};
+
+        use apack_core::flow::OutboundPriority;
+        use apack_core::lease::ConnId;
+        use apack_core::time::TimestampMs;
+        use apack_proto::messages::BrokerMsg;
+        use apack_proto::types::{RequestId, StreamId};
+
+        use super::{WinConnHandle, WinTransportEvent, WinWriteMsg};
+        use crate::transport_loop::{ConnState, ReactorState, new_win_flush_test_reactor};
+
+        let (ev_tx, ev_rx) = mpsc::sync_channel::<WinTransportEvent>(16);
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_bg = Arc::clone(&wakes);
+        let mut state = new_win_flush_test_reactor(
+            ev_tx,
+            Arc::new(move || {
+                wakes_bg.fetch_add(1, Ordering::AcqRel);
+            }),
+        );
+        let conn = ConnId::new(1).unwrap();
+        let now = TimestampMs::from_millis(1);
+        state.core.open_connection(conn, [0u8; 32], now).unwrap();
+        let (tx, rx) = mpsc::sync_channel::<WinWriteMsg>(128);
+        state.conns.insert(
+            conn,
+            ConnState {
+                win: WinConnHandle {
+                    tx,
+                    pending_chunk: None,
+                    writer_done: Arc::new(AtomicBool::new(false)),
+                    close_abrupt: Arc::new(|| {}),
+                },
+                stalled_frames: HashMap::new(),
+                queued_frame_streams: HashMap::new(),
+                inflight_shard_cmds: Arc::new(AtomicUsize::new(0)),
+                inflight_input_cmds: Arc::new(AtomicUsize::new(0)),
+                pending_waits: Arc::new(AtomicUsize::new(0)),
+                fin_pending: Arc::new(AtomicBool::new(false)),
+            },
+        );
+
+        let enqueue_n = |state: &mut ReactorState, n: usize| {
+            let mut actions = Vec::new();
+            for i in 0..n {
+                state.core.enqueue_message(
+                    conn,
+                    StreamId::CONTROL,
+                    RequestId::from_raw((i + 1) as u32),
+                    OutboundPriority::Control,
+                    BrokerMsg::Ok,
+                    now,
+                    &mut actions,
+                );
+            }
+        };
+
+        // 1. Sub-cap burst (3 frames): all 3 MUST flush in a single `flush_win_writes` call with
+        //    no spurious `WriteReady` reschedule (kills `delete ! in ReactorState::flush_win_writes`).
+        enqueue_n(&mut state, 3);
+        state.flush_win_writes(conn);
+        let mut drained = 0usize;
+        while rx.try_recv().is_ok() {
+            drained += 1;
+        }
+        assert_eq!(drained, 3, "flush_win_writes must batch multiple frames in one turn");
+        assert!(ev_rx.try_recv().is_err(), "sub-cap flush must not reschedule WriteReady");
+        assert!(!state.core.has_outbound(conn));
+
+        // 2. Over-cap burst (70 > WIN_WRITE_FRAMES_PER_TURN = 64): pushes exactly 64 frames, leaves
+        //    6 outbound, emits `WriteReady(conn)` + wakes reactor, then next call drains the 6.
+        enqueue_n(&mut state, 70);
+        state.flush_win_writes(conn);
+        let mut first_batch = 0usize;
+        while rx.try_recv().is_ok() {
+            first_batch += 1;
+        }
+        assert_eq!(first_batch, 64, "flush_win_writes must stop at WIN_WRITE_FRAMES_PER_TURN");
+        assert!(state.core.has_outbound(conn));
+        assert!(matches!(ev_rx.try_recv(), Ok(WinTransportEvent::WriteReady(c)) if c == conn));
+        assert!(wakes.load(Ordering::Acquire) >= 1);
+
+        state.flush_win_writes(conn);
+        let mut second_batch = 0usize;
+        while rx.try_recv().is_ok() {
+            second_batch += 1;
+        }
+        assert_eq!(second_batch, 6);
+        assert!(!state.core.has_outbound(conn));
+    }
 }

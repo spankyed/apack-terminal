@@ -2210,19 +2210,58 @@ fn collect_raw_unsafe_positions(stream: TokenStream, out: &mut Vec<(usize, usize
 }
 
 fn collect_raw_include_lines(stream: TokenStream, out: &mut Vec<usize>) {
+    fn is_unraw_include(id: &proc_macro2::Ident) -> bool {
+        let s = id.to_string();
+        s.strip_prefix("r#").unwrap_or(&s) == "include"
+    }
+    fn scan_use_include_lines(slice: &[TokenTree], top_level: bool, out: &mut Vec<usize>) {
+        if top_level && matches!(slice.first(), Some(TokenTree::Punct(p)) if p.as_char() == '<') {
+            // Rust 2024 `impl Trait + use<...>` precise-capturing bound, not a `use` import.
+            return;
+        }
+        for (i, tt) in slice.iter().enumerate() {
+            match tt {
+                TokenTree::Punct(p) if p.as_char() == ';' => break,
+                TokenTree::Group(g) if g.delimiter() == proc_macro2::Delimiter::Brace => {
+                    let inner: Vec<TokenTree> = g.stream().into_iter().collect();
+                    scan_use_include_lines(&inner, false, out);
+                    if top_level {
+                        break;
+                    }
+                }
+                TokenTree::Ident(id) if is_unraw_include(id) => {
+                    let followed_by_path = matches!(
+                        (slice.get(i + 1), slice.get(i + 2)),
+                        (Some(TokenTree::Punct(p1)), Some(TokenTree::Punct(p2)))
+                            if p1.as_char() == ':' && p2.as_char() == ':'
+                    );
+                    if !followed_by_path {
+                        let line = id.span().start().line;
+                        if !out.contains(&line) {
+                            out.push(line);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     let tts: Vec<TokenTree> = stream.into_iter().collect();
     for (i, tt) in tts.iter().enumerate() {
         match tt {
             TokenTree::Ident(id)
-                if {
-                    let s = id.to_string();
-                    s.strip_prefix("r#").unwrap_or(&s) == "include"
-                } && matches!(tts.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!')
+                if is_unraw_include(id)
+                    && matches!(tts.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!')
                     && matches!(tts.get(i + 2), Some(TokenTree::Group(_))) =>
             {
                 let line = id.span().start().line;
                 if !out.contains(&line) {
                     out.push(line);
+                }
+            }
+            TokenTree::Ident(id) if id == "use" => {
+                if let Some(rest) = tts.get(i + 1..) {
+                    scan_use_include_lines(rest, true, out);
                 }
             }
             TokenTree::Group(g) => collect_raw_include_lines(g.stream(), out),
@@ -3804,18 +3843,25 @@ mod tests {
         // `ROOTS` includes `benches`.
         assert!(ROOTS.contains(&"benches"));
 
-        // Audit-12: `include!` / `core::include!` / `r#include!` (including inside `macro_rules!`
-        // and custom braced macros) fail closed in check-safety.
+        // Audit-12: `include!` / `core::include!` / `r#include!` (including inside `macro_rules!`,
+        // custom braced macros, and `use ...::include as ...` aliases) fail closed in check-safety.
         for src in [
             "include!(\"evil.inc\");\n",
             "core::include!(\"evil.txt\");\n",
             "fn f() { std::r#include!(\"evil.inc\"); }\n",
+            "use core::include as load;\nfn f() { load!(\"evil.inc\"); }\n",
+            "use std::{include as load};\n",
             "macro_rules! load { () => { include!(\"evil.inc\"); }; }\nload!();\n",
+            "macro_rules! alias { () => { use core::include as load; load!(\"evil.inc\"); }; }\n",
             "foo! { include!(\"evil.inc\"); }\n",
         ] {
             let (_, missing) = check_file_source(src).expect("parse include test");
             assert!(!missing.is_empty(), "check-safety must reject include!: {src}");
         }
+        let (ok_count, ok_unjust) =
+            check_file_source("fn f(include: bool) -> impl Copy + use<> { include }\nstruct S { include: bool }\n")
+                .expect("Rust 2024 use<...> must not false-positive in check-safety");
+        assert_eq!((ok_count, ok_unjust.len()), (0, 0));
     }
 
     #[test]

@@ -1307,14 +1307,28 @@ impl ReactorState {
                     return;
                 }
                 let can_pub = self.core.can_publish_frame_now(conn, stream_id, attachment_id);
-                let remaining = self.core.connection_budget_remaining(conn);
-                let has_room = deferred_resync_has_room(
+                let mut remaining = self.core.connection_budget_remaining(conn);
+                let mut has_room = deferred_resync_has_room(
                     reason,
                     remaining,
                     needed_bytes,
                     stalled_remaining,
                     self.core.max_queue_bytes(),
                 );
+                if can_pub && !has_room {
+                    let evicted = self.evict_pacer_buffered_stalled_frames(conn, needed_bytes);
+                    if !evicted.is_empty() {
+                        self.finish_evicted_stalled_frames(conn, &evicted);
+                        remaining = self.core.connection_budget_remaining(conn);
+                        has_room = deferred_resync_has_room(
+                            reason,
+                            remaining,
+                            needed_bytes,
+                            stalled_remaining,
+                            self.core.max_queue_bytes(),
+                        );
+                    }
+                }
                 if can_pub && has_room {
                     if let Some(&shard_idx) = self.session_shard.get(&session) {
                         self.shards[shard_idx].send(ShardCmd::ViewSlotFree {
@@ -2221,8 +2235,53 @@ pub(crate) fn deferred_resync_has_room(
     remaining >= needed_bytes || (remaining > stalled_remaining && remaining >= resync_cap)
 }
 
+#[cfg(all(test, windows))]
+pub(crate) use reactor_unit_tests::new_win_flush_test_reactor;
+
 #[cfg(test)]
 mod reactor_unit_tests {
+    #[cfg(windows)]
+    pub(crate) fn new_win_flush_test_reactor(
+        win_ev_tx: std::sync::mpsc::SyncSender<crate::transport_windows::WinTransportEvent>,
+        win_wake: std::sync::Arc<dyn Fn() + Send + Sync>,
+    ) -> super::ReactorState {
+        use std::collections::{HashMap, HashSet};
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        super::ReactorState {
+            core: apack_core::broker::BrokerCore::new(apack_core::auth::AuthConfig::None),
+            shards: Vec::new(),
+            image_store: Arc::new(Mutex::new(apack_vt_ghostty::ImageStore::default())),
+            conns: HashMap::new(),
+            flushing_conns: HashSet::new(),
+            next_conn_id: 1,
+            next_session_id: 1,
+            next_list_id: 1,
+            session_shard: HashMap::new(),
+            session_kept: HashMap::new(),
+            pending_spawns: 0,
+            pending_lists: HashMap::new(),
+            ever_connected: false,
+            started_at: Instant::now(),
+            start_grace: Duration::from_secs(60),
+            kill_escalate_after: Duration::from_secs(1),
+            graceful_drain_timeout: Duration::from_millis(500),
+            shutting_down: false,
+            shutdown_deadline: None,
+            shutdown_flag: Arc::new(AtomicBool::new(false)),
+            wake_reactor: Arc::clone(&win_wake),
+            hold: None,
+            socket_path: String::new(),
+            win_listener: None,
+            win_accept_thread: None,
+            win_ev_tx,
+            win_wake,
+            draining_win: HashMap::new(),
+        }
+    }
+
     #[cfg(unix)]
     use super::*;
     #[cfg(unix)]
@@ -3962,6 +4021,7 @@ mod reactor_unit_tests {
             attach_conn_stream(&sock, &mut state, sid_bg, FrameCredit { max_frames: 0, max_bytes: 0 });
         let st_fg = NonZeroStreamId::new(2).unwrap();
         let st_raw = NonZeroStreamId::new(3).unwrap();
+        let st_bg2 = NonZeroStreamId::new(4).unwrap();
         let mut attach_wire = Vec::new();
         ClientMsg::Attach {
             session: sid_fg,
@@ -3983,11 +4043,22 @@ mod reactor_unit_tests {
         }
         .encode_to_frame(StreamId::CONTROL, RequestId::from_raw(4), &mut attach_wire)
         .unwrap();
+        ClientMsg::Attach {
+            session: sid_bg,
+            stream_id: st_bg2,
+            flags: SubFlags::from_bits(SubFlags::VIEW).unwrap(),
+            initial_viewport: None,
+            initial_output_credit: 0,
+            initial_frame_credit: FrameCredit { max_frames: 0, max_bytes: 0 },
+        }
+        .encode_to_frame(StreamId::CONTROL, RequestId::from_raw(5), &mut attach_wire)
+        .unwrap();
         actions.clear();
         state.core.feed_bytes(conn, &attach_wire, now, &mut actions);
         while state.core.pop_outbound(conn).is_some() {}
         let att_fg = state.core.stream_attachment(conn, st_fg).expect("att_fg");
         let att_raw = state.core.stream_attachment(conn, st_raw).expect("att_raw");
+        let att_bg2 = state.core.stream_attachment(conn, st_bg2).expect("att_bg2");
         assert!(state.core.confirm_attach(conn, st_raw, att_raw));
 
         // 1. Park a Pacer-stalled buffered frame on `att_bg` consuming 640B of the 1024B budget
@@ -4125,5 +4196,56 @@ mod reactor_unit_tests {
         );
         state.handle_shard_event(ReactorEvent::PublishRawOutput { session: sid_raw, bytes: b"x".to_vec(), credit });
         assert!(drain_vsf_for(&mb, att_fg), "PublishRawOutput post-evict must wake budget-stalled sibling");
+
+        // 4. `retry_stalled_frame` on `DeferredResync` evicts `Buffered(Pacer)` siblings ONLY when
+        //    `can_pub && !has_room` (never when `!can_pub` or when `has_room` is already true).
+        reset_and_stall(&mut state);
+        // `remaining == 260`, `needed_bytes == 512`, `stalled_remaining == 260` -> `has_room == false`.
+        // Active `att_fg` (`can_pub == true`) must evict `att_bg` and wake via `ViewSlotFree`!
+        state.conns.get_mut(&conn).unwrap().stalled_frames.insert(
+            att_fg,
+            StalledFrame::DeferredResync {
+                stream_id: st_fg,
+                session: sid_fg,
+                reason: FrameStallReason::OutboundOrBudget,
+                needed_bytes: 512,
+                stalled_remaining: 260,
+            },
+        );
+        state.retry_stalled_frame(conn, att_fg, now);
+        assert!(
+            matches!(state.conns[&conn].stalled_frames.get(&att_bg), Some(StalledFrame::DeferredResync { .. })),
+            "waking DeferredResync foreground tab must evict paused sibling Buffered(Pacer) frame"
+        );
+        assert!(drain_vsf_for(&mb, att_fg), "foreground DeferredResync must wake after evicting paused sibling");
+
+        // When `has_room == true` (`needed_bytes == 128 <= remaining == 260`), `retry_stalled_frame`
+        // wakes `att_fg` WITHOUT evicting `att_bg`.
+        reset_and_stall(&mut state);
+        state.retry_stalled_frame(conn, att_fg, now);
+        assert!(
+            matches!(state.conns[&conn].stalled_frames.get(&att_bg), Some(StalledFrame::Buffered { .. })),
+            "DeferredResync with sufficient room must NOT evict sibling Buffered(Pacer) frame"
+        );
+        assert!(drain_vsf_for(&mb, att_fg));
+
+        // When `!can_pub` (`att_bg2` has 0 pacer credit), retrying a paused DeferredResync tab must
+        // NOT evict another paused tab's Buffered(Pacer) frame.
+        reset_and_stall(&mut state);
+        state.conns.get_mut(&conn).unwrap().stalled_frames.insert(
+            att_bg2,
+            StalledFrame::DeferredResync {
+                stream_id: st_bg2,
+                session: sid_bg,
+                reason: FrameStallReason::OutboundOrBudget,
+                needed_bytes: 512,
+                stalled_remaining: 260,
+            },
+        );
+        state.retry_stalled_frame(conn, att_bg2, now);
+        assert!(
+            matches!(state.conns[&conn].stalled_frames.get(&att_bg), Some(StalledFrame::Buffered { .. })),
+            "paused DeferredResync (`!can_pub`) must NOT evict sibling Buffered(Pacer) frame"
+        );
     }
 }

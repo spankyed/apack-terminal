@@ -103,9 +103,20 @@ pub fn fuzz_v2_wal(data: &[u8]) {
         }
         if let apack_wal::format::WalRecord::Keyframe(mut kf) = timed.record {
             let _ = kf.estimated_memory_bytes();
+            // Inject structural violations on a copy so `degrade_to_limits` exercises
+            // `sanitize_structural` and prove the degraded keyframe always encodes & round-trips.
+            if let Some(first) = kf.visual.primary_rows.first_mut() {
+                first.flags = 0xFF;
+            }
             let _ = kf.degrade_to_limits(8_192, 4_096);
             let mut deg_buf = Vec::new();
-            let _ = encode_framed_record(timed.at_ms, &apack_wal::format::WalRecord::Keyframe(kf), &mut deg_buf);
+            let degraded_rec = apack_wal::format::WalRecord::Keyframe(kf);
+            encode_framed_record(timed.at_ms, &degraded_rec, &mut deg_buf)
+                .expect("degraded WAL keyframe must always encode within limits");
+            let (deg_decoded, deg_consumed) =
+                decode_one_record(&deg_buf).expect("degraded WAL keyframe must round-trip decode");
+            assert_eq!(deg_consumed, deg_buf.len());
+            assert_eq!(deg_decoded.record, degraded_rec);
         }
     }
 

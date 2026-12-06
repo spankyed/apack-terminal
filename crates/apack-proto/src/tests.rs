@@ -1763,15 +1763,71 @@ fn audit15_wire_u64_domain_is_js_safe_integers() {
 }
 
 #[test]
-fn audit12_packed_row_link_caps_and_writer_str_clamping() {
-    // 1. Writer::str clamps > MAX_STRING_BYTES on a UTF-8 boundary so output always decodes cleanly.
-    let mut over_utf8 = String::from("a");
-    over_utf8.push_str(&"é".repeat(MAX_STRING_BYTES / 2 + 8));
-    let mut w = Writer::new();
-    w.str(&over_utf8);
-    let mut r = Reader::new(w.as_slice());
-    let decoded = r.str().expect("clamped Writer::str must decode");
-    assert_eq!(decoded.len(), MAX_STRING_BYTES - 1, "must clamp on UTF-8 char boundary");
+fn audit12_packed_row_link_caps_and_sanitize_structural() {
+    // 1. `PackedRow::sanitize_structural` repairs invalid/over-cap rows in-place on a UTF-8 boundary
+    //    and leaves already-valid rows untouched (returns `false`).
+    let valid_plain = PackedRow {
+        line: 0,
+        flags: PackedRow::FLAG_WRAPPED,
+        text: "ok".to_owned(),
+        runs: vec![],
+        styles: vec![],
+        links: vec![],
+        pieces: vec![],
+    };
+    let mut untouched = valid_plain.clone();
+    assert!(!untouched.sanitize_structural());
+    assert_eq!(untouched, valid_plain);
+
+    // `MAX_PACKED_ROW_TEXT_BYTES` is odd (`65_535`), so repeated 2-byte `'é'` straddles index `65_535`
+    // at `[65_534..65_536]` and exercises `floor_char_boundary` stepping back to `65_534`.
+    let over_utf8 = "é".repeat(crate::MAX_PACKED_ROW_TEXT_BYTES / 2 + 8);
+    let mut corrupt = PackedRow {
+        line: 3,
+        flags: 0xFF,
+        text: over_utf8,
+        runs: vec![PackedRun {
+            col_start: 0,
+            col_len: 1,
+            byte_offset: 0,
+            byte_len: 1,
+            style_idx: 0,
+            link_idx: 0,
+            flags: 0,
+        }],
+        styles: vec![PackedStyle::default()],
+        links: vec![String::new(), "https://example.com".to_owned()],
+        pieces: vec![ImagePiece {
+            blob: sample_blob(1),
+            col_start: 0,
+            col_len: 1,
+            src_rect: [0, 0, 1, 1],
+            dst_px: [1, 1],
+        }],
+    };
+    assert!(corrupt.sanitize_structural());
+    assert_eq!(corrupt.text.len(), crate::MAX_PACKED_ROW_TEXT_BYTES - 1);
+    assert_eq!(corrupt.flags, PackedRow::FLAG_WRAPPED | PackedRow::FLAG_PROMPT);
+    assert!(corrupt.runs.is_empty());
+    assert!(corrupt.styles.is_empty());
+    assert!(corrupt.links.is_empty());
+    assert!(corrupt.pieces.is_empty());
+    assert!(corrupt.validate().is_ok());
+
+    // Exact boundary: text.len() == MAX_PACKED_ROW_TEXT_BYTES with invalid flags must NOT truncate text.
+    let mut exact_text_bad_flags = PackedRow {
+        line: 4,
+        flags: 0x10,
+        text: "x".repeat(crate::MAX_PACKED_ROW_TEXT_BYTES),
+        runs: vec![],
+        styles: vec![],
+        links: vec![],
+        pieces: vec![],
+    };
+    assert!(exact_text_bad_flags.sanitize_structural());
+    assert_eq!(exact_text_bad_flags.text.len(), crate::MAX_PACKED_ROW_TEXT_BYTES);
+    assert_eq!(exact_text_bad_flags.flags, 0);
+    assert!(exact_text_bad_flags.validate().is_ok());
 
     // 2. PackedRow::decode and PackedRow::validate reject > MAX_PACKED_ROW_LINK_BYTES total link bytes.
     let big_link = "x".repeat(40_000);
