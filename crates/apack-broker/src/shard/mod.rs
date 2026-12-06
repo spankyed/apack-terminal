@@ -386,12 +386,15 @@ impl LiveSession {
     }
 
     /// Gives the WAL what [`Self::feed_vt`] staged, chunk by chunk (each shed with a gap if the WAL
-    /// is backlogged).
+    /// is backlogged). Any shed chunk re-arms `pending_wal_rollover` so a recovery keyframe
+    /// captures the lost output at the next ground boundary instead of silently losing it.
     pub(crate) fn flush_wal_output(&mut self, now_ms: u64) {
         let stage = self.wal_stage.take();
         if let Some(wal) = &self.wal {
             for (bytes, at_ground) in stage.chunks {
-                let _ = wal.write_output(now_ms, bytes, at_ground);
+                if !wal.write_output(now_ms, bytes, at_ground) {
+                    self.pending_wal_rollover = true;
+                }
             }
         }
     }
@@ -426,6 +429,18 @@ impl LiveSession {
         !self.is_pty_paused()
             && self.vt_backlog.is_empty()
             && !self.vt_budget.exhausted(turn)
+            && self.reaped_exit.is_none()
+            && !self.tail_drained
+    }
+
+    /// `true` when this session is otherwise eligible to read its PTY but was skipped this turn
+    /// solely because its per-turn VT budget was already exhausted (`Audit-10 #10`).
+    /// Called by `shard_windows::drain_windows_ptys` on Windows and unit-tested cross-platform.
+    #[allow(dead_code)]
+    pub(crate) fn deferred_by_vt_budget(&self, turn: u64) -> bool {
+        self.vt_budget.exhausted(turn)
+            && !self.is_pty_paused()
+            && self.vt_backlog.is_empty()
             && self.reaped_exit.is_none()
             && !self.tail_drained
     }

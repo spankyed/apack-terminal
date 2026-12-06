@@ -2248,6 +2248,7 @@ fn session_machine_runtime_accessors_and_nonblocking_pty_peek_consume() {
             marks_last_seq: 5,
             marks_active_vouched_seq: None,
             marks_refused: 2,
+            last_cwd: None,
             commands: Vec::new(),
         },
         &[],
@@ -2939,6 +2940,7 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
             marks_last_seq: 10,
             marks_active_vouched_seq: None,
             marks_refused: 1,
+            last_cwd: prior_cmd.cwd.clone(),
             commands: vec![prior_cmd.clone()],
         },
         &tail,
@@ -3007,6 +3009,7 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
             marks_last_seq: 11,
             marks_active_vouched_seq: None,
             marks_refused: 0,
+            last_cwd: prior_cmd.cwd.clone(),
             commands: vec![prior_cmd.clone()],
         },
         &tail_no_epoch,
@@ -3048,7 +3051,7 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
         });
     }
     let mut mt = MarksTracker::new(MarksMode::Claimed);
-    mt.restore_from_keyframe(MarksMode::Keyed(key), 99, Some(99), 4, many_cmds);
+    mt.restore_from_keyframe(MarksMode::Keyed(key), 99, Some(99), 4, None, many_cmds);
     assert_eq!(mt.commands().len(), MAX_COMMANDS);
     assert_eq!(mt.commands()[0].id, 4);
     assert_eq!(mt.commands().last().unwrap().id, (MAX_COMMANDS + 3) as u64);
@@ -3069,6 +3072,7 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
         u64::MAX,
         None,
         0,
+        None,
         vec![
             CommandRecord {
                 id: 1,
@@ -3098,18 +3102,24 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
     max_mt.on_osc133("C", 0, wall(1), &mut mfx);
     assert_eq!(max_mt.commands().last().unwrap().id, 2, "must wrap cleanly past MAX_WIRE_U64 and skip existing id=1");
 
-    // prepare_for_live_after_restore (`B2`): finalizes stuck Running command, clears active statuses,
+    // `finish_replay(..., ReplayFinish::Live)` (`B2`): finalizes stuck Running command, clears active statuses,
     // resets last_seq unconditionally (even for SAME marks_key!), and assigns non-colliding IDs!
-    let mut live_restore = SessionMachine::from_replay(
+    let mut live_vt = StubVt::new(40, 4);
+    live_vt.next_events = vec![
+        VtEvent::ProgramStatus(crate::status::parse_osc7501("state=working").unwrap()),
+        VtEvent::ProgramStatus(crate::status::parse_osc7501("id=d;state=done").unwrap()),
+    ];
+    let (mut live_restore, live_replay) = SessionMachine::replaying(
         sid(92),
-        StubVt::new(40, 4),
+        live_vt,
         ResizePolicy::ExplicitOverride,
         RestoreKeyframe {
             cell_px: CellPx { width: 8, height: 16 },
             marks_mode: MarksMode::Keyed(key),
             marks_last_seq: 50,
-            marks_active_vouched_seq: None,
+            marks_active_vouched_seq: Some(50),
             marks_refused: 0,
+            last_cwd: None,
             commands: vec![
                 CommandRecord {
                     id: 1,
@@ -3135,19 +3145,17 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
                 },
             ],
         },
-        &[],
     );
-    // Inject an active Working status + terminal Done status before transitioning to live.
-    live_restore.vt_mut().next_events = vec![
-        VtEvent::ProgramStatus(crate::status::parse_osc7501("state=working").unwrap()),
-        VtEvent::ProgramStatus(crate::status::parse_osc7501("id=d;state=done").unwrap()),
-    ];
-    let mut rfx = Vec::new();
-    live_restore.on_pty_output(b"x", ts(10), wall(10), &mut rfx);
+    live_restore.replay_record(&ReplayRecord::Output { at_ms: wall(10), bytes: b"x" });
     assert_eq!(live_restore.active_statuses().len(), 2);
 
-    // Transition to live with the SAME `marks_key`:
-    live_restore.prepare_for_live_after_restore(MarksMode::Keyed(key), wall(20));
+    // Atomically transition to live with the SAME `marks_key`:
+    let mut rfx = Vec::new();
+    live_restore.finish_replay(
+        live_replay,
+        crate::session::ReplayFinish::Live { mode: MarksMode::Keyed(key), now: wall(20) },
+        &mut rfx,
+    );
     assert_eq!(live_restore.marks_last_seq(), 0, "last_seq must reset unconditionally for new live shell");
     assert_eq!(
         live_restore.commands()[1].outcome,
@@ -3193,6 +3201,7 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
         1,
         Some(1),
         0,
+        None,
         vec![
             CommandRecord {
                 id: 10,
@@ -3248,22 +3257,24 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
         end_line: None,
     };
     let mut zero_seq_mt = MarksTracker::new(MarksMode::Claimed);
-    // 1. Keyed + running + active_vouched_seq = Some(0) -> rejected (None)
-    zero_seq_mt.restore_from_keyframe(MarksMode::Keyed(key), 0, Some(0), 0, vec![running_cmd(5)]);
+    // 1. Keyed + running + active_vouched_seq = Some(0) -> rejected (None) and Running normalized to Superseded
+    zero_seq_mt.restore_from_keyframe(MarksMode::Keyed(key), 0, Some(0), 0, None, vec![running_cmd(5)]);
     assert_eq!(zero_seq_mt.active_vouched_seq(), None);
+    assert_eq!(zero_seq_mt.commands()[0].outcome, CommandOutcome::Unknown(UnknownReason::Superseded));
     zero_seq_mt.on_osc633(&format!("V;F;5;{};0;/bad", key.as_str()), 0, wall(31), &mut rmt_fx);
     assert_eq!(zero_seq_mt.refused(), 1);
     // 2. Claimed + running + Some(1) -> None
-    zero_seq_mt.restore_from_keyframe(MarksMode::Claimed, 5, Some(1), 0, vec![running_cmd(1)]);
+    zero_seq_mt.restore_from_keyframe(MarksMode::Claimed, 5, Some(1), 0, None, vec![running_cmd(1)]);
     assert_eq!(zero_seq_mt.active_vouched_seq(), None);
     // 3. Keyed + NO running command + Some(1) -> None
-    zero_seq_mt.restore_from_keyframe(MarksMode::Keyed(key), 5, Some(1), 0, vec![finished_cmd(1)]);
+    zero_seq_mt.restore_from_keyframe(MarksMode::Keyed(key), 5, Some(1), 0, None, vec![finished_cmd(1)]);
     assert_eq!(zero_seq_mt.active_vouched_seq(), None);
-    // 4. Keyed + running + Some(6) > last_seq(5) -> None
-    zero_seq_mt.restore_from_keyframe(MarksMode::Keyed(key), 5, Some(6), 0, vec![running_cmd(5)]);
+    // 4. Keyed + running + Some(6) > last_seq(5) -> None and Running normalized to Superseded
+    zero_seq_mt.restore_from_keyframe(MarksMode::Keyed(key), 5, Some(6), 0, None, vec![running_cmd(5)]);
     assert_eq!(zero_seq_mt.active_vouched_seq(), None);
+    assert_eq!(zero_seq_mt.commands()[0].outcome, CommandOutcome::Unknown(UnknownReason::Superseded));
     // 5. Keyed + running + Some(5) <= last_seq(5) -> Some(5)
-    zero_seq_mt.restore_from_keyframe(MarksMode::Keyed(key), 5, Some(5), 0, vec![running_cmd(5)]);
+    zero_seq_mt.restore_from_keyframe(MarksMode::Keyed(key), 5, Some(5), 0, None, vec![running_cmd(5)]);
     assert_eq!(zero_seq_mt.active_vouched_seq(), Some(5));
 
     // Also cover `SessionMachine::marks_active_vouched_seq` across None -> Some(2) -> None:
@@ -3474,6 +3485,7 @@ fn text_matches_in_range_chunked_halves_on_max_string_truncation() {
             marks_last_seq: 0,
             marks_active_vouched_seq: None,
             marks_refused: 0,
+            last_cwd: None,
             commands: vec![],
         },
         &[ReplayRecord::Resize { size: target_size, cell_px: target_px }],
@@ -3513,6 +3525,7 @@ fn text_matches_in_range_chunked_halves_on_max_string_truncation() {
             marks_last_seq: 0,
             marks_active_vouched_seq: None,
             marks_refused: 0,
+            last_cwd: None,
             commands: vec![stale_kf_cmd],
         },
         &[ReplayRecord::Output { at_ms: wall(50), bytes: b"ALT" }],
@@ -4087,6 +4100,7 @@ fn audit_b3_a_record_replayed_in_parts_is_the_record_replayed_whole() {
         marks_last_seq: 0,
         marks_active_vouched_seq: None,
         marks_refused: 0,
+        last_cwd: None,
         commands: Vec::new(),
     };
     let events = || vec![VtEvent::Title("T1".into()), VtEvent::Osc133 { payload: "C".into(), cursor_line: 0 }];
@@ -4129,7 +4143,7 @@ fn audit_b3_a_record_replayed_in_parts_is_the_record_replayed_whole() {
     });
     assert_eq!(fed, 2);
     parts.replay_record(&tail[1]);
-    parts.finish_replay(replay, &mut Vec::new());
+    parts.finish_replay(replay, crate::session::ReplayFinish::Historical, &mut Vec::new());
 
     assert_eq!(parts.title(), whole.title());
     assert_eq!(parts.commands(), whole.commands());
@@ -4428,6 +4442,7 @@ fn audit8_slice2_event_budgets_fetch_rows_clamp_marks_clamp_and_search_deltas() 
         u64::MAX,
         None,
         0,
+        None,
         vec![
             CommandRecord {
                 id: 5,
@@ -4958,4 +4973,127 @@ fn audit9_b2_h3_l3_deferred_status_bounded_wait_scans_and_multiline_wait() {
     s_idle.poll_timers(ts(51), &mut fx);
     assert!(s_idle.vt().text_of_spans.borrow().is_empty(), "Idle timeout must not scan scrollback");
     assert_eq!(s_idle.next_deadline(), Some(ts(160)), "Idle timeout must keep pending TextWaitFlush armed");
+
+    // 11. Audit-10 #8: `finish_replay` re-evaluates pending `Text` and `Idle` waiters after `Seek`!
+    let mut vt_seek0 = StubVt::new(80, 4);
+    vt_seek0.next_events = vec![VtEvent::Osc133 { payload: "C".into(), cursor_line: 0 }];
+    let mut s_seek =
+        SessionMachine::new(sid(100), vt_seek0, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
+    s_seek.on_pty_output(b"running", ts(1), wall(1), &mut fx);
+    fx.clear();
+    s_seek.register_wait(
+        conn(1),
+        RequestId::from_raw(31),
+        WaitCondition::Text("SEEK_FOUND".into()),
+        5_000,
+        ts(2),
+        &mut fx,
+    );
+    s_seek.register_wait(conn(1), RequestId::from_raw(32), WaitCondition::Idle, 5_000, ts(2), &mut fx);
+    s_seek.register_wait(
+        conn(1),
+        RequestId::from_raw(33),
+        WaitCondition::Text("NOT_THERE".into()),
+        5_000,
+        ts(2),
+        &mut fx,
+    );
+    assert!(fx.is_empty(), "none of the 3 waiters should be satisfied before seek");
+
+    let mut target_vt = StubVt::new(80, 4);
+    target_vt.use_row_text_of = true;
+    target_vt.rows[0] = "SEEK_FOUND".into();
+    target_vt.next_events = vec![VtEvent::Osc133 { payload: "A".into(), cursor_line: 0 }];
+    fx.clear();
+    s_seek.restore_from_replay(
+        target_vt,
+        crate::session::RestoreKeyframe {
+            cell_px: CellPx::default(),
+            marks_mode: MarksMode::Claimed,
+            marks_last_seq: 0,
+            marks_active_vouched_seq: None,
+            marks_refused: 0,
+            last_cwd: None,
+            commands: Vec::new(),
+        },
+        &[crate::session::ReplayRecord::Output { at_ms: wall(10), bytes: b"SEEK_FOUND" }],
+        true,
+        &mut fx,
+    );
+    for expected_id in [31u32, 32] {
+        assert!(
+            fx.iter().any(|e| matches!(
+                e,
+                SessionEffect::Send { req_id, msg: BrokerMsg::Waited { outcome: WaitOutcome::Met }, .. }
+                    if *req_id == RequestId::from_raw(expected_id)
+            )),
+            "finish_replay must wake satisfied waiter req_id={expected_id}: {fx:?}"
+        );
+    }
+    assert!(
+        !fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, .. } if *req_id == RequestId::from_raw(33))),
+        "unmatched Text waiter 33 must remain pending after finish_replay"
+    );
+
+    // 12. PR #145 R3 #1: `finish_replay(..., ReplayFinish::Live)` MUST transition marks/statuses
+    //     BEFORE emitting status events or evaluating pending waiters, so a dead `Claimed`
+    //     recording ending with `OSC 133;A` + `state=working` NEVER wakes `WaitCondition::Idle`
+    //     nor broadcasts stale `Working` statuses on a `Keyed` live session!
+    let live_key = MarksKey::parse(b"0123456789abcdef0123456789abcdef").unwrap();
+    let mut live_base = SessionMachine::new(
+        sid(101),
+        StubVt::new(80, 4),
+        ResizePolicy::LatestActive,
+        MarksMode::Keyed(live_key),
+        CellPx::default(),
+    );
+    let mut r3_fx = Vec::new();
+    let k_ev = (conn(2), nz_stream(1));
+    live_base.attach_stream(k_ev, att_for(k_ev), SubFlags::from_bits(SubFlags::EVENTS).unwrap(), None, &mut r3_fx);
+    let mut dead_vt = StubVt::new(80, 4);
+    dead_vt.next_events = vec![
+        VtEvent::Osc133 { payload: "A".into(), cursor_line: 0 },
+        VtEvent::ProgramStatus(crate::status::parse_osc7501("state=working").unwrap()),
+    ];
+    let pending_live_replay = live_base.restore_replaying(
+        dead_vt,
+        crate::session::RestoreKeyframe {
+            cell_px: CellPx::default(),
+            marks_mode: MarksMode::Claimed,
+            marks_last_seq: 0,
+            marks_active_vouched_seq: None,
+            marks_refused: 0,
+            last_cwd: None,
+            commands: Vec::new(),
+        },
+        true,
+        &mut r3_fx,
+    );
+    r3_fx.clear();
+    live_base.register_wait(conn(2), RequestId::from_raw(41), WaitCondition::Idle, 5_000, ts(3), &mut r3_fx);
+    assert!(r3_fx.is_empty(), "Idle waiter must queue during pending restore replay");
+    live_base.replay_record(&crate::session::ReplayRecord::Output { at_ms: wall(10), bytes: b"dead_prompt" });
+    r3_fx.clear();
+    live_base.finish_replay(
+        pending_live_replay,
+        crate::session::ReplayFinish::Live { mode: MarksMode::Keyed(live_key), now: wall(20) },
+        &mut r3_fx,
+    );
+    assert!(
+        !r3_fx.iter().any(|e| matches!(
+            e,
+            SessionEffect::Send { req_id, msg: BrokerMsg::Waited { .. }, .. } if *req_id == RequestId::from_raw(41)
+        )),
+        "dead Claimed recording OSC 133;A must NOT wake WaitCondition::Idle on live Keyed session: {r3_fx:?}"
+    );
+    assert!(
+        !r3_fx.iter().any(|e| matches!(
+            e,
+            SessionEffect::Send { msg: BrokerMsg::ProgramStatus(rec), .. }
+                if rec.state == apack_proto::types::StatusState::Working
+        )),
+        "dead Working status must NOT be broadcast on live restore finish_replay: {r3_fx:?}"
+    );
+    assert_eq!(live_base.marks_key(), Some(live_key));
+    assert!(live_base.active_statuses().is_empty());
 }
