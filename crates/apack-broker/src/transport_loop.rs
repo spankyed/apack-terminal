@@ -3707,57 +3707,63 @@ mod reactor_unit_tests {
         state.execute_actions(vec![BrokerAction::OutboundReady(conn1)], TimestampMs::from_millis(2));
         assert!(state.conns[&conn1].write_queue.is_empty(), "next turn drains remainder + queued Busy/Ok replies");
 
-        // Also verify `[OutboundReady(conn1), ClientFin(conn1)]` flushes pending outbound before ClientFin
-        // checks `write_queue` while an in-flight command holds the connection open.
+        // Also verify `[OutboundReady(conn_fin), ClientFin(conn_fin)]` flushes pending outbound
+        // before ClientFin checks `write_queue` while an in-flight command holds the connection open.
+        // Use a fresh connection (`conn_fin`) so prior unread `writev` calls on `conn1` cannot fill
+        // Linux's `sk_buff` `truesize` send-buffer accounting and suppress `EPOLLOUT`.
+        let _fin_peer = connect_local_stream(&sock).unwrap();
+        let before_conns: HashSet<ConnId> = state.conns.keys().copied().collect();
+        assert!(!state.accept_unix_connections_bounded(4));
+        let conn_fin = *state.conns.keys().find(|id| !before_conns.contains(id)).expect("fresh conn accepted");
         state.begin_turn();
         let _inflight_permit = state
-            .try_acquire_shard_permit(conn1, StreamId::CONTROL, RequestId::from_raw(1), TimestampMs::from_millis(2))
+            .try_acquire_shard_permit(conn_fin, StreamId::CONTROL, RequestId::from_raw(1), TimestampMs::from_millis(2))
             .expect("shard permit available");
         {
-            let c = state.conns.get_mut(&conn1).unwrap();
+            let c = state.conns.get_mut(&conn_fin).unwrap();
             c.write_queue = make_iov_queue(1, 4);
             c.write_queue_bytes = 4;
         }
         state.execute_actions(
-            vec![BrokerAction::OutboundReady(conn1), BrokerAction::ClientFin(conn1)],
+            vec![BrokerAction::OutboundReady(conn_fin), BrokerAction::ClientFin(conn_fin)],
             TimestampMs::from_millis(3),
         );
-        assert!(state.conns[&conn1].write_queue.is_empty(), "OutboundReady before ClientFin must flush first");
+        assert!(state.conns[&conn_fin].write_queue.is_empty(), "OutboundReady before ClientFin must flush first");
         // Verify `ClientFin` poller interest (`!write_queue.is_empty() || read_write_armed`) directly:
         // (a) empty queue + !read_write_armed -> Interest::READ (not writable).
-        let tok1 = state.conns[&conn1].token;
+        let tok_fin = state.conns[&conn_fin].token;
         let mut evs = Vec::new();
         state.poller.poll(&mut evs, Some(Duration::ZERO)).unwrap();
         assert!(
-            !evs.iter().any(|e| e.token == tok1 && e.writable),
+            !evs.iter().any(|e| e.token == tok_fin && e.writable),
             "ClientFin with empty write_queue and unarmed budget must not poll writable"
         );
         // (b) non-empty write_queue + !read_write_armed -> Interest::READ_WRITE (writable).
         {
-            let c = state.conns.get_mut(&conn1).unwrap();
+            let c = state.conns.get_mut(&conn_fin).unwrap();
             c.write_queue = make_iov_queue(1, 4);
             c.write_queue_bytes = 4;
             c.write_budget.read_write_armed = false;
         }
-        state.execute_actions(vec![BrokerAction::ClientFin(conn1)], TimestampMs::from_millis(4));
+        state.execute_actions(vec![BrokerAction::ClientFin(conn_fin)], TimestampMs::from_millis(4));
         evs.clear();
         state.poller.poll(&mut evs, Some(Duration::ZERO)).unwrap();
         assert!(
-            evs.iter().any(|e| e.token == tok1 && e.writable),
+            evs.iter().any(|e| e.token == tok_fin && e.writable),
             "ClientFin with non-empty write_queue must keep Interest::READ_WRITE armed"
         );
         // (c) empty write_queue + read_write_armed (exhausted turn budget) -> Interest::READ_WRITE (writable).
         {
-            let c = state.conns.get_mut(&conn1).unwrap();
+            let c = state.conns.get_mut(&conn_fin).unwrap();
             c.write_queue.clear();
             c.write_queue_bytes = 0;
             c.write_budget.read_write_armed = true;
         }
-        state.execute_actions(vec![BrokerAction::ClientFin(conn1)], TimestampMs::from_millis(5));
+        state.execute_actions(vec![BrokerAction::ClientFin(conn_fin)], TimestampMs::from_millis(5));
         evs.clear();
         state.poller.poll(&mut evs, Some(Duration::ZERO)).unwrap();
         assert!(
-            evs.iter().any(|e| e.token == tok1 && e.writable),
+            evs.iter().any(|e| e.token == tok_fin && e.writable),
             "ClientFin with exhausted turn write budget (read_write_armed) must keep Interest::READ_WRITE armed"
         );
         // (d) PR #145 R5 Verifier A: `WouldBlock` must mark `TurnWriteBudget` exhausted for the rest
