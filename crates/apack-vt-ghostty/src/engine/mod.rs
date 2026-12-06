@@ -287,8 +287,8 @@ enum KittyValState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KittyCmdOutcome {
-    FinalTransmit { id: u32, is_frame: bool },
-    MoreTransmit { id: u32, is_frame: bool, non_direct: bool },
+    FinalTransmit { id: u32, is_frame: bool, non_direct: bool },
+    MoreTransmit { id: u32, is_frame: bool },
     Delete,
     Refused,
     Other,
@@ -312,6 +312,7 @@ pub(crate) struct KittyCmd {
     is_frame: bool,
     is_delete: bool,
     non_direct: bool,
+    invalid_medium: bool,
     is_query: bool,
 }
 
@@ -329,6 +330,7 @@ impl Default for KittyCmd {
             is_frame: false,
             is_delete: false,
             non_direct: false,
+            invalid_medium: false,
             is_query: false,
         }
     }
@@ -497,10 +499,10 @@ impl KittyCmd {
                     None => self.val_state = KittyValState::Bad,
                 }
             }
-            KittyValState::Num if b == b'_' => {
+            KittyValState::Num | KittyValState::NumUnderscore if b == b'_' => {
                 self.val_state = KittyValState::NumUnderscore;
             }
-            KittyValState::Neg if b == b'_' => {
+            KittyValState::Neg | KittyValState::NegUnderscore if b == b'_' => {
                 self.val_state = KittyValState::NegUnderscore;
             }
             KittyValState::Char
@@ -548,9 +550,25 @@ impl KittyCmd {
                 }
             }
             KittyHdr::ValT => {
-                // Only direct medium (`t=d` / `100`) supports multi-chunk `m=1` transfers.
+                // Mirror `libghostty-vt` `Transmission.parse`: only `'d'`, `'f'`, `'s'`, `'t'` are
+                // valid transmission mediums; unknown `t=` fails `Transmission.parse` for transmit
+                // and query commands (leaving `storage.loading` intact) while still allowing
+                // last-key-wins (`t=x,t=d`) and non-transmission commands (`a=d,d=a,t=x`).
                 if valid_unsigned {
-                    self.non_direct = self.val_acc != u32::from(b'd');
+                    match self.val_acc {
+                        100 => {
+                            self.non_direct = false;
+                            self.invalid_medium = false;
+                        }
+                        102 | 115 | 116 => {
+                            self.non_direct = true;
+                            self.invalid_medium = false;
+                        }
+                        _ => {
+                            self.non_direct = false;
+                            self.invalid_medium = true;
+                        }
+                    }
                 } else {
                     self.refused = true;
                 }
@@ -599,16 +617,19 @@ impl KittyCmd {
         if !self.transmit {
             return KittyCmdOutcome::Other;
         }
-        if self.more {
-            KittyCmdOutcome::MoreTransmit { id: self.image_id, is_frame: self.is_frame, non_direct: self.non_direct }
+        if self.invalid_medium {
+            return KittyCmdOutcome::Refused;
+        }
+        if self.more && !self.non_direct {
+            KittyCmdOutcome::MoreTransmit { id: self.image_id, is_frame: self.is_frame }
         } else {
-            KittyCmdOutcome::FinalTransmit { id: self.image_id, is_frame: self.is_frame }
+            KittyCmdOutcome::FinalTransmit { id: self.image_id, is_frame: self.is_frame, non_direct: self.non_direct }
         }
     }
 
     pub(crate) fn is_query(mut self) -> bool {
         self.finish_current_val();
-        !self.refused && self.is_query
+        !self.refused && self.is_query && !self.invalid_medium
     }
 
     #[cfg(test)]
@@ -650,7 +671,8 @@ impl KittyCmd {
             + u8::from(self.refused) * 4
             + u8::from(self.is_frame) * 8
             + u8::from(self.is_delete) * 16
-            + u8::from(self.non_direct) * 32;
+            + u8::from(self.non_direct) * 32
+            + u8::from(self.invalid_medium) * 64;
         let mut out = [0u8; Self::ENCODED_LEN];
         out[0] = state_byte;
         out[1] = vs;
@@ -694,7 +716,7 @@ impl KittyCmd {
             6 => KittyValState::NegUnderscore,
             _ => return None,
         };
-        if raw[2] > 63 {
+        if raw[2] > 127 {
             return None;
         }
         let val_acc = u32::from_le_bytes([raw[3], raw[4], raw[5], raw[6]]);
@@ -711,6 +733,7 @@ impl KittyCmd {
             is_frame: (raw[2] & 8) != 0,
             is_delete: (raw[2] & 16) != 0,
             non_direct: (raw[2] & 32) != 0,
+            invalid_medium: (raw[2] & 64) != 0,
             is_query: false,
         })
     }

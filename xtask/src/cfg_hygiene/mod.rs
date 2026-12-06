@@ -239,6 +239,12 @@ struct TargetEnv {
     arch: &'static str,
 }
 
+struct ArchProfiles {
+    win_prod: &'static [TargetEnv],
+    linux_prod: &'static [TargetEnv],
+    linux_test: &'static [TargetEnv],
+}
+
 /// Concrete Windows production targets (`x86_64`/`aarch64` MSVC + GNU).
 const WIN_PROD_PROFILES: [TargetEnv; 3] = [
     TargetEnv { windows: true, unix: false, linux: false, test: false, vendor: "pc", env: "msvc", arch: "x86_64" },
@@ -256,6 +262,21 @@ const LINUX_PROD_PROFILES: [TargetEnv; 2] = [
 const LINUX_TEST_PROFILES: [TargetEnv; 2] = [
     TargetEnv { windows: false, unix: true, linux: true, test: true, vendor: "unknown", env: "gnu", arch: "x86_64" },
     TargetEnv { windows: false, unix: true, linux: true, test: true, vendor: "unknown", env: "gnu", arch: "aarch64" },
+];
+
+/// Per-architecture Windows vs Linux CI profile partitions so Linux `aarch64` can never excuse
+/// Windows `x86_64`-only predicates (e.g. `target_has_atomic = "128"`, `any(windows, target_arch = "aarch64")`).
+const ARCH_PROFILES: [ArchProfiles; 2] = [
+    ArchProfiles {
+        win_prod: &[WIN_PROD_PROFILES[0], WIN_PROD_PROFILES[2]],
+        linux_prod: &[LINUX_PROD_PROFILES[0]],
+        linux_test: &[LINUX_TEST_PROFILES[0]],
+    },
+    ArchProfiles {
+        win_prod: &[WIN_PROD_PROFILES[1]],
+        linux_prod: &[LINUX_PROD_PROFILES[1]],
+        linux_test: &[LINUX_TEST_PROFILES[1]],
+    },
 ];
 
 /// Hard upper bound on distinct unknown atoms in a `#[cfg]` formula (`2^16 = 65_536` truth-table
@@ -523,13 +544,15 @@ fn classify_cfg_group(clauses: &[CfgClause], has_test_attr: bool) -> CfgKind {
     let mut any_linux_prod = false;
     let mut any_win_only_config = false;
     for mask in 0..total {
-        let w = WIN_PROD_PROFILES.iter().any(|&env| clauses.iter().all(|c| c.eval_exact(env, &atoms, mask)));
-        let lp = LINUX_PROD_PROFILES.iter().any(|&env| clauses.iter().all(|c| c.eval_exact(env, &atoms, mask)));
-        let lt = LINUX_TEST_PROFILES.iter().any(|&env| clauses.iter().all(|c| c.eval_exact(env, &atoms, mask)));
-        any_win_prod |= w;
-        any_linux_prod |= lp;
-        if w && !lp && !lt {
-            any_win_only_config = true;
+        for arch in &ARCH_PROFILES {
+            let w = arch.win_prod.iter().any(|&env| clauses.iter().all(|c| c.eval_exact(env, &atoms, mask)));
+            let lp = arch.linux_prod.iter().any(|&env| clauses.iter().all(|c| c.eval_exact(env, &atoms, mask)));
+            let lt = arch.linux_test.iter().any(|&env| clauses.iter().all(|c| c.eval_exact(env, &atoms, mask)));
+            any_win_prod |= w;
+            any_linux_prod |= lp;
+            if w && !lp && !lt {
+                any_win_only_config = true;
+            }
         }
     }
     if !any_win_prod && !any_linux_prod {
@@ -834,14 +857,23 @@ impl MutableLogicFinder {
         }
     }
 
+    /// Scans a macro invocation's argument tokens (`foo!(...)`). Only tries expression/statement
+    /// parses before falling back to `scan_raw_tokens` so DSLs like `win_add!(res: a + b)` or
+    /// `win_not!(flag: !)` can never be misparsed as `syn::Field` / `syn::Variant` types.
     fn scan_macro_body_tokens(&mut self, tokens: TokenStream) {
+        self.scan_macro_body_tokens_with_type_pos(tokens, false);
+    }
+
+    fn scan_macro_body_tokens_with_type_pos(&mut self, tokens: TokenStream, initial_type_pos: bool) {
         if self.reason.is_some() {
             return;
         }
         let prev_in_macro = self.in_macro;
         self.in_macro = true;
         // First try parsing comma-separated expressions (`vec![...]`, `assert!(...)`, `format!(...)`).
-        if let Ok(exprs) = syn::punctuated::Punctuated::<Expr, Token![,]>::parse_terminated.parse2(tokens.clone()) {
+        if !initial_type_pos
+            && let Ok(exprs) = syn::punctuated::Punctuated::<Expr, Token![,]>::parse_terminated.parse2(tokens.clone())
+        {
             for e in &exprs {
                 self.visit_expr(e);
                 if self.reason.is_some() {
@@ -853,7 +885,7 @@ impl MutableLogicFinder {
             return;
         }
         // Next try parsing as block statements.
-        if let Ok(stmts) = syn::Block::parse_within.parse2(tokens.clone()) {
+        if !initial_type_pos && let Ok(stmts) = syn::Block::parse_within.parse2(tokens.clone()) {
             for s in &stmts {
                 self.visit_stmt(s);
                 if self.reason.is_some() {
@@ -865,19 +897,140 @@ impl MutableLogicFinder {
             return;
         }
         // Fallback token-level scan for custom macro DSLs (`matches!(x, Some(n) if n > 0)`, metavariable bodies).
-        self.scan_raw_tokens(tokens);
+        self.scan_raw_tokens(tokens, initial_type_pos);
         self.in_macro = prev_in_macro;
     }
 
-    fn scan_raw_tokens(&mut self, tokens: TokenStream) {
+    /// Scans an attributed `#[cfg(windows)]` unit inside a `macro_rules!` body, permitting valid
+    /// Rust item/member declarations (`Item`, `ForeignItem` including Rust 2024 `safe fn`,
+    /// `TraitItem`, `Field`, `Variant`) while rejecting bare `Type::TraitObject` (without `dyn`).
+    fn scan_attributed_macro_unit(&mut self, tokens: TokenStream) {
+        if self.reason.is_some() {
+            return;
+        }
+        let prev_in_macro = self.in_macro;
+        self.in_macro = true;
+        if let Ok(exprs) = syn::punctuated::Punctuated::<Expr, Token![,]>::parse_terminated.parse2(tokens.clone()) {
+            for e in &exprs {
+                self.visit_expr(e);
+                if self.reason.is_some() {
+                    self.in_macro = prev_in_macro;
+                    return;
+                }
+            }
+            self.in_macro = prev_in_macro;
+            return;
+        }
+        if let Ok(stmts) = syn::Block::parse_within.parse2(tokens.clone()) {
+            for s in &stmts {
+                self.visit_stmt(s);
+                if self.reason.is_some() {
+                    self.in_macro = prev_in_macro;
+                    return;
+                }
+            }
+            self.in_macro = prev_in_macro;
+            return;
+        }
+        if let Ok(item) = syn::parse2::<Item>(tokens.clone())
+            && !matches!(item, Item::Verbatim(_))
+        {
+            self.visit_item(&item);
+            self.in_macro = prev_in_macro;
+            return;
+        }
+        if let Ok(fi) = syn::parse2::<syn::ForeignItem>(tokens.clone()) {
+            match &fi {
+                syn::ForeignItem::Verbatim(ts) => {
+                    if let Some((_, parsed)) = parse_verbatim_foreign_item(ts.clone()) {
+                        self.visit_foreign_item(&parsed);
+                        self.in_macro = prev_in_macro;
+                        return;
+                    }
+                }
+                _ => {
+                    self.visit_foreign_item(&fi);
+                    self.in_macro = prev_in_macro;
+                    return;
+                }
+            }
+        }
+        if let Ok(ti) = syn::parse2::<syn::TraitItem>(tokens.clone())
+            && !matches!(ti, syn::TraitItem::Verbatim(_))
+        {
+            self.visit_trait_item(&ti);
+            self.in_macro = prev_in_macro;
+            return;
+        }
+        let parse_named_field = |input: ParseStream<'_>| -> syn::Result<syn::Field> {
+            let f = syn::Field::parse_named(input)?;
+            let _ = input.parse::<Option<Token![,]>>()?;
+            if !input.is_empty() {
+                return Err(input.error("trailing tokens after named field"));
+            }
+            Ok(f)
+        };
+        if let Ok(field) = parse_named_field.parse2(tokens.clone())
+            && !matches!(field.ty, syn::Type::TraitObject(ref to) if to.dyn_token.is_none())
+        {
+            self.visit_field(&field);
+            self.in_macro = prev_in_macro;
+            return;
+        }
+        let parse_unnamed_field = |input: ParseStream<'_>| -> syn::Result<syn::Field> {
+            let f = syn::Field::parse_unnamed(input)?;
+            let _ = input.parse::<Option<Token![,]>>()?;
+            if !input.is_empty() {
+                return Err(input.error("trailing tokens after unnamed field"));
+            }
+            Ok(f)
+        };
+        if let Ok(field) = parse_unnamed_field.parse2(tokens.clone())
+            && !matches!(field.ty, syn::Type::TraitObject(ref to) if to.dyn_token.is_none())
+        {
+            self.visit_field(&field);
+            self.in_macro = prev_in_macro;
+            return;
+        }
+        let parse_variant = |input: ParseStream<'_>| -> syn::Result<syn::Variant> {
+            let v: syn::Variant = input.parse()?;
+            let _ = input.parse::<Option<Token![,]>>()?;
+            if !input.is_empty() {
+                return Err(input.error("trailing tokens after variant"));
+            }
+            Ok(v)
+        };
+        if let Ok(variant) = parse_variant.parse2(tokens.clone())
+            && !variant_has_bare_trait_object(&variant)
+        {
+            self.visit_variant(&variant);
+            self.in_macro = prev_in_macro;
+            return;
+        }
+        self.scan_raw_tokens(tokens, false);
+        self.in_macro = prev_in_macro;
+    }
+
+    fn scan_raw_tokens(&mut self, tokens: TokenStream, initial_type_pos: bool) {
         let tts: Vec<TokenTree> = tokens.into_iter().collect();
         let mut i = 0usize;
         let mut in_closure_params = false;
+        let mut type_pos = initial_type_pos;
         while i < tts.len() && self.reason.is_none() {
             match &tts[i] {
                 TokenTree::Ident(id) => {
-                    let s = ident_unraw_str(id);
-                    match s.as_str() {
+                    // Use raw spelling for Rust keywords (`r#match`, `r#if`, `r#fn` are idents, never keywords),
+                    // while checking unraw spelling for the built-in `include!` macro (`r#include!` invokes it).
+                    let raw = id.to_string();
+                    if ident_unraw_str(id) == "include"
+                        && matches!(tts.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!')
+                    {
+                        self.flag("`include!` macro");
+                        break;
+                    }
+                    let after_lifetime_tick =
+                        i > 0 && matches!(&tts[i - 1], TokenTree::Punct(p) if p.as_char() == '\'');
+                    match raw.as_str() {
                         "if" => self.flag("conditional `if` branch"),
                         "else" => self.flag("`else` branch"),
                         "match" => self.flag("`match` dispatch"),
@@ -885,12 +1038,41 @@ impl MutableLogicFinder {
                         "while" => self.flag("`while` loop"),
                         "loop" => self.flag("`loop`"),
                         "fn" => self.flag("nested function"),
-                        "impl" => self.flag("nested `impl` block"),
-                        "mod" => self.flag("nested module"),
-                        "include" if matches!(tts.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!') => {
-                            self.flag("`include!` macro");
+                        "as" => {
+                            type_pos = true;
                         }
-                        _ => {}
+                        "mut" | "const" if type_pos => {}
+                        _ if type_pos && after_lifetime_tick => {
+                            // Preserve `type_pos` across lifetime idents in `x as &'static (dyn Debug + Send)`.
+                        }
+                        "impl" => self.flag("nested `impl` block"),
+                        "dyn" => {
+                            // `as &(dyn Debug + Send)` / `as &'static (dyn Debug + Send)` must not
+                            // flag `+` as arithmetic, whereas non-cast DSLs (`tag: dyn a + b`) still flag `+`.
+                            if type_pos {
+                                let parse_ty_prefix = |input: ParseStream<'_>| -> syn::Result<(syn::Type, usize)> {
+                                    let ty: syn::Type = input.parse()?;
+                                    let rest: TokenStream = input.parse()?;
+                                    Ok((ty, rest.into_iter().count()))
+                                };
+                                let rem: TokenStream = tts[i..].iter().cloned().collect();
+                                if let Ok((ty, rest_len)) = parse_ty_prefix.parse2(rem)
+                                    && matches!(ty, syn::Type::TraitObject(_))
+                                {
+                                    let consumed = (tts.len() - i).saturating_sub(rest_len);
+                                    if consumed > 0 {
+                                        self.visit_type(&ty);
+                                        i += consumed;
+                                        type_pos = false;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        "mod" => self.flag("nested module"),
+                        _ => {
+                            type_pos = false;
+                        }
                     }
                 }
                 TokenTree::Punct(p) => {
@@ -920,7 +1102,10 @@ impl MutableLogicFinder {
                         _ => false,
                     };
                     match p.as_char() {
-                        ';' => in_closure_params = false,
+                        ';' => {
+                            in_closure_params = false;
+                            type_pos = false;
+                        }
                         '+' => self.flag("arithmetic/bitwise operator"),
                         '*' | '/' | '%' | '^' => {
                             let is_assign = matches!(next, Some(TokenTree::Punct(np)) if np.as_char() == '=');
@@ -985,12 +1170,13 @@ impl MutableLogicFinder {
                             if matches!(next, Some(TokenTree::Punct(np)) if np.as_char() == '=') {
                                 self.flag("comparison operator `!=`");
                             } else {
-                                let is_macro_bang =
-                                    matches!(
-                                        prev,
-                                        Some(TokenTree::Ident(id))
-                                            if !matches!(
-                                                ident_unraw_str(id).as_str(),
+                                let is_macro_bang = match (prev, next) {
+                                    (Some(TokenTree::Ident(id)), Some(TokenTree::Ident(_))) => id == "macro_rules",
+                                    (Some(TokenTree::Ident(id)), Some(TokenTree::Group(_))) => {
+                                        let raw = id.to_string();
+                                        raw.starts_with("r#")
+                                            || !matches!(
+                                                raw.as_str(),
                                                 "return"
                                                     | "break"
                                                     | "yield"
@@ -1004,7 +1190,9 @@ impl MutableLogicFinder {
                                                     | "static"
                                                     | "where"
                                             )
-                                    ) && matches!(next, Some(TokenTree::Group(_) | TokenTree::Ident(_)));
+                                    }
+                                    _ => false,
+                                };
                                 let is_inner_attr = matches!(prev, Some(TokenTree::Punct(pp)) if pp.as_char() == '#');
                                 let is_never_ret = i >= 2
                                     && matches!(
@@ -1022,6 +1210,8 @@ impl MutableLogicFinder {
                                 matches!(next, Some(TokenTree::Punct(np)) if matches!(np.as_char(), '&' | '='));
                             if is_and_or_assign || prev_is_value {
                                 self.flag("boolean/bitwise `&` operator");
+                            } else if type_pos {
+                                // Keep `type_pos = true` across `&` in `as &(dyn Debug + Send)`.
                             }
                         }
                         '|' => {
@@ -1039,17 +1229,32 @@ impl MutableLogicFinder {
                             } else if is_assign || prev_is_value {
                                 self.flag("boolean/bitwise `|` operator");
                             }
+                            type_pos = false;
                         }
-                        _ => {}
+                        '\'' if type_pos => {
+                            // Preserve `type_pos` across lifetime ticks in `x as &'static (dyn ...)`.
+                        }
+                        ',' | '=' => {
+                            type_pos = false;
+                        }
+                        _ => {
+                            if !matches!(p.as_char(), '*' | '&') {
+                                type_pos = false;
+                            }
+                        }
                     }
                 }
                 TokenTree::Group(g) => {
                     if g.delimiter() == Delimiter::Brace {
                         in_closure_params = false;
                     }
-                    self.scan_macro_body_tokens(g.stream());
+                    let pass_type_pos = type_pos && g.delimiter() == Delimiter::Parenthesis;
+                    self.scan_macro_body_tokens_with_type_pos(g.stream(), pass_type_pos);
+                    type_pos = false;
                 }
-                TokenTree::Literal(_) => {}
+                TokenTree::Literal(_) => {
+                    type_pos = false;
+                }
             }
             i += 1;
         }
@@ -1354,7 +1559,7 @@ impl<'ast> Visit<'ast> for MutableLogicFinder {
                     self.visit_foreign_item(&parsed);
                 }
             } else {
-                self.scan_raw_tokens(ts.clone());
+                self.scan_raw_tokens(ts.clone(), false);
             }
             return;
         }
@@ -1496,11 +1701,73 @@ enum RawModShape {
     NotMod,
 }
 
+/// Returns `true` iff `tt` is an un-raw Rust keyword (`id.to_string() == kw`).
+/// Raw identifiers (`r#if`, `r#let`, `r#match`, `r#mod`, `r#pub`, etc.) are NEVER keywords in Rust.
+fn is_raw_kw(tt: Option<&TokenTree>, kw: &str) -> bool {
+    matches!(tt, Some(TokenTree::Ident(id)) if id == kw)
+}
+
+/// Scans a balanced `<...>` generic/turbofish span starting at `lt_idx` (which must be `'<'`),
+/// returning the index of its matching `'>'` (ignoring `->` / `=>` and aborting on `;`).
+fn find_matching_angle_end(tts: &[TokenTree], lt_idx: usize) -> Option<usize> {
+    if !matches!(tts.get(lt_idx), Some(TokenTree::Punct(p)) if p.as_char() == '<') {
+        return None;
+    }
+    let mut depth = 1usize;
+    let mut j = lt_idx + 1;
+    while j < tts.len() {
+        match &tts[j] {
+            TokenTree::Punct(p) if p.as_char() == ';' => return None,
+            TokenTree::Punct(p) if p.as_char() == '<' => depth += 1,
+            TokenTree::Punct(p)
+                if p.as_char() == '>'
+                    && !matches!(
+                        tts.get(j.saturating_sub(1)),
+                        Some(TokenTree::Punct(prev)) if matches!(prev.as_char(), '-' | '=')
+                    ) =>
+            {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(j);
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Matches a scoped generic parameter list `<...>` directly attached to a Rust item header
+/// (`impl<...>` or `(struct|enum|union|trait|fn|type) <Ident|$metavar><...>`), returning
+/// `(lt_idx, gt_idx)`. Never leaks ambient angle-bracket state across statements (so contextual
+/// `let _ = union < x;` cannot poison subsequent `#[cfg(windows)]` statements).
+fn try_match_generic_params_span(tts: &[TokenTree], i: usize) -> Option<(usize, usize)> {
+    let TokenTree::Ident(id) = tts.get(i)? else {
+        return None;
+    };
+    let raw = id.to_string();
+    let lt_idx = if raw == "impl" {
+        i + 1
+    } else if matches!(raw.as_str(), "struct" | "enum" | "union" | "trait" | "fn" | "type") {
+        match tts.get(i + 1) {
+            Some(TokenTree::Ident(_)) => i + 2,
+            Some(TokenTree::Punct(d)) if d.as_char() == '$' && matches!(tts.get(i + 2), Some(TokenTree::Ident(_))) => {
+                i + 3
+            }
+            _ => return None,
+        }
+    } else {
+        return None;
+    };
+    find_matching_angle_end(tts, lt_idx).map(|gt| (lt_idx, gt))
+}
+
 /// Skips leading visibility / macro-metavariable / repetition prefixes (`pub`, `pub(...)`,
 /// `$vis`, `$($vis)?`, `$($vis:vis)*`, etc.) and returns the index of the next token.
 fn skip_macro_vis_prefix(tts: &[TokenTree], mut k: usize) -> usize {
     loop {
-        if matches!(tts.get(k), Some(TokenTree::Ident(id)) if ident_unraw_str(id) == "pub") {
+        if is_raw_kw(tts.get(k), "pub") {
             k += 1;
             if matches!(tts.get(k), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis) {
                 k += 1;
@@ -1536,7 +1803,7 @@ fn skip_macro_vis_prefix(tts: &[TokenTree], mut k: usize) -> usize {
 
 fn classify_raw_mod_unit(unit: &[TokenTree]) -> RawModShape {
     let mut k = skip_macro_vis_prefix(unit, 0);
-    if !matches!(unit.get(k), Some(TokenTree::Ident(id)) if ident_unraw_str(id) == "mod") {
+    if !is_raw_kw(unit.get(k), "mod") {
         return RawModShape::NotMod;
     }
     k += 1;
@@ -1567,7 +1834,7 @@ enum UnitForm {
     SemicolonOnly,
     /// Item with optional generic header `<...>` terminated by `;` or body `{ ... }` at `angle_depth == 0`.
     HeaderItem,
-    /// Expression or match arm: stops at `;`, `,`, or `{ ... }` when not followed by a continuation token.
+    /// Expression, match arm, or struct field: stops at `;`, `,`, or `{ ... }` when not followed by a continuation token.
     ExprOrArm,
 }
 
@@ -1575,12 +1842,12 @@ fn classify_unit_form(tts: &[TokenTree], start: usize) -> UnitForm {
     let mut k = skip_macro_vis_prefix(tts, start);
     while k < tts.len() {
         match &tts[k] {
-            TokenTree::Ident(id) => match ident_unraw_str(id).as_str() {
+            TokenTree::Ident(id) => match id.to_string().as_str() {
                 "unsafe" | "async" | "default" | "auto" => k += 1,
                 "let" | "static" | "type" | "use" => return UnitForm::SemicolonOnly,
                 "extern" => {
                     k += 1;
-                    if matches!(tts.get(k), Some(TokenTree::Ident(c)) if ident_unraw_str(c) == "crate") {
+                    if is_raw_kw(tts.get(k), "crate") {
                         return UnitForm::SemicolonOnly;
                     }
                     if matches!(tts.get(k), Some(TokenTree::Literal(_))) {
@@ -1596,14 +1863,25 @@ fn classify_unit_form(tts: &[TokenTree], start: usize) -> UnitForm {
                     match tts.get(k + 1) {
                         Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace => return UnitForm::ExprOrArm,
                         Some(TokenTree::Ident(next_id))
-                            if matches!(ident_unraw_str(next_id).as_str(), "fn" | "unsafe" | "extern") =>
+                            if matches!(next_id.to_string().as_str(), "fn" | "unsafe" | "extern") =>
                         {
                             k += 1;
                         }
                         _ => return UnitForm::SemicolonOnly,
                     }
                 }
-                "fn" | "struct" | "enum" | "union" | "trait" | "impl" | "mod" => {
+                "union" => {
+                    // `union` is a contextual keyword in Rust; only treat it as a `HeaderItem`
+                    // when followed by a union name (`Ident` or `$ident`), never in `union => 0,`.
+                    if matches!(tts.get(k + 1), Some(TokenTree::Ident(_)))
+                        || (matches!(tts.get(k + 1), Some(TokenTree::Punct(d)) if d.as_char() == '$')
+                            && matches!(tts.get(k + 2), Some(TokenTree::Ident(_))))
+                    {
+                        return UnitForm::HeaderItem;
+                    }
+                    return UnitForm::ExprOrArm;
+                }
+                "fn" | "struct" | "enum" | "trait" | "impl" | "mod" => {
                     return UnitForm::HeaderItem;
                 }
                 _ => return UnitForm::ExprOrArm,
@@ -1614,14 +1892,58 @@ fn classify_unit_form(tts: &[TokenTree], start: usize) -> UnitForm {
     UnitForm::ExprOrArm
 }
 
-fn is_expr_continuation_token(tt: Option<&TokenTree>, allow_postfix_group: bool, allow_prefix_ambiguous: bool) -> bool {
-    match tt {
+/// Returns `true` if `tts[lt_idx..]` begins a qualified path (`<Type>::...` or
+/// `<Type as Trait>::...`), which is the only valid way `<` can start a brand-new statement after
+/// a `{ ...; }` block.
+fn looks_like_ufcs_start(tts: &[TokenTree], lt_idx: usize) -> bool {
+    let Some(gt_idx) = find_matching_angle_end(tts, lt_idx) else {
+        return false;
+    };
+    matches!(
+        (tts.get(gt_idx + 1), tts.get(gt_idx + 2)),
+        (Some(TokenTree::Punct(a)), Some(TokenTree::Punct(b))) if a.as_char() == ':' && b.as_char() == ':'
+    )
+}
+
+fn is_expr_continuation_token(
+    tts: &[TokenTree],
+    next_idx: usize,
+    allow_postfix_group: bool,
+    allow_prefix_ambiguous: bool,
+    allow_non_ufcs_lt: bool,
+) -> bool {
+    match tts.get(next_idx) {
         Some(TokenTree::Punct(p)) => match p.as_char() {
-            '.' | '?' | '+' | '/' | '%' | '^' | '>' | '=' => true,
-            '*' | '&' | '-' | '!' | '<' | '|' => allow_prefix_ambiguous,
+            // Single `.` (method call / field access) continues an expression, whereas `..`
+            // (range expression `..{ ... }`) can start a brand-new statement after `{ (); }`.
+            '.' => {
+                !matches!(tts.get(next_idx + 1), Some(TokenTree::Punct(np)) if np.as_char() == '.')
+                    || allow_prefix_ambiguous
+            }
+            '?' | '+' | '/' | '%' | '^' | '>' | '=' => true,
+            // Two-token comparison operators (`!=`, `<=`) can NEVER start a new statement,
+            // even after a unit-typed `{ ...; }` block (`{ (); } != { ... }`, `{ (); } <= { ... }`).
+            // Conversely, `&&expr` (double ref) and `|| expr` (zero-arg closure) CAN start a new
+            // statement, so they remain gated on `allow_prefix_ambiguous`.
+            '!' => {
+                matches!(tts.get(next_idx + 1), Some(TokenTree::Punct(np)) if np.as_char() == '=')
+                    || allow_prefix_ambiguous
+            }
+            '<' => {
+                if matches!(tts.get(next_idx + 1), Some(TokenTree::Punct(np)) if np.as_char() == '=') {
+                    true
+                } else if allow_non_ufcs_lt && !looks_like_ufcs_start(tts, next_idx) {
+                    // `{ (); } < { ... }` is valid Rust (`()` implements `PartialOrd`), while
+                    // `<Type>::f()` / `<T as Trait>::f()` are statement-starting qualified paths.
+                    true
+                } else {
+                    allow_prefix_ambiguous
+                }
+            }
+            '&' | '|' | '*' | '-' => allow_prefix_ambiguous,
             _ => false,
         },
-        Some(TokenTree::Ident(id)) => ident_unraw_str(id) == "as",
+        Some(TokenTree::Ident(id)) => id == "as",
         Some(TokenTree::Group(g)) if allow_postfix_group => {
             matches!(g.delimiter(), Delimiter::Bracket | Delimiter::Parenthesis)
         }
@@ -1629,42 +1951,454 @@ fn is_expr_continuation_token(tt: Option<&TokenTree>, allow_postfix_group: bool,
     }
 }
 
+/// Returns `true` if `tts[next_idx..]` begins an unambiguous binary/comparison/postfix continuation
+/// that can extend a statement-parsed `{ ... }` expression in expression-list position (e.g.
+/// `&[ #[cfg(windows)] { (); } < { ... } ]`) without swallowing a subsequent statement (`*out = ...`,
+/// `&&{ ... }`, `|| { ... }`, `..{ ... }`, `<usize>::from(...)`).
+fn is_pure_binary_expr_cont(tts: &[TokenTree], next_idx: usize) -> bool {
+    match tts.get(next_idx) {
+        Some(TokenTree::Punct(p)) => match p.as_char() {
+            '.' => !matches!(tts.get(next_idx + 1), Some(TokenTree::Punct(np)) if np.as_char() == '.'),
+            '?' | '+' | '/' | '%' | '^' | '>' | '=' => true,
+            '!' => matches!(tts.get(next_idx + 1), Some(TokenTree::Punct(np)) if np.as_char() == '='),
+            '<' => {
+                matches!(tts.get(next_idx + 1), Some(TokenTree::Punct(np)) if np.as_char() == '=')
+                    || !looks_like_ufcs_start(tts, next_idx)
+            }
+            _ => false,
+        },
+        Some(TokenTree::Ident(id)) => id == "as",
+        _ => false,
+    }
+}
+
+/// Returns `true` if any field of `variant` uses a bare (no-`dyn`) `Type::TraitObject`, which
+/// prevents macro DSLs like `Op { pub r: a + b }` from masquerading as an enum variant.
+fn variant_has_bare_trait_object(variant: &syn::Variant) -> bool {
+    variant.fields.iter().any(|f| matches!(f.ty, syn::Type::TraitObject(ref to) if to.dyn_token.is_none()))
+}
+
+/// Sanitizes macro metavariables (`$ident`) and repetitions (`$(body)[sep]?(*|+|?)`) inside
+/// delimited groups so `try_syn_attributed_unit_end` can parse `if`/`while`/`for`/`match`
+/// expressions whose bodies contain `$v` or `$(...)*`.
+fn sanitize_metavars_in_stream(stream: TokenStream) -> TokenStream {
+    let tts: Vec<TokenTree> = stream.into_iter().collect();
+    let mut out = Vec::with_capacity(tts.len());
+    let mut i = 0usize;
+    while i < tts.len() {
+        match &tts[i] {
+            TokenTree::Punct(p) if p.as_char() == '$' => match tts.get(i + 1) {
+                Some(TokenTree::Ident(id)) => {
+                    out.push(TokenTree::Ident(proc_macro2::Ident::new("__apack_mv", id.span())));
+                    i += 2;
+                    continue;
+                }
+                Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis => {
+                    // Expand `$(body)[sep]?(*|+|?)` once using its sanitized interior tokens.
+                    out.extend(sanitize_metavars_in_stream(g.stream()));
+                    i += 2;
+                    if matches!(tts.get(i), Some(TokenTree::Punct(q)) if matches!(q.as_char(), '*' | '+' | '?')) {
+                        i += 1;
+                    } else if matches!(
+                        tts.get(i + 1),
+                        Some(TokenTree::Punct(q)) if matches!(q.as_char(), '*' | '+' | '?')
+                    ) {
+                        i += 2;
+                    }
+                    continue;
+                }
+                _ => out.push(tts[i].clone()),
+            },
+            TokenTree::Group(g) => {
+                let mut ng = proc_macro2::Group::new(g.delimiter(), sanitize_metavars_in_stream(g.stream()));
+                ng.set_span(g.span());
+                out.push(TokenTree::Group(ng));
+            }
+            other => out.push(other.clone()),
+        }
+        i += 1;
+    }
+    out.into_iter().collect()
+}
+
+/// Sanitizes top-level `$ident` metavariables, top-level `$(body)[sep]?(*|+|?)` repetitions,
+/// and group interiors while returning an exact `orig_ends` map (`orig_ends[sanitized_len - 1]`
+/// = exact end offset in the original `slice`).
+fn sanitize_slice_with_offsets(slice: &[TokenTree]) -> (Vec<TokenTree>, Vec<usize>) {
+    let mut out = Vec::with_capacity(slice.len());
+    let mut orig_ends = Vec::with_capacity(slice.len());
+    let mut i = 0usize;
+    while i < slice.len() {
+        match &slice[i] {
+            TokenTree::Punct(p) if p.as_char() == '$' => match slice.get(i + 1) {
+                Some(TokenTree::Ident(id)) => {
+                    out.push(TokenTree::Ident(proc_macro2::Ident::new("__apack_mv", id.span())));
+                    orig_ends.push(i + 2);
+                    i += 2;
+                    continue;
+                }
+                Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis => {
+                    let mut next_i = i + 2;
+                    if matches!(slice.get(next_i), Some(TokenTree::Punct(q)) if matches!(q.as_char(), '*' | '+' | '?'))
+                    {
+                        next_i += 1;
+                    } else if matches!(
+                        slice.get(next_i + 1),
+                        Some(TokenTree::Punct(q)) if matches!(q.as_char(), '*' | '+' | '?')
+                    ) {
+                        next_i += 2;
+                    }
+                    for tt in sanitize_metavars_in_stream(g.stream()) {
+                        out.push(tt);
+                        orig_ends.push(next_i);
+                    }
+                    i = next_i;
+                    continue;
+                }
+                _ => {
+                    out.push(slice[i].clone());
+                    orig_ends.push(i + 1);
+                }
+            },
+            TokenTree::Group(g) => {
+                let mut ng = proc_macro2::Group::new(g.delimiter(), sanitize_metavars_in_stream(g.stream()));
+                ng.set_span(g.span());
+                out.push(TokenTree::Group(ng));
+                orig_ends.push(i + 1);
+            }
+            other => {
+                out.push(other.clone());
+                orig_ends.push(i + 1);
+            }
+        }
+        i += 1;
+    }
+    (out, orig_ends)
+}
+
+/// Parses a single prefix AST node from `slice`, returning `(val, consumed_token_count)` when
+/// `parser` succeeds and consumes at least 1 token.
+fn parse_prefix_len<T>(slice: &[TokenTree], f: impl FnOnce(ParseStream<'_>) -> syn::Result<T>) -> Option<(T, usize)> {
+    let stream: TokenStream = slice.iter().cloned().collect();
+    let parser = |input: ParseStream<'_>| -> syn::Result<(T, usize)> {
+        let val = f(input)?;
+        let rest: TokenStream = input.parse()?;
+        Ok((val, rest.into_iter().count()))
+    };
+    let (val, rest_len) = parser.parse2(stream).ok()?;
+    let consumed = slice.len().checked_sub(rest_len)?;
+    (consumed > 0).then_some((val, consumed))
+}
+
+/// Parse-first unit boundary resolver using `syn`'s exact Rust grammar (with metavariables and
+/// group repetitions sanitized via exact offset mapping) before falling back to token heuristics.
+fn try_syn_attributed_unit_end(
+    tts: &[TokenTree],
+    start: usize,
+    allow_speculative_cont: bool,
+    in_generic_params: bool,
+) -> Option<usize> {
+    let orig_slice = &tts[start..];
+    if orig_slice.is_empty() {
+        return Some(start);
+    }
+    let (sanitized, orig_ends) = sanitize_slice_with_offsets(orig_slice);
+    let slice: &[TokenTree] = &sanitized;
+    let map_end = |san_len: usize| -> usize { start + orig_ends[san_len - 1] };
+    let ends_at_comma_or_eof = |san_len: usize| -> bool {
+        slice.get(san_len).is_none()
+            || matches!(slice.get(san_len - 1), Some(TokenTree::Punct(p)) if p.as_char() == ',')
+    };
+    if in_generic_params {
+        if let Some((_, len)) = parse_prefix_len(slice, |input| {
+            let gp: syn::GenericParam = input.parse()?;
+            let _ = input.parse::<Option<Token![,]>>()?;
+            Ok(gp)
+        }) {
+            return Some(map_end(len));
+        }
+        return None;
+    }
+
+    // 1. Match arm (`union => 0,`, `r#let => { ... },`, `Pat if guard => expr,`).
+    if let Some((_, len)) = parse_prefix_len(slice, |input| {
+        let arm: syn::Arm = input.parse()?;
+        let _ = input.parse::<Option<Token![,]>>()?;
+        Ok(arm)
+    }) {
+        return Some(map_end(len));
+    }
+
+    // 2. Struct-literal field initializer (`a: x < 1,`) — requires explicit `:` so bare idents
+    //    in expressions are not misparsed as field shorthand. When `fv.expr` is `Binary(Lt)`,
+    //    prefer a strictly longer `Field::parse_named` ONLY when it terminates at `,` or EOF
+    //    (so private multi-arg generic fields parse whole without swallowing `x < y, { ... } > 1`).
+    if let Some((fv, len)) = parse_prefix_len(slice, |input| {
+        let fv: syn::FieldValue = input.parse()?;
+        if fv.colon_token.is_none() {
+            return Err(input.error("require explicit colon for FieldValue prefix"));
+        }
+        let _ = input.parse::<Option<Token![,]>>()?;
+        Ok(fv)
+    }) {
+        let next_ok = match slice.get(len) {
+            None => true,
+            Some(TokenTree::Punct(p)) => matches!(p.as_char(), '#' | '.'),
+            Some(TokenTree::Ident(_)) => true,
+            _ => false,
+        };
+        if next_ok && fv.colon_token.is_some() {
+            if matches!(fv.expr, Expr::Binary(ref b) if matches!(b.op, syn::BinOp::Lt(_)))
+                && let Some((field, flen)) = parse_prefix_len(slice, |input| {
+                    let f = syn::Field::parse_named(input)?;
+                    let _ = input.parse::<Option<Token![,]>>()?;
+                    Ok(f)
+                })
+                && flen > len
+                && ends_at_comma_or_eof(flen)
+                && !matches!(field.ty, syn::Type::TraitObject(ref to) if to.dyn_token.is_none())
+            {
+                return Some(map_end(flen));
+            }
+            return Some(map_end(len));
+        }
+    }
+
+    // 3. Statement (`Item`, `let`, `if`/`while`/`for`/`match`, labeled loops, UFCS calls, blocks).
+    if let Some((stmt, stmt_len)) = parse_prefix_len(slice, syn::Stmt::parse) {
+        // Private multi-arg generic tuple struct fields (`HashMap<String, usize>,`, `Triple<u8, u8, { ... }>,`):
+        // prefer a strictly longer `Field::parse_unnamed` ONLY when it terminates cleanly at `,` or EOF
+        // (preventing `#[cfg(test)] x < y, { #[cfg(windows)] ... } > 1usize,` from matching as a generic type).
+        if matches!(stmt, Stmt::Expr(Expr::Binary(ref b), None) if matches!(b.op, syn::BinOp::Lt(_)))
+            && matches!(slice.get(stmt_len), Some(TokenTree::Punct(p)) if p.as_char() == ',')
+            && let Some((field, flen)) = parse_prefix_len(slice, |input| {
+                let f = syn::Field::parse_unnamed(input)?;
+                let _ = input.parse::<Option<Token![,]>>()?;
+                Ok(f)
+            })
+            && flen > stmt_len + 1
+            && ends_at_comma_or_eof(flen)
+            && !matches!(field.ty, syn::Type::TraitObject(ref to) if to.dyn_token.is_none())
+        {
+            return Some(map_end(flen));
+        }
+        let orig_stmt_end = map_end(stmt_len);
+        if let Stmt::Expr(ref expr, None) = stmt {
+            let allow_prefix = allow_speculative_cont
+                && match orig_slice.first() {
+                    Some(TokenTree::Group(g)) if orig_stmt_end == start + 1 && g.delimiter() == Delimiter::Brace => {
+                        !block_ends_with_semicolon(g.stream())
+                    }
+                    _ => true,
+                };
+            let pure_binary = is_pure_binary_expr_cont(tts, orig_stmt_end);
+            let spec_cont = allow_speculative_cont
+                && is_expr_continuation_token(tts, orig_stmt_end, allow_prefix, allow_prefix, true);
+            if pure_binary || spec_cont {
+                if let Some((_, expr_len)) = parse_prefix_len(slice, |input| {
+                    let e: Expr = input.parse()?;
+                    let _ = input.parse::<Option<Token![,]>>()?;
+                    Ok(e)
+                }) && expr_len > stmt_len
+                {
+                    let rest_ok = match slice.get(expr_len) {
+                        None => true,
+                        Some(TokenTree::Punct(p)) => matches!(p.as_char(), ',' | ';' | '#'),
+                        _ => false,
+                    };
+                    if rest_ok {
+                        return Some(map_end(expr_len));
+                    }
+                }
+                return None;
+            }
+            if matches!(slice.get(stmt_len), Some(TokenTree::Punct(p)) if p.as_char() == ',') {
+                return Some(map_end(stmt_len + 1));
+            }
+            // A semicolon-less non-block expression (`__apack_mv` from `$vis mod $m;`) can only
+            // terminate at EOF (or `,` handled above); reject invalid trailing tokens like `mod`.
+            let is_block_expr = matches!(
+                expr,
+                Expr::Block(_)
+                    | Expr::If(_)
+                    | Expr::While(_)
+                    | Expr::ForLoop(_)
+                    | Expr::Loop(_)
+                    | Expr::Match(_)
+                    | Expr::Const(_)
+                    | Expr::Unsafe(_)
+                    | Expr::TryBlock(_)
+            );
+            if !is_block_expr && slice.get(stmt_len).is_some() {
+                // Fall through to Step 4 / token fallback (e.g. `$vis mod $m;`).
+            } else {
+                return Some(orig_stmt_end);
+            }
+        } else {
+            return Some(orig_stmt_end);
+        }
+    }
+
+    // 4. FFI / trait items, struct/tuple fields (with generic types like `HashMap<String, usize>`),
+    //    and enum variants.
+    if let Some((fi, len)) = parse_prefix_len(slice, syn::ForeignItem::parse) {
+        let valid_fi = match &fi {
+            syn::ForeignItem::Verbatim(ts) => parse_verbatim_foreign_item(ts.clone()).is_some(),
+            _ => true,
+        };
+        if valid_fi {
+            return Some(map_end(len));
+        }
+    }
+    if let Some((ti, len)) = parse_prefix_len(slice, syn::TraitItem::parse)
+        && !matches!(ti, syn::TraitItem::Verbatim(_))
+    {
+        return Some(map_end(len));
+    }
+    if let Some((field, len)) = parse_prefix_len(slice, |input| {
+        let f = syn::Field::parse_named(input)?;
+        let _ = input.parse::<Option<Token![,]>>()?;
+        Ok(f)
+    }) && ends_at_comma_or_eof(len)
+        && !matches!(field.ty, syn::Type::TraitObject(ref to) if to.dyn_token.is_none())
+    {
+        return Some(map_end(len));
+    }
+    if let Some((field, len)) = parse_prefix_len(slice, |input| {
+        let f = syn::Field::parse_unnamed(input)?;
+        let _ = input.parse::<Option<Token![,]>>()?;
+        Ok(f)
+    }) && !matches!(field.ty, syn::Type::TraitObject(ref to) if to.dyn_token.is_none())
+        && ends_at_comma_or_eof(len)
+    {
+        return Some(map_end(len));
+    }
+    if let Some((v, len)) = parse_prefix_len(slice, |input| {
+        let v: syn::Variant = input.parse()?;
+        let _ = input.parse::<Option<Token![,]>>()?;
+        Ok(v)
+    }) && ends_at_comma_or_eof(len)
+        && !variant_has_bare_trait_object(&v)
+    {
+        return Some(map_end(len));
+    }
+    None
+}
+
 /// Returns `true` if a `{ ... }` block's last token is `;`, meaning it evaluates to `()` (unit)
-/// and therefore cannot be the left-hand operand of a binary/prefix operator on the next line.
+/// and therefore cannot be the left-hand operand of a unary-ambiguous operator (`*`, `&`, `-`)
+/// starting the next statement.
 fn block_ends_with_semicolon(stream: TokenStream) -> bool {
     matches!(stream.into_iter().last(), Some(TokenTree::Punct(p)) if p.as_char() == ';')
 }
 
-/// Scans an `if <cond> { body }` or `else if <cond> { body }` starting at `cond_start` and
-/// returns the index of `{ body }` (skipping a `{ ... }` that starts the condition expression, e.g.
-/// `if { true } { body }`, `if unsafe { *p } { body }`, `if const { true } { body }`, or
-/// `else if a && { b } { body }`). Uses raw token spelling so variables like `r#let` are NOT
-/// treated as keywords.
-fn find_if_body_brace(tts: &[TokenTree], cond_start: usize) -> usize {
-    let mut k = cond_start;
-    while k < tts.len() {
-        if matches!(&tts[k], TokenTree::Group(bg) if bg.delimiter() == Delimiter::Brace) {
-            let preceded_by_cond_op = k == cond_start
-                || match &tts[k - 1] {
-                    TokenTree::Punct(p) => {
-                        matches!(p.as_char(), '=' | '!' | '&' | '|' | '+' | '-' | '*' | '/' | '%' | '^' | '<' | '>')
-                    }
-                    TokenTree::Ident(id) => {
-                        matches!(id.to_string().as_str(), "if" | "let" | "in" | "return" | "unsafe" | "const")
-                    }
-                    _ => false,
-                };
-            let has_following_body = k + 1 < tts.len()
-                && !matches!(tts.get(k + 1), Some(TokenTree::Punct(p)) if matches!(p.as_char(), ';' | ','));
-            if preceded_by_cond_op && has_following_body {
+/// Skips a nested `if <cond> { ... } [else if <cond> { ... }]* [else { ... }]` expression inside
+/// another condition/scrutinee, returning the index of the last `{ ... }` of the nested `if` chain.
+fn skip_nested_if_chain(tts: &[TokenTree], if_idx: usize, allow_speculative_cont: bool) -> usize {
+    let mut k = find_cond_body_brace(tts, if_idx + 1, allow_speculative_cont);
+    while k < tts.len() && is_raw_kw(tts.get(k + 1), "else") {
+        if is_raw_kw(tts.get(k + 2), "if") {
+            k = find_cond_body_brace(tts, k + 3, allow_speculative_cont);
+        } else {
+            k += 2;
+            while k < tts.len() {
+                if matches!(&tts[k], TokenTree::Group(bg) if bg.delimiter() == Delimiter::Brace) {
+                    break;
+                }
                 k += 1;
+            }
+        }
+    }
+    k
+}
+
+/// Fallback condition/scrutinee body-brace finder for metavariable-containing `if`/`while`/`for`/`match`
+/// expressions where `syn::Stmt::parse` cannot run (e.g. `'a: while true $op { true } { ... }`).
+fn find_cond_body_brace(tts: &[TokenTree], cond_start: usize, allow_speculative_cont: bool) -> usize {
+    let mut k = cond_start;
+    let mut match_arms_pending = 0usize;
+    while k < tts.len() {
+        match &tts[k] {
+            TokenTree::Punct(p) if p.as_char() == ';' => return k,
+            TokenTree::Ident(id) if id == "match" => {
+                match_arms_pending += 1;
+            }
+            TokenTree::Ident(id) if id == "if" => {
+                // Nested `if ... { ... } else { ... }` inside a condition (including right at
+                // `cond_start` for `if if ...`): skip the entire inner chain.
+                let end = skip_nested_if_chain(tts, k, allow_speculative_cont);
+                if end >= tts.len() {
+                    return tts.len();
+                }
+                k = end + 1;
                 continue;
             }
-            return k;
+            TokenTree::Group(bg) if bg.delimiter() == Delimiter::Brace => {
+                let prev_is_return = k > cond_start && is_raw_kw(tts.get(k - 1), "return");
+                // Only treat `$ident` before `{ ... }` as a speculative operator metavariable when
+                // `allow_speculative_cont` is true (never under `#[cfg(test)]`, where `$cond {}`
+                // followed by a standalone `{ #[cfg(windows)] ... }` block must stop at `{}`).
+                let prev_is_metavar = allow_speculative_cont
+                    && k >= cond_start + 2
+                    && matches!(
+                        (&tts[k - 2], &tts[k - 1]),
+                        (TokenTree::Punct(d), TokenTree::Ident(_)) if d.as_char() == '$'
+                    );
+                let preceded_by_block_starter = k == cond_start
+                    || prev_is_metavar
+                    || match &tts[k - 1] {
+                        TokenTree::Punct(p) => matches!(
+                            p.as_char(),
+                            '=' | '!' | '&' | '|' | '+' | '-' | '*' | '/' | '%' | '^' | '<' | '>' | ':'
+                        ),
+                        TokenTree::Ident(id) => matches!(
+                            id.to_string().as_str(),
+                            "if" | "while" | "let" | "in" | "return" | "unsafe" | "const" | "async" | "loop" | "match"
+                        ),
+                        _ => false,
+                    };
+                let preceded_by_cond_subexpr = preceded_by_block_starter || match_arms_pending > 0;
+                let non_empty_val_block = !bg.stream().is_empty() && !block_ends_with_semicolon(bg.stream());
+                let next_is_body_or_cond_cont = match tts.get(k + 1) {
+                    Some(TokenTree::Group(ng)) if ng.delimiter() == Delimiter::Brace => true,
+                    Some(_) => is_expr_continuation_token(
+                        tts,
+                        k + 1,
+                        non_empty_val_block,
+                        !prev_is_return && non_empty_val_block,
+                        non_empty_val_block,
+                    ),
+                    None => false,
+                };
+                if preceded_by_cond_subexpr && next_is_body_or_cond_cont {
+                    // Only decrement `match_arms_pending` when consuming the arms `{ ... }` brace,
+                    // NOT when skipping a block-starter scrutinee (`match { 0 } { _ => true }`).
+                    if !preceded_by_block_starter && match_arms_pending > 0 {
+                        match_arms_pending -= 1;
+                    }
+                    k += 1;
+                    continue;
+                }
+                return k;
+            }
+            _ => {}
         }
         k += 1;
     }
     tts.len()
+}
+
+/// Skips an optional leading loop/block label (`'label :`) and returns the index of the head token.
+fn skip_optional_label(tts: &[TokenTree], start: usize) -> usize {
+    if matches!(
+        (tts.get(start), tts.get(start + 1), tts.get(start + 2)),
+        (Some(TokenTree::Punct(tick)), Some(TokenTree::Ident(_)), Some(TokenTree::Punct(colon)))
+            if tick.as_char() == '\'' && colon.as_char() == ':'
+    ) && !matches!(tts.get(start + 3), Some(TokenTree::Punct(c)) if c.as_char() == ':')
+    {
+        return start + 3;
+    }
+    start
 }
 
 fn find_attributed_unit_end(
@@ -1673,14 +2407,43 @@ fn find_attributed_unit_end(
     allow_speculative_cont: bool,
     in_generic_params: bool,
 ) -> usize {
+    if let Some(end) = try_syn_attributed_unit_end(tts, start, allow_speculative_cont, in_generic_params) {
+        return end;
+    }
     let form = classify_unit_form(tts, start);
-    let starts_with_if = matches!(tts.get(start), Some(TokenTree::Ident(id)) if ident_unraw_str(id) == "if");
-    let starts_with_const_generic =
-        in_generic_params && matches!(tts.get(start), Some(TokenTree::Ident(id)) if ident_unraw_str(id) == "const");
+    let head = skip_optional_label(tts, start);
+    let starts_with_if = is_raw_kw(tts.get(head), "if");
+    let starts_with_cond_head = starts_with_if
+        || is_raw_kw(tts.get(head), "while")
+        || is_raw_kw(tts.get(head), "for")
+        || is_raw_kw(tts.get(head), "match");
+    let starts_with_const_generic = in_generic_params && is_raw_kw(tts.get(start), "const");
     let stop_on_closing_angle = in_generic_params;
+    let track_angles = form == UnitForm::HeaderItem || stop_on_closing_angle;
     let mut angle_depth = 0usize;
-    let mut k = if starts_with_if { find_if_body_brace(tts, start + 1) } else { start };
+    let mut k = if starts_with_cond_head { find_cond_body_brace(tts, head + 1, allow_speculative_cont) } else { start };
     while k < tts.len() {
+        // For general expressions (`ExprOrArm`), skip balanced turbofish `::<A, B>` and qualified
+        // path `<Type>::` / `<Type as Trait<A, B>>::` spans so commas inside generic arguments
+        // never prematurely truncate `#[cfg(not(test))]` / `#[cfg(test)]`.
+        if !track_angles {
+            if matches!(
+                (tts.get(k), tts.get(k + 1), tts.get(k + 2)),
+                (Some(TokenTree::Punct(a)), Some(TokenTree::Punct(b)), Some(TokenTree::Punct(c)))
+                    if a.as_char() == ':' && b.as_char() == ':' && c.as_char() == '<'
+            ) && let Some(gt_idx) = find_matching_angle_end(tts, k + 2)
+            {
+                k = gt_idx + 1;
+                continue;
+            }
+            if matches!(&tts[k], TokenTree::Punct(p) if p.as_char() == '<')
+                && looks_like_ufcs_start(tts, k)
+                && let Some(gt_idx) = find_matching_angle_end(tts, k)
+            {
+                k = gt_idx + 1;
+                continue;
+            }
+        }
         match &tts[k] {
             TokenTree::Punct(p) if p.as_char() == ';' => return k + 1,
             TokenTree::Punct(p)
@@ -1690,13 +2453,13 @@ fn find_attributed_unit_end(
             {
                 return k + 1;
             }
-            TokenTree::Punct(p) if p.as_char() == '<' && (form == UnitForm::HeaderItem || stop_on_closing_angle) => {
+            TokenTree::Punct(p) if p.as_char() == '<' && track_angles => {
                 angle_depth += 1;
                 k += 1;
             }
             TokenTree::Punct(p)
                 if p.as_char() == '>'
-                    && (form == UnitForm::HeaderItem || stop_on_closing_angle)
+                    && track_angles
                     && !matches!(
                         k.checked_sub(1).and_then(|idx| tts.get(idx)),
                         Some(TokenTree::Punct(prev)) if matches!(prev.as_char(), '-' | '=')
@@ -1715,12 +2478,12 @@ fn find_attributed_unit_end(
                     return (k + 1).min(tts.len());
                 }
                 // `ExprOrArm`: only consume `else { ... }` / `else if <cond> { ... }` chains when
-                // the attributed unit actually begins with `if` (never attach `cfg_if!`'s `else`
+                // the attributed unit actually begins with raw `if` (never attach `cfg_if!`'s `else`
                 // branch to `if #[cfg(...)] { ... }`).
                 if starts_with_if {
-                    while matches!(tts.get(k + 1), Some(TokenTree::Ident(id)) if ident_unraw_str(id) == "else") {
-                        if matches!(tts.get(k + 2), Some(TokenTree::Ident(id)) if ident_unraw_str(id) == "if") {
-                            k = find_if_body_brace(tts, k + 3);
+                    while is_raw_kw(tts.get(k + 1), "else") {
+                        if is_raw_kw(tts.get(k + 2), "if") {
+                            k = find_cond_body_brace(tts, k + 3, allow_speculative_cont);
                         } else {
                             k += 2;
                             while k < tts.len() {
@@ -1736,11 +2499,11 @@ fn find_attributed_unit_end(
                     }
                 }
                 // A standalone `{ ...; }` unit-typed statement block cannot be the LHS of a
-                // prefix-ambiguous operator (`*out = a + b;`), whereas a value block `{ 10usize }`
-                // can continue into `- if ...` across lines.
+                // unary-ambiguous operator (`*out = a + b;`), whereas binary `!=` / `<=` / `<`
+                // and value blocks `{ 10usize } - ...` continue cleanly.
                 let allow_prefix = allow_speculative_cont
                     && !(k == start && form == UnitForm::ExprOrArm && block_ends_with_semicolon(g.stream()));
-                if is_expr_continuation_token(tts.get(k + 1), allow_speculative_cont, allow_prefix) {
+                if is_expr_continuation_token(tts, k + 1, allow_prefix, allow_prefix, allow_speculative_cont) {
                     k += 1;
                     continue;
                 }
@@ -2082,15 +2845,19 @@ impl<'a> HygieneVisitor<'a> {
             self.visit_file(&file);
             return;
         }
+        if let Ok(stmts) = syn::Block::parse_within.parse2(tokens.clone()) {
+            for stmt in &stmts {
+                self.visit_stmt(stmt);
+            }
+            return;
+        }
         let tts: Vec<TokenTree> = tokens.into_iter().collect();
-        self.scan_token_slice_for_cfg(&tts);
+        self.scan_token_slice_for_cfg_inner(&tts, false);
     }
 
-    fn scan_token_slice_for_cfg(&mut self, tts: &[TokenTree]) {
+    fn scan_token_slice_for_cfg_inner(&mut self, tts: &[TokenTree], in_generic_params: bool) {
         let entry_saved = self.active_clauses.len();
         let mut i = 0usize;
-        let mut expect_generics_header = false;
-        let mut generic_angle_depth = 0usize;
         while i < tts.len() {
             if let TokenTree::Punct(p) = &tts[i]
                 && p.as_char() == '#'
@@ -2181,7 +2948,7 @@ impl<'a> HygieneVisitor<'a> {
 
                     let outer_kind = self.classify_with_active(&outer);
                     let item_end =
-                        find_attributed_unit_end(tts, cursor, outer_kind != CfgKind::Test, generic_angle_depth > 0);
+                        find_attributed_unit_end(tts, cursor, outer_kind != CfgKind::Test, in_generic_params);
                     if outer_kind == CfgKind::Test {
                         i = item_end;
                         continue;
@@ -2280,7 +3047,7 @@ impl<'a> HygieneVisitor<'a> {
                         }
                         let unit_stream: TokenStream = unit_slice.iter().cloned().collect();
                         let mut finder = MutableLogicFinder::default();
-                        finder.scan_macro_body_tokens(unit_stream);
+                        finder.scan_attributed_macro_unit(unit_stream);
                         if let Some(r) = finder.reason {
                             self.push_violation(
                                 line,
@@ -2295,14 +3062,15 @@ impl<'a> HygieneVisitor<'a> {
                     self.active_clauses.extend(outer.clauses);
                     // Recurse across the full `unit_slice` (strictly smaller since `cursor > i`)
                     // so top-level `#[cfg(...)]` after `$(#[$meta])*` or inside `<...>` generics is never dropped.
-                    self.scan_token_slice_for_cfg(unit_slice);
+                    self.scan_token_slice_for_cfg_inner(unit_slice, in_generic_params);
                     self.active_clauses.truncate(outer_saved);
                     i = item_end;
                     continue;
                 }
             }
             // Also detect unattributed `mod` / `$vis mod` / `$($vis)? mod` inside macros:
-            let maybe_mod_start = matches!(&tts[i], TokenTree::Ident(id) if matches!(ident_unraw_str(id).as_str(), "mod" | "pub"))
+            let maybe_mod_start = is_raw_kw(tts.get(i), "mod")
+                || is_raw_kw(tts.get(i), "pub")
                 || matches!(&tts[i], TokenTree::Punct(d) if d.as_char() == '$');
             if maybe_mod_start {
                 let item_end = find_attributed_unit_end(tts, i, false, false);
@@ -2321,7 +3089,7 @@ impl<'a> HygieneVisitor<'a> {
                         continue;
                     }
                     RawModShape::InlineConcrete(mod_name) => {
-                        if self.classify_with_active(&empty_parsed) == CfgKind::WindowsOnly
+                        if classify_cfg_group(&self.active_clauses, false) == CfgKind::WindowsOnly
                             && !self.file_is_windows_only
                         {
                             self.push_violation(
@@ -2351,7 +3119,7 @@ impl<'a> HygieneVisitor<'a> {
                         continue;
                     }
                     RawModShape::InlineMetavar => {
-                        if self.classify_with_active(&empty_parsed) == CfgKind::WindowsOnly
+                        if classify_cfg_group(&self.active_clauses, false) == CfgKind::WindowsOnly
                             && !self.file_is_windows_only
                         {
                             self.push_violation(
@@ -2381,41 +3149,13 @@ impl<'a> HygieneVisitor<'a> {
                     RawModShape::NotMod => {}
                 }
             }
-            match &tts[i] {
-                TokenTree::Ident(id) => {
-                    let s = id.to_string();
-                    if matches!(s.as_str(), "struct" | "enum" | "union" | "trait" | "impl" | "fn" | "type") {
-                        expect_generics_header = true;
-                    } else if s == "where" && generic_angle_depth == 0 {
-                        expect_generics_header = false;
-                    }
-                }
-                TokenTree::Punct(p) if p.as_char() == '<' && (expect_generics_header || generic_angle_depth > 0) => {
-                    generic_angle_depth += 1;
-                }
-                TokenTree::Punct(p)
-                    if p.as_char() == '>'
-                        && generic_angle_depth > 0
-                        && !matches!(
-                            i.checked_sub(1).and_then(|idx| tts.get(idx)),
-                            Some(TokenTree::Punct(prev)) if matches!(prev.as_char(), '-' | '=')
-                        ) =>
-                {
-                    generic_angle_depth -= 1;
-                    if generic_angle_depth == 0 {
-                        expect_generics_header = false;
-                    }
-                }
-                TokenTree::Punct(p) if matches!(p.as_char(), ';' | ',' | '=') && generic_angle_depth == 0 => {
-                    expect_generics_header = false;
-                }
-                TokenTree::Group(g) => {
-                    if matches!(g.delimiter(), Delimiter::Brace | Delimiter::Parenthesis) && generic_angle_depth == 0 {
-                        expect_generics_header = false;
-                    }
-                    self.scan_macro_tokens_for_cfg(g.stream());
-                }
-                _ => {}
+            if !in_generic_params && let Some((lt_idx, gt_idx)) = try_match_generic_params_span(tts, i) {
+                self.scan_token_slice_for_cfg_inner(&tts[lt_idx + 1..gt_idx], true);
+                i = gt_idx + 1;
+                continue;
+            }
+            if let TokenTree::Group(g) = &tts[i] {
+                self.scan_macro_tokens_for_cfg(g.stream());
             }
             i += 1;
         }

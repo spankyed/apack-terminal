@@ -453,6 +453,37 @@ fn drain_unix_queue_bounded(
     }
 }
 
+/// Per-connection Unix write quantum accounted across an entire reactor turn so nested `Busy`
+/// flushes, repeated `handle_shard_event` calls, and `read_unix_conn` all share one
+/// `(CONN_WRITE_QUANTUM, MAX_WRITEV_CALLS_PER_TURN)` budget (mirroring `LiveSession::vt_budget`).
+#[cfg(unix)]
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct TurnWriteBudget {
+    turn: u64,
+    bytes: usize,
+    calls: usize,
+    would_block: bool,
+    read_write_armed: bool,
+}
+
+#[cfg(unix)]
+impl TurnWriteBudget {
+    fn sync_turn(&mut self, turn: u64) {
+        if self.turn != turn {
+            *self = Self { turn, bytes: 0, calls: 0, would_block: false, read_write_armed: false };
+        }
+    }
+
+    fn exhausted(&self, max_bytes: usize, max_calls: usize) -> bool {
+        self.would_block || self.bytes >= max_bytes || self.calls >= max_calls
+    }
+
+    fn record(&mut self, written: usize) {
+        self.bytes = self.bytes.saturating_add(written);
+        self.calls += 1;
+    }
+}
+
 /// Per-connection transport state, stalled view frames (keyed by [`StreamAttachmentId`]),
 /// and bounded in-flight shard mailbox command counters.
 pub(crate) struct ConnState {
@@ -464,6 +495,8 @@ pub(crate) struct ConnState {
     write_queue: VecDeque<(Vec<u8>, usize)>,
     #[cfg(unix)]
     write_queue_bytes: usize,
+    #[cfg(unix)]
+    write_budget: TurnWriteBudget,
     #[cfg(windows)]
     pub(crate) win: WinConnHandle,
     pub(crate) stalled_frames: HashMap<StreamAttachmentId, StalledFrame>,
@@ -617,6 +650,8 @@ pub(crate) fn run_control_reactor(
         read_buf: vec![0u8; CONN_READ_BUF_BYTES],
         #[cfg(unix)]
         accept_backoff_until: None,
+        #[cfg(unix)]
+        turn: 0,
         #[cfg(windows)]
         win_listener: Some(listener),
         #[cfg(windows)]
@@ -635,6 +670,8 @@ pub(crate) fn run_control_reactor(
     let mut hit_unix_accept_cap = false;
 
     while !state.should_exit() {
+        #[cfg(unix)]
+        state.begin_turn();
         if state.shutdown_flag.load(Ordering::Acquire) && !state.shutting_down {
             state.begin_shutdown();
         }
@@ -785,6 +822,8 @@ pub(crate) struct ReactorState {
     read_buf: Vec<u8>,
     #[cfg(unix)]
     accept_backoff_until: Option<Instant>,
+    #[cfg(unix)]
+    turn: u64,
     #[cfg(windows)]
     win_listener: Option<Arc<Listener>>,
     #[cfg(windows)]
@@ -810,6 +849,11 @@ const fn evict_bytes_for_message(est: usize, req_id: RequestId) -> Option<usize>
 }
 
 impl ReactorState {
+    #[cfg(unix)]
+    pub(crate) fn begin_turn(&mut self) {
+        self.turn = self.turn.wrapping_add(1);
+    }
+
     fn should_exit(&self) -> bool {
         reactor_should_exit(
             self.shutting_down,
@@ -1046,6 +1090,7 @@ impl ReactorState {
                             token,
                             write_queue: VecDeque::new(),
                             write_queue_bytes: 0,
+                            write_budget: TurnWriteBudget::default(),
                             stalled_frames: HashMap::new(),
                             queued_frame_streams: HashMap::new(),
                             inflight_shard_cmds: Arc::new(AtomicUsize::new(0)),
@@ -1125,8 +1170,18 @@ impl ReactorState {
 
     #[cfg(unix)]
     fn flush_unix_writes_bounded(&mut self, conn: ConnId, max_bytes: usize, max_calls: usize) {
-        let mut written_total = 0usize;
-        let mut calls = 0usize;
+        if let Some(c) = self.conns.get_mut(&conn) {
+            c.write_budget.sync_turn(self.turn);
+            if c.write_budget.exhausted(max_bytes, max_calls) {
+                if !c.write_budget.read_write_armed {
+                    c.write_budget.read_write_armed = true;
+                    let _ = self.poller.modify(c.token, Interest::READ_WRITE);
+                }
+                return;
+            }
+        } else {
+            return;
+        }
         loop {
             // Pull outbound messages up to a bounded watermark so excess data stays in `BrokerCore`
             // where 5-tier priority + WFQ and the 16 MiB `SlowReader` limit are enforced.
@@ -1167,10 +1222,12 @@ impl ReactorState {
                 return;
             };
             if c.write_queue.is_empty() {
+                c.write_budget.read_write_armed = false;
                 let _ = self.poller.modify(c.token, Interest::READ);
                 return;
             }
-            if written_total >= max_bytes || calls >= max_calls {
+            if c.write_budget.exhausted(max_bytes, max_calls) {
+                c.write_budget.read_write_armed = true;
                 let _ = self.poller.modify(c.token, Interest::READ_WRITE);
                 return;
             }
@@ -1184,13 +1241,14 @@ impl ReactorState {
                     return;
                 }
                 Ok(written) => {
-                    written_total = written_total.saturating_add(written);
-                    calls += 1;
+                    c.write_budget.record(written);
                     c.write_queue_bytes = c.write_queue_bytes.saturating_sub(written);
                     advance_write_queue(&mut c.write_queue, written);
                 }
                 Err(err) => match classify_nonblocking_err(&err) {
                     NonBlockErr::WouldBlock => {
+                        c.write_budget.would_block = true;
+                        c.write_budget.read_write_armed = true;
                         let _ = self.poller.modify(c.token, Interest::READ_WRITE);
                         return;
                     }
@@ -1796,8 +1854,11 @@ impl ReactorState {
                         #[cfg(unix)]
                         {
                             // Keep `Interest::READ` armed so abrupt peer close/EOF cancels in-flight
-                            // waits and frees connection slots immediately (`M3`).
-                            let interest = if c.write_queue.is_empty() { Interest::READ } else { Interest::READ_WRITE };
+                            // waits and frees connection slots immediately (`M3`). Preserve
+                            // `Interest::READ_WRITE` if the turn write budget was already exhausted
+                            // while outbound bytes remain queued in `BrokerCore`.
+                            let has_pending_write = !c.write_queue.is_empty() || c.write_budget.read_write_armed;
+                            let interest = if has_pending_write { Interest::READ_WRITE } else { Interest::READ };
                             let _ = self.poller.modify(c.token, interest);
                         }
                         c.has_inflight_cmds()
@@ -2163,6 +2224,7 @@ mod reactor_unit_tests {
             draining_unix: HashMap::new(),
             read_buf: vec![0u8; 4096],
             accept_backoff_until: None,
+            turn: 0,
         };
         (tmp, sock, state, mailbox)
     }
@@ -2190,6 +2252,7 @@ mod reactor_unit_tests {
                 token: tok,
                 write_queue: VecDeque::new(),
                 write_queue_bytes: 0,
+                write_budget: TurnWriteBudget::default(),
                 stalled_frames: HashMap::new(),
                 queued_frame_streams: HashMap::new(),
                 inflight_shard_cmds: Arc::new(AtomicUsize::new(0)),
@@ -2619,6 +2682,7 @@ mod reactor_unit_tests {
                     token: sat_tok,
                     write_queue: VecDeque::new(),
                     write_queue_bytes: 0,
+                    write_budget: TurnWriteBudget::default(),
                     stalled_frames: HashMap::new(),
                     queued_frame_streams: HashMap::new(),
                     inflight_shard_cmds: Arc::new(AtomicUsize::new(0)),
@@ -3528,7 +3592,9 @@ mod reactor_unit_tests {
         ));
         assert_eq!(q_calls.len(), 1, "must yield once calls >= max_calls (1)");
 
-        // 3. Audit-10 #9: `flush_unix_writes_bounded` enforces both `max_bytes` and `max_calls`.
+        // 3. Audit-10 #9 + PR #145 R5: `flush_unix_writes_bounded` enforces turn-scoped `max_bytes`
+        //    and `max_calls` across repeated flushes in the same turn, resetting on `begin_turn()`.
+        state.begin_turn();
         {
             let c = state.conns.get_mut(&conn1).unwrap();
             c.write_queue = make_iov_queue(MAX_WRITEV_IOVS + 1, 8);
@@ -3536,9 +3602,16 @@ mod reactor_unit_tests {
         }
         state.flush_unix_writes_bounded(conn1, first_call_bytes, 10);
         assert_eq!(state.conns[&conn1].write_queue.len(), 1, "flush must yield at written_total >= max_bytes");
+        assert!(state.conns[&conn1].write_budget.read_write_armed);
+        // Same-turn re-call must not write any additional bytes.
         state.flush_unix_writes_bounded(conn1, first_call_bytes, 10);
-        assert!(state.conns[&conn1].write_queue.is_empty(), "follow-up flush drains remainder");
+        assert_eq!(state.conns[&conn1].write_queue.len(), 1, "same-turn re-call must respect exhausted byte budget");
+        state.begin_turn();
+        state.flush_unix_writes_bounded(conn1, first_call_bytes, 10);
+        assert!(state.conns[&conn1].write_queue.is_empty(), "next-turn flush drains remainder");
+        assert!(!state.conns[&conn1].write_budget.read_write_armed);
 
+        state.begin_turn();
         {
             let c = state.conns.get_mut(&conn1).unwrap();
             c.write_queue = make_iov_queue(MAX_WRITEV_IOVS + 1, 8);
@@ -3547,10 +3620,32 @@ mod reactor_unit_tests {
         state.flush_unix_writes_bounded(conn1, 4096, 1);
         assert_eq!(state.conns[&conn1].write_queue.len(), 1, "flush must yield at calls >= max_calls");
         state.flush_unix_writes_bounded(conn1, 4096, 1);
+        assert_eq!(state.conns[&conn1].write_queue.len(), 1, "same-turn re-call must respect exhausted call budget");
+        state.begin_turn();
+        state.flush_unix_writes_bounded(conn1, 4096, 1);
         assert!(state.conns[&conn1].write_queue.is_empty());
 
-        // 4. PR #145 R2 L2: `execute_actions` coalesces duplicate `OutboundReady(conn)` per batch
-        //    under a single `MAX_WRITEV_CALLS_PER_TURN` budget, while flushing ahead of `ClientFin`.
+        // Exact-boundary drain (empties queue while hitting max_calls): read_write_armed starts false,
+        // then a same-turn follow-up flush re-arms READ_WRITE without draining new outbound messages.
+        state.begin_turn();
+        {
+            let c = state.conns.get_mut(&conn1).unwrap();
+            c.write_queue = make_iov_queue(MAX_WRITEV_IOVS, 8);
+            c.write_queue_bytes = MAX_WRITEV_IOVS * 8;
+        }
+        state.flush_unix_writes_bounded(conn1, 4096, 1);
+        assert!(state.conns[&conn1].write_queue.is_empty());
+        assert!(!state.conns[&conn1].write_budget.read_write_armed);
+        state.flush_unix_writes_bounded(conn1, 4096, 1);
+        assert!(
+            state.conns[&conn1].write_budget.read_write_armed,
+            "same-turn flush after exact-boundary exhaustion must arm READ_WRITE for next turn"
+        );
+
+        // 4. PR #145 R2 L2 + R5: Nested `Busy` flushes inside `execute_actions` and repeated
+        //    `handle_shard_event` calls in the same turn all share one `MAX_WRITEV_CALLS_PER_TURN`
+        //    budget, while flushing ahead of `ClientFin`.
+        state.begin_turn();
         let total_chunks = MAX_WRITEV_CALLS_PER_TURN * MAX_WRITEV_IOVS + 1;
         {
             let c = state.conns.get_mut(&conn1).unwrap();
@@ -3566,11 +3661,55 @@ mod reactor_unit_tests {
             1,
             "duplicate OutboundReady in one batch must coalesce to a single flush_writes quantum"
         );
+        // Saturate shard permits so `ListSessions` triggers nested `Busy` -> `enqueue_message_evicting`
+        // -> nested `execute_actions([OutboundReady(conn1)])` in the SAME turn: must NOT bypass budget!
+        let _permits: Vec<_> = (0..MAX_INFLIGHT_SHARD_CMDS_PER_CONN)
+            .map(|k| {
+                state
+                    .try_acquire_shard_permit(
+                        conn1,
+                        StreamId::CONTROL,
+                        RequestId::from_raw(10 + k as u32),
+                        TimestampMs::from_millis(1),
+                    )
+                    .expect("permit available up to cap")
+            })
+            .collect();
+        state.execute_actions(
+            vec![
+                BrokerAction::ListSessions { conn: conn1, req_id: RequestId::from_raw(9999) },
+                BrokerAction::ListSessions { conn: conn1, req_id: RequestId::from_raw(10000) },
+            ],
+            TimestampMs::from_millis(1),
+        );
+        assert_eq!(
+            state.conns[&conn1].write_queue.len(),
+            1,
+            "nested Busy flushes in the same turn must not bypass TurnWriteBudget"
+        );
+        // Repeated `handle_shard_event` in the same turn must also respect TurnWriteBudget.
+        state.handle_shard_event(ReactorEvent::SendMsg {
+            conn: conn1,
+            stream_id: StreamId::CONTROL,
+            req_id: RequestId::from_raw(10001),
+            priority: OutboundPriority::Control,
+            msg: BrokerMsg::Ok,
+            attachment: None,
+            permit: None,
+        });
+        assert_eq!(
+            state.conns[&conn1].write_queue.len(),
+            1,
+            "handle_shard_event in the same turn must not bypass TurnWriteBudget"
+        );
+        drop(_permits);
+        state.begin_turn();
         state.execute_actions(vec![BrokerAction::OutboundReady(conn1)], TimestampMs::from_millis(2));
-        assert!(state.conns[&conn1].write_queue.is_empty());
+        assert!(state.conns[&conn1].write_queue.is_empty(), "next turn drains remainder + queued Busy/Ok replies");
 
         // Also verify `[OutboundReady(conn1), ClientFin(conn1)]` flushes pending outbound before ClientFin
         // checks `write_queue` while an in-flight command holds the connection open.
+        state.begin_turn();
         let _inflight_permit = state
             .try_acquire_shard_permit(conn1, StreamId::CONTROL, RequestId::from_raw(1), TimestampMs::from_millis(2))
             .expect("shard permit available");
@@ -3584,5 +3723,78 @@ mod reactor_unit_tests {
             TimestampMs::from_millis(3),
         );
         assert!(state.conns[&conn1].write_queue.is_empty(), "OutboundReady before ClientFin must flush first");
+        // Verify `ClientFin` poller interest (`!write_queue.is_empty() || read_write_armed`) directly:
+        // (a) empty queue + !read_write_armed -> Interest::READ (not writable).
+        let tok1 = state.conns[&conn1].token;
+        let mut evs = Vec::new();
+        state.poller.poll(&mut evs, Some(Duration::ZERO)).unwrap();
+        assert!(
+            !evs.iter().any(|e| e.token == tok1 && e.writable),
+            "ClientFin with empty write_queue and unarmed budget must not poll writable"
+        );
+        // (b) non-empty write_queue + !read_write_armed -> Interest::READ_WRITE (writable).
+        {
+            let c = state.conns.get_mut(&conn1).unwrap();
+            c.write_queue = make_iov_queue(1, 4);
+            c.write_queue_bytes = 4;
+            c.write_budget.read_write_armed = false;
+        }
+        state.execute_actions(vec![BrokerAction::ClientFin(conn1)], TimestampMs::from_millis(4));
+        evs.clear();
+        state.poller.poll(&mut evs, Some(Duration::ZERO)).unwrap();
+        assert!(
+            evs.iter().any(|e| e.token == tok1 && e.writable),
+            "ClientFin with non-empty write_queue must keep Interest::READ_WRITE armed"
+        );
+        // (c) empty write_queue + read_write_armed (exhausted turn budget) -> Interest::READ_WRITE (writable).
+        {
+            let c = state.conns.get_mut(&conn1).unwrap();
+            c.write_queue.clear();
+            c.write_queue_bytes = 0;
+            c.write_budget.read_write_armed = true;
+        }
+        state.execute_actions(vec![BrokerAction::ClientFin(conn1)], TimestampMs::from_millis(5));
+        evs.clear();
+        state.poller.poll(&mut evs, Some(Duration::ZERO)).unwrap();
+        assert!(
+            evs.iter().any(|e| e.token == tok1 && e.writable),
+            "ClientFin with exhausted turn write budget (read_write_armed) must keep Interest::READ_WRITE armed"
+        );
+        // (d) PR #145 R5 Verifier A: `WouldBlock` must mark `TurnWriteBudget` exhausted for the rest
+        //     of the turn so stalled sockets cannot execute unbounded `writev` / `poller.modify` calls.
+        state.begin_turn();
+        {
+            let c = state.conns.get_mut(&conn1).unwrap();
+            c.write_queue = make_iov_queue(64, 16 * 1024);
+            c.write_queue_bytes = 64 * 16 * 1024;
+        }
+        // Keep feeding until kernel send buffer saturates (`WouldBlock`).
+        for _ in 0..64 {
+            state.flush_unix_writes_bounded(conn1, usize::MAX, usize::MAX);
+            if state.conns[&conn1].write_budget.would_block {
+                break;
+            }
+            let c = state.conns.get_mut(&conn1).unwrap();
+            if c.write_queue.is_empty() {
+                c.write_queue = make_iov_queue(64, 16 * 1024);
+                c.write_queue_bytes = 64 * 16 * 1024;
+            }
+        }
+        assert!(state.conns[&conn1].write_budget.would_block, "saturated socket must latch would_block");
+        assert!(state.conns[&conn1].write_budget.exhausted(usize::MAX, usize::MAX));
+        let calls_at_wb = state.conns[&conn1].write_budget.calls;
+        state.flush_unix_writes_bounded(conn1, usize::MAX, usize::MAX);
+        assert_eq!(
+            state.conns[&conn1].write_budget.calls, calls_at_wb,
+            "same-turn follow-up flush after WouldBlock must not issue additional writev calls"
+        );
+        state.begin_turn();
+        assert!(
+            !state.conns[&conn1].write_budget.exhausted(usize::MAX, usize::MAX) || {
+                let mut b = state.conns[&conn1].write_budget;
+                b.sync_turn(state.turn);
+                !b.would_block
+            }
+        );
     }
 }

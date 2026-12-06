@@ -1073,3 +1073,837 @@ fn target_env_matches_rustc_print_cfg_for_all_ci_profiles() {
         }
     }
 }
+
+#[test]
+fn pr145_r5_regressions_and_clean_cases() {
+    for r5_bypass in [
+        // R5 BLOCKER 1: contextual `union` variable before `<` must not poison `generic_angle_depth`.
+        r#"
+pub fn bypass_union_lt(val: usize) -> usize {
+    macro_rules! hide {
+        ($v:expr) => {{
+            let union = 0usize;
+            let x: usize = $v;
+            let _ = union < x;
+            #[cfg(windows)]
+            let _ = x > 0 && {
+                fn hidden_win_fn(n: usize) -> usize {
+                    if n > 1 { n + 1 } else { n * 2 }
+                }
+                return hidden_win_fn(x);
+            };
+            x
+        }};
+    }
+    hide!(val)
+}
+"#,
+        // R5 BLOCKER 2: turbofish `::<u8, u8>` comma must not truncate `#[cfg(not(test))]`.
+        r#"
+pub fn bypass_turbofish_comma_inherit(val: usize) -> usize {
+    macro_rules! hide {
+        ($v:expr) => {{
+            let x: usize = $v;
+            #[cfg(not(test))]
+            id::<u8, u8>({
+                #[cfg(any(test, windows))]
+                { if x > 0 { return x + 1; } }
+                0usize
+            });
+            x
+        }};
+    }
+    hide!(val)
+}
+"#,
+        // R5 BLOCKER 3a: raw `r#if` is not keyword `if` and must not swallow following `#[cfg(windows)]`.
+        r#"
+pub fn bypass_raw_if(out: &mut usize, x: usize) {
+    macro_rules! hide {
+        ($out:expr, $v:expr) => {
+            #[cfg(test)]
+            r#if();
+            #[cfg(windows)]
+            {
+                *$out = if $v > 0 { $v + 1 } else { 0 };
+            }
+        };
+    }
+    hide!(out, x);
+}
+"#,
+        // R5 BLOCKER 3b: raw `r#let` is not keyword `let` and must not swallow following `#[cfg(windows)]` arm.
+        r#"
+pub fn bypass_raw_let_arm(x: usize) -> usize {
+    macro_rules! hide {
+        ($v:expr) => {
+            match $v {
+                #[cfg(test)]
+                r#let => { let _ = r#let; 0 },
+                #[cfg(windows)]
+                _ => if $v > 0 { $v + 1 } else { 0 },
+                #[cfg(not(windows))]
+                _ => $v,
+            }
+        };
+    }
+    hide!(x)
+}
+"#,
+        // R5 BLOCKER 4: `#[cfg(test)] if return {}` must not swallow following `#[cfg(windows)]`.
+        r#"
+pub fn bypass_if_return(out: &mut usize, x: usize) {
+    macro_rules! hide {
+        ($out:expr, $v:expr) => {
+            #[allow(unreachable_code)]
+            #[cfg(test)]
+            if return {}
+            #[cfg(windows)]
+            {
+                *$out = if $v > 0 { $v + 1 } else { 0 };
+            }
+        };
+    }
+    hide!(out, x);
+}
+"#,
+        // R5 BLOCKER 5a: `{ (); } < { ... }` unit comparison continuation under `#[cfg(windows)]`.
+        r#"
+pub fn bypass_unit_lt(val: usize) -> usize {
+    macro_rules! hide {
+        ($v:expr) => {{
+            let x: usize = $v;
+            let _: &[bool] = &[
+                #[cfg(windows)]
+                { (); } < { if x > 0 { return x + 1; } }
+            ];
+            x
+        }};
+    }
+    hide!(val)
+}
+"#,
+        // R5 BLOCKER 5b: `{ (); } != { ... }` unit inequality continuation under `#[cfg(windows)]`.
+        r#"
+pub fn bypass_unit_ne(val: usize) -> usize {
+    macro_rules! hide {
+        ($v:expr) => {{
+            let x: usize = $v;
+            let _: &[bool] = &[
+                #[cfg(windows)]
+                { (); } != { if x > 0 { return x + 1; } }
+            ];
+            x
+        }};
+    }
+    hide!(val)
+}
+"#,
+        // R5 HIGH 1: cross-architecture Windows leaks (`target_has_atomic = "128"`, `any(windows, target_arch = "aarch64")`, `any(windows, target_feature = "neon")`).
+        r#"
+#[cfg(target_has_atomic = "128")]
+pub fn x86_64_win_only(x: usize) -> usize {
+    if x > 0 { x + 1 } else { 0 }
+}
+"#,
+        r#"
+#[cfg(any(windows, target_arch = "aarch64"))]
+pub fn win_or_arm(x: usize) -> usize {
+    if x > 0 { x + 1 } else { 0 }
+}
+"#,
+        r#"
+#[cfg(any(windows, target_feature = "neon"))]
+pub fn win_or_neon(x: usize) -> usize {
+    if x > 0 { x + 1 } else { 0 }
+}
+"#,
+        // R5 MEDIUM 1: `is_macro_bang` must only allow `Ident` after `!` for `macro_rules!`.
+        r#"
+pub fn bypass_not_dsl(flag: bool) -> bool {
+    #[cfg(windows)]
+    return eval_not!(?tag, not !flag);
+    #[cfg(not(windows))]
+    flag
+}
+"#,
+        // R5 LOW 1: unattributed inline `mod` inside active `WindowsOnly` macro clauses must be caught.
+        r#"
+macro_rules! hidden_win_mod {
+    ($x:ident) => {
+        #[cfg(not(test))]
+        {
+            #[cfg(any(test, windows))]
+            {
+                mod inner {
+                    pub fn f(n: usize) -> usize { if n > 0 { n + 1 } else { 0 } }
+                }
+            }
+        }
+    };
+}
+"#,
+        // R5 Verifier B #1: struct-literal field initializer `a: x < 1,` under `#[cfg(test)]`.
+        r#"
+pub fn bypass_struct_lit_field_lt(val: usize) -> Pair {
+    macro_rules! build {
+        ($v:expr) => {{
+            let x: usize = $v;
+            Pair {
+                #[cfg(test)]
+                a: x < 1,
+                #[cfg(not(test))]
+                a: false,
+                #[cfg(windows)]
+                b: x + 1,
+                #[cfg(not(windows))]
+                b: x,
+            }
+        }};
+    }
+    build!(val)
+}
+"#,
+        // R5 Verifier B #2: macro call DSLs must NOT be misparsed as `syn::Field` / `syn::Variant` types.
+        r#"
+pub fn bypass_named_field_add(a: usize, b: usize) -> usize {
+    #[cfg(windows)]
+    return win_add!(res: a + b);
+    #[cfg(not(windows))]
+    a
+}
+"#,
+        r#"
+pub fn bypass_field_never_not(flag: bool) -> bool {
+    #[cfg(windows)]
+    return win_not!(flag: !);
+    #[cfg(not(windows))]
+    flag
+}
+"#,
+        r#"
+pub fn bypass_unnamed_field_add(a: usize, b: usize) -> usize {
+    #[cfg(windows)]
+    return win_add2!(pub a + b);
+    #[cfg(not(windows))]
+    a
+}
+"#,
+        // R5 Verifier B #3: `&&{...}`, `|| {...}`, `..{...}` after `#[cfg(test)] { (); }`.
+        r#"
+pub fn bypass_double_ref_after_test_block(val: usize) -> usize {
+    macro_rules! hide {
+        ($v:expr) => {{
+            let x: usize = $v;
+            #[cfg(test)]
+            { (); }
+            &&{
+                #[cfg(windows)]
+                if x > 0 { return x + 1; }
+            };
+            x
+        }};
+    }
+    hide!(val)
+}
+"#,
+        r#"
+pub fn bypass_closure_after_test_block(val: usize) -> impl FnOnce() -> usize {
+    macro_rules! hide {
+        ($v:expr) => {{
+            let x: usize = $v;
+            #[cfg(test)]
+            { (); }
+            || {
+                #[cfg(windows)]
+                if x > 0 { return x + 1; }
+                x
+            }
+        }};
+    }
+    hide!(val)
+}
+"#,
+        r#"
+pub fn bypass_range_after_test_block(val: usize) -> usize {
+    macro_rules! hide {
+        ($v:expr) => {{
+            let x: usize = $v;
+            #[cfg(test)]
+            { (); }
+            ..{
+                #[cfg(windows)]
+                if x > 0 { return x + 1; }
+            };
+            x
+        }};
+    }
+    hide!(val)
+}
+"#,
+        // R5 Verifier B #4: raw `r#include!` inside macro call fallback.
+        r#"
+#[cfg(windows)]
+run_item!(?tag, core::r#include!("hidden_win_logic.rs"));
+"#,
+        // R5 Verifier B #5: inherent `impl` block and non-type `dyn a + b` in macro fallback.
+        r#"
+#[cfg(windows)]
+emit!(?tag, impl S { pub const FLAG: bool = true; });
+"#,
+        r#"
+pub fn bypass_dyn_plus(a: usize, b: usize) -> usize {
+    #[cfg(windows)]
+    return eval_dyn!(?tag, dyn a + b);
+    #[cfg(not(windows))]
+    a
+}
+"#,
+        // R5 Verifier B #6: UFCS `<() as Pair<u8, u8>>::run(...)` comma under `#[cfg(not(test))]`.
+        r#"
+pub fn bypass_ufcs_comma_inherit(val: usize) -> usize {
+    macro_rules! hide {
+        ($v:expr) => {{
+            let x: usize = $v;
+            #[cfg(not(test))]
+            <() as Pair<u8, u8>>::run({
+                #[cfg(any(test, windows))]
+                { if x > 0 { return x + 1; } }
+                0usize
+            });
+            x
+        }};
+    }
+    hide!(val)
+}
+"#,
+        // R5 Verifier B #7: `if match { 0 } { ... } { ... }`, `'a: while { true } { ... }`, `if if ...`.
+        r#"
+pub fn bypass_cond_match_scrutinee_block(val: usize) -> usize {
+    macro_rules! hide {
+        ($v:expr) => {{
+            let x: usize = $v;
+            #[cfg(not(test))]
+            if match { 0 } { _ => true } {
+                #[cfg(any(test, windows))]
+                if x > 0 { return x + 1; }
+            }
+            x
+        }};
+    }
+    hide!(val)
+}
+"#,
+        r#"
+pub fn bypass_labeled_while_cond_block(val: usize) -> usize {
+    macro_rules! hide {
+        ($v:expr) => {{
+            let x: usize = $v;
+            #[cfg(not(test))]
+            'a: while { true } {
+                #[cfg(any(test, windows))]
+                if x > 0 { return x + 1; }
+                break;
+            }
+            x
+        }};
+    }
+    hide!(val)
+}
+"#,
+        r#"
+pub fn bypass_if_if_cond(val: usize) -> usize {
+    macro_rules! hide {
+        ($v:expr) => {{
+            let x: usize = $v;
+            #[cfg(not(test))]
+            if if true { true } else { true } {
+                #[cfg(any(test, windows))]
+                if x > 0 { return x + 1; }
+            }
+            x
+        }};
+    }
+    hide!(val)
+}
+"#,
+        // R5 Verifier B #8: contextual `union => 0,` match arm under `#[cfg(test)]`.
+        r#"
+pub fn bypass_contextual_union_match_arm(val: usize) -> usize {
+    macro_rules! hide {
+        ($v:expr) => {{
+            let x: usize = $v;
+            match x {
+                #[cfg(test)]
+                union => 0,
+                #[cfg(windows)]
+                _ => if x > 0 { x + 1 } else { 0 },
+                #[cfg(not(windows))]
+                _ => x,
+            }
+        }};
+    }
+    hide!(val)
+}
+"#,
+        // R5 Verifier B round-2 #1: private multi-arg generic struct/tuple fields with const-generic block.
+        r#"
+macro_rules! def_state_private_bypass {
+    ($s:ident) => {
+        pub struct $s {
+            #[cfg(not(test))]
+            field: Triple<u8, u8, {
+                #[cfg(any(test, windows))]
+                { if true { 1 } else { 2 } }
+                #[cfg(not(any(test, windows)))]
+                1
+            }>,
+        }
+    };
+}
+"#,
+        r#"
+macro_rules! def_tuple_private_bypass {
+    ($s:ident) => {
+        pub struct $s(
+            #[cfg(not(test))]
+            Triple<u8, u8, {
+                #[cfg(any(test, windows))]
+                { if true { 1 } else { 2 } }
+                #[cfg(not(any(test, windows)))]
+                1
+            }>,
+        );
+    };
+}
+"#,
+        // R5 Verifier B round-2 #2: metavar bodies in `if match { 0 }`, `'a: while`, `for _ in`, `if if`.
+        r#"
+pub fn bypass_cond_match_metavar(val: usize) -> usize {
+    macro_rules! hide {
+        ($v:expr) => {{
+            #[cfg(not(test))]
+            if match { 0 } { _ => true } {
+                #[cfg(any(test, windows))]
+                if $v > 0 { return $v + 1; }
+            }
+            $v
+        }};
+    }
+    hide!(val)
+}
+"#,
+        r#"
+pub fn bypass_labeled_while_metavar(val: usize) -> usize {
+    macro_rules! hide {
+        ($v:expr) => {{
+            #[cfg(not(test))]
+            'a: while { true } {
+                #[cfg(any(test, windows))]
+                if $v > 0 { return $v + 1; }
+                break;
+            }
+            $v
+        }};
+    }
+    hide!(val)
+}
+"#,
+        r#"
+pub fn bypass_for_block_metavar(val: usize) -> usize {
+    macro_rules! hide {
+        ($v:expr) => {{
+            #[cfg(not(test))]
+            for _ in { 0..1 } {
+                #[cfg(any(test, windows))]
+                if $v > 0 { return $v + 1; }
+            }
+            $v
+        }};
+    }
+    hide!(val)
+}
+"#,
+        r#"
+pub fn bypass_if_if_metavar(val: usize) -> usize {
+    macro_rules! hide {
+        ($v:expr) => {{
+            #[cfg(not(test))]
+            if if true { true } else { true } {
+                #[cfg(any(test, windows))]
+                if $v > 0 { return $v + 1; }
+            }
+            $v
+        }};
+    }
+    hide!(val)
+}
+"#,
+        // R5 Verifier B round-2 #3: `tag: dyn a + b` and `tag: impl a + b` DSLs.
+        r#"
+pub fn bypass_colon_dyn_add(a: usize, b: usize) -> usize {
+    #[cfg(windows)]
+    return eval_dyn!(tag: dyn a + b);
+    #[cfg(not(windows))]
+    a
+}
+"#,
+        r#"
+pub fn bypass_colon_impl_add(a: usize, b: usize) -> usize {
+    #[cfg(windows)]
+    return eval_impl!(tag: impl a + b);
+    #[cfg(not(windows))]
+    a
+}
+"#,
+        // R5 Verifier B round-2 #4: `Variant` bare `Type::TraitObject` (`Op { pub r: a + b }`).
+        r#"
+pub fn bypass_direct_macro_variant(a: usize, b: usize) -> usize {
+    inner!(
+        #[cfg(windows)]
+        Op { pub r: a + b }
+    );
+    a
+}
+"#,
+        // R5 Verifier B round-3 #1: `#[cfg(test)] x < y,` before `{ #[cfg(windows)] ... } > 1usize,` in array.
+        r#"
+pub fn bypass_array_lt_swallows_const_block_gt(val: usize) -> usize {
+    macro_rules! hide {
+        ($v:expr) => {{
+            let x: usize = $v;
+            let y: usize = 10;
+            let _: &[bool] = &[
+                #[cfg(test)]
+                x < y,
+                {
+                    #[cfg(windows)]
+                    if x > 0 { return x + 1; }
+                    0usize
+                } > 1usize,
+            ];
+            x
+        }};
+    }
+    hide!(val)
+}
+"#,
+        // R5 Verifier B round-3 #2: top-level `$v` in cond/header & `$(...)*` repetition inside body.
+        r#"
+pub fn bypass_cond_match_top_metavar(val: usize) -> usize {
+    macro_rules! hide {
+        ($v:expr) => {{
+            #[cfg(not(test))]
+            if $v == $v && match { 0 } { _ => true } {
+                #[cfg(any(test, windows))]
+                if $v > 0 { return $v + 1; }
+            }
+            $v
+        }};
+    }
+    hide!(val)
+}
+"#,
+        r#"
+pub fn bypass_labeled_while_top_metavar(val: usize) -> usize {
+    macro_rules! hide {
+        ($v:expr) => {{
+            #[cfg(not(test))]
+            'a: while $v == $v && { true } {
+                #[cfg(any(test, windows))]
+                if $v > 0 { return $v + 1; }
+                break;
+            }
+            $v
+        }};
+    }
+    hide!(val)
+}
+"#,
+        r#"
+pub fn bypass_repetition_in_labeled_while(val: usize) -> usize {
+    macro_rules! hide {
+        ($v:expr $(, $e:expr)*) => {{
+            #[cfg(not(test))]
+            'a: while { true } {
+                $(let _ = $e;)*
+                #[cfg(any(test, windows))]
+                if $v > 0 { return $v + 1; }
+                break;
+            }
+            $v
+        }};
+    }
+    hide!(val)
+}
+"#,
+        // R5 Verifier B round-4: top-level `$op:tt` operator metavar & top-level `$(...)*` repetition.
+        r#"
+pub fn bypass_tt_operator_metavar(val: usize) -> usize {
+    macro_rules! hide {
+        ($v:expr, $op:tt) => {{
+            #[cfg(not(test))]
+            'a: while true $op { true } {
+                #[cfg(any(test, windows))]
+                if $v > 0 { return $v + 1; }
+                break;
+            }
+            $v
+        }};
+    }
+    hide!(val, &&)
+}
+"#,
+        r#"
+pub fn bypass_top_level_rep_in_cond(val: usize) -> usize {
+    macro_rules! hide {
+        ($v:expr $(, $e:expr)*) => {{
+            #[cfg(not(test))]
+            'a: while $($e &&)* { true } {
+                #[cfg(any(test, windows))]
+                if $v > 0 { return $v + 1; }
+                break;
+            }
+            $v
+        }};
+    }
+    hide!(val)
+}
+"#,
+        r#"
+pub fn bypass_top_level_rep_match_cond(val: usize) -> usize {
+    macro_rules! hide {
+        ($v:expr $(, $e:expr)*) => {{
+            #[cfg(not(test))]
+            if $($e &&)* match { 0 } { _ => true } {
+                #[cfg(any(test, windows))]
+                if $v > 0 { return $v + 1; }
+            }
+            $v
+        }};
+    }
+    hide!(val)
+}
+"#,
+        // R5 Verifier B round-5: nested `if` at `cond_start` with `$op:tt` and `#[cfg(test)] if ... $cond {} { ... }`.
+        r#"
+pub fn bypass_nested_if_at_cond_start_tt_op(val: usize) -> usize {
+    macro_rules! hide {
+        ($v:expr, $op:tt) => {{
+            #[cfg(not(test))]
+            if if true $op true { true } else { true } {
+                #[cfg(any(test, windows))]
+                if $v > 0 { return $v + 1; }
+            }
+            $v
+        }};
+    }
+    hide!(val, &&)
+}
+"#,
+        r#"
+pub fn bypass_test_if_metavar_swallows_block(out: &mut usize, x: usize) {
+    macro_rules! hide {
+        ($op:tt, $cond:expr, $out:expr, $v:expr) => {
+            #[cfg(test)]
+            if true $op $cond {}
+            {
+                #[cfg(windows)]
+                {
+                    *$out = if $v > 0 { $v + 1 } else { 0 };
+                }
+            }
+        };
+    }
+    hide!(&&, false, out, x);
+}
+"#,
+    ] {
+        let r = scan_source("crates/demo/src/lib.rs", r5_bypass);
+        assert!(!r.violations.is_empty(), "R5 bypass MUST be caught with at least one violation:\n{r5_bypass}");
+    }
+
+    for r5_clean in [
+        // R5 BLOCKER 2 bonus: `#[cfg(test)] id::<u8, u8>({ #[cfg(windows)] ... })` is test-only.
+        r#"
+pub fn clean_test_turbofish(val: usize) -> usize {
+    macro_rules! run {
+        ($v:expr) => {{
+            let x: usize = $v;
+            #[cfg(test)]
+            id::<u8, u8>({
+                #[cfg(windows)]
+                { if x > 0 { return x + 1; } }
+                0usize
+            });
+            x
+        }};
+    }
+    run!(val)
+}
+"#,
+        // R5 HIGH 2a: generic struct field (including multi-arg generic) under `#[cfg(windows)]` in macro.
+        r#"
+macro_rules! def_state {
+    ($s:ident) => {
+        pub struct $s {
+            #[cfg(windows)]
+            pub handle: Option<usize>,
+            #[cfg(windows)]
+            pub map: std::collections::HashMap<String, usize>,
+        }
+    };
+}
+"#,
+        // R5 HIGH 2b: bodyless FFI & trait method declarations under `#[cfg(windows)]` in macro.
+        r#"
+macro_rules! def_ffi {
+    ($unused:ident) => {
+        unsafe extern "C" {
+            #[cfg(windows)]
+            fn win_ffi_decl(x: i32) -> i32;
+        }
+        trait Hooks {
+            #[cfg(windows)]
+            fn on_event(&self);
+        }
+    };
+}
+"#,
+        // R5 HIGH 2c: `#[cfg(test)] while { false } { ... }` and `if loop/match/'a: { ... } { ... }` in macro.
+        r#"
+pub fn fp_while_block_cond(x: usize) {
+    macro_rules! test_only {
+        ($v:expr) => {
+            #[cfg(test)]
+            while { false } {
+                #[cfg(windows)]
+                if $v > 0 { drop($v + 1); }
+            }
+            #[cfg(test)]
+            if loop { break false; } {
+                #[cfg(windows)]
+                if $v > 0 { drop($v + 1); }
+            }
+            #[cfg(test)]
+            if match $v { _ => false } {
+                #[cfg(windows)]
+                if $v > 0 { drop($v + 1); }
+            }
+            #[cfg(test)]
+            if 'a: { false } {
+                #[cfg(windows)]
+                if $v > 0 { drop($v + 1); }
+            }
+        };
+    }
+    test_only!(x);
+}
+"#,
+        // R5 HIGH 2d: trait object `+` bounds and raw-ident keywords (`r#match`) in macro fallback calls.
+        r#"
+pub fn log_it(x: &(dyn std::fmt::Debug + Send), r#match: u32) {
+    #[cfg(windows)]
+    tracing::debug!(?r#match, p = x as &(dyn std::fmt::Debug + Send), "hi");
+}
+"#,
+        // R5 Verifier B #9: qualified path `<usize>::from(...)` after `#[cfg(windows)] { ... }`.
+        r#"
+pub fn fp_qualified_path_after_win_block(x: usize) -> usize {
+    macro_rules! run {
+        ($v:expr) => {{
+            let a: usize = $v;
+            #[cfg(windows)]
+            {
+                let _ = a;
+            }
+            <usize>::from(if a > 0 { 1u8 } else { 0u8 })
+        }};
+    }
+    run!(x)
+}
+"#,
+        // R5 Verifier B #10: multi-arg generic tuple struct field under `#[cfg(windows)]` in macro.
+        r#"
+macro_rules! def_tuple {
+    ($s:ident) => {
+        pub struct $s(
+            #[cfg(windows)]
+            pub std::collections::HashMap<String, usize>,
+        );
+    };
+}
+"#,
+        // R5 Verifier B #11: Rust 2024 `safe fn` FFI decl under `#[cfg(windows)]` with sibling metavar.
+        r#"
+macro_rules! def_ffi_2024 {
+    ($other:ident) => {
+        unsafe extern "C" {
+            fn $other();
+            #[cfg(windows)]
+            safe fn win_ffi_decl(x: i32) -> i32;
+        }
+    };
+}
+"#,
+        // R5 Verifier B round-2 #1/#5/#6/#7 clean cases: private generic fields, `#[cfg(test)]`
+        // pure binary continuation in array, lifetime `as &'static (dyn ...)`, and `(expr)` after `{ ...; }`.
+        r#"
+macro_rules! def_private_generics {
+    ($s:ident) => {
+        pub struct $s {
+            #[cfg(windows)]
+            map: std::collections::HashMap<String, usize>,
+        }
+        pub struct Tuple(
+            #[cfg(windows)]
+            std::collections::HashMap<String, usize>,
+        );
+    };
+}
+"#,
+        r#"
+pub fn fp_test_expr_cont_in_array(val: usize) -> usize {
+    macro_rules! run {
+        ($v:expr) => {{
+            let x: usize = $v;
+            let _: &[usize] = &[
+                #[cfg(test)]
+                { 1usize } + {
+                    #[cfg(windows)]
+                    if x > 0 { return x + 1; }
+                    2usize
+                },
+            ];
+            x
+        }};
+    }
+    run!(val)
+}
+"#,
+        r#"
+pub fn fp_lifetime_dyn_cast(x: &'static (dyn std::fmt::Debug + Send)) {
+    #[cfg(windows)]
+    tracing::debug!(?x, p = x as &'static (dyn std::fmt::Debug + Send), "hi");
+}
+"#,
+        r#"
+pub fn fp_paren_expr_after_win_block(x: usize) -> usize {
+    macro_rules! run {
+        ($v:expr) => {{
+            let a: usize = $v;
+            #[cfg(windows)]
+            {
+                let _ = a;
+            }
+            (if a > 0 { a + 1 } else { 0 })
+        }};
+    }
+    run!(x)
+}
+"#,
+    ] {
+        let r = scan_source("crates/demo/src/lib.rs", r5_clean);
+        assert!(r.violations.is_empty(), "clean R5 case must not false-positive: {:?}\n{r5_clean}", r.violations);
+    }
+}

@@ -2847,7 +2847,8 @@ fn audit_m28_a_restored_terminal_ends_a_transfer_where_the_live_one_did() {
     // The second chunk took the count past the limit; the ending waits for ground.
     assert_eq!((trailer.abort_pending, trailer.apc), ([true, false], ApcState::Kitty));
     assert_eq!(KITTY_TRAILER_LEN, 57);
-    for (at, byte) in [(16, 16u8), (17, 4), (18, 12 << 4), (19, 7), (20, 64), (49, b'X'), (KITTY_TRAILER_LEN - 1, 0xFF)]
+    for (at, byte) in
+        [(16, 16u8), (17, 4), (18, 12 << 4), (19, 7), (20, 128), (49, b'X'), (KITTY_TRAILER_LEN - 1, 0xFF)]
     {
         let mut bad = snap.clone();
         bad[footer_at + at] = byte;
@@ -3237,7 +3238,7 @@ fn audit7_kitty_offground_chains_alt_toggle_bitmask_delete_and_deccolm_disarm() 
     for hdr in 0u8..=15 {
         for piece_len in [0u8, 1, 11] {
             for vs in 0u8..=6 {
-                for flags in [0u8, 1, 2, 4, 8, 16, 32, 63] {
+                for flags in [0u8, 1, 2, 4, 8, 16, 32, 64, 127] {
                     let mut raw = [0u8; crate::engine::KittyCmd::ENCODED_LEN];
                     raw[0] = hdr + piece_len * 16;
                     raw[1] = vs;
@@ -3257,7 +3258,7 @@ fn audit7_kitty_offground_chains_alt_toggle_bitmask_delete_and_deccolm_disarm() 
     bad_vs[1] = 7;
     assert!(crate::engine::KittyCmd::decode(bad_vs).is_none());
     let mut bad_flags = [0u8; crate::engine::KittyCmd::ENCODED_LEN];
-    bad_flags[2] = 64;
+    bad_flags[2] = 128;
     assert!(crate::engine::KittyCmd::decode(bad_flags).is_none());
 
     // 5. `0x18` (CAN) under `wait_ground` returns `APC_END | GROUND` and must clear `ApcState::Kitty`,
@@ -4041,24 +4042,30 @@ fn audit9_r3_vt_kitty_anim_delete_frame_and_parser_fixes() {
         c.feed(hdr);
         c.outcome()
     };
-    assert_eq!(parse(b"a=t,i=1,m=2;"), KittyCmdOutcome::MoreTransmit { id: 1, is_frame: false, non_direct: false });
-    assert_eq!(parse(b"a=t,i=1,m=x;"), KittyCmdOutcome::MoreTransmit { id: 1, is_frame: false, non_direct: false });
-    assert_eq!(parse(b"a=t,i=1,m=0;"), KittyCmdOutcome::FinalTransmit { id: 1, is_frame: false });
-    assert_eq!(parse(b"a=t,t=f,i=1,m=1;"), KittyCmdOutcome::MoreTransmit { id: 1, is_frame: false, non_direct: true });
+    assert_eq!(parse(b"a=t,i=1,m=2;"), KittyCmdOutcome::MoreTransmit { id: 1, is_frame: false });
+    assert_eq!(parse(b"a=t,i=1,m=x;"), KittyCmdOutcome::MoreTransmit { id: 1, is_frame: false });
+    assert_eq!(parse(b"a=t,i=1,m=0;"), KittyCmdOutcome::FinalTransmit { id: 1, is_frame: false, non_direct: false });
+    assert_eq!(parse(b"a=t,t=f,i=1,m=1;"), KittyCmdOutcome::FinalTransmit { id: 1, is_frame: false, non_direct: true });
+    assert_eq!(parse(b"a=t,t=s,i=1,m=1;"), KittyCmdOutcome::FinalTransmit { id: 1, is_frame: false, non_direct: true });
+    assert_eq!(parse(b"a=t,t=t,i=1,m=1;"), KittyCmdOutcome::FinalTransmit { id: 1, is_frame: false, non_direct: true });
+    assert_eq!(parse(b"a=t,t=x,i=1,m=1;"), KittyCmdOutcome::Refused);
+    assert_eq!(parse(b"a=t,t=x,t=d,i=1,m=1;"), KittyCmdOutcome::MoreTransmit { id: 1, is_frame: false });
     assert_eq!(
-        parse(b"a=t,t=f,t=d,i=1,m=1;"),
-        KittyCmdOutcome::MoreTransmit { id: 1, is_frame: false, non_direct: false }
+        parse(b"a=t,t=x,t=f,i=1,m=1;"),
+        KittyCmdOutcome::FinalTransmit { id: 1, is_frame: false, non_direct: true }
     );
-    assert_eq!(
-        parse(b"a=t,t=100,i=1,m=1;"),
-        KittyCmdOutcome::MoreTransmit { id: 1, is_frame: false, non_direct: false }
-    );
+    assert_eq!(parse(b"a=d,d=a,t=x;"), KittyCmdOutcome::Delete);
+    assert_eq!(parse(b"a=t,t=f,t=d,i=1,m=1;"), KittyCmdOutcome::MoreTransmit { id: 1, is_frame: false });
+    assert_eq!(parse(b"a=t,t=100,i=1,m=1;"), KittyCmdOutcome::MoreTransmit { id: 1, is_frame: false });
     assert_eq!(parse(b"a=d,d=i,i=1"), KittyCmdOutcome::Delete);
     assert_eq!(parse(b"a=100,d=i,i=1"), KittyCmdOutcome::Delete);
-    assert_eq!(parse(b"a=d,a=t,i=3;"), KittyCmdOutcome::FinalTransmit { id: 3, is_frame: false });
-    assert_eq!(parse(b"a=t,i=1_0;"), KittyCmdOutcome::FinalTransmit { id: 10, is_frame: false });
+    assert_eq!(parse(b"a=d,a=t,i=3;"), KittyCmdOutcome::FinalTransmit { id: 3, is_frame: false, non_direct: false });
+    assert_eq!(parse(b"a=t,i=1_0;"), KittyCmdOutcome::FinalTransmit { id: 10, is_frame: false, non_direct: false });
+    assert_eq!(parse(b"a=t,i=1__0;"), KittyCmdOutcome::FinalTransmit { id: 10, is_frame: false, non_direct: false });
+    assert_eq!(parse(b"a=t,i=+1__0;"), KittyCmdOutcome::FinalTransmit { id: 10, is_frame: false, non_direct: false });
     assert_eq!(parse(b"a=t,i=1_;"), KittyCmdOutcome::Refused);
-    assert_eq!(parse(b"a=t,i=1__0;"), KittyCmdOutcome::Refused);
+    assert_eq!(parse(b"a=t,i=_1;"), KittyCmdOutcome::Refused);
+    assert_eq!(parse(b"a=t,i=+_1;"), KittyCmdOutcome::Refused);
     assert_eq!(parse(b"a=t,i=1x0;"), KittyCmdOutcome::Refused);
     assert_eq!(parse(b"a=t,i=9999999999;"), KittyCmdOutcome::Refused);
     assert_eq!(parse(b"a=t,m=1_;"), KittyCmdOutcome::Refused);
@@ -4243,28 +4250,56 @@ fn audit10_vt_snapshot_kitty_caps_continuations_cmd_differentials_and_probe_quer
     assert_eq!(derive_continuation_kitty_state(b"\x1b_Ga=t,i=7;\x9d0;title").0, ApcState::Outside);
     let (apc_del, cmd_del) = derive_continuation_kitty_state(b"\x1b\x7f_Ga=t,i=7;");
     assert_eq!(apc_del, ApcState::Kitty);
-    assert_eq!(cmd_del.outcome(), KittyCmdOutcome::FinalTransmit { id: 7, is_frame: false });
+    assert_eq!(cmd_del.outcome(), KittyCmdOutcome::FinalTransmit { id: 7, is_frame: false, non_direct: false });
     let (apc_double_esc, cmd_double_esc) = derive_continuation_kitty_state(b"\x1b\x1b_Ga=t,i=7;");
     assert_eq!(apc_double_esc, ApcState::Kitty);
-    assert_eq!(cmd_double_esc.outcome(), KittyCmdOutcome::FinalTransmit { id: 7, is_frame: false });
+    assert_eq!(cmd_double_esc.outcome(), KittyCmdOutcome::FinalTransmit { id: 7, is_frame: false, non_direct: false });
     let (apc_chained, cmd_chained) = derive_continuation_kitty_state(b"\x1b_Ga=t,i=1;\x1b^Ga=t,i=9;");
     assert_eq!(apc_chained, ApcState::Kitty);
-    assert_eq!(cmd_chained.outcome(), KittyCmdOutcome::FinalTransmit { id: 9, is_frame: false });
+    assert_eq!(cmd_chained.outcome(), KittyCmdOutcome::FinalTransmit { id: 9, is_frame: false, non_direct: false });
 
-    // 2. Audit-10 #6: KittyCmd / track_kitty_transfers differentials vs libghostty-vt:
-    // (a) Continuation chunk with `t=f,m=1` while `in_chunked_transmit` is open must preserve `active_transmit_id`.
-    let mut vt_cont = mk_vt();
-    vt_cont.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=1,q=2;{px}\x1b\\").as_bytes(), &mut ev);
-    assert_eq!(vt_cont.stored_images_tracked(), 1);
-    vt_cont.feed(
-        b"\x1b_Ga=t,f=32,s=1,v=1,i=1,m=1,q=2;AQ==\x1b\\\x1b_Gt=f,m=1,q=2;Ag==\x1b\\\x1b_Gm=0,q=2;AwQ=\x1b\\",
-        &mut ev,
-    );
-    assert_eq!(
-        vt_cont.stored_images_tracked(),
-        1,
-        "continuation chunk with t=f,m=1 must keep active_transmit_id=1 so overwrite deduplicates"
-    );
+    // 2. Audit-10 #6 + PR #145 R5: Live `libghostty-vt` differential oracle tests!
+    // (a) Non-direct (`t=t` / `t=f`) during an in-flight `m=1` transfer aborts `storage.loading` in
+    //     `libghostty-vt` (`Transmission.parse` + `Handler.apcEnd`), so `track_kitty_transfers` must
+    //     clear `in_chunked_transmit` and `active_transmit_id` instead of aliasing `i=2` onto `i=1`.
+    for mid_chunk in [&b"\x1b_Gt=t,m=1,q=2;Ag==\x1b\\"[..], &b"\x1b_Gt=f,m=1,q=2;Ag==\x1b\\"[..]] {
+        let mut vt_cont = mk_vt();
+        vt_cont.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=1,q=2;{px}\x1b\\").as_bytes(), &mut ev);
+        vt_cont.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=2,q=2;{px}\x1b\\").as_bytes(), &mut ev);
+        assert_eq!(vt_cont.stored_images_tracked(), 2);
+        for _ in 0..8 {
+            vt_cont.feed(b"\x1b_Ga=t,f=32,s=1,v=1,i=1,m=1,q=2;AQ==\x1b\\", &mut ev);
+            vt_cont.feed(mid_chunk, &mut ev);
+            vt_cont.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=2,q=2;{px}\x1b\\").as_bytes(), &mut ev);
+        }
+        assert_eq!(
+            vt_cont.stored_images_tracked(),
+            2,
+            "non-direct chunk during m=1 must clear in_chunked_transmit so subsequent i=2 deduplicates"
+        );
+        assert_eq!(vt_cont.kitty_transfer_bytes(), 0, "subsequent i=2 commit must reset kitty_transfer_bytes");
+    }
+    // Also verify `t=t,m=0,i=2` mid-transfer does NOT alias onto `active_transmit_id=1`, while
+    // invalid medium `t=x,m=1` is rejected by `libghostty-vt` WITHOUT clearing `storage.loading`.
+    {
+        let mut vt_nd0 = mk_vt();
+        vt_nd0.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=1,q=2;{px}\x1b\\").as_bytes(), &mut ev);
+        vt_nd0.feed(b"\x1b_Ga=t,f=32,s=1,v=1,i=1,m=1,q=2;AQ==\x1b\\", &mut ev);
+        vt_nd0.feed(b"\x1b_Ga=t,t=t,i=2,m=0,q=2;Ag==\x1b\\", &mut ev);
+        vt_nd0.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=1,q=2;{px}\x1b\\").as_bytes(), &mut ev);
+        assert_eq!(vt_nd0.stored_images_tracked(), 1);
+        for _ in 0..8 {
+            vt_nd0.feed(b"\x1b_Ga=t,f=32,s=1,v=1,i=1,m=1,q=2;AQ==\x1b\\", &mut ev);
+            vt_nd0.feed(b"\x1b_Gt=x,m=1,q=2;Ag==\x1b\\", &mut ev);
+            vt_nd0.feed(b"\x1b_Gm=0,q=2;AgME\x1b\\", &mut ev);
+        }
+        assert_eq!(
+            vt_nd0.stored_images_tracked(),
+            1,
+            "invalid t=x during m=1 must preserve in_chunked_transmit like libghostty-vt"
+        );
+        assert!(!NamedImageProbe::parse(b"Ga=q,t=x;AA==\x1b\\\x1b_".to_vec()).unwrap().is_query());
+    }
     // (b) Poisoned `in_chunked_transmit` + chunked `a=f,i=1,r=1,m=1` must clear `active_transmit_id` to 0!
     let mut vt_af = mk_vt();
     vt_af.set_max_stored_images(20);
@@ -4277,10 +4312,14 @@ fn audit10_vt_snapshot_kitty_caps_continuations_cmd_differentials_and_probe_quer
         2,
         "chunked a=f after poisoned in_chunked_transmit must clear active_transmit_id and charge stored_images_auto"
     );
-    // (c) Single-char `i=a` (= 97) must parse and deduplicate identically to libghostty-vt!
+    // (c) Single-char `i=a` (= 97) and consecutive-underscore integers (`1__0`, `-1__0`, `-0__0`)
+    //     must match `libghostty-vt`'s Zig `std.fmt.parseInt` live!
     let mut cmd_ia = KittyCmd::default();
     cmd_ia.feed(b"a=t,i=a;");
-    assert_eq!(cmd_ia.outcome(), KittyCmdOutcome::FinalTransmit { id: u32::from(b'a'), is_frame: false });
+    assert_eq!(
+        cmd_ia.outcome(),
+        KittyCmdOutcome::FinalTransmit { id: u32::from(b'a'), is_frame: false, non_direct: false }
+    );
     let mut cmd_da = KittyCmd::default();
     cmd_da.feed(b"a=d,d=i,i=a;");
     assert_eq!(cmd_da.outcome(), KittyCmdOutcome::Delete);
@@ -4289,6 +4328,26 @@ fn audit10_vt_snapshot_kitty_caps_continuations_cmd_differentials_and_probe_quer
     vt_ia.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=a,q=2;{px}\x1b\\").as_bytes(), &mut ev);
     assert_eq!(vt_ia.stored_images_tracked(), 1, "repeated i=a overwrites must deduplicate");
     assert_eq!(vt_ia.kitty_transfer_bytes(), 0, "i=a commit must reset kitty_transfer_bytes");
+    // Live differential oracle for consecutive underscores (`i=1__0`, `z=-1__0`, `a=d,d=a,x=1__0`):
+    let mut vt_us = mk_vt();
+    vt_us.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=10,q=2;{px}\x1b\\").as_bytes(), &mut ev);
+    assert_eq!(vt_us.stored_images_tracked(), 1);
+    for _ in 0..8 {
+        vt_us.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=1__0,z=-1__0,q=2;{px}\x1b\\").as_bytes(), &mut ev);
+    }
+    assert_eq!(vt_us.stored_images_tracked(), 1, "i=1__0 / z=-1__0 must deduplicate onto i=10 like libghostty-vt");
+    assert_eq!(vt_us.kitty_transfer_bytes(), 0, "i=1__0 / z=-1__0 commit must reset kitty_transfer_bytes");
+    // `a=d,d=a,x=1__0` during `m=1` clears `storage.loading` in `libghostty-vt` and must clear `in_chunked_transmit`!
+    vt_us.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=20,q=2;{px}\x1b\\").as_bytes(), &mut ev);
+    assert_eq!(vt_us.stored_images_tracked(), 2);
+    vt_us.feed(b"\x1b_Ga=t,f=32,s=1,v=1,i=10,m=1,q=2;AQ==\x1b\\", &mut ev);
+    vt_us.feed(b"\x1b_Ga=d,d=a,x=1__0,q=2\x1b\\", &mut ev);
+    vt_us.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=20,q=2;{px}\x1b\\").as_bytes(), &mut ev);
+    assert_eq!(
+        vt_us.stored_images_tracked(),
+        2,
+        "a=d,d=a,x=1__0 during m=1 must clear in_chunked_transmit so i=20 deduplicates"
+    );
     // 8-bit ST (`0x9c`) with `wait_ground && !at_ground` sets `APC_END | GROUND` in `stop.reached`
     // and must still commit Kitty transfer tracking on the active screen.
     let mut vt_c1 = mk_vt();
@@ -4346,10 +4405,16 @@ fn audit10_vt_snapshot_kitty_caps_continuations_cmd_differentials_and_probe_quer
             String::from_utf8_lossy(invalid_query)
         );
     }
-    let mut cmd_neg_u = crate::engine::KittyCmd::default();
-    cmd_neg_u.feed(b"a=q,z=-1_0;");
-    assert!(cmd_neg_u.is_query());
-    for bad_neg_u in [&b"a=q,z=-1_;"[..], &b"a=q,z=-1__0;"[..]] {
+    for good_neg_u in [&b"a=q,z=-1_0;"[..], &b"a=q,z=-1__0;"[..], &b"a=q,z=-0__0;"[..]] {
+        let mut cmd = crate::engine::KittyCmd::default();
+        cmd.feed(good_neg_u);
+        assert!(
+            cmd.is_query(),
+            "valid negative underscore must be accepted: {:?}",
+            String::from_utf8_lossy(good_neg_u)
+        );
+    }
+    for bad_neg_u in [&b"a=q,z=-1_;"[..], &b"a=q,z=-_1;"[..], &b"a=q,z=+_1;"[..], &b"a=q,z=_1;"[..]] {
         let mut cmd = crate::engine::KittyCmd::default();
         cmd.feed(bad_neg_u);
         assert!(!cmd.is_query(), "bad negative underscore must be refused: {:?}", String::from_utf8_lossy(bad_neg_u));

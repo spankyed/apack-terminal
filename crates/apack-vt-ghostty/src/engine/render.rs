@@ -655,32 +655,31 @@ impl GhosttyEngine {
         let mut final_transmit = None;
         let mut refused_cmd = false;
         match completed_cmd {
-            Some((cmd_screen, super::KittyCmdOutcome::MoreTransmit { id, is_frame, non_direct })) => {
-                // Only the opening direct (`t=d`) `m=1` chunk opens a chunked transfer and defines
-                // `a=`/`i=`. `libghostty-vt` ignores `t=` on continuation chunks while
-                // `storage.loading != null`; if an explicit `a=f` arrives while
-                // `in_chunked_transmit` was poisoned, clear `active_transmit_id` so the closing
-                // `m=0` cannot alias an explicit image ID.
+            Some((cmd_screen, super::KittyCmdOutcome::MoreTransmit { id, is_frame })) => {
+                // Only direct (`t=d`) `m=1` chunks open or continue a chunked transfer; non-direct
+                // (`t != d`) transmits force `more_chunks = false` and abort `storage.loading` in
+                // `libghostty-vt` so `outcome()` routes them through `FinalTransmit { non_direct: true }`.
+                // If an explicit `a=f` arrives while `in_chunked_transmit` was poisoned, clear
+                // `active_transmit_id` so the closing `m=0` cannot alias an explicit image ID.
                 if self.kitty.in_chunked_transmit[cmd_screen] {
                     if is_frame {
                         self.kitty.active_transmit_id[cmd_screen] = 0;
                     }
-                } else if !non_direct {
+                } else {
                     self.kitty.in_chunked_transmit[cmd_screen] = true;
                     self.kitty.active_transmit_id[cmd_screen] = if is_frame { 0 } else { id };
-                } else {
-                    final_transmit = Some((cmd_screen, if is_frame { 0 } else { id }));
                 }
             }
-            Some((cmd_screen, super::KittyCmdOutcome::FinalTransmit { id, is_frame })) => {
-                // Always consume and reset in-flight `m=1` metadata on ANY `m=0` command (even if
-                // `libghostty-vt` rejects the transfer without advancing `images_generation`) so a
-                // failed `m=0` or `NAMED_PROBE_ABANDON` can never leak a stale `i=` onto a later
-                // auto-assigned `a=t` commit (`H1`). Explicit single-chunk `a=f` frames always
-                // resolve to `0` (`stored_images_auto`) even if `in_chunked_transmit` was poisoned.
+            Some((cmd_screen, super::KittyCmdOutcome::FinalTransmit { id, is_frame, non_direct })) => {
+                // Always consume and reset in-flight `m=1` metadata on ANY `m=0` or `non_direct`
+                // command (even if `libghostty-vt` rejects the transfer without advancing
+                // `images_generation`) so a failed `m=0`, `t != d` abort, or `NAMED_PROBE_ABANDON`
+                // can never leak a stale `i=` onto a later commit (`H1`). Non-direct (`t != d`)
+                // commands abort `storage.loading` in `libghostty-vt` and execute with their own
+                // `id` rather than `active_transmit_id`; explicit `a=f` frames always resolve to `0`.
                 let eff_id = if is_frame {
                     0
-                } else if self.kitty.in_chunked_transmit[cmd_screen] {
+                } else if !non_direct && self.kitty.in_chunked_transmit[cmd_screen] {
                     self.kitty.active_transmit_id[cmd_screen]
                 } else {
                     id
