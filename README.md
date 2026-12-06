@@ -92,6 +92,7 @@ See the [docs map](docs/README.md):
 - [protocol.md](docs/architecture/protocol.md): v2 binary framing, mutual auth, multiplexed streams, messages, and flow control
 - [views.md](docs/architecture/views.md): differential view replication, Canvas 2D and WebGL2 atlas painters, and `@apackdev/terminal-view`
 - [testing.md](docs/architecture/testing.md): deterministic simulation, mutation gates, ASAN, fuzzing, and cross-platform CI
+- [benchmarks.md](docs/architecture/benchmarks.md): throughput, latency, keyframe, and WAL benchmark harnesses
 - [windows-pipe-access.md](docs/architecture/windows-pipe-access.md): Windows named-pipe SDDL security descriptor and owner verification
 - [background.md](docs/background.md): why the broker exists
 

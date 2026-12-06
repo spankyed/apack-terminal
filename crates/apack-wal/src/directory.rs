@@ -9,7 +9,7 @@
 //! - Coordinates segment discovery + pinning with budget eviction under one registry lock so
 //!   $O(1)$ eviction never unlinks an open segment or races Windows delete-pending handles.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -286,12 +286,26 @@ impl WriterState {
 struct RegistryInner {
     active_writers: HashMap<PathBuf, Arc<WriterState>>,
     pinned_segments: HashMap<(PathBuf, u64), usize>,
+    mutating_segments: HashSet<(PathBuf, u64)>,
 }
 
 /// Shared in-process registry coordinating single-writer claims and reader segment pins.
 #[derive(Clone, Default)]
 pub struct RecordingRegistry {
-    inner: Arc<Mutex<RegistryInner>>,
+    inner: Arc<(Mutex<RegistryInner>, Condvar)>,
+}
+
+struct MutateGuard {
+    key: (PathBuf, u64),
+    registry: RecordingRegistry,
+}
+
+impl Drop for MutateGuard {
+    fn drop(&mut self) {
+        let mut inner = self.registry.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+        inner.mutating_segments.remove(&self.key);
+        self.registry.inner.1.notify_all();
+    }
 }
 
 impl std::fmt::Debug for RecordingRegistry {
@@ -327,7 +341,7 @@ impl RecordingRegistry {
         let deadline = Instant::now() + timeout;
         for _ in 0..16 {
             let finishing = {
-                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let mut inner = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
                 match inner.active_writers.get(&canonical) {
                     Some(held) if held.stage() == WriterStage::Recording => {
                         return Err(WalError::AlreadyClaimed);
@@ -358,6 +372,23 @@ impl RecordingRegistry {
         self.discover_and_pin_with_timeout(dir, WRITER_SETTLE_TIMEOUT)
     }
 
+    fn wait_until_unmutated<'a>(
+        &'a self,
+        mut inner: std::sync::MutexGuard<'a, RegistryInner>,
+        deadline: Instant,
+        mut is_mutating: impl FnMut(&RegistryInner) -> bool,
+    ) -> Result<std::sync::MutexGuard<'a, RegistryInner>, WalError> {
+        while is_mutating(&inner) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(WalError::Timeout);
+            }
+            let (woken, _) = self.inner.1.wait_timeout(inner, left).unwrap_or_else(|e| e.into_inner());
+            inner = woken;
+        }
+        Ok(inner)
+    }
+
     pub(crate) fn discover_and_pin_with_timeout(
         &self,
         dir: &Path,
@@ -367,7 +398,10 @@ impl RecordingRegistry {
         let deadline = Instant::now() + timeout;
         for _ in 0..16 {
             let finishing = {
-                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let inner = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+                let mut inner = self.wait_until_unmutated(inner, deadline, |i| {
+                    i.mutating_segments.iter().any(|(d, _)| d == &canonical)
+                })?;
                 if let Some(held) = inner.active_writers.get(&canonical)
                     && held.stage() != WriterStage::Recording
                 {
@@ -395,41 +429,67 @@ impl RecordingRegistry {
 
     /// Pins `(canonical_dir, seg_id)` if its file at `path` is still there, checked under the same
     /// lock eviction unlinks under, so a segment pinned here cannot vanish until the guard drops.
-    /// `Ok(None)` when it has already been evicted.
+    /// `Ok(None)` when it has already been evicted; `Err(WalError::Timeout)` if a background
+    /// mutation on `(canonical_dir, seg_id)` does not finish within [`WRITER_SETTLE_TIMEOUT`].
     pub(crate) fn pin_if_present(
         &self,
         canonical_dir: &Path,
         seg_id: u64,
         path: &Path,
     ) -> Result<Option<PinGuard>, WalError> {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.pin_if_present_with_timeout(canonical_dir, seg_id, path, WRITER_SETTLE_TIMEOUT)
+    }
+
+    pub(crate) fn pin_if_present_with_timeout(
+        &self,
+        canonical_dir: &Path,
+        seg_id: u64,
+        path: &Path,
+        timeout: Duration,
+    ) -> Result<Option<PinGuard>, WalError> {
+        let key = (canonical_dir.to_path_buf(), seg_id);
+        let deadline = Instant::now() + timeout;
+        let inner = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.wait_until_unmutated(inner, deadline, |i| i.mutating_segments.contains(&key))?;
         match fs::symlink_metadata(path) {
             Ok(_) => {}
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(WalError::Io(err)),
         }
-        *inner.pinned_segments.entry((canonical_dir.to_path_buf(), seg_id)).or_insert(0) += 1;
+        *inner.pinned_segments.entry(key).or_insert(0) += 1;
         Ok(Some(PinGuard { canonical: canonical_dir.to_path_buf(), seg_ids: vec![seg_id], registry: self.clone() }))
     }
 
-    /// Atomically checks whether `(canonical_dir, seg_id)` is pinned and, if unpinned, runs
-    /// `mutate` while holding the registry lock so no `discover_and_pin` can observe a half-mutated
-    /// or half-deleted segment. Returns `Ok(None)` when pinned.
+    fn try_begin_mutate(&self, canonical_dir: &Path, seg_id: u64) -> Option<MutateGuard> {
+        let key = (canonical_dir.to_path_buf(), seg_id);
+        let mut inner = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.pinned_segments.contains_key(&key) || inner.mutating_segments.contains(&key) {
+            return None;
+        }
+        inner.mutating_segments.insert(key.clone());
+        Some(MutateGuard { key, registry: self.clone() })
+    }
+
+    /// Atomically checks whether `(canonical_dir, seg_id)` is unpinned and reserves it for
+    /// exclusive mutation, then drops the global registry lock BEFORE executing `mutate` so
+    /// blocking disk I/O (`set_len`/`write_all`/`sync_data`) never stalls unrelated sessions.
+    /// Readers targeting the same directory wait on the per-segment reservation until `mutate`
+    /// completes. Returns `Ok(None)` when pinned (or already mutating).
     pub(crate) fn try_mutate_if_unpinned<T>(
         &self,
         canonical_dir: &Path,
         seg_id: u64,
         mutate: impl FnOnce() -> Result<T, WalError>,
     ) -> Result<Option<T>, WalError> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.pinned_segments.contains_key(&(canonical_dir.to_path_buf(), seg_id)) {
+        let Some(_guard) = self.try_begin_mutate(canonical_dir, seg_id) else {
             return Ok(None);
-        }
+        };
         mutate().map(Some)
     }
 
-    /// Atomically checks whether `(canonical_dir, seg_id)` is pinned and, if unpinned, runs
-    /// `unlink` while holding the registry lock so no `discover_and_pin` can observe a half-deleted segment.
+    /// Atomically checks whether `(canonical_dir, seg_id)` is unpinned and, if so, runs `unlink`
+    /// under a per-segment mutation guard so no `discover_and_pin` / `pin_if_present` observes a
+    /// half-deleted segment and unrelated sessions are never blocked.
     pub(crate) fn try_unlink_if_unpinned(
         &self,
         canonical_dir: &Path,
@@ -441,7 +501,7 @@ impl RecordingRegistry {
 
     /// Returns `true` if any active reader currently pins `(canonical_dir, seg_id)`.
     pub fn is_pinned(&self, canonical_dir: &Path, seg_id: u64) -> bool {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
         inner.pinned_segments.contains_key(&(canonical_dir.to_path_buf(), seg_id))
     }
 
@@ -450,7 +510,7 @@ impl RecordingRegistry {
         let Ok(canonical) = fs::canonicalize(dir) else {
             return false;
         };
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
         inner.active_writers.contains_key(&canonical)
     }
 }
@@ -483,7 +543,7 @@ impl WriterClaim {
 impl Drop for WriterClaim {
     fn drop(&mut self) {
         {
-            let mut inner = self.registry.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inner = self.registry.inner.0.lock().unwrap_or_else(|e| e.into_inner());
             if inner.active_writers.get(&self.canonical).is_some_and(|held| Arc::ptr_eq(held, &self.state)) {
                 inner.active_writers.remove(&self.canonical);
             }
@@ -509,7 +569,7 @@ impl PinGuard {
 
 impl Drop for PinGuard {
     fn drop(&mut self) {
-        let mut inner = self.registry.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.registry.inner.0.lock().unwrap_or_else(|e| e.into_inner());
         for &seg_id in &self.seg_ids {
             let key = (self.canonical.clone(), seg_id);
             if let Some(count) = inner.pinned_segments.get_mut(&key) {

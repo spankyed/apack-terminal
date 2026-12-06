@@ -81,6 +81,11 @@ fn open_file_bounded(path: &[u8], max_depth: usize) -> Option<File> {
         &owned
     };
 
+    if path.ends_with(b"/") {
+        // A trailing slash names a directory, never a regular file (`ENOTDIR`).
+        return None;
+    }
+
     let mut pending: std::collections::VecDeque<Vec<u8>> =
         combined.split(|&byte| byte == b'/').filter(|s| !s.is_empty()).map(ToOwned::to_owned).collect();
     if pending.is_empty() {
@@ -129,6 +134,10 @@ fn open_file_bounded(path: &[u8], max_depth: usize) -> Option<File> {
                 }
                 LeafOpen::Symlink => {
                     let target = readlink_at(dirfd, &segment, super::PATH_BYTES)?;
+                    if target.ends_with(b"/") {
+                        // POSIX: a leaf symlink target ending with `/` requires a directory (`ENOTDIR`).
+                        return None;
+                    }
                     remaining_hops = remaining_hops.checked_sub(1)?;
                     if target.starts_with(b"/") {
                         resolved.clear();
@@ -212,7 +221,7 @@ const LEAF_RESOLVE: u64 = RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_
 
 #[cfg(target_os = "linux")]
 fn should_fallback_openat(res: libc::c_long, errno: Option<i32>) -> bool {
-    res == -1 && errno == Some(libc::ENOSYS)
+    res == -1 && matches!(errno, Some(libc::ENOSYS | libc::EPERM))
 }
 
 #[cfg(target_os = "linux")]
@@ -230,7 +239,8 @@ fn open_component_at(dirfd: &OwnedFd, c_name: &CString, flags: libc::c_int, reso
         )
     };
     if should_fallback_openat(res, std::io::Error::last_os_error().raw_os_error()) {
-        // SAFETY: fallback to `openat` only when the kernel lacks `openat2` (`ENOSYS`).
+        // SAFETY: fallback to `openat` when the kernel lacks `openat2` (`ENOSYS`) or a container
+        // seccomp policy blocks `SYS_openat2` (`EPERM`); `flags` still carries `O_NOFOLLOW | O_CLOEXEC`.
         return unsafe { libc::openat(dirfd.as_raw_fd(), c_name.as_ptr(), flags) };
     }
     res as libc::c_int
@@ -790,6 +800,26 @@ mod tests {
         // SAFETY: reading flags on freshly opened file descriptor.
         let fl = unsafe { libc::fcntl(opened.as_raw_fd(), libc::F_GETFL) };
         assert_eq!(fl & libc::O_NONBLOCK, 0);
+
+        // Trailing slash (either directly or on a leaf symlink target) names a directory (`ENOTDIR`).
+        let mut trailing_slash = inside.as_os_str().as_bytes().to_vec();
+        trailing_slash.push(b'/');
+        assert!(open_file(&trailing_slash).is_none(), "trailing slash on regular file must be refused");
+        let slash_link = dir.path().join("slash_link");
+        std::os::unix::fs::symlink("ok.bin/", &slash_link).expect("slash link");
+        assert!(
+            open_file(slash_link.as_os_str().as_bytes()).is_none(),
+            "leaf symlink target ending with '/' must be refused"
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            assert!(should_fallback_openat(-1, Some(libc::ENOSYS)));
+            assert!(should_fallback_openat(-1, Some(libc::EPERM)));
+            assert!(!should_fallback_openat(-1, Some(libc::EACCES)));
+            assert!(!should_fallback_openat(0, Some(libc::EPERM)));
+            assert!(!should_fallback_openat(1, Some(libc::ENOSYS)));
+        }
     }
 
     #[test]

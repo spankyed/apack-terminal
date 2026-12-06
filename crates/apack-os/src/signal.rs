@@ -413,10 +413,16 @@ pub fn tree_members(leader: u32, reach: Reach) -> Vec<Member> {
     }
 }
 
-/// Adds to `members` each of `found` whose PID is not already there, keeping `members`' order.
+/// Adds each of `found` into `members`, keeping `members`' order. When an entry with the same PID
+/// already exists with a different start time (PID reuse after an earlier member exited), replaces
+/// the stale entry so the live process is never dropped before `retain_running` sweeps dead ones.
 pub fn merge_members(members: &mut Vec<Member>, found: Vec<Member>) {
     for member in found {
-        if !members.iter().any(|m| m.pid == member.pid) {
+        if let Some(existing) = members.iter_mut().find(|m| m.pid == member.pid) {
+            if existing.started != member.started {
+                *existing = member;
+            }
+        } else {
             members.push(member);
         }
     }
@@ -1148,6 +1154,16 @@ mod tests {
         assert_eq!(process_start_time(u32::MAX, me_proc), None);
         let found = found_as(me_proc).expect("found_as self");
         assert_eq!(found, (false, started));
+
+        // `merge_members` replaces a stale member when a live child reuses its PID (`started` differs).
+        let mut members = vec![Member { pid: 4242, started: 100, sid: Some(10), depth: 1 }];
+        merge_members(&mut members, vec![Member { pid: 4242, started: 100, sid: Some(10), depth: 2 }]);
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].depth, 1, "same (pid, started) keeps existing entry");
+        merge_members(&mut members, vec![Member { pid: 4242, started: 200, sid: Some(11), depth: 3 }]);
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].started, 200, "reused PID with newer started must replace stale entry");
+        assert_eq!(members[0].depth, 3);
     }
 
     #[cfg(not(unix))]

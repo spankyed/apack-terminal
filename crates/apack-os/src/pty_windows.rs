@@ -523,10 +523,8 @@ mod tests {
         bridge.set_paused(false);
         assert!(!bridge.pause.is_paused());
 
-        // Answer ConPTY's initial DSR cursor-position query (`\x1b[6n`) with CPR (`\x1b[1;1R`)
-        // so ConPTY flushes `READY` immediately, then write `HELLO\r\n` once `cmd.exe` is ready.
+        // With `PSEUDOCONSOLE_FLAGS == 0`, ConPTY delivers `READY` immediately without a DSR reply.
         let mut collected = Vec::new();
-        let mut answered_dsr = false;
         let deadline = Instant::now() + Duration::from_secs(10);
         while !String::from_utf8_lossy(&collected).contains("READY") {
             assert!(
@@ -537,10 +535,6 @@ mod tests {
             match bridge.try_recv_output() {
                 Some(ConPtyOutput::Data(bytes)) => {
                     collected.extend_from_slice(&bytes);
-                    if !answered_dsr && collected.windows(4).any(|w| w == b"\x1b[6n") {
-                        bridge.write(b"\x1b[1;1R".to_vec()).expect("answer ConPTY DSR");
-                        answered_dsr = true;
-                    }
                 }
                 Some(ConPtyOutput::Eof) => panic!("unexpected ConPTY EOF before READY"),
                 None => std::thread::sleep(Duration::from_millis(10)),

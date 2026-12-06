@@ -6,8 +6,12 @@
 
 #![cfg(windows)]
 
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::io;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+use std::os::windows::process::ExitStatusExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -15,22 +19,26 @@ use std::time::{Duration, Instant};
 use interprocess::local_socket::Stream;
 use widestring::U16CString;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, ERROR_SEM_TIMEOUT, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL,
-    INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, ERROR_SEM_TIMEOUT, GENERIC_READ, GENERIC_WRITE, HANDLE,
+    HANDLE_FLAG_INHERIT, HLOCAL, INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT};
-use windows_sys::Win32::Security::{OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID};
+use windows_sys::Win32::Security::{OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES, OPEN_EXISTING, SECURITY_IDENTIFICATION,
-    SECURITY_SQOS_PRESENT,
+    CreateFileW, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES, FILE_TYPE_PIPE, GetFileType, OPEN_EXISTING,
+    SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
 };
 use windows_sys::Win32::System::Console::{
     CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT, GetConsoleCP, GetStdHandle, STD_ERROR_HANDLE,
     STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler, SetStdHandle,
 };
 use windows_sys::Win32::System::IO::CancelIoEx;
-use windows_sys::Win32::System::Pipes::{DisconnectNamedPipe, WaitNamedPipeW};
-use windows_sys::Win32::System::Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS};
+use windows_sys::Win32::System::Pipes::{CreatePipe, DisconnectNamedPipe, WaitNamedPipeW};
+use windows_sys::Win32::System::Threading::{
+    CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS,
+    EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
+    STARTUPINFOEXW, TerminateProcess, WaitForSingleObject,
+};
 
 /// How long a client waits for a pipe instance of the broker's name to become free before giving up.
 ///
@@ -69,8 +77,239 @@ pub fn configure_detached_command(cmd: &mut std::process::Command) {
     cmd.creation_flags(WINDOWS_DETACHED_FLAGS);
 }
 
-/// Spawns `cmd` detached from the caller's console and, where the caller's job allows it, out of
-/// that job too.
+/// A detached background child process spawned by [`spawn_detached`] (or wrapped from
+/// [`std::process::Child`]).
+///
+/// Children created by [`spawn_detached`] are launched with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`
+/// whitelisting strictly `[NUL stdin, NUL stdout, startup stderr pipe write]`, so parent pipes
+/// (such as OpenSSH `sshd` stdout/stderr) can never leak into the detached broker daemon.
+pub struct DetachedChild(DetachedInner);
+
+enum DetachedInner {
+    Direct { process: OwnedHandle, stderr: Option<std::fs::File>, status: Option<std::process::ExitStatus> },
+    Std(std::process::Child),
+}
+
+impl From<std::process::Child> for DetachedChild {
+    fn from(child: std::process::Child) -> Self {
+        Self(DetachedInner::Std(child))
+    }
+}
+
+impl DetachedChild {
+    /// Takes the child's captured startup `stderr` reader, if any.
+    pub fn take_stderr(&mut self) -> Option<Box<dyn io::Read + Send>> {
+        match &mut self.0 {
+            DetachedInner::Direct { stderr, .. } => stderr.take().map(|f| Box::new(f) as Box<dyn io::Read + Send>),
+            DetachedInner::Std(child) => child.stderr.take().map(|s| Box::new(s) as Box<dyn io::Read + Send>),
+        }
+    }
+
+    /// Non-blocking poll for child exit.
+    pub fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+        match &mut self.0 {
+            DetachedInner::Std(child) => child.try_wait(),
+            DetachedInner::Direct { process, status, .. } => {
+                if let Some(s) = *status {
+                    return Ok(Some(s));
+                }
+                // SAFETY: `process` is a live process handle owned by `self`.
+                let wait = unsafe { WaitForSingleObject(process.as_raw_handle() as HANDLE, 0) };
+                if wait == WAIT_TIMEOUT {
+                    return Ok(None);
+                }
+                if wait != WAIT_OBJECT_0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let mut code: u32 = 0;
+                // SAFETY: `process` is valid and `code` is a writable out-pointer.
+                if unsafe { GetExitCodeProcess(process.as_raw_handle() as HANDLE, &mut code) } == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let exit = std::process::ExitStatus::from_raw(code);
+                *status = Some(exit);
+                Ok(Some(exit))
+            }
+        }
+    }
+
+    /// Blocks until the child exits and returns its exit status.
+    pub fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
+        match &mut self.0 {
+            DetachedInner::Std(child) => child.wait(),
+            DetachedInner::Direct { process, status, .. } => {
+                if let Some(s) = *status {
+                    return Ok(s);
+                }
+                // SAFETY: `process` is a live process handle owned by `self`.
+                let wait = unsafe { WaitForSingleObject(process.as_raw_handle() as HANDLE, INFINITE) };
+                if wait != WAIT_OBJECT_0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let mut code: u32 = 0;
+                // SAFETY: `process` is valid and `code` is a writable out-pointer.
+                if unsafe { GetExitCodeProcess(process.as_raw_handle() as HANDLE, &mut code) } == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let exit = std::process::ExitStatus::from_raw(code);
+                *status = Some(exit);
+                Ok(exit)
+            }
+        }
+    }
+
+    /// Terminates the child process.
+    pub fn kill(&mut self) -> io::Result<()> {
+        match &mut self.0 {
+            DetachedInner::Std(child) => child.kill(),
+            DetachedInner::Direct { process, status, .. } => {
+                if status.is_some() {
+                    return Ok(());
+                }
+                // SAFETY: `process` is a live process handle owned by `self`.
+                if unsafe { TerminateProcess(process.as_raw_handle() as HANDLE, 1) } == 0 {
+                    let err = io::Error::last_os_error();
+                    // Check liveness with `WaitForSingleObject(..., 0)` rather than `STILL_ACTIVE`
+                    // (259) so a child legitimately exiting with code 259 is still treated as exited.
+                    // SAFETY: `process` is a live process handle owned by `self`.
+                    if unsafe { WaitForSingleObject(process.as_raw_handle() as HANDLE, 0) } == WAIT_OBJECT_0 {
+                        return Ok(());
+                    }
+                    return Err(err);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Detaches the child process so it keeps running independently.
+    ///
+    /// Windows has no POSIX zombies: closing the owned process handle detaches cleanly without
+    /// spawning a background reaper thread or pinning the kernel process object.
+    pub fn detach_and_reap(self) {}
+
+    #[cfg(test)]
+    pub(crate) fn as_raw_handle(&self) -> RawHandle {
+        match &self.0 {
+            DetachedInner::Direct { process, .. } => process.as_raw_handle(),
+            DetachedInner::Std(child) => child.as_raw_handle(),
+        }
+    }
+}
+
+fn open_inheritable_nul(write: bool) -> io::Result<OwnedHandle> {
+    let file = std::fs::OpenOptions::new().read(!write).write(write).open("NUL")?;
+    let handle = OwnedHandle::from(file);
+    // SAFETY: `handle` is a freshly opened valid file handle to `NUL`.
+    if unsafe { SetHandleInformation(handle.as_raw_handle() as HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(handle)
+}
+
+fn create_stderr_pipe_for_child() -> io::Result<(OwnedHandle, OwnedHandle)> {
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: std::ptr::null_mut(),
+        bInheritHandle: 0,
+    };
+    let mut read_raw: HANDLE = std::ptr::null_mut();
+    let mut write_raw: HANDLE = std::ptr::null_mut();
+    // SAFETY: `read_raw` and `write_raw` are valid out-pointers and `sa` is initialized.
+    if unsafe { CreatePipe(&mut read_raw, &mut write_raw, &sa, 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: both handles are freshly created by `CreatePipe` and owned exclusively here.
+    let read_end = unsafe { OwnedHandle::from_raw_handle(read_raw as RawHandle) };
+    // SAFETY: see above.
+    let write_end = unsafe { OwnedHandle::from_raw_handle(write_raw as RawHandle) };
+    // Mark only the child's write end inheritable so `read_end` is never transiently inheritable.
+    // SAFETY: `write_end` is a valid owned pipe handle.
+    if unsafe { SetHandleInformation(write_end.as_raw_handle() as HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) }
+        == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((read_end, write_end))
+}
+
+fn wide_os_no_nul(s: &OsStr) -> io::Result<Vec<u16>> {
+    let mut out: Vec<u16> = s.encode_wide().collect();
+    if out.contains(&0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "command argument contains interior NUL"));
+    }
+    out.push(0);
+    Ok(out)
+}
+
+fn uppercase_utf16_key(s: &OsStr) -> Vec<u16> {
+    let mut out = Vec::new();
+    let mut buf = [0u16; 2];
+    for decoded in char::decode_utf16(s.encode_wide()) {
+        match decoded {
+            Ok(ch) => {
+                for up in ch.to_uppercase() {
+                    out.extend_from_slice(up.encode_utf16(&mut buf));
+                }
+            }
+            Err(unpaired) => out.push(unpaired.unpaired_surrogate()),
+        }
+    }
+    out
+}
+
+fn build_detached_env_block(spec: &crate::transport::DetachedCommand) -> io::Result<Option<Vec<u16>>> {
+    if !spec.env_clear && spec.envs.is_empty() {
+        return Ok(None);
+    }
+    let mut merged: BTreeMap<Vec<u16>, (OsString, OsString)> = BTreeMap::new();
+    if !spec.env_clear {
+        for (k, v) in std::env::vars_os() {
+            merged.insert(uppercase_utf16_key(&k), (k, v));
+        }
+    }
+    for (k, v) in &spec.envs {
+        let sort_key = uppercase_utf16_key(k);
+        match v {
+            Some(val) => {
+                merged.insert(sort_key, (k.clone(), val.clone()));
+            }
+            None => {
+                merged.remove(&sort_key);
+            }
+        }
+    }
+    let eq = u16::from(b'=');
+    let mut block = Vec::new();
+    for (_, (k, v)) in merged {
+        let ku: Vec<u16> = k.encode_wide().collect();
+        let vu: Vec<u16> = v.encode_wide().collect();
+        if ku.is_empty() || ku == [eq] || ku[1..].contains(&eq) || ku.contains(&0) || vu.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "environment entry contains invalid name, '=', or interior NUL",
+            ));
+        }
+        block.extend_from_slice(&ku);
+        block.push(eq);
+        block.extend_from_slice(&vu);
+        block.push(0);
+    }
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    Ok(Some(block))
+}
+
+/// Spawns `spec` detached from the caller's console and, where the caller's job allows it, out of
+/// that job too — using `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` so ONLY `[NUL stdin, NUL stdout]`
+/// (plus the optional startup stderr pipe when `spec.capture_stderr` is `true`) are inherited
+/// (never parent `sshd` or test-harness pipes).
+///
+/// `spec.program` is guaranteed absolute by [`crate::transport::spawn_detached`], so `CreateProcessW`
+/// always receives a non-null `lpApplicationName` (never searching the parent CWD).
 ///
 /// A proxy started by a terminal or IDE is often in a job that ends with it (Windows Terminal and VS
 /// Code use `KILL_ON_JOB_CLOSE`), and a broker left in that job dies with the proxy that started it,
@@ -79,16 +318,100 @@ pub fn configure_detached_command(cmd: &mut std::process::Command) {
 /// (<https://learn.microsoft.com/en-us/windows/win32/procthread/process-creation-flags>), and
 /// `CreateProcess` refuses with `ERROR_ACCESS_DENIED` when it does not. Then the broker is started as
 /// before, inside the job.
-pub fn spawn_detached(cmd: &mut std::process::Command) -> io::Result<std::process::Child> {
-    use std::os::windows::process::CommandExt;
-    cmd.creation_flags(WINDOWS_BREAKAWAY_FLAGS);
-    match cmd.spawn() {
-        Err(err) if err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
-            cmd.creation_flags(WINDOWS_DETACHED_FLAGS);
-            cmd.spawn()
+pub fn spawn_detached(spec: &crate::transport::DetachedCommand) -> io::Result<DetachedChild> {
+    let program = spec.program.as_os_str();
+    let application = wide_os_no_nul(program)?;
+    let mut base_cmd_line = Vec::<u16>::new();
+    crate::conpty_windows::append_quoted(program, &mut base_cmd_line);
+    for arg in &spec.args {
+        if arg.encode_wide().any(|u| u == 0) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "command argument contains interior NUL"));
         }
-        spawned => spawned,
+        base_cmd_line.push(u16::from(b' '));
+        crate::conpty_windows::append_quoted(arg, &mut base_cmd_line);
     }
+    base_cmd_line.push(0);
+
+    let cwd_wide = match &spec.cwd {
+        Some(dir) => Some(wide_os_no_nul(dir.as_os_str())?),
+        None => None,
+    };
+    let env_block = build_detached_env_block(spec)?;
+
+    let nul_in = open_inheritable_nul(false)?;
+    let nul_out = open_inheritable_nul(true)?;
+    let (stderr_read, stderr_write) = if spec.capture_stderr {
+        let (r, w) = create_stderr_pipe_for_child()?;
+        (Some(r), Some(w))
+    } else {
+        (None, None)
+    };
+    let (inherited_buf, inherited_len, std_err) = match &stderr_write {
+        Some(w) => {
+            let h_err = w.as_raw_handle() as HANDLE;
+            ([nul_in.as_raw_handle() as HANDLE, nul_out.as_raw_handle() as HANDLE, h_err], 3usize, h_err)
+        }
+        None => {
+            let h_out = nul_out.as_raw_handle() as HANDLE;
+            ([nul_in.as_raw_handle() as HANDLE, h_out, std::ptr::null_mut()], 2usize, h_out)
+        }
+    };
+    let attrs = crate::conpty_windows::AttributeList::for_handle_list(&inherited_buf[..inherited_len])?;
+
+    let try_create = |base_flags: u32| -> io::Result<OwnedHandle> {
+        let mut cmd_line = base_cmd_line.clone();
+        // SAFETY: all-zero `STARTUPINFOEXW` is valid; every referenced handle and `attrs` outlive the call.
+        let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+        startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = inherited_buf[0];
+        startup.StartupInfo.hStdOutput = inherited_buf[1];
+        startup.StartupInfo.hStdError = std_err;
+        startup.lpAttributeList = attrs.as_ptr();
+        // SAFETY: all-zero `PROCESS_INFORMATION` is a valid out-value.
+        let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+        let cwd_ptr = cwd_wide.as_ref().map_or(std::ptr::null(), |w| w.as_ptr());
+        let (env_ptr, env_flag) = match &env_block {
+            Some(block) => (block.as_ptr().cast(), CREATE_UNICODE_ENVIRONMENT),
+            None => (std::ptr::null(), 0),
+        };
+        let flags = base_flags | EXTENDED_STARTUPINFO_PRESENT | env_flag;
+        // SAFETY: all non-null wide buffers are NUL-terminated (env double-NUL) and outlive the call;
+        // `cmd_line` is mutable as required by `CreateProcessW`; `(&raw const startup).cast()`
+        // preserves full `STARTUPINFOEXW` provenance including `lpAttributeList`; `attrs` lists only
+        // the live inheritable std handles (`[nul_in, nul_out]` and optional `stderr_write`).
+        let ok = unsafe {
+            CreateProcessW(
+                application.as_ptr(),
+                cmd_line.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+                flags,
+                env_ptr,
+                cwd_ptr,
+                (&raw const startup).cast(),
+                &mut info,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `CreateProcessW` succeeded; both handles are fresh and uniquely owned here.
+        let process = unsafe {
+            drop(OwnedHandle::from_raw_handle(info.hThread as RawHandle));
+            OwnedHandle::from_raw_handle(info.hProcess as RawHandle)
+        };
+        Ok(process)
+    };
+
+    let process = match try_create(WINDOWS_BREAKAWAY_FLAGS) {
+        Err(err) if err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => try_create(WINDOWS_DETACHED_FLAGS)?,
+        spawned => spawned?,
+    };
+    drop(attrs);
+    drop((nul_in, nul_out, stderr_write));
+    Ok(DetachedChild(DetachedInner::Direct { process, stderr: stderr_read.map(std::fs::File::from), status: None }))
 }
 
 fn should_close_old_stderr(old: HANDLE, stdin: HANDLE, stdout: HANDLE, new_handle: HANDLE) -> bool {
@@ -186,13 +509,35 @@ pub fn map_bind_error(socket: &str, err: io::Error) -> crate::OsError {
     classify_bind_error(err, || probe_holder(socket))
 }
 
+/// Returns `true` iff `path` is a strictly local Windows named pipe (`\\.\pipe\<name>`) with a
+/// non-empty single-segment name (no remote UNC host, no `..`/`.`/trailing dots or spaces stripped
+/// by Win32 `\\.\` normalization, no alternate slashes, and no NUL).
+fn is_local_pipe_path(path: &str) -> bool {
+    const PREFIX: &str = r"\\.\pipe\";
+    if path.len() <= PREFIX.len() || !path.as_bytes()[..PREFIX.len()].eq_ignore_ascii_case(PREFIX.as_bytes()) {
+        return false;
+    }
+    let name = &path[PREFIX.len()..];
+    !name.ends_with(['.', ' ']) && !name.contains(['\\', '/', '\0'])
+}
+
 /// Opens the client end of the named pipe `path`, waiting at most `timeout` for a free instance.
+///
+/// Refuses any path that is not a strictly local `\\.\pipe\<name>` before calling `CreateFileW`
+/// (preventing remote UNC / SMB NTLM credential leaks), and verifies `GetFileType == FILE_TYPE_PIPE`
+/// on the opened handle.
 ///
 /// `ERROR_PIPE_BUSY` is waited out with `WaitNamedPipeW` bounded by what is left of `timeout`
 /// (<https://learn.microsoft.com/en-us/windows/win32/api/namedpipeapi/nf-namedpipeapi-waitnamedpipew>),
 /// and a pipe that refuses this process (`ERROR_ACCESS_DENIED`) is reported as `PermissionDenied`
 /// naming why: the broker's own pipe always admits its user.
 pub fn connect_pipe(path: &str, timeout: Duration) -> io::Result<Stream> {
+    if !is_local_pipe_path(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing non-local Windows pipe path {path:?} (must start with \\\\.\\pipe\\)"),
+        ));
+    }
     let wide = U16CString::from_str(path)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "pipe name contains a NUL"))?;
     let deadline = Instant::now() + timeout;
@@ -217,6 +562,13 @@ pub fn connect_pipe(path: &str, timeout: Duration) -> io::Result<Stream> {
         if raw != INVALID_HANDLE_VALUE {
             // SAFETY: `raw` is a valid handle `CreateFileW` just returned, owned by nothing else.
             let owned = unsafe { OwnedHandle::from_raw_handle(raw as RawHandle) };
+            // SAFETY: `owned` is a live kernel handle; verify it is actually a named pipe.
+            if unsafe { GetFileType(owned.as_raw_handle() as HANDLE) } != FILE_TYPE_PIPE {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{path} did not open a Windows named pipe"),
+                ));
+            }
             return wrap_client_handle(owned);
         }
         let err = io::Error::last_os_error();
@@ -1062,7 +1414,7 @@ mod tests {
         };
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-        struct ReapGuard(std::process::Child);
+        struct ReapGuard(DetachedChild);
         impl Drop for ReapGuard {
             fn drop(&mut self) {
                 let _ = self.0.kill();
@@ -1095,7 +1447,7 @@ mod tests {
             }
         }
 
-        fn in_job(child: &std::process::Child, job: &OwnedHandle) -> bool {
+        fn in_job(child: &DetachedChild, job: &OwnedHandle) -> bool {
             let mut result = 0;
             // SAFETY: both handles are live; `result` is a valid out-pointer.
             let ok =
@@ -1104,11 +1456,11 @@ mod tests {
             result != 0
         }
 
-        fn sleeper() -> std::process::Command {
-            let mut cmd = std::process::Command::new("cmd.exe");
+        fn sleeper() -> crate::transport::DetachedCommand {
+            let sys = std::env::var_os("SystemRoot")
+                .map_or_else(|| std::path::PathBuf::from(r"C:\Windows"), std::path::PathBuf::from);
+            let mut cmd = crate::transport::DetachedCommand::new(sys.join("System32").join("cmd.exe"));
             cmd.args(["/C", "ping -n 30 127.0.0.1 >nul"]);
-            cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null());
-            cmd.stderr(std::process::Stdio::null());
             cmd
         }
 
@@ -1131,7 +1483,8 @@ mod tests {
         };
 
         let permissive = job_with(JOB_OBJECT_LIMIT_BREAKAWAY_OK);
-        let broke_away = ReapGuard(spawn_detached(&mut sleeper()).expect("spawn in a job that allows breakaway"));
+        let broke_away =
+            ReapGuard(crate::transport::spawn_detached(&sleeper()).expect("spawn in a job that allows breakaway"));
         if outer_forbids_breakaway {
             eprintln!(
                 "note: this test process was already in a job that forbids breakaway; only the fallback is checked"
@@ -1142,8 +1495,9 @@ mod tests {
         }
 
         let strict = job_with(0);
-        let kept =
-            ReapGuard(spawn_detached(&mut sleeper()).expect("a job that forbids breakaway must not stop the spawn"));
+        let kept = ReapGuard(
+            crate::transport::spawn_detached(&sleeper()).expect("a job that forbids breakaway must not stop the spawn"),
+        );
         assert!(in_job(&kept.0, &strict), "without breakaway the broker starts inside the job, as before");
         drop((broke_away, kept));
     }
@@ -1222,5 +1576,197 @@ mod tests {
         assert!(out.status.success(), "helper failed: {:?}", out.status);
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(stdout.contains("CONSOLE_CP=0"), "expected detached child with no console, got: {stdout:?}");
+    }
+
+    #[test]
+    fn spawn_detached_does_not_inherit_unrelated_parent_pipes_and_connect_pipe_rejects_remote_unc() {
+        use crate::transport::{DetachedCommand, spawn_detached as spawn_checked};
+
+        fn sys32(exe: &str) -> std::path::PathBuf {
+            std::env::var_os("SystemRoot")
+                .map_or_else(|| std::path::PathBuf::from(r"C:\Windows"), std::path::PathBuf::from)
+                .join("System32")
+                .join(exe)
+        }
+
+        // 1. `connect_pipe` refuses remote UNC / non-local / Win32-normalized trailing dot/space paths.
+        for bad in [
+            r"\\attacker\pipe\apack",
+            r"\\?\UNC\attacker\pipe\apack",
+            r"\\.\pipe\",
+            r"\\.\pipe\.",
+            r"\\.\pipe\..",
+            r"\\.\pipe\.. ",
+            r"\\.\pipe\. ",
+            r"\\.\pipe\foo.",
+            r"\\.\pipe\foo ",
+            r"\\.\pipe\a\b",
+            r"\\.\pipe\a/b",
+            "\\\\.\\pipe\\a\0b",
+            r"C:\Windows\System32\cmd.exe",
+            "relative",
+        ] {
+            assert!(!is_local_pipe_path(bad), "must reject {bad:?}");
+            let err = connect_pipe(bad, Duration::from_millis(50)).expect_err("must reject non-local pipe");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+        assert!(is_local_pipe_path(r"\\.\pipe\apack-local-test"));
+        assert!(is_local_pipe_path(r"\\.\PIPE\apack.local-test"));
+
+        // Relative program path must be rejected before touching `CreateProcessW`.
+        assert_eq!(
+            spawn_checked(&DetachedCommand::new("cmd.exe")).err().expect("relative program must fail").kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        // 2. An inheritable parent pipe (modeling sshd's stdout/stderr) must NOT be inherited by a
+        //    `spawn_detached` child, so closing the parent's write end reaches EOF immediately while
+        //    the child is still running.
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: std::ptr::null_mut(),
+            bInheritHandle: 1,
+        };
+        let mut r_raw: HANDLE = std::ptr::null_mut();
+        let mut w_raw: HANDLE = std::ptr::null_mut();
+        // SAFETY: valid out-pointers and initialized `SECURITY_ATTRIBUTES`.
+        assert_ne!(unsafe { CreatePipe(&mut r_raw, &mut w_raw, &sa, 0) }, 0);
+        // SAFETY: fresh exclusive handles from `CreatePipe`.
+        let parent_read = unsafe { OwnedHandle::from_raw_handle(r_raw as RawHandle) };
+        // SAFETY: see above.
+        let parent_write = unsafe { OwnedHandle::from_raw_handle(w_raw as RawHandle) };
+
+        let mut cmd = DetachedCommand::new(sys32("ping.exe"));
+        cmd.args(["-n", "10", "127.0.0.1"]).capture_stderr(true);
+        let mut child = spawn_checked(&cmd).expect("spawn detached sleeper");
+        drop(parent_write);
+
+        let mut reader = std::fs::File::from(parent_read);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader_thread = std::thread::spawn(move || {
+            let mut buf = [0u8; 16];
+            let res = reader.read(&mut buf);
+            let _ = tx.send(res);
+        });
+        let eof = rx.recv_timeout(Duration::from_secs(2));
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = reader_thread.join();
+        assert_eq!(
+            eof.expect("parent pipe read must hit immediate EOF while detached child is alive").expect("read"),
+            0,
+            "detached child inherited an unrelated parent pipe handle"
+        );
+
+        // 3. Direct coverage of `DetachedCommand`, `DetachedChild`, `wide_os_no_nul`,
+        //    `uppercase_utf16_key`, and `build_detached_env_block` (killing all Windows mutants).
+        assert_eq!(wide_os_no_nul(OsStr::new("ab")).unwrap(), vec![u16::from(b'a'), u16::from(b'b'), 0]);
+        assert!(wide_os_no_nul(OsStr::new("a\0b")).is_err());
+
+        {
+            use std::os::windows::ffi::OsStringExt;
+            let k_a = uppercase_utf16_key(OsStr::new("a_z"));
+            let k_u = uppercase_utf16_key(OsStr::new("A_Z"));
+            assert_eq!(k_a, k_u);
+            assert!(uppercase_utf16_key(OsStr::new("z")) < uppercase_utf16_key(OsStr::new("_")));
+            let s1 = OsString::from_wide(&[u16::from(b'a'), 0xD800]);
+            let s2 = OsString::from_wide(&[u16::from(b'a'), 0xD801]);
+            assert_eq!(uppercase_utf16_key(&s1), vec![u16::from(b'A'), 0xD800]);
+            assert_ne!(uppercase_utf16_key(&s1), uppercase_utf16_key(&s2));
+        }
+
+        let plain_cmd = DetachedCommand::new(sys32("cmd.exe"));
+        assert!(build_detached_env_block(&plain_cmd).unwrap().is_none());
+
+        let mut cleared_empty = DetachedCommand::new(sys32("cmd.exe"));
+        cleared_empty.env_clear();
+        assert_eq!(
+            build_detached_env_block(&cleared_empty).unwrap(),
+            Some(vec![0, 0]),
+            "env_clear() with no overrides must produce an explicit empty double-NUL env block"
+        );
+
+        let mut cleared_one = DetachedCommand::new(sys32("cmd.exe"));
+        cleared_one.env("STALE_KEY", "old").env_clear().env("ONLY_KEY", "new");
+        let cleared_block = build_detached_env_block(&cleared_one).unwrap().expect("cleared block");
+        let cleared_str = String::from_utf16_lossy(&cleared_block);
+        assert_eq!(cleared_str, "ONLY_KEY=new\0\0", "env_clear() must not inherit parent environment");
+
+        let mut env_cmd = DetachedCommand::new(sys32("cmd.exe"));
+        env_cmd.env("APACK_ENV_TEST_A", "val1").env("=C:", r"C:\").env_remove("APACK_ENV_TEST_REMOVED");
+        let block = build_detached_env_block(&env_cmd).unwrap().expect("non-empty env block");
+        let block_str = String::from_utf16_lossy(&block);
+        assert!(block_str.contains("APACK_ENV_TEST_A=val1\0"));
+        assert!(block_str.contains("=C:=C:\\\0"));
+        assert!(block.ends_with(&[0, 0]));
+        for (bad_k, bad_v) in [("", "1"), ("=", "1"), ("FOO=BAR", "1"), ("A\0B", "1"), ("OK", "V\0W")] {
+            let mut bad_cmd = DetachedCommand::new(sys32("cmd.exe"));
+            bad_cmd.env(bad_k, bad_v);
+            assert!(build_detached_env_block(&bad_cmd).is_err(), "must reject env ({bad_k:?}, {bad_v:?})");
+        }
+
+        // Spawn with env + cwd + `capture_stderr(true)` -> capture stderr + exit code via `take_stderr` & `wait`.
+        let mut err_cmd = DetachedCommand::new(sys32("cmd.exe"));
+        err_cmd
+            .args(["/C", "echo WIN_ERR:%APACK_WIN_TAG% 1>&2 & exit /B 7"])
+            .env("APACK_WIN_TAG", "42")
+            .current_dir(std::env::temp_dir())
+            .capture_stderr(true);
+        let mut dc = spawn_checked(&err_cmd).expect("spawn detached with stderr & env");
+        let mut stderr = dc.take_stderr().expect("detached stderr");
+        let mut captured = String::new();
+        stderr.read_to_string(&mut captured).expect("read stderr");
+        assert_eq!(captured.trim(), "WIN_ERR:42");
+        let st = dc.wait().expect("wait detached");
+        assert_eq!(st.code(), Some(7));
+        assert_eq!(dc.try_wait().expect("try_wait cached").and_then(|s| s.code()), Some(7));
+
+        // Poll `try_wait` on running child (`Ok(None)`) with `capture_stderr(false)`, then `kill` + `wait`.
+        let mut live_cmd = DetachedCommand::new(sys32("ping.exe"));
+        live_cmd.args(["-n", "10", "127.0.0.1"]).capture_stderr(false);
+        let mut live = spawn_checked(&live_cmd).expect("spawn live ping");
+        assert!(live.take_stderr().is_none(), "capture_stderr(false) must bind stderr to NUL");
+        assert!(live.try_wait().expect("try_wait running").is_none());
+        live.kill().expect("kill live ping");
+        let killed = live.wait().expect("wait killed ping");
+        assert_eq!(killed.code(), Some(1));
+
+        // `try_wait` observes natural exit code 9, and `kill` on an already-exited unpolled child
+        // (even one exiting with `259 == STILL_ACTIVE`) returns `Ok(())`.
+        let mut exit9 = DetachedCommand::new(sys32("cmd.exe"));
+        exit9.args(["/C", "exit /B 9"]);
+        let mut c9 = spawn_checked(&exit9).expect("spawn exit 9");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let polled = loop {
+            if let Some(st) = c9.try_wait().expect("try_wait exit 9") {
+                break st;
+            }
+            assert!(Instant::now() < deadline, "timed out polling exit 9");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(polled.code(), Some(9));
+        assert_eq!(c9.wait().expect("wait cached exit 9").code(), Some(9));
+
+        let mut fast = DetachedCommand::new(sys32("cmd.exe"));
+        fast.args(["/C", "exit /B 259"]);
+        let mut c_fast = spawn_checked(&fast).expect("spawn exit 259");
+        // Wait directly on the OS handle without updating `c_fast.status`, then verify `kill()` succeeds.
+        // SAFETY: `c_fast.as_raw_handle()` is a live process handle owned by `c_fast`.
+        assert_eq!(unsafe { WaitForSingleObject(c_fast.as_raw_handle() as HANDLE, 5_000) }, WAIT_OBJECT_0);
+        c_fast.kill().expect("kill on already-exited child (even exit code 259) must succeed");
+        assert_eq!(c_fast.wait().expect("wait exit 259").code(), Some(259));
+
+        // Deterministic `TerminateProcess` failure on a live handle lacking `PROCESS_TERMINATE`:
+        // `WaitForSingleObject` fails (no `SYNCHRONIZE`), so `kill()` MUST return `Err(...)`.
+        {
+            use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+            // SAFETY: querying the current PID with `PROCESS_QUERY_LIMITED_INFORMATION` returns a valid handle.
+            let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, std::process::id()) };
+            assert!(!raw.is_null(), "OpenProcess(self, QUERY_LIMITED) failed");
+            // SAFETY: `raw` is a freshly opened non-null process handle owned exclusively here.
+            let handle = unsafe { OwnedHandle::from_raw_handle(raw as RawHandle) };
+            let mut ro_child = DetachedChild(DetachedInner::Direct { process: handle, stderr: None, status: None });
+            assert!(ro_child.kill().is_err(), "kill() on a live handle without PROCESS_TERMINATE must fail");
+        }
     }
 }

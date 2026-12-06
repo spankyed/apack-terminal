@@ -153,7 +153,7 @@ fn e2e_dumb_single_channel_proxy_splices_live_client() {
             c
         };
         cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
-        Ok(Some(cmd.spawn()?))
+        Ok(Some(cmd.spawn()?.into()))
     })
     .unwrap_err();
     assert!(fail_started.elapsed() < Duration::from_secs(2), "must fail fast on child exit, not wait 5s");
@@ -176,17 +176,22 @@ fn e2e_dumb_single_channel_proxy_splices_live_client() {
             let _ = tx.send(BrokerServer::bind(scfg).unwrap().spawn().unwrap());
         });
         let held_code = apack_os::transport::HELD_EXIT;
-        let mut cmd = if cfg!(windows) {
-            let mut c = std::process::Command::new("cmd.exe");
+        #[cfg(windows)]
+        let mut cmd = {
+            let sys = std::env::var_os("SystemRoot")
+                .map_or_else(|| std::path::PathBuf::from(r"C:\Windows"), std::path::PathBuf::from);
+            let mut c = apack_os::transport::DetachedCommand::new(sys.join("System32").join("cmd.exe"));
             c.args(["/C", &format!("exit /B {held_code}")]);
             c
-        } else {
-            let mut c = std::process::Command::new("/bin/sh");
+        };
+        #[cfg(unix)]
+        let mut cmd = {
+            let mut c = apack_os::transport::DetachedCommand::new("/bin/sh");
             c.args(["-c", &format!("exit {held_code}")]);
             c
         };
-        cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
-        Ok(Some(cmd.spawn()?))
+        cmd.capture_stderr(true);
+        Ok(Some(apack_os::transport::spawn_detached(&cmd)?))
     })
     .unwrap();
     drop(stream_held);
@@ -986,7 +991,7 @@ fn pr3_proxy_autostart_retries_held_exit_clean_exit_timeout_stderr_and_stdin_err
                 c.args(["/C", &format!("exit /B {}", apack_os::transport::HELD_EXIT)]);
                 c
             };
-            Ok(Some(cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?))
+            Ok(Some(cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?.into()))
         } else {
             held_listener = Some(apack_os::transport::bind_local_listener(path).expect("bind retry listener"));
             Ok(None)
@@ -1034,7 +1039,7 @@ fn pr3_proxy_autostart_retries_held_exit_clean_exit_timeout_stderr_and_stdin_err
                 c.args(["/C", &format!("exit /B {}", apack_os::transport::HELD_EXIT)]);
                 c
             };
-            Ok(Some(cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?))
+            Ok(Some(cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?.into()))
         },
         |_| {
             if !signaled_winner {
@@ -1060,21 +1065,25 @@ fn pr3_proxy_autostart_retries_held_exit_clean_exit_timeout_stderr_and_stdin_err
         std::fs::create_dir_all(p).unwrap();
     }
     let cap_spawns = AtomicUsize::new(0);
-    let _ = crate::proxy::connect_or_autostart_with(&sock_cap, true, Duration::from_millis(1500), |_| {
+    let cap_timeout = if cfg!(windows) { Duration::from_secs(5) } else { Duration::from_millis(1500) };
+    let _ = crate::proxy::connect_or_autostart_with(&sock_cap, true, cap_timeout, |_| {
         cap_spawns.fetch_add(1, Ordering::AcqRel);
         #[cfg(unix)]
         let mut cmd = {
-            let mut c = Command::new("/bin/sh");
+            let mut c = apack_os::transport::DetachedCommand::new("/bin/sh");
             c.args(["-c", "exit 0"]);
             c
         };
         #[cfg(windows)]
         let mut cmd = {
-            let mut c = Command::new("cmd.exe");
+            let sys = std::env::var_os("SystemRoot")
+                .map_or_else(|| std::path::PathBuf::from(r"C:\Windows"), std::path::PathBuf::from);
+            let mut c = apack_os::transport::DetachedCommand::new(sys.join("System32").join("cmd.exe"));
             c.args(["/C", "exit /B 0"]);
             c
         };
-        Ok(Some(cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?))
+        cmd.capture_stderr(true);
+        Ok(Some(apack_os::transport::spawn_detached(&cmd)?))
     })
     .expect_err("exhausting retries must fail on timeout");
     assert_eq!(cap_spawns.load(Ordering::Acquire), 10, "autostart retries must stop at MAX_AUTOSTART_SPAWNS (10)");
@@ -1140,7 +1149,7 @@ fn pr3_proxy_autostart_retries_held_exit_clean_exit_timeout_stderr_and_stdin_err
                 c.args(["/C", "exit /B 0"]);
                 c
             };
-            Ok(Some(cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?))
+            Ok(Some(cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?.into()))
         } else {
             zero_listener = Some(apack_os::transport::bind_local_listener(path).expect("bind zero retry listener"));
             Ok(None)
@@ -1156,22 +1165,56 @@ fn pr3_proxy_autostart_retries_held_exit_clean_exit_timeout_stderr_and_stdin_err
     if let Some(p) = std::path::Path::new(&sock_timeout).parent() {
         std::fs::create_dir_all(p).unwrap();
     }
-    let err = crate::proxy::connect_or_autostart_with(&sock_timeout, true, Duration::from_millis(800), |_| {
+    let sentinel = tmp.path().join("pr3-timeout-stay-alive");
+    std::fs::write(&sentinel, b"1").unwrap();
+    let timeout_budget = if cfg!(windows) { Duration::from_millis(1500) } else { Duration::from_millis(800) };
+    let timeout_spawns = AtomicUsize::new(0);
+    let t_started = std::time::Instant::now();
+    let err = crate::proxy::connect_or_autostart_with(&sock_timeout, true, timeout_budget, |_| {
+        timeout_spawns.fetch_add(1, Ordering::AcqRel);
         #[cfg(unix)]
         let mut cmd = {
-            let mut c = Command::new("/bin/sh");
-            c.args(["-c", "echo PR3_TIMEOUT_DIAG >&2; sleep 2"]);
+            let mut c = apack_os::transport::DetachedCommand::new("/bin/sh");
+            c.args([
+                "-c",
+                "echo PR3_TIMEOUT_DIAG >&2; i=0; while [ -e \"$1\" ] && [ \"$i\" -lt 80 ]; do sleep 0.05; i=$((i+1)); done",
+                "sh",
+            ]);
+            c.arg(&sentinel);
             c
         };
         #[cfg(windows)]
         let mut cmd = {
-            let mut c = Command::new("cmd.exe");
-            c.args(["/C", "echo PR3_TIMEOUT_DIAG 1>&2 & ping -n 3 127.0.0.1 >nul"]);
+            let sys = std::env::var_os("SystemRoot")
+                .map_or_else(|| std::path::PathBuf::from(r"C:\Windows"), std::path::PathBuf::from);
+            let mut c = apack_os::transport::DetachedCommand::new(sys.join("System32").join("cmd.exe"));
+            // Keep quotes inside the env value rather than `/C` so MSVC `append_quoted` does not
+            // escape them to `\"` (which `cmd.exe /C` does not unescape).
+            let mut quoted_sentinel = std::ffi::OsString::from("\"");
+            quoted_sentinel.push(&sentinel);
+            quoted_sentinel.push("\"");
+            c.args([
+                "/C",
+                "echo PR3_TIMEOUT_DIAG 1>&2 & for /L %i in (1,1,5) do @if exist %APACK_STAY_ALIVE% ping -n 2 127.0.0.1 >nul",
+            ]);
+            c.env("APACK_STAY_ALIVE", quoted_sentinel);
             c
         };
-        Ok(Some(cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?))
+        cmd.capture_stderr(true);
+        Ok(Some(apack_os::transport::spawn_detached(&cmd)?))
     })
     .expect_err("timeout without listener must fail");
+    let timeout_elapsed = t_started.elapsed();
+    let _ = std::fs::remove_file(&sentinel);
+    assert_eq!(
+        timeout_spawns.load(Ordering::Acquire),
+        1,
+        "timeout child must stay alive instead of exiting 0 and respawning"
+    );
+    assert!(
+        timeout_elapsed < timeout_budget + Duration::from_secs(2),
+        "timeout must not block waiting on live child stderr EOF (elapsed {timeout_elapsed:?})"
+    );
     assert!(err.to_string().contains("PR3_TIMEOUT_DIAG"), "timeout error must surface captured stderr, got: {err}");
 
     // 4. `run_proxy_over` sends FIN_FRAME on stdin read error so broker closes cleanly without hanging.

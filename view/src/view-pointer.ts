@@ -1,7 +1,7 @@
 import { type Clock } from './clock.ts'
 import { modifiersOf } from './input.ts'
 import { linkAt, linkRuns, type Detector, type Link, type LinkRun } from './links.ts'
-import { type Painter } from './painter.ts'
+import { integerCellPx, type Painter } from './painter.ts'
 import { type RowStore } from './row-store.ts'
 import { type Granularity, type Selection } from './selection.ts'
 import { type CellPos, type FrameUpdate, type PackedRow, type PointerInput, type TerminalSource } from './source.ts'
@@ -177,14 +177,13 @@ export class PointerController {
     this.pressed = null
     if (pressed?.reporting) {
       this.reported = null
-      const { cellWidth, cellHeight } = this.host.painter.metrics
       this.host.source.sendPointer({
         action: 'release',
         button: pressed.button,
         modifiers: 0,
         xPx: 0,
         yPx: 0,
-        cellPx: { width: Math.max(1, Math.round(cellWidth)), height: Math.max(1, Math.round(cellHeight)) },
+        cellPx: integerCellPx(this.host.painter.metrics),
       })
     }
   }
@@ -295,20 +294,34 @@ export class PointerController {
   }
 
   private pointerInput(event: MouseEvent, action: PointerInput['action'], button: number): PointerInput {
-    const { cellWidth, cellHeight } = this.host.painter.metrics
+    const metrics = this.host.painter.metrics
+    const { cellWidth, cellHeight } = metrics
     const { x, y } = this.pointIn(event)
-    const maxX = this.host.columns() * cellWidth
-    const maxY = this.host.rows() * cellHeight
+    const cols = Math.max(0, this.host.columns())
+    const rows = Math.max(0, this.host.rows())
+    // Map fractional CSS coordinates into the exact same integer CSS-pixel grid (`integerCellPx`)
+    // reported by `ViewportHint` (`TIOCGWINSZ`, `CSI 14t`/`16t`, and `DECSET 1016` SGR-Pixels).
+    // Using `Math.floor` and clamping strictly to `[0, cols * width - 1]` guarantees both
+    // `floor(xPx / width) === floor(x / cellWidth)` at every subpixel (zero cumulative HiDPI drift
+    // and no trailing-edge rounding shift) and strict `0..cols-1` cell bounds.
+    const cellPx = integerCellPx(metrics)
+    const safeX = Number.isFinite(x) && x > 0 ? x : 0
+    const safeY = Number.isFinite(y) && y > 0 ? y : 0
+    const xPx =
+      cols > 0 && Number.isFinite(cellWidth) && cellWidth > 0
+        ? Math.max(0, Math.min(cols * cellPx.width - 1, Math.floor((safeX * cellPx.width) / cellWidth)))
+        : 0
+    const yPx =
+      rows > 0 && Number.isFinite(cellHeight) && cellHeight > 0
+        ? Math.max(0, Math.min(rows * cellPx.height - 1, Math.floor((safeY * cellPx.height) / cellHeight)))
+        : 0
     return {
       action,
       button,
       modifiers: modifiersOf(event),
-      xPx: Math.round(Math.max(0, Math.min(x, maxX))),
-      yPx: Math.round(Math.max(0, Math.min(y, maxY))),
-      cellPx: {
-        width: Math.max(1, Math.round(cellWidth)),
-        height: Math.max(1, Math.round(cellHeight)),
-      },
+      xPx,
+      yPx,
+      cellPx,
     }
   }
 

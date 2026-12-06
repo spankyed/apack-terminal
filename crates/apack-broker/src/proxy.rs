@@ -10,13 +10,15 @@
 //!   every OS (Unix and Windows) without aborting the broker-to-stdout read half.
 
 use std::io::{self, Read, Write};
-use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use apack_os::transport::{HELD_EXIT, connect_local_stream, let_go, spawn_detached, verify_peer_is_current_user};
+use apack_os::transport::{
+    DetachedChild, DetachedCommand, HELD_EXIT, connect_local_stream, let_go, spawn_detached,
+    verify_peer_is_current_user,
+};
 use apack_proto::FIN_FRAME;
 use interprocess::local_socket::Stream;
 
@@ -106,14 +108,14 @@ struct StderrCollector {
 }
 
 impl StderrCollector {
-    fn spawn(mut stderr: std::process::ChildStderr) -> Option<Self> {
+    fn spawn(mut stderr: Box<dyn Read + Send>) -> Option<Self> {
         let buf = Arc::new(Mutex::new(Vec::new()));
         let writer = Arc::clone(&buf);
         let handle = thread::Builder::new()
             .name(String::from("apack-proxy-stderr"))
             .spawn(move || {
                 let mut chunk = [0u8; 512];
-                while let Ok(n) = stderr.read(&mut chunk) {
+                while let Ok(n) = crate::read_retry_eintr(&mut stderr, &mut chunk) {
                     if n == 0 {
                         break;
                     }
@@ -141,10 +143,8 @@ impl StderrCollector {
     }
 }
 
-pub(crate) fn reap_child_in_background(mut child: Child) {
-    let _ = thread::Builder::new().name(String::from("apack-proxy-reaper")).spawn(move || {
-        let _ = child.wait();
-    });
+pub(crate) fn reap_child_in_background(child: impl Into<DetachedChild>) {
+    child.into().detach_and_reap();
 }
 
 /// Testable core of [`connect_or_autostart`] accepting a custom timeout and spawner closure.
@@ -155,7 +155,7 @@ pub(crate) fn connect_or_autostart_with<F>(
     spawn_broker: F,
 ) -> io::Result<Stream>
 where
-    F: FnMut(&str) -> io::Result<Option<Child>>,
+    F: FnMut(&str) -> io::Result<Option<DetachedChild>>,
 {
     connect_or_autostart_with_hook(socket_path, autostart, timeout, spawn_broker, |_| {})
 }
@@ -168,7 +168,7 @@ pub(crate) fn connect_or_autostart_with_hook<F, H>(
     mut on_held_poll: H,
 ) -> io::Result<Stream>
 where
-    F: FnMut(&str) -> io::Result<Option<Child>>,
+    F: FnMut(&str) -> io::Result<Option<DetachedChild>>,
     H: FnMut(usize),
 {
     match connect_verified(socket_path) {
@@ -178,8 +178,8 @@ where
     }
 
     let mut spawns = 1usize;
-    let mut child = spawn_broker(socket_path)?;
-    let mut stderr_collector = child.as_mut().and_then(|c| c.stderr.take()).and_then(StderrCollector::spawn);
+    let mut child: Option<DetachedChild> = spawn_broker(socket_path)?;
+    let mut stderr_collector = child.as_mut().and_then(DetachedChild::take_stderr).and_then(StderrCollector::spawn);
     let mut needs_respawn = false;
     let mut held_polls_left = 0usize;
     let started = Instant::now();
@@ -200,10 +200,16 @@ where
                     return Err(err);
                 }
                 if started.elapsed() >= timeout {
-                    let exited = child.as_mut().is_some_and(|c| c.try_wait().ok().flatten().is_some());
-                    if let Some(c) = child.take() {
-                        reap_child_in_background(c);
-                    }
+                    let exited = if let Some(mut c) = child.take() {
+                        if c.try_wait().ok().flatten().is_some() {
+                            true
+                        } else {
+                            reap_child_in_background(c);
+                            false
+                        }
+                    } else {
+                        false
+                    };
                     let detail = stderr_collector
                         .take()
                         .map(|sc| if exited { sc.join_and_take() } else { sc.snapshot() })
@@ -247,7 +253,7 @@ where
                         needs_respawn = false;
                         child = spawn_broker(socket_path)?;
                         stderr_collector =
-                            child.as_mut().and_then(|c| c.stderr.take()).and_then(StderrCollector::spawn);
+                            child.as_mut().and_then(DetachedChild::take_stderr).and_then(StderrCollector::spawn);
                         continue;
                     }
                 }
@@ -268,17 +274,11 @@ fn connect_verified(socket_path: &str) -> io::Result<Stream> {
     Ok(stream)
 }
 
-fn spawn_detached_broker(socket_path: &str) -> io::Result<Child> {
+fn spawn_detached_broker(socket_path: &str) -> io::Result<DetachedChild> {
     let exe = std::env::current_exe()?;
-    let mut cmd = Command::new(exe);
-    cmd.arg("serve")
-        .arg("--detached")
-        .arg("--socket")
-        .arg(socket_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    spawn_detached(&mut cmd)
+    let mut cmd = DetachedCommand::new(exe);
+    cmd.args(["serve", "--detached", "--socket", socket_path]).capture_stderr(true);
+    spawn_detached(&cmd)
 }
 
 /// Runs the dumb single-channel stdio proxy connected to `socket_path`.

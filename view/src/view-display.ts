@@ -1,5 +1,5 @@
 import { Timer, type Clock } from './clock.ts'
-import { type Font, type Painter } from './painter.ts'
+import { integerCellPx, type Font, type Painter } from './painter.ts'
 import { type Selection } from './selection.ts'
 import { type TerminalSource, type ViewportHint } from './source.ts'
 import { BLINK_MS } from './view-types.ts'
@@ -108,13 +108,9 @@ export class DisplayController {
     const cols = fit?.columns ?? this.host.columns()
     const rows = fit?.rows ?? this.host.rows()
     if (cols <= 0 || rows <= 0) return
-    const { cellWidth, cellHeight } = this.host.painter.metrics
     const hint: ViewportHint = {
       size: { cols, rows },
-      cellPx: {
-        width: Math.max(1, Math.round(cellWidth)),
-        height: Math.max(1, Math.round(cellHeight)),
-      },
+      cellPx: integerCellPx(this.host.painter.metrics),
       visible: this.host.isVisible(),
       focused: this.host.isFocused(),
     }

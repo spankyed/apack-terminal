@@ -9,6 +9,10 @@ nextest-version = "0.9.148"
 [profile.default]
 slow-timeout = { period = "10s", terminate-after = 2 }
 
+# Limit concurrent NTFS `FlushFileBuffers()` storms across fsync-heavy WAL tests on Windows CI.
+[test-groups]
+windows-disk = { max-threads = 2 }
+
 # Fast pure unit & simulation tests run before tests that spawn real PTYs or broker processes so mutation runs
 # fail as early as possible.
 [[profile.default.overrides]]
@@ -18,3 +22,18 @@ priority = 50
 [[profile.default.overrides]]
 filter = "package(apack-broker) | package(apack-terminal)"
 priority = -50
+
+# Windows CI runs on 4-vCPU NTFS VMs with real-time AV scanning and global `FlushFileBuffers()`.
+# Throttle concurrent WAL fsync tests and give Windows I/O / ConPTY / subprocess tests explicit headroom
+# (also keeps `cargo-mutants` Windows baselines deterministic).
+[[profile.default.overrides]]
+platform = 'cfg(windows)'
+filter = 'package(apack-wal)'
+test-group = 'windows-disk'
+slow-timeout = { period = "15s", terminate-after = 4 }
+
+[[profile.default.overrides]]
+platform = 'cfg(windows)'
+filter = 'package(apack-os) | package(apack-broker) | package(apack-terminal)'
+slow-timeout = { period = "15s", terminate-after = 4 }
+leak-timeout = "500ms"

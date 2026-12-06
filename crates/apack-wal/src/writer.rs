@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use apack_proto::types::{BlobHash, CellPx, GridSize, ImageEncoding, MarksKey};
 use sha2::{Digest, Sha256};
 
-use crate::blobs::{BlobFiles, WalBlob, blob_filename, hash_blob, scan_blob_files, write_blob};
+use crate::blobs::{BlobFiles, WalBlob, blob_filename, hash_blob, scan_blob_files, write_blob_hashed};
 use crate::directory::{
     DirLock, RecordingRegistry, WriterClaim, WriterState, discover_segments, ensure_recording_dir,
     inspect_recording_dir, lock_recording_dir, prepare_claimed_recording_dir, segment_filename, write_meta_atomic,
@@ -146,7 +146,7 @@ pub struct WalWriter {
     meta: RecordingMeta,
     config: WalConfig,
     registry: RecordingRegistry,
-    closed: Vec<ClosedSegment>,
+    closed: VecDeque<ClosedSegment>,
     /// Total byte size of `closed` segments (maintained in $O(1)$ across open/seal/evict).
     closed_bytes: u64,
     active: Option<ActiveSegment>,
@@ -233,7 +233,7 @@ impl WalWriter {
         };
 
         let discovered = discover_segments(&dir)?;
-        let mut closed = Vec::new();
+        let mut closed = VecDeque::new();
         let mut active = None;
         let mut next_segment_id = 1u64;
         let mut last_at_ms = 0u64;
@@ -253,7 +253,7 @@ impl WalWriter {
             {
                 check_file_size(file_len, max_file_bytes, "WAL segment file")?;
                 last_at_ms = last_at_ms.max(footer.last_ms);
-                closed.push(ClosedSegment {
+                closed.push_back(ClosedSegment {
                     id: seg_id,
                     path,
                     size_bytes: file_len,
@@ -282,7 +282,7 @@ impl WalWriter {
 
             if let Some(footer) = scan.footer {
                 last_at_ms = last_at_ms.max(footer.last_ms);
-                closed.push(ClosedSegment {
+                closed.push_back(ClosedSegment {
                     id: seg_id,
                     path,
                     size_bytes: bytes.len() as u64,
@@ -342,7 +342,7 @@ impl WalWriter {
                 // segment trusted by the O(1) footer fast path.
                 None => return Err(WalError::AlreadyClaimed),
                 Some((None, Some(sealed_len))) => {
-                    closed.push(ClosedSegment {
+                    closed.push_back(ClosedSegment {
                         id: seg_id,
                         path,
                         size_bytes: sealed_len,
@@ -451,20 +451,35 @@ impl WalWriter {
     pub fn write_blob(&mut self, encoding: ImageEncoding, bytes: &[u8]) -> Result<BlobHash, WalError> {
         let hash = hash_blob(bytes);
         let len = bytes.len() as u64;
-        let on_disk = self.blob_files.get(&hash).is_some_and(|files| files.iter().any(|&(e, _)| e == encoding));
-        let new_file_bytes = if on_disk { 0 } else { len };
-        let adds = if self.is_unevictable(hash) {
-            new_file_bytes
+        let existing_len = self
+            .blob_files
+            .get(&hash)
+            .and_then(|files| files.iter().find(|&&(e, _)| e == encoding).map(|&(_, size)| size));
+        let old_len = existing_len.unwrap_or(0);
+        let projected = if self.is_unevictable(hash) {
+            self.unevictable_blob_bytes().saturating_sub(old_len).saturating_add(len)
         } else {
-            self.blob_hash_bytes(hash).saturating_add(new_file_bytes)
+            self.unevictable_blob_bytes()
+                .saturating_add(self.blob_hash_bytes(hash).saturating_sub(old_len))
+                .saturating_add(len)
         };
-        if self.unevictable_blob_bytes().saturating_add(adds) > self.config.live_blob_cap() {
+        if projected > self.config.live_blob_cap() {
             return Err(WalError::LimitExceeded(LIVE_BLOB_REFUSAL));
         }
-        let hash = write_blob(&self.dir, encoding, bytes)?;
-        if !on_disk {
-            self.blob_files.entry(hash).or_default().push((encoding, len));
-            self.blob_bytes = self.blob_bytes.saturating_add(len);
+        write_blob_hashed(&self.dir, hash, encoding, bytes)?;
+        match existing_len {
+            None => {
+                self.blob_files.entry(hash).or_default().push((encoding, len));
+                self.blob_bytes = self.blob_bytes.saturating_add(len);
+            }
+            Some(old_len) => {
+                if let Some(files) = self.blob_files.get_mut(&hash)
+                    && let Some(entry) = files.iter_mut().find(|(e, _)| *e == encoding)
+                {
+                    entry.1 = len;
+                }
+                self.blob_bytes = self.blob_bytes.saturating_sub(old_len).saturating_add(len);
+            }
         }
         self.pending_blobs.insert(hash);
         self.evict_to_budget()?;
@@ -858,7 +873,7 @@ impl WalWriter {
         let sealed = self.active.take().expect("checked Some above");
         let sealed_bytes = sealed.size_bytes.saturating_add(encoded_footer.len() as u64);
         self.closed_bytes = self.closed_bytes.saturating_add(sealed_bytes);
-        self.closed.push(ClosedSegment {
+        self.closed.push_back(ClosedSegment {
             id: sealed.id,
             path: sealed.path,
             size_bytes: sealed_bytes,
@@ -874,7 +889,7 @@ impl WalWriter {
     pub fn evict_to_budget(&mut self) -> Result<EvictionReport, WalError> {
         let mut report = EvictionReport { swept_blobs: self.sweep_blobs(), ..EvictionReport::default() };
         while self.total_segment_bytes().saturating_add(self.blob_bytes) > self.config.budget_bytes {
-            let Some(seg) = self.closed.first() else {
+            let Some(seg) = self.closed.front() else {
                 break;
             };
             let canonical = self.claim.canonical_dir();
@@ -882,7 +897,9 @@ impl WalWriter {
                 report.skipped_pinned += 1;
                 break;
             }
-            let seg = self.closed.remove(0);
+            let Some(seg) = self.closed.pop_front() else {
+                break;
+            };
             self.closed_bytes = self.closed_bytes.saturating_sub(seg.size_bytes);
             report.evicted_segments += 1;
             report.swept_blobs += self.release_keyframe_refs(&seg.referenced_blobs);

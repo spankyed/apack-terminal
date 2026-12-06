@@ -43,12 +43,12 @@ const fn step(name: &'static str, command: &'static [&'static str]) -> Step {
 const FIRST: &[Step] = &[
     step("locked dependencies", &["cargo", "fetch", "--locked"]),
     step("format", &["cargo", "fmt", "--all", "--check"]),
-    step("clippy", &["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]),
+    step("clippy", &["cargo", "clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"]),
 ];
 
 const THEN: &[Step] = &[
-    step("tests", &["cargo", "nextest", "run", "--workspace"]),
-    step("doc tests", &["cargo", "test", "--workspace", "--doc"]),
+    step("tests", &["cargo", "nextest", "run", "--locked", "--workspace"]),
+    step("doc tests", &["cargo", "test", "--locked", "--workspace", "--doc"]),
     // The view (`view/`), which is npm's rather than cargo's: its suite reads the vectors the tests above
     // hold to the encoder, so it runs after them. Installed from its lockfile, as CI installs it
     step("view: locked dependencies", &["npm", "--prefix", "view", "ci", "--no-audit", "--no-fund"]),
@@ -70,13 +70,31 @@ pub fn resolve_program<'a>(os: &str, program: &'a str) -> &'a str {
     if os == "windows" && program == "npm" { "npm.cmd" } else { program }
 }
 
+/// Returns extra default environment variables for `program` on `os` (matching `.github/workflows/ci.yml`
+/// and `mutants.yml`: Windows builds `libghostty-vt` with `GHOSTTY_VT_RS_SYS_OPTIMIZE=fast` unless the
+/// caller already overrode it so debug-Zig scrollback tests do not time out).
+pub fn platform_default_env(
+    os: &str,
+    program: &str,
+    has_optimize_env: bool,
+) -> &'static [(&'static str, &'static str)] {
+    if os == "windows" && program == "cargo" && !has_optimize_env {
+        &[("GHOSTTY_VT_RS_SYS_OPTIMIZE", "fast")]
+    } else {
+        &[]
+    }
+}
+
 fn run(root: &Path, step: &Step) -> Result<(), String> {
     let (program, args) = step.command.split_first().expect("a step runs something");
     let executable = resolve_program(std::env::consts::OS, program);
+    let defaults =
+        platform_default_env(std::env::consts::OS, program, std::env::var_os("GHOSTTY_VT_RS_SYS_OPTIMIZE").is_some());
     let started = Instant::now();
     println!("pre-push: {}", step.name);
     let status = Command::new(executable)
         .args(args.iter().copied())
+        .envs(defaults.iter().copied())
         .envs(step.env.iter().copied())
         .current_dir(root)
         .status()
@@ -185,9 +203,12 @@ fn mutants_of_the_change(root: &Path, base: &str) -> Result<(), String> {
         println!("pre-push: mutants of the change: the change has none");
         return Ok(());
     }
+    let defaults =
+        platform_default_env(std::env::consts::OS, "cargo", std::env::var_os("GHOSTTY_VT_RS_SYS_OPTIMIZE").is_some());
     let status = Command::new("cargo")
         .args(["mutants", "--workspace", "--in-diff", CHANGE_DIFF])
         .args(&platform_args)
+        .envs(defaults.iter().copied())
         .current_dir(root)
         .status()
         .map_err(|e| format!("pre-push: mutants of the change didn't start: {e}"))?;
@@ -255,7 +276,7 @@ pub fn pre_push(root: &Path, args: &[String], checks: &[Check<'_>]) -> Result<()
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_program;
+    use super::{platform_default_env, resolve_program};
 
     #[test]
     fn resolve_program_maps_npm_to_npm_cmd_on_windows_only() {
@@ -263,5 +284,9 @@ mod tests {
         assert_eq!(resolve_program("windows", "cargo"), "cargo");
         assert_eq!(resolve_program("linux", "npm"), "npm");
         assert_eq!(resolve_program("macos", "npm"), "npm");
+        assert_eq!(platform_default_env("windows", "cargo", false), &[("GHOSTTY_VT_RS_SYS_OPTIMIZE", "fast")]);
+        assert_eq!(platform_default_env("windows", "cargo", true), &[]);
+        assert_eq!(platform_default_env("windows", "npm", false), &[]);
+        assert_eq!(platform_default_env("linux", "cargo", false), &[]);
     }
 }

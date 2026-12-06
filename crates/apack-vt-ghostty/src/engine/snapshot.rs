@@ -158,6 +158,7 @@ pub(crate) struct KittyTrailer {
     pub(crate) bytes: [u64; 2],
     pub(crate) abort_pending: [bool; 2],
     pub(crate) in_chunked_transmit: [bool; 2],
+    pub(crate) chunked_saw_frame: [bool; 2],
     pub(crate) apc: ApcState,
     pub(crate) cmd: super::KittyCmd,
     pub(crate) active_transmit_id: [u32; 2],
@@ -185,7 +186,9 @@ impl KittyTrailer {
         footer[16] = u8::from(self.abort_pending[0])
             + u8::from(self.abort_pending[1]) * 2
             + u8::from(self.in_chunked_transmit[0]) * 4
-            + u8::from(self.in_chunked_transmit[1]) * 8;
+            + u8::from(self.in_chunked_transmit[1]) * 8
+            + u8::from(self.chunked_saw_frame[0]) * 16
+            + u8::from(self.chunked_saw_frame[1]) * 32;
         footer[17] = match self.apc {
             ApcState::Outside => 0,
             ApcState::Opened => 1,
@@ -217,11 +220,12 @@ impl KittyTrailer {
         if footer[STORED_LENS_END..] != KITTY_TRAILER_MAGIC {
             return (snapshot, Self::default());
         }
-        if footer[16] > 15 {
+        if footer[16] > 63 {
             return (snapshot, Self::default());
         }
         let abort_pending = [(footer[16] & 1) != 0, (footer[16] & 2) != 0];
         let in_chunked_transmit = [(footer[16] & 4) != 0, (footer[16] & 8) != 0];
+        let chunked_saw_frame = [(footer[16] & 16) != 0, (footer[16] & 32) != 0];
         let apc = match footer[17] {
             0 => ApcState::Outside,
             1 => ApcState::Opened,
@@ -255,6 +259,7 @@ impl KittyTrailer {
                 bytes: [count_u64(&footer[0..8]), count_u64(&footer[8..16])],
                 abort_pending,
                 in_chunked_transmit,
+                chunked_saw_frame,
                 apc,
                 cmd,
                 active_transmit_id: [
@@ -314,6 +319,7 @@ impl GhosttyEngine {
             bytes: self.kitty.bytes,
             abort_pending: self.kitty.abort_pending,
             in_chunked_transmit: self.kitty.in_chunked_transmit,
+            chunked_saw_frame: self.kitty.chunked_saw_frame,
             apc: self.kitty.apc,
             cmd: self.kitty.cmd,
             active_transmit_id: self.kitty.active_transmit_id,
@@ -421,6 +427,7 @@ impl GhosttyEngine {
                     generation: kitty_gen,
                     abort_pending: trailer.abort_pending,
                     in_chunked_transmit: trailer.in_chunked_transmit,
+                    chunked_saw_frame: trailer.chunked_saw_frame,
                     active_transmit_id: trailer.active_transmit_id,
                     aborted: 0,
                 };

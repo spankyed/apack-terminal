@@ -515,7 +515,8 @@ export class ViewRenderer {
       this.asking.delete(page)
       const absorbed = this.host.store.absorb(epoch, from, to - from, fetched, this.host.viewport.top, atImagesChanged)
       for (const line of absorbed) this.drawings.delete(line)
-      if (absorbed.length > 0 || atImagesChanged !== this.host.store.imagesChanged) this.host.schedule()
+      const stillMissing = this.host.store.missing(page * PAGE_LINES, PAGE_LINES).length > 0
+      if (absorbed.length > 0 || atImagesChanged !== this.host.store.imagesChanged || stillMissing) this.host.schedule()
     }, () => {
       if (epoch === this.host.store.epoch) this.asking.delete(page)
     })

@@ -762,6 +762,11 @@ pub(super) struct KittyTransfers {
     /// Per-screen flag indicating an `m=1` chunked transfer is in flight (so continuation chunks
     /// ignore `i=`/`a=` and only the opening chunk's `active_transmit_id` applies).
     in_chunked_transmit: [bool; 2],
+    /// Sticky per-screen latch set when a chunked animation-frame (`a=f,m=1`) starts and cleared
+    /// only when a `FinalTransmit` commits (`generation != prev_gen`), on RIS, on transfer abort,
+    /// or on internal `d=R` prune. Prevents parser-differential commands (`o=x`, `d=x`, `f=99`)
+    /// from clearing frame-tracking while `libghostty-vt`'s `storage.loading` stays open (`H1`).
+    chunked_saw_frame: [bool; 2],
     /// Explicit non-frame `i=` carried from an opening `m=1` chunk to its final `m=0` chunk, per screen.
     active_transmit_id: [u32; 2],
     /// Transfers ended for going past the limit, since the engine was created or last restored.
@@ -1111,6 +1116,12 @@ impl GhosttyEngine {
     #[cfg(test)]
     pub(crate) fn stored_images_tracked(&self) -> usize {
         self.stored_images_total(usize::from(self.alt_screen))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn chunked_transmit_state(&self) -> (bool, u32) {
+        let s = usize::from(self.alt_screen);
+        (self.kitty.in_chunked_transmit[s], self.kitty.active_transmit_id[s])
     }
 
     #[cfg(test)]

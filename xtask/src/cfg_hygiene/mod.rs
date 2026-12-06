@@ -164,12 +164,11 @@ fn collect_prod_rs_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Res
                 continue;
             }
             collect_prod_rs_files(root, &path, out)?;
-        } else if path.extension().is_some_and(|ext| ext == "rs") {
+        } else {
             let rel = normalize_rel_path(path.strip_prefix(root).unwrap_or(&path));
-            if is_test_only_filename(name) || rel.contains("/tests/") {
-                continue;
+            if is_scanned_prod_rs_rel_path(&rel) {
+                out.push(path);
             }
-            out.push(path);
         }
     }
     Ok(())
@@ -177,6 +176,35 @@ fn collect_prod_rs_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Res
 
 fn is_test_only_filename(name: &str) -> bool {
     name == "tests.rs" || name.ends_with("_tests.rs")
+}
+
+/// Returns `true` when `rel` has a skipped test filename (`tests.rs`, `*_tests.rs`) or traverses
+/// any directory skipped by `collect_prod_rs_files` (`tests/`, `benches/`, `target/`).
+fn is_skipped_filename_or_dir(rel: &str) -> bool {
+    let file_name = rel.rsplit('/').next().unwrap_or(rel);
+    is_test_only_filename(file_name) || rel.split('/').any(|seg| matches!(seg, "tests" | "benches" | "target"))
+}
+
+/// Single source of truth for whether a normalized repo-relative path is scanned by
+/// `collect_prod_rs_files`: must live under `ROOTS` (`src/` or `crates/`), carry an exact
+/// lowercase `.rs` extension, and avoid every skipped test/bench/target file or directory.
+fn is_scanned_prod_rs_rel_path(rel: &str) -> bool {
+    (rel.starts_with("src/") || rel.starts_with("crates/"))
+        && Path::new(rel).extension().and_then(|e| e.to_str()) == Some("rs")
+        && !is_skipped_filename_or_dir(rel)
+}
+
+/// Returns `true` when a resolved external-module relative path `rel` would NOT be scanned by
+/// `collect_prod_rs_files` (exact complement of [`is_scanned_prod_rs_rel_path`]).
+fn is_skipped_prod_rel_path(rel: &str) -> bool {
+    !is_scanned_prod_rs_rel_path(rel)
+}
+
+/// Returns `true` when `raw` is absolute or drive-prefixed on ANY host OS (Unix `/...`, Windows
+/// drive-rooted `\...`, UNC `\\...`, or Windows drive letter `C:...`), preventing Linux CI from
+/// mis-joining Windows-rooted `#[path = "..."]` attributes onto a relative `crates/...` base.
+fn is_cross_platform_abs_path(raw: &str) -> bool {
+    raw.starts_with('/') || raw.starts_with('\\') || raw.as_bytes().get(1) == Some(&b':')
 }
 
 /// Lexically normalizes `/` and `\` separators as well as `.` and `..` segments without touching the filesystem.
@@ -2645,6 +2673,9 @@ impl<'a> HygieneVisitor<'a> {
 
     fn external_mod_candidates(&self, mod_name: &str, explicit_path: Option<&str>) -> Option<Vec<PathBuf>> {
         if let Some(explicit) = explicit_path {
+            if is_cross_platform_abs_path(explicit) {
+                return Some(vec![PathBuf::from(format!("/{explicit}"))]);
+            }
             self.current_explicit_path_base().map(|base| vec![base.join(explicit)])
         } else {
             self.current_default_mod_dir()
@@ -2654,10 +2685,38 @@ impl<'a> HygieneVisitor<'a> {
 
     fn inline_mod_dir_for(&self, mod_name: Option<&str>, explicit_path: Option<&str>) -> Option<PathBuf> {
         if let Some(explicit) = explicit_path {
+            if is_cross_platform_abs_path(explicit) {
+                return Some(PathBuf::from(format!("/{explicit}")));
+            }
             self.current_explicit_path_base().map(|base| base.join(explicit))
         } else {
             let name = mod_name?;
             self.current_default_mod_dir().map(|base| base.join(name))
+        }
+    }
+
+    fn check_prod_mod_skipped_path(&mut self, line: usize, mod_name: &str, explicit_path: Option<&str>) {
+        if let Some(candidates) = self.external_mod_candidates(mod_name, explicit_path) {
+            if let Some(skipped) =
+                candidates.iter().map(|c| normalize_rel_path(c)).find(|c| is_skipped_prod_rel_path(c))
+            {
+                self.push_raw_violation(
+                    line,
+                    format!(
+                        "production module `mod {mod_name};` resolves to skipped path `{skipped}` without #[cfg(test)]"
+                    ),
+                );
+            }
+        } else {
+            // Inside a metavariable inline module (`mod $outer { mod ...; }`): `$outer`'s directory
+            // is statically unknown (e.g. `wrap!(tests)` would load `tests/sneaky.rs`), so any
+            // non-`#[cfg(test)]` external `mod` inside it must fail closed unconditionally.
+            self.push_raw_violation(
+                line,
+                format!(
+                    "production module `mod {mod_name};` inside metavariable inline module cannot be statically verified as a scanned production file without #[cfg(test)]"
+                ),
+            );
         }
     }
 
@@ -2675,6 +2734,9 @@ impl<'a> HygieneVisitor<'a> {
             let mut override_clauses = base_clauses.clone();
             override_clauses.extend(preds.iter().cloned().map(CfgClause::Direct));
             let win_prod = possible_on_win_prod(&override_clauses);
+            if win_prod {
+                self.check_prod_mod_skipped_path(*line, mod_name, Some(p));
+            }
             if (self.file_is_windows_only && win_prod)
                 || classify_cfg_group(&override_clauses, false) == CfgKind::WindowsOnly
             {
@@ -2700,6 +2762,9 @@ impl<'a> HygieneVisitor<'a> {
             default_clauses.push(CfgClause::Direct(CfgPred::Not(Box::new(CfgPred::All(preds.clone())))));
         }
         let default_win_prod = possible_on_win_prod(&default_clauses);
+        if default_win_prod {
+            self.check_prod_mod_skipped_path(fallback_line, mod_name, parsed.explicit_path.as_deref());
+        }
         if (self.file_is_windows_only && default_win_prod)
             || classify_cfg_group(&default_clauses, false) == CfgKind::WindowsOnly
         {
@@ -2734,6 +2799,9 @@ impl<'a> HygieneVisitor<'a> {
             let mut override_clauses = base_clauses.clone();
             override_clauses.extend(preds.iter().cloned().map(CfgClause::Direct));
             let win_prod = possible_on_win_prod(&override_clauses);
+            if win_prod {
+                self.check_prod_mod_skipped_path(*line, "$metavar", Some(p));
+            }
             if (self.file_is_windows_only && win_prod)
                 || classify_cfg_group(&override_clauses, false) == CfgKind::WindowsOnly
             {
@@ -2758,6 +2826,19 @@ impl<'a> HygieneVisitor<'a> {
             default_clauses.push(CfgClause::Direct(CfgPred::Not(Box::new(CfgPred::All(preds.clone())))));
         }
         let default_win_prod = possible_on_win_prod(&default_clauses);
+        if default_win_prod {
+            if let Some(explicit) = parsed.explicit_path.as_deref() {
+                self.check_prod_mod_skipped_path(fallback_line, "$metavar", Some(explicit));
+            } else {
+                // Bare `mod $m;` in production code (without `#[cfg(test)]`) could expand to a
+                // skipped test/bench/target module name and cannot be statically verified.
+                self.push_raw_violation(
+                    fallback_line,
+                    "production macro external `mod $...;` cannot be statically verified against skipped test/bench paths"
+                        .to_owned(),
+                );
+            }
+        }
         if (self.file_is_windows_only && default_win_prod)
             || classify_cfg_group(&default_clauses, false) == CfgKind::WindowsOnly
         {
@@ -3060,6 +3141,19 @@ impl<'a> HygieneVisitor<'a> {
 
                     let outer_saved = self.active_clauses.len();
                     self.active_clauses.extend(outer.clauses);
+                    // Fail closed if `#[path = ...]` / `#[cfg_attr(..., path = ...)]` appeared
+                    // before a non-module or macro-interleaved token sequence (e.g.
+                    // `#[path = "tests/x.rs"] $(#[$meta])* #[allow(...)] mod secret;`) so path
+                    // overrides can never be silently dropped on recursion.
+                    if (outer.explicit_path.is_some() || !outer.cfg_attr_paths.is_empty())
+                        && possible_on_win_prod(&self.active_clauses)
+                    {
+                        self.push_raw_violation(
+                            line,
+                            "#[path] / #[cfg_attr(..., path = ...)] separated from its `mod` by macro/attribute tokens cannot be statically verified without #[cfg(test)]"
+                                .to_string(),
+                        );
+                    }
                     // Recurse across the full `unit_slice` (strictly smaller since `cursor > i`)
                     // so top-level `#[cfg(...)]` after `$(#[$meta])*` or inside `<...>` generics is never dropped.
                     self.scan_token_slice_for_cfg_inner(unit_slice, in_generic_params);

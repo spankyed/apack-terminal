@@ -6,12 +6,12 @@
 
 use std::collections::BTreeSet;
 
-use apack_proto::MAX_COMMANDS;
 use apack_proto::codec::{Reader, WireError, Writer};
 use apack_proto::types::{
     BlobHash, CellPx, CommandRecord, CursorState, GridSize, ImagePlacement, MarksKey, PackedRow, PaletteOverrides,
     ViewModes,
 };
+use apack_proto::{MAX_COMMANDS, MAX_PALETTE_OVERRIDES};
 use miniz_oxide::deflate::compress_to_vec_zlib;
 use miniz_oxide::inflate::decompress_to_vec_zlib_with_limit;
 use sha2::{Digest, Sha256};
@@ -250,7 +250,7 @@ impl VisualKeyframe {
             active_alt_screen: _,
             cursor: _,
             modes: _,
-            palette: _,
+            palette,
             primary_rows,
             alt_rows,
             images,
@@ -261,6 +261,7 @@ impl VisualKeyframe {
             last_cwd,
             commands,
         } = self;
+        check_payload_limit(palette.palette.len(), MAX_PALETTE_OVERRIDES, "visual palette overrides")?;
         check_payload_limit(primary_rows.len(), MAX_VISUAL_PRIMARY_ROWS, "visual primary_rows")?;
         check_payload_limit(alt_rows.len(), MAX_VISUAL_ALT_ROWS, "visual alt_rows")?;
         check_payload_limit(images.len(), MAX_VISUAL_IMAGES, "visual images")?;
@@ -280,7 +281,7 @@ impl VisualKeyframe {
             active_alt_screen: _,
             cursor: _,
             modes: _,
-            palette: _,
+            palette,
             primary_rows,
             alt_rows,
             images,
@@ -292,6 +293,7 @@ impl VisualKeyframe {
             commands,
         } = self;
         let mut degraded = false;
+        degraded |= clamp_front(&mut palette.palette, MAX_PALETTE_OVERRIDES);
         degraded |= clamp_front(primary_rows, MAX_VISUAL_PRIMARY_ROWS);
         degraded |= clamp_front(alt_rows, MAX_VISUAL_ALT_ROWS);
         degraded |= clamp_front(images, MAX_VISUAL_IMAGES);
@@ -316,7 +318,7 @@ impl VisualKeyframe {
             active_alt_screen: _,
             cursor: _,
             modes: _,
-            palette: _,
+            palette,
             primary_rows,
             alt_rows,
             images,
@@ -327,7 +329,7 @@ impl VisualKeyframe {
             last_cwd,
             commands,
         } = self;
-        let mut total = 128usize;
+        let mut total = 128usize.saturating_add(palette.palette.len().saturating_mul(4));
         for row in primary_rows.iter().chain(alt_rows.iter()) {
             total = total
                 .saturating_add(row.text.len())
@@ -543,14 +545,14 @@ impl KeyframeV2 {
         }
         degraded = true;
 
-        // 2. Trim oldest history rows above the active viewport first.
+        // 2. Trim oldest off-screen primary history rows above the viewport before dropping the
+        //    lossless `EngineCheckpoint` (even when `active_alt_screen` is true, rows above
+        //    `vp_rows` in `primary_rows` are off-screen scrollback history).
         let vp_rows = usize::from(self.visual.size.rows.get());
-        if !self.visual.active_alt_screen {
-            while !fits && self.visual.primary_rows.len() > vp_rows {
-                let drop_n = (self.visual.primary_rows.len() - vp_rows).div_ceil(2);
-                self.visual.primary_rows.drain(..drop_n);
-                fits = self.fits_limits(max_uncompressed, max_compressed);
-            }
+        while !fits && self.visual.primary_rows.len() > vp_rows {
+            let drop_n = (self.visual.primary_rows.len() - vp_rows).div_ceil(2);
+            self.visual.primary_rows.drain(..drop_n);
+            fits = self.fits_limits(max_uncompressed, max_compressed);
         }
         // 3. Drop optional engine snapshot before sacrificing visible viewport rows.
         if !fits && self.engine.is_some() {
