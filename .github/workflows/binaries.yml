@@ -136,8 +136,12 @@ jobs:
         shell: bash
         run: |
           echo "GHOSTTY_VT_RS_SYS_OPTIMIZE=fast" >> "$GITHUB_ENV"
+          expected="aro-0.0.0-JSD1QtuBNwCASyBtNF3pqTl_W3oAJQGEVyFAtrBSE_Pa"
           hash=$(zig fetch https://deps.files.ghostty.org/aro-d0c8c4d9c55daa7ef6e40cf0f630a5b5e900989b.tar.gz | tr -d '\r')
-          test "$hash" = "aro-0.0.0-JSD1QtuBNwCASyBtNF3pqTl_W3oAJQGEVyFAtrBSE_Pa"
+          if [ "$hash" != "$expected" ]; then
+            echo "::error::unexpected Ghostty aro hash: got '$hash', expected '$expected'"
+            exit 1
+          fi
       # A completed CI run of `master` is the only event that saves a cache, in `master`'s scope (`workflow_run`
       # runs there); a dispatch of an older commit restores one and saves nothing
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -152,6 +156,9 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           zig=$(dirname "$(readlink -f "$(command -v zig)")")
+          # Always restore ownership of workspace & `.zig-cache` even if the container fails midway,
+          # so `mlugg/setup-zig` post-job cleanup never hits EACCES on root-owned files.
+          trap 'sudo chown -R "$(id -u):$(id -g)" .' EXIT
           # The image by digest and rustup by version and checksum, so the build environment changes only in a commit
           docker run --rm -v "$PWD:/w" -w /w -v "$zig:/opt/zig:ro" -e CARGO_TERM_COLOR -e GHOSTTY_VT_RS_SYS_OPTIMIZE -e ZIG_GLOBAL_CACHE_DIR=/w/.zig-cache \
             quay.io/pypa/manylinux_2_28_x86_64:2026.11.27-1@sha256:138aa47510791068def4919c447e639cbcf5b40ccd70950015782bfda3f0503f bash -euc '
@@ -168,7 +175,6 @@ jobs:
             cargo build --release --locked --bin apack-terminal
             target/release/apack-terminal 2>&1 | grep usage
           '
-          sudo chown -R "$(id -u):$(id -g)" .
       # The newest glibc symbol version the Linux binary needs, held to the floor stated above. A symbol left with no
       # version at all is one the C library it was linked against doesn't have, which a binary built against newer
       # headers than its library leaves (`__isoc23_strtol`)

@@ -386,4 +386,113 @@ describe('search: resync when pushes may have been missed', () => {
     source.pushSearchDelta({ epoch: 1, fromLine: 0, toLine: 1, added: [span(0, 4, 7)], truncated: false })
     expect(view.found.total).toBe(0)
   })
+
+  it('orders wire teardown before onFound callbacks and drops unsolicited syncing snapshots (PR #150 H6/M6)', async () => {
+    const source = new FakeSource()
+    const calls: string[] = []
+    let triggerReentrant = false
+    let reentrantPromise: Promise<number> | null = null
+    let viewRef!: ReturnType<typeof mountedView>['view']
+    const { view } = mountedView(
+      {
+        onFound: (found) => {
+          if (triggerReentrant && found.total === 0) {
+            triggerReentrant = false
+            reentrantPromise = viewRef.find('bar')
+          }
+        },
+      },
+      source,
+    )
+    viewRef = view
+    source.send(frame({ seq: 1, epoch: 1, rows: [row(0, 'foo bar')] }))
+
+    source.setSearch = (query) => {
+      calls.push(query)
+      if (query.length > 4096) return Promise.reject(new Error('too long'))
+      if (query === 'foo') return Promise.resolve({ epoch: 1, matches: [span(0, 0, 3)], truncated: false })
+      if (query === 'bar') return Promise.resolve({ epoch: 1, matches: [span(0, 4, 7)], truncated: false })
+      return Promise.resolve({ epoch: 1, matches: [], truncated: false })
+    }
+
+    await view.find('foo')
+    expect(view.found.total).toBe(1)
+
+    // H6: Re-entrant `find('bar')` from `onFound` during rejected-search teardown must serialize
+    // AFTER `setSearch('', false)` on the wire (never clobbered by a trailing `''`).
+    calls.length = 0
+    triggerReentrant = true
+    await view.find('x'.repeat(5000))
+    await reentrantPromise
+    expect(calls).toEqual(['x'.repeat(5000), '', 'bar'])
+    expect(view.found.total).toBe(1)
+
+    // M6: Unsolicited `SearchMatches` push during `'syncing'` (without `isReply: true`) must be
+    // dropped and must NOT disarm `applyDelta`'s syncing guard.
+    let resolveBaz!: (snap: import('../src/source.ts').SearchSnapshot) => void
+    source.setSearch = () =>
+      new Promise((resolve) => {
+        resolveBaz = resolve
+      })
+    const pBaz = view.find('baz')
+    source.pushSearchMatches({ epoch: 1, matches: [span(0, 0, 3)], truncated: false })
+    source.pushSearchDelta({ epoch: 1, fromLine: 0, toLine: 1, added: [span(0, 0, 3)], truncated: false })
+    expect(view.found.total).toBe(1) // untouched while syncing
+    resolveBaz({ epoch: 1, matches: [span(0, 4, 7)], truncated: false })
+    await pBaz
+    expect(view.found.total).toBe(1)
+  })
+
+  it('supersedes pre-snapshot epoch/evicted commands via wire-ordered onCommandsSnapshot (PR #150 H5/M4)', async () => {
+    const source = new FakeSource()
+    let sinkRef: import('../src/source.ts').SourceSink | null = null
+    const origSub = source.subscribe.bind(source)
+    source.subscribe = (sink, opts) => {
+      sinkRef = sink
+      return origSub(sink, opts)
+    }
+
+    const mkCmd = (
+      id: number,
+      lines: [number | null, number | null, number | null],
+    ): import('../src/source.ts').CommandRecord => ({
+      id,
+      promptLine: lines[0],
+      outputLine: lines[1],
+      endLine: lines[2],
+      command: `cmd-${id}`,
+      cwd: null,
+      outcome: { kind: 'exited', code: 0 },
+      startedMs: id,
+      finishedMs: id + 1,
+    })
+
+    let resolveCmds!: (cmds: readonly import('../src/source.ts').CommandRecord[]) => void
+    source.commands = () =>
+      new Promise((resolve) => {
+        resolveCmds = resolve
+      })
+
+    const { view } = mountedView({}, source)
+    // Epoch 2 frame triggers fetchCommands(). Delayed pre-epoch CommandFinished(5) and evicted
+    // burst CommandFinished(257) arrive BEFORE the same-lane FIFO CommandsReply.
+    source.send(frame({ seq: 1, epoch: 2, rows: [row(0, '$ ')] }))
+    source.pushEvent({ kind: 'commandFinished', record: mkCmd(5, [10, 11, 20]) })
+    source.pushEvent({ kind: 'commandFinished', record: mkCmd(257, [1, 1, 2]) })
+
+    // Wire-ordered CommandsReply arrives synchronously on the sink, followed in the same read by
+    // post-snapshot command 514.
+    const snapshot = [mkCmd(5, [null, null, null]), mkCmd(258, [0, 0, 0])]
+    sinkRef?.onCommandsSnapshot?.(snapshot)
+    source.pushEvent({ kind: 'commandStarted', record: { ...mkCmd(514, [0, null, null]), outcome: { kind: 'running' }, finishedMs: null } })
+    resolveCmds(snapshot)
+    await settled()
+
+    // Authoritative epoch-2 null lines preserved, evicted 257 gone, post-snapshot 514 kept!
+    expect(view.commands.map((c) => [c.id, c.promptLine])).toEqual([
+      [5, null],
+      [258, 0],
+      [514, 0],
+    ])
+  })
 })

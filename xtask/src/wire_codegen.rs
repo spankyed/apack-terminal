@@ -212,8 +212,8 @@ fn emit_simple_enum(out: &mut String, e: &SimpleEnum) {
     let vis = if e.emit_codec { "export " } else { "" };
     writeln!(
         out,
-        "{vis}function encode{}(w: WireWriter, value: {}): void {{\n  w.{rw}({}_TO_TAG[value])\n}}",
-        e.name, e.name, e.const_prefix
+        "{vis}function encode{}(w: WireWriter, value: {}): void {{\n  w.{rw}(expectEnumTag({}_TO_TAG, value, '{}'))\n}}",
+        e.name, e.name, e.const_prefix, e.name
     )
     .unwrap();
     writeln!(
@@ -293,11 +293,30 @@ impl FieldCodec {
                 )
                 .unwrap();
             }
-            Self::BytesCopyBounded(max_expr, label)
-            | Self::VecBounded { max_expr, label, .. }
+            Self::StrBounded(_, label) => {
+                writeln!(
+                    out,
+                    "{indent}if (typeof {expr} !== 'string') throw new WireError('InvalidValue', '{label} must be a string')"
+                )
+                .unwrap();
+            }
+            Self::BytesCopyBounded(max_expr, label) => {
+                writeln!(
+                    out,
+                    "{indent}if (!isUint8Array({expr})) throw new WireError('InvalidValue', '{label} must be a Uint8Array')"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "{indent}if ({expr}.length > {max_expr}) throw new WireError('LimitExceeded', 'wire limit exceeded: {label}')"
+                )
+                .unwrap();
+            }
+            Self::VecBounded { max_expr, label, .. }
             | Self::EnvPairs { max_expr, label }
             | Self::PaletteEntries { max_expr, label }
             | Self::PackedRows { max_expr, label } => {
+                writeln!(out, "{indent}expectArray({expr}, '{label}')").unwrap();
                 writeln!(
                     out,
                     "{indent}if ({expr}.length > {max_expr}) throw new WireError('LimitExceeded', 'wire limit exceeded: {label}')"
@@ -307,9 +326,15 @@ impl FieldCodec {
             Self::FixedBytes { len_expr, len_val, label } => {
                 writeln!(
                     out,
-                    "{indent}if ({expr}.length !== {len_expr}) throw new WireError('InvalidValue', '{label} must be {len_val} bytes')"
+                    "{indent}if (!isUint8Array({expr}) || {expr}.length !== {len_expr}) throw new WireError('InvalidValue', '{label} must be {len_val} bytes')"
                 )
                 .unwrap();
+            }
+            Self::Tuple2VarU32 | Self::Tuple2U16 => {
+                writeln!(out, "{indent}expectTuple({expr}, 2, 'tuple')").unwrap();
+            }
+            Self::Tuple4VarU32 => {
+                writeln!(out, "{indent}expectTuple({expr}, 4, 'tuple')").unwrap();
             }
             Self::Opt(inner) => {
                 let mut inner_check = String::new();
@@ -317,7 +342,7 @@ impl FieldCodec {
                 if !inner_check.is_empty() {
                     let joined =
                         inner_check.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("; ");
-                    writeln!(out, "{indent}if ({expr} !== null) {{ {joined} }}").unwrap();
+                    writeln!(out, "{indent}if ({expr} !== null && {expr} !== undefined) {{ {joined} }}").unwrap();
                 }
             }
             _ => {}
@@ -361,12 +386,16 @@ impl FieldCodec {
                 }
             },
             Self::EnvPairs { .. } => {
-                writeln!(out, "{indent}{w}.slice({expr}, (wr, [k, val]) => {{ wr.str(k); wr.str(val) }})").unwrap();
+                writeln!(
+                    out,
+                    "{indent}{w}.slice({expr}, (wr, pair) => {{ expectTuple(pair, 2, 'env pair'); wr.str(pair[0]); wr.str(pair[1]) }})"
+                )
+                .unwrap();
             }
             Self::PaletteEntries { .. } => {
                 writeln!(
                     out,
-                    "{indent}{w}.slice({expr}, (wr, entry) => {{ wr.u8(entry.index); encodeRgb24(wr, entry.rgb) }})"
+                    "{indent}{w}.slice({expr}, (wr, entry) => {{ expectObject(entry, 'palette entry'); wr.u8(entry.index); encodeRgb24(wr, entry.rgb) }})"
                 )
                 .unwrap();
             }
@@ -518,6 +547,7 @@ fn emit_struct_schema(out: &mut String, s: &StructSchema) {
     let vis = if s.exported_codec { "export " } else { "" };
     writeln!(out, "{vis}function encode{}(w: WireWriter, v: {}): void {{", s.name, s.name).unwrap();
     writeln!(out, "  w.atomic((w) => {{").unwrap();
+    writeln!(out, "    expectObject(v, '{}')", s.name).unwrap();
     for field in &s.fields {
         field.codec.emit_pre_check(&format!("v.{}", field.name), "    ", out);
         if let Some(check) = field.before_encode {
@@ -1051,7 +1081,7 @@ export type Rgb24 = number
 
 export function encodeRgb24(w: WireWriter, rgb: Rgb24): void {
   if (!Number.isInteger(rgb) || rgb < 0 || rgb > 0xff_ffff) {
-    throw new WireError('InvalidValue', `rgb24 out of range: ${rgb}`)
+    throw new WireError('InvalidValue', `rgb24 out of range: ${safeDescribe(rgb)}`)
   }
   w.u8((rgb >>> 16) & 0xff)
   w.u8((rgb >>> 8) & 0xff)
@@ -1122,7 +1152,9 @@ export function decodeSubFlags(r: WireReader): number {
 
 const HEX_MARKS_KEY = new RegExp(`^[0-9a-f]{${MARKS_KEY_LEN}}$`)
 export function encodeMarksKey(w: WireWriter, key: string): void {
-  if (!HEX_MARKS_KEY.test(key)) throw new WireError('InvalidValue', 'marks key must be 32 lowercase hex chars')
+  if (typeof key !== 'string' || !HEX_MARKS_KEY.test(key)) {
+    throw new WireError('InvalidValue', 'marks key must be 32 lowercase hex chars')
+  }
   w.raw(encodeUtf8(key))
 }
 export function decodeMarksKey(r: WireReader): string {
@@ -1137,7 +1169,9 @@ export function decodeMarksKey(r: WireReader): string {
 }
 
 export function encodeBlobHash(w: WireWriter, hash: Uint8Array): void {
-  if (hash.length !== BLOB_HASH_LEN) throw new WireError('InvalidValue', 'blob hash must be 32 bytes')
+  if (!isUint8Array(hash) || hash.length !== BLOB_HASH_LEN) {
+    throw new WireError('InvalidValue', 'blob hash must be 32 bytes')
+  }
   w.raw(hash)
 }
 export function decodeBlobHash(r: WireReader): Uint8Array {
@@ -1168,6 +1202,10 @@ fn emit_bitpacked_structs(out: &mut String) {
 
 export function encodeCursorState(w: WireWriter, state: CursorState): void {
   w.atomic((w) => {
+    expectObject(state, 'CursorState')
+    if (typeof state.blinking !== 'boolean' || typeof state.hidden !== 'boolean') {
+      throw new WireError('InvalidValue', 'CursorState flags must be booleans')
+    }
     w.u16(state.col)
     w.u16(state.row)
     encodeCursorShape(w, state.shape)
@@ -1191,6 +1229,15 @@ export interface ViewModes {
 }
 
 export function encodeViewModes(w: WireWriter, m: ViewModes): void {
+  expectObject(m, 'ViewModes')
+  if (
+    typeof m.altScreen !== 'boolean' ||
+    typeof m.mouse !== 'boolean' ||
+    typeof m.reverseVideo !== 'boolean' ||
+    typeof m.bracketedPaste !== 'boolean'
+  ) {
+    throw new WireError('InvalidValue', 'ViewModes fields must be booleans')
+  }
   w.u8((m.altScreen ? 1 : 0) | (m.mouse ? 2 : 0) | (m.reverseVideo ? 4 : 0) | (m.bracketedPaste ? 8 : 0))
 }
 export function decodeViewModes(r: WireReader): ViewModes {
@@ -1277,6 +1324,7 @@ function buildUtf16ToUtf8Map(text: string): Int32Array {
 
 export function encodePackedRow(w: WireWriter, row: PackedRow): void {
   w.atomic((w) => {
+    expectObject(row, 'PackedRow')
     if (!Number.isInteger(row.flags) || row.flags < 0 || row.flags > RowFlag.ALL_MASK) {
       throw new WireError('InvalidValue', 'unknown PackedRow flag bits')
     }
@@ -1323,6 +1371,9 @@ export function encodePackedRow(w: WireWriter, row: PackedRow): void {
       if (totalLinkBytes > MAX_PACKED_ROW_LINK_BYTES) {
         throw new WireError('LimitExceeded', 'wire limit exceeded: packed row links')
       }
+    }
+    if (row.pieces !== undefined && !Array.isArray(row.pieces)) {
+      throw new WireError('InvalidValue', 'PackedRow.pieces must be an array')
     }
     const pieces = row.pieces ?? []
     if (pieces.length > MAX_PACKED_PIECES) {
@@ -1414,9 +1465,15 @@ export function decodePackedRow(r: WireReader): PackedRow {
 
 export function encodePackedRows(w: WireWriter, rows: readonly PackedRow[]): void {
   w.atomic((w) => {
+    expectArray(rows, 'PackedRow[]')
     let totalLinks = 0
     for (let i = 0; i < rows.length; i += 1) {
-      totalLinks += rows[i]!.links.length
+      const row = rows[i]
+      expectObject(row, 'PackedRow')
+      if (!Array.isArray(row.links)) {
+        throw new WireError('InvalidValue', 'PackedRow.links must be an array')
+      }
+      totalLinks += row.links.length
       if (totalLinks > MAX_TOTAL_PACKED_LINKS) {
         throw new WireError('LimitExceeded', 'wire limit exceeded: total packed links')
       }
@@ -1848,7 +1905,13 @@ import {
   assertUnreachable,
   decodeUtf8Strict,
   encodeUtf8,
+  expectArray,
+  expectEnumTag,
+  expectObject,
+  expectTuple,
   isUint32Array,
+  isUint8Array,
+  safeDescribe,
   type WireReader,
   type WireWriter,
 } from './codec.ts'
@@ -1884,11 +1947,12 @@ import {
 
     writeln!(
         out,
-        "export const RowFlag = {{\n  WRAPPED: {:#04x},\n  PROMPT: {:#04x},\n  HAS_BLINK: {:#04x},\n  HAS_PLACEHOLDER: {:#04x},\n  ALL_MASK: {:#04x},\n}} as const\n",
+        "export const RowFlag = {{\n  WRAPPED: {:#04x},\n  PROMPT: {:#04x},\n  HAS_BLINK: {:#04x},\n  HAS_PLACEHOLDER: {:#04x},\n  WRAP_SPACER: {:#04x},\n  ALL_MASK: {:#04x},\n}} as const\n",
         PackedRow::FLAG_WRAPPED,
         PackedRow::FLAG_PROMPT,
         PackedRow::FLAG_HAS_BLINK,
         PackedRow::FLAG_HAS_PLACEHOLDER,
+        PackedRow::FLAG_WRAP_SPACER,
         PackedRow::ALL_FLAGS_MASK,
     )
     .unwrap();
@@ -2803,7 +2867,11 @@ fn render_messages_ts() -> String {
         writeln!(out, "  {c},").unwrap();
     }
     writeln!(out, "}} from './constants.ts'").unwrap();
-    writeln!(out, "import {{ WireError, WireReader, WireWriter, assertUnreachable }} from './codec.ts'").unwrap();
+    writeln!(
+        out,
+        "import {{ WireError, WireReader, WireWriter, assertUnreachable, expectArray, expectObject, expectTuple, isUint8Array }} from './codec.ts'"
+    )
+    .unwrap();
     writeln!(out, "import {{ encodeFrame }} from './frame.ts'").unwrap();
 
     // Imports from `./types.ts`.

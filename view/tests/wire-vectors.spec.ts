@@ -1,3 +1,4 @@
+import vm from 'node:vm'
 import { describe, expect, it } from 'vitest'
 import goldenRaw from '../../node/wire-vectors-v2.json'
 import {
@@ -12,11 +13,14 @@ import {
   decodeBrokerMsg,
   decodeClientMsg,
   decodePackedRow,
+  decodeUtf8Strict,
   encodeBrokerFrame,
   encodeClientFrame,
   encodeFin,
+  encodeFrame,
   encodeHeader,
   encodePackedRow,
+  encodeUtf8,
   verifyServerProof,
 } from '../src/index.ts'
 import {
@@ -36,16 +40,20 @@ import {
   decodeMarksKey,
   decodeSubFlags,
   encodeCellSpan,
+  encodeCommandOutcome,
   encodeGridSize,
   encodeImagePiece,
   encodeImagePlacement,
   encodeKeyInput,
   encodeLeaseKind,
+  encodeMarksKey,
   encodePointerInput,
   encodeRgb24,
+  encodeSignalKind,
   encodeSignalScope,
   encodeStatusRecord,
   encodeSubFlags,
+  encodeViewModes,
   encodeWaitCondition,
   isValidPackedColor,
 } from '../src/wire/types.ts'
@@ -1175,5 +1183,99 @@ describe('v2 golden wire vectors (Rust <-> TypeScript parity)', () => {
     } finally {
       FIN_FRAME[0] = savedFin0
     }
+
+    // PR #150 H1: Intrinsic TypedArray brand check rejects Symbol.toStringTag spoofing,
+    // Object.create fakes, and detached ArrayBuffers, while accepting cross-realm vm & Node Buffer.
+    const spoofedDv = Object.defineProperty(new DataView(new ArrayBuffer(8)), Symbol.toStringTag, {
+      value: 'Uint8Array',
+    })
+    const wKeep = new WireWriter()
+    wKeep.u8(0xaa)
+    expectWireErr(() => wKeep.raw(spoofedDv as unknown as Uint8Array), 'InvalidValue')
+    expect(wKeep.toBytes()).toEqual(new Uint8Array([0xaa]))
+    expectWireErr(() => wKeep.raw(Object.create(Uint8Array.prototype) as Uint8Array), 'InvalidValue')
+    const spoofedF32 = Object.defineProperty(new Float32Array([65536.5, 0.5, 0.5, 0]), Symbol.toStringTag, {
+      value: 'Uint32Array',
+    })
+    expectWireErr(
+      () =>
+        encodePackedRow(new WireWriter(), {
+          line: 1,
+          flags: 0,
+          text: 'a',
+          runs: spoofedF32 as unknown as Uint32Array,
+          styles: new Uint32Array(0),
+          links: [],
+        }),
+      'InvalidValue',
+    )
+    const ab = new ArrayBuffer(4)
+    const detached = new Uint8Array(ab)
+    ab.transfer()
+    expectWireErr(() => wKeep.bytes(detached), 'InvalidValue')
+    expect(wKeep.toBytes()).toEqual(new Uint8Array([0xaa])) // atomic: no leaked varint 0x00!
+    // Cross-realm Uint8Array/Uint32Array & Node Buffer remain accepted:
+    const crossU8 = vm.runInNewContext('new Uint8Array([1, 2, 3])') as Uint8Array
+    const crossU32 = vm.runInNewContext('new Uint32Array(0)') as Uint32Array
+    const wCross = new WireWriter()
+    wCross.bytes(crossU8)
+    wCross.bytes(Buffer.from([4, 5]))
+    encodePackedRow(wCross, { line: 1, flags: 0, text: '', runs: crossU32, styles: crossU32, links: [] })
+    expect(wCross.length).toBeGreaterThan(0)
+
+    // PR #150 H2: assertUnreachable & WireError formatting never throw TypeError on null-proto/Symbol/throwing toString.
+    expectWireErr(() => encodeClientPayload(Object.create(null) as never), 'InvalidTag')
+    expectWireErr(() => encodeClientPayload({ kind: Object.create(null) } as never), 'InvalidTag')
+    expectWireErr(
+      () =>
+        encodeClientPayload({
+          kind: {
+            toString() {
+              throw new Error('boom')
+            },
+          },
+        } as never),
+      'InvalidTag',
+    )
+    expectWireErr(() => encodeCommandOutcome(new WireWriter(), Object.create(null) as never), 'InvalidTag')
+    expectWireErr(() => encodeWaitCondition(new WireWriter(), { kind: Symbol('x') } as never), 'InvalidTag')
+    expectWireErr(() => new WireWriter().u8(Symbol('x') as unknown as number), 'InvalidValue')
+    expectWireErr(() => encodeRgb24(new WireWriter(), Symbol('x') as unknown as number), 'InvalidValue')
+
+    // PR #150 H3: encodePackedRows & encodePackedRow fail closed on bad rows/links/pieces.
+    expectWireErr(
+      () =>
+        encodePackedRows(new WireWriter(), [
+          { line: 1, flags: 0, text: 'hi', runs: new Uint32Array(0), styles: new Uint32Array(0), links: null as never },
+        ]),
+      'InvalidValue',
+    )
+    expectWireErr(
+      () =>
+        encodePackedRow(new WireWriter(), {
+          line: 1,
+          flags: 0,
+          text: 'hi',
+          runs: new Uint32Array(0),
+          styles: new Uint32Array(0),
+          links: [],
+          pieces: '' as never,
+        }),
+      'InvalidValue',
+    )
+
+    // PR #150 H4 & L3: strict bool, encodeFrame, slice, struct/enum/marksKey/decodeUtf8Strict validation.
+    expectWireErr(() => new WireWriter().bool('false' as unknown as boolean), 'InvalidValue')
+    expectWireErr(() => encodeFrame(0, MsgType.TEXT, 1, 'hello' as unknown as Uint8Array), 'InvalidValue')
+    expectWireErr(() => new WireWriter().slice('abc' as unknown as string[], (wr, s) => wr.str(s)), 'InvalidValue')
+    expectWireErr(() => encodeViewModes(new WireWriter(), 42 as never), 'InvalidValue')
+    expectWireErr(() => encodeGridSize(new WireWriter(), null as never), 'InvalidValue')
+    expectWireErr(() => encodeSignalKind(new WireWriter(), 'toString' as never), 'InvalidTag')
+    expectWireErr(() => encodeSignalKind(new WireWriter(), Object.create(null) as never), 'InvalidTag')
+    expectWireErr(() => encodeMarksKey(new WireWriter(), Symbol('k') as never), 'InvalidValue')
+    expectWireErr(() => encodeClientPayload({ kind: 'hello', protocolVersion: 2, clientNonce: undefined as never, clientName: 'x' }), 'InvalidValue')
+    expectWireErr(() => encodeUtf8(undefined as unknown as string), 'InvalidValue')
+    expectWireErr(() => decodeUtf8Strict(undefined as unknown as Uint8Array), 'InvalidValue')
+    expectWireErr(() => decodeUtf8Strict('abc' as unknown as Uint8Array), 'InvalidValue')
   })
 })

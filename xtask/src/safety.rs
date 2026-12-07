@@ -4946,10 +4946,7 @@ mod tests {
         for (rel_path, src) in [
             ("tests/fuzz_corpus.rs", "#[path = \"../fuzz/src/harnesses.rs\"]\nmod harnesses;\n"),
             ("crates/apack-broker/tests/wire_vectors_v2.rs", "#[path = \"wire_vectors_v2/value.rs\"]\nmod value;\n"),
-            (
-                "src/lib.rs",
-                "#[cfg_attr(unix, path = \"unix_impl.rs\")]\nmod platform;\n#[my_crate::path = \"not_builtin.inc\"]\nstruct S;\n",
-            ),
+            ("src/lib.rs", "#[cfg_attr(unix, path = \"unix_impl.rs\")]\nmod platform;\nstruct S;\n"),
         ] {
             let (count, missing) = check_file_source_at(src, Path::new(rel_path)).expect("parse valid path test");
             assert_eq!((count, missing), (0, Vec::new()), "valid #[path] in {rel_path} must pass: {src}");

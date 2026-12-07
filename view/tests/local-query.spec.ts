@@ -199,18 +199,18 @@ describe('0 ms local selection & text queries over cached RowStore', () => {
     expect(localLineAt(store, 2)).toEqual({ start: { line: 2, col: 0 }, end: { line: 2, col: 9 } })
   })
 
-  it('excludes trailing wide-char SPACER_HEAD even when preceded by omitted blank cells (Audit-16)', () => {
+  it('excludes trailing wide-char SPACER_HEAD even when preceded by omitted blank cells or styled (Audit-16)', () => {
     const store = new RowStore()
     store.apply(
       frame({
         firstActiveLine: 0,
         scrollbackLines: 0,
-        size: { cols: 10, rows: 2 },
+        size: { cols: 10, rows: 4 },
         rows: [
           // 7 chars at cols 0..6, 2 omitted default blank cells at cols 7..8, SPACER_HEAD at col 9, WRAPPED
           packRow({
             line: 0,
-            flags: RowFlag.WRAPPED,
+            flags: RowFlag.WRAPPED | RowFlag.WRAP_SPACER,
             runs: [{ colStart: 0, colLen: 7, text: 'abcdefg', flags: 0 }],
           }),
           // Wide CJK glyph at col 0..1 on the continuation row
@@ -219,11 +219,34 @@ describe('0 ms local selection & text queries over cached RowStore', () => {
             flags: 0,
             runs: [{ colStart: 0, colLen: 2, text: '界', flags: RunFlag.PER_CELL }],
           }),
+          // Styled SPACER_HEAD (non-default bg): `rows.rs` emits an explicit `' '` at col 9 for painting
+          // alongside `RowFlag.WRAP_SPACER`; localTextOf and localWordAt must still omit col 9!
+          packRow({
+            line: 2,
+            flags: RowFlag.WRAPPED | RowFlag.WRAP_SPACER,
+            runs: [
+              { colStart: 0, colLen: 9, text: 'abcdefghi', styleIdx: 1, flags: 0 },
+              { colStart: 9, colLen: 1, text: ' ', styleIdx: 1, flags: 0 },
+            ],
+            styles: [{}, { bg: 5 }],
+          }),
+          packRow({
+            line: 3,
+            flags: 0,
+            runs: [{ colStart: 0, colLen: 2, text: '界', styleIdx: 1, flags: RunFlag.PER_CELL }],
+            styles: [{}, { bg: 5 }],
+          }),
         ],
       }),
     )
 
     // Exactly 2 spaces for cols 7..8, NOT 3 spaces (col 9 is SPACER_HEAD).
     expect(localTextOf(store, { start: { line: 0, col: 0 }, end: { line: 1, col: 1 } })).toBe('abcdefg  界')
+    // Styled SPACER_HEAD at col 9 must NOT inject a spurious space or split the wrapped word!
+    expect(localTextOf(store, { start: { line: 2, col: 0 }, end: { line: 3, col: 1 } })).toBe('abcdefghi界')
+    expect(localWordAt(store, { line: 2, col: 4 }, ' ()[]{}')).toEqual({
+      start: { line: 2, col: 0 },
+      end: { line: 3, col: 1 },
+    })
   })
 })

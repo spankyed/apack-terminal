@@ -597,6 +597,9 @@ impl GhosttyEngine {
         let mut in_wrapped_line = false;
         let mut cur_line = start_line;
         while cur_line <= end_line {
+            if out.len() == max_bytes {
+                break;
+            }
             let base_end = cur_line.saturating_add(step.saturating_sub(1)).min(end_line);
             // Never mix earlier unwrapped lines with a mid-wrap cut in the same formatter batch,
             // because `FormatterOption::TRIM = false` applies to every line in the batch.

@@ -21,7 +21,9 @@ use syn::ext::IdentExt;
 use syn::parse::Parser;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
-use syn::{Attribute, Expr, ForeignItem, ImplItem, Item, MetaList, Pat, Stmt, TraitItem, Type, UseTree};
+use syn::{
+    Attribute, Expr, ForeignItem, ImplItem, Item, Meta, MetaList, Pat, Stmt, TraitItem, Type, TypeParamBound, UseTree,
+};
 
 /// A single closed-policy violation with 1-based line number and human-readable reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,6 +85,69 @@ pub const ALLOWED_MACROS: &[&str] = &[
     "write",
     "writeln",
 ];
+
+/// Built-in / lint / workspace attributes permitted in checked code (blocks arbitrary proc-macro
+/// attributes that could expand to `unsafe` or unhygienic `#[cfg]` out of sight of static gates).
+pub const ALLOWED_ATTRS: &[&str] = &[
+    "allow",
+    "automatically_derived",
+    "cfg",
+    "cfg_attr",
+    "cold",
+    "default",
+    "deny",
+    "deprecated",
+    "derive",
+    "doc",
+    "expect",
+    "forbid",
+    "ignore",
+    "inline",
+    "link",
+    "link_name",
+    "must_use",
+    "no_implicit_prelude",
+    "no_main",
+    "no_std",
+    "non_exhaustive",
+    "path",
+    "repr",
+    "serde",
+    "should_panic",
+    "test",
+    "track_caller",
+    "unsafe",
+    "warn",
+];
+
+/// Fixed-semantics standard / serde derive traits permitted inside `#[derive(...)]`.
+pub const ALLOWED_DERIVES: &[&str] =
+    &["Clone", "Copy", "Debug", "Default", "Deserialize", "Eq", "Hash", "Ord", "PartialEq", "PartialOrd", "Serialize"];
+
+pub fn is_allowed_attr_segs(segs: &[String]) -> bool {
+    match segs {
+        [leaf] => ALLOWED_ATTRS.contains(&leaf.as_str()),
+        [root, leaf] if matches!(root.as_str(), "core" | "std") => ALLOWED_ATTRS.contains(&leaf.as_str()),
+        [root, _] if matches!(root.as_str(), "clippy" | "rustfmt") => true,
+        [root, mid, ver, leaf]
+            if matches!(root.as_str(), "core" | "std")
+                && mid == "prelude"
+                && matches!(ver.as_str(), "v1" | "rust_2015" | "rust_2018" | "rust_2021" | "rust_2024") =>
+        {
+            ALLOWED_ATTRS.contains(&leaf.as_str())
+        }
+        _ => false,
+    }
+}
+
+pub fn is_allowed_derive_segs(segs: &[String]) -> bool {
+    match segs {
+        [leaf] => ALLOWED_DERIVES.contains(&leaf.as_str()),
+        [root, leaf] if matches!(root.as_str(), "core" | "std" | "serde") => ALLOWED_DERIVES.contains(&leaf.as_str()),
+        [root, _mid, leaf] if matches!(root.as_str(), "core" | "std") => ALLOWED_DERIVES.contains(&leaf.as_str()),
+        _ => false,
+    }
+}
 
 /// Returns `id` without any `r#` raw-identifier prefix.
 pub fn ident_unraw_str(id: &syn::Ident) -> String {
@@ -236,22 +301,31 @@ fn collect_shadowed_roots(file: &syn::File, policy: GatePolicy) -> std::collecti
 }
 
 /// Returns `true` if `attrs` contain an unambiguous built-in `#[cfg(test)]` / `#![cfg(test)]`
-/// (single-segment `cfg` only — `#[core::cfg(test)]` is not a built-in `cfg` attribute in `rustc`).
+/// (single-segment `cfg` only — `#[core::cfg(test)]` is not a built-in `cfg` attribute in `rustc`),
+/// with no unallowlisted or `cfg_attr` attribute preceding it in expansion order.
 fn has_pure_cfg_test_attr(attrs: &[Attribute], inner_only: bool) -> bool {
-    attrs.iter().any(|attr| {
+    for attr in attrs {
         let is_inner = matches!(attr.style, syn::AttrStyle::Inner(_));
-        if is_inner != inner_only || attr.path().leading_colon.is_some() {
-            return false;
+        if is_inner != inner_only {
+            continue;
         }
         let segs: Vec<String> = attr.path().segments.iter().map(|s| ident_unraw_str(&s.ident)).collect();
-        if !matches!(segs.as_slice(), [s] if s == "cfg") {
+        if attr.path().leading_colon.is_none()
+            && matches!(segs.as_slice(), [s] if s == "cfg")
+            && let syn::Meta::List(list) = &attr.meta
+            && meta_tokens_are_pure_test(list.tokens.clone())
+        {
+            return true;
+        }
+        // Outer attributes expand top-to-bottom in `rustc`: a proc-macro attribute (or `cfg_attr`
+        // that could expand to one) placed *before* `#[cfg(test)]` runs even in non-test builds.
+        let is_cfg_attr = matches!(segs.as_slice(), [s] if s == "cfg_attr")
+            || matches!(segs.as_slice(), [r, s] if matches!(r.as_str(), "core" | "std") && s == "cfg_attr");
+        if is_cfg_attr || !is_allowed_attr_segs(&segs) {
             return false;
         }
-        let syn::Meta::List(list) = &attr.meta else {
-            return false;
-        };
-        meta_tokens_are_pure_test(list.tokens.clone())
-    })
+    }
+    false
 }
 
 fn meta_tokens_are_pure_test(tokens: TokenStream) -> bool {
@@ -323,7 +397,12 @@ impl ClosedPolicyVisitor {
             self.push(line, format!("macro `{name}!` is not in the closed allowlist (cannot be statically verified)"));
             return;
         }
-        self.scan_allowed_macro_tokens(mac.tokens.clone());
+        // `stringify!` produces a `&'static str` literal and never expands tokens into Rust code.
+        let is_stringify = matches!(segs.as_slice(), [leaf] if leaf == "stringify")
+            || matches!(segs.as_slice(), [root, leaf] if matches!(root.as_str(), "core" | "std") && leaf == "stringify");
+        if !is_stringify {
+            self.scan_allowed_macro_tokens(mac.tokens.clone());
+        }
     }
 
     /// Scans the token stream inside an allowlisted macro invocation (`vec!`, `matches!`,
@@ -540,26 +619,93 @@ impl ClosedPolicyVisitor {
         }
     }
 
+    fn check_attr_meta(&mut self, meta: &Meta, fallback_line: usize) {
+        let path = meta.path();
+        let line = if path.span().start().line > 0 { path.span().start().line } else { fallback_line };
+        let segs: Vec<String> = path.segments.iter().map(|s| ident_unraw_str(&s.ident)).collect();
+        let is_macro_use = matches!(segs.as_slice(), [s] if s == "macro_use")
+            || matches!(segs.as_slice(), [r, s] if matches!(r.as_str(), "core" | "std") && s == "macro_use");
+        if is_macro_use {
+            self.push(line, "`#[macro_use]` / `#![macro_use]` is forbidden in checked code (closed macro policy)");
+            return;
+        }
+        if !is_allowed_attr_segs(&segs) || self.path_uses_shadowed_root(&segs, path.leading_colon.is_some()) {
+            let name = segs.join("::");
+            self.push(
+                line,
+                format!("attribute `#[{name}]` is not in the closed allowlist (could invoke an unverified proc-macro)"),
+            );
+            return;
+        }
+        let is_derive = matches!(segs.as_slice(), [s] if s == "derive")
+            || matches!(segs.as_slice(), [r, s] if matches!(r.as_str(), "core" | "std") && s == "derive");
+        if is_derive {
+            if let Meta::List(list) = meta {
+                let parser = syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated;
+                match parser.parse2(list.tokens.clone()) {
+                    Ok(paths) => {
+                        for dp in paths {
+                            let dsegs: Vec<String> = dp.segments.iter().map(|s| ident_unraw_str(&s.ident)).collect();
+                            if !is_allowed_derive_segs(&dsegs)
+                                || self.path_uses_shadowed_root(&dsegs, dp.leading_colon.is_some())
+                            {
+                                let dname = dsegs.join("::");
+                                self.push(
+                                    dp.span().start().line,
+                                    format!("derive `{dname}` is not in the closed allowlist"),
+                                );
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        self.push(line, "unparseable `#[derive(...)]` argument list is forbidden in checked code");
+                    }
+                }
+            } else {
+                self.push(line, "malformed `#[derive]` attribute is forbidden in checked code");
+            }
+            return;
+        }
+        let is_cfg_attr = matches!(segs.as_slice(), [s] if s == "cfg_attr")
+            || matches!(segs.as_slice(), [r, s] if matches!(r.as_str(), "core" | "std") && s == "cfg_attr");
+        if is_cfg_attr && let Meta::List(list) = meta {
+            if slice_mentions_ident(&list.tokens.clone().into_iter().collect::<Vec<_>>(), "macro_use") {
+                self.push(line, "`#[cfg_attr(..., macro_use)]` is forbidden in checked code (closed macro policy)");
+            }
+            let parsed = syn::parse::Parser::parse2(
+                |input: syn::parse::ParseStream<'_>| {
+                    let _cond: Meta = input.parse()?;
+                    let mut nested = Vec::new();
+                    while input.peek(syn::Token![,]) {
+                        let _comma: syn::Token![,] = input.parse()?;
+                        if input.is_empty() {
+                            break;
+                        }
+                        nested.push(input.parse::<Meta>()?);
+                    }
+                    if !input.is_empty() {
+                        return Err(input.error("unexpected trailing tokens in cfg_attr"));
+                    }
+                    Ok(nested)
+                },
+                list.tokens.clone(),
+            );
+            match parsed {
+                Ok(nested) => {
+                    for inner in nested {
+                        self.check_attr_meta(&inner, line);
+                    }
+                }
+                Err(_) => {
+                    self.push(line, "unparseable `#[cfg_attr(...)]` attribute is forbidden in checked code");
+                }
+            }
+        }
+    }
+
     fn check_no_macro_use_attr(&mut self, attrs: &[Attribute]) {
         for attr in attrs {
-            let segs: Vec<String> = attr.path().segments.iter().map(|s| ident_unraw_str(&s.ident)).collect();
-            let is_macro_use = matches!(segs.as_slice(), [s] if s == "macro_use")
-                || matches!(segs.as_slice(), [r, s] if matches!(r.as_str(), "core" | "std") && s == "macro_use");
-            if is_macro_use {
-                self.push(
-                    attr.span().start().line,
-                    "`#[macro_use]` / `#![macro_use]` is forbidden in checked code (closed macro policy)",
-                );
-            } else if (matches!(segs.as_slice(), [s] if s == "cfg_attr")
-                || matches!(segs.as_slice(), [r, s] if matches!(r.as_str(), "core" | "std") && s == "cfg_attr"))
-                && let syn::Meta::List(list) = &attr.meta
-                && slice_mentions_ident(&list.tokens.clone().into_iter().collect::<Vec<_>>(), "macro_use")
-            {
-                self.push(
-                    attr.span().start().line,
-                    "`#[cfg_attr(..., macro_use)]` is forbidden in checked code (closed macro policy)",
-                );
-            }
+            self.check_attr_meta(&attr.meta, attr.span().start().line);
         }
     }
 
@@ -843,7 +989,10 @@ impl<'ast> Visit<'ast> for ClosedPolicyVisitor {
     fn visit_expr(&mut self, expr: &'ast Expr) {
         match expr {
             Expr::Verbatim(ts) => {
-                self.push(ts.span().start().line, "unrecognized verbatim expression is forbidden in checked code");
+                // `syn` represents bare/redundant semicolons (`;`) as `Expr::Verbatim(TokenStream::new())`.
+                if !ts.is_empty() {
+                    self.push(ts.span().start().line, "unrecognized verbatim expression is forbidden in checked code");
+                }
                 return;
             }
             Expr::Macro(m) => {
@@ -856,6 +1005,14 @@ impl<'ast> Visit<'ast> for ClosedPolicyVisitor {
             _ => {}
         }
         visit::visit_expr(self, expr);
+    }
+
+    fn visit_type_param_bound(&mut self, bound: &'ast TypeParamBound) {
+        if let TypeParamBound::Verbatim(ts) = bound {
+            self.push(ts.span().start().line, "unrecognized verbatim type param bound is forbidden in checked code");
+            return;
+        }
+        visit::visit_type_param_bound(self, bound);
     }
 
     fn visit_pat(&mut self, pat: &'ast Pat) {
@@ -946,6 +1103,13 @@ mod tests {
             "mod anyhow { pub use some_crate::bad_macro as bail; }\n",
             "pub use some_crate::bad_macro as parenthesized;\n",
             "mod syn {}\n",
+            // PR #150 M7: TypeParamBound::Verbatim, unlisted proc-macro attributes, custom derives,
+            // and proc-macro attribute ordered BEFORE `#[cfg(test)]`.
+            "fn f<T: const Foo<{ custom_macro!() }>>() {}\n",
+            "#[some_crate::emit_unsafe]\nfn f() {}\n",
+            "#[derive(Debug, EvilDerive)]\nstruct S;\n",
+            "#[cfg_attr(all(), derive(EvilDerive))]\nstruct S;\n",
+            "#[some_crate::attr]\n#[cfg(test)]\nfn f() {}\n",
         ] {
             let v_all = violations(bad, false);
             assert!(!v_all.is_empty(), "check-safety policy must reject:\n{bad}");
@@ -964,6 +1128,11 @@ use super::*;
 use apack_proto::types::*;
 use interprocess::local_socket::prelude::*;
 
+#[derive(Debug, Clone, serde::Serialize)]
+struct Demo {
+    x: u32,
+}
+
 unsafe extern "C" {
     pub unsafe static FFI_GLOBAL: u32;
     pub safe fn ffi_safe(x: u32) -> u32;
@@ -974,6 +1143,8 @@ thread_local! {
 }
 
 fn demo(a: bool, b: bool, include: &bool) -> impl Copy + use<> {
+    let _empty = 1;;
+    let _lit = stringify!(use std::fmt; foo!(); a # b);
     assert!(!*include);
     assert!(if !(a && b) { true } else { false });
     let _v = vec![1, 2, 3];

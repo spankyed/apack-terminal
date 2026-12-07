@@ -5019,4 +5019,90 @@ mod image_source_shard_tests {
         }
         assert!(saw_attached, "already-detached Attach must still emit correlated Attached reply");
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_16_unix_paused_pty_hangup_drops_poller_interest_and_blocks() {
+        let (mut runner, _rrx) = make_test_runner();
+        let sid = SessionId::new(160).unwrap();
+        runner.handle_cmd(
+            ShardCmd::Spawn {
+                session_id: sid,
+                conn: ConnId::new(1).unwrap(),
+                req_id: RequestId::from_raw(1),
+                spec: Box::new(apack_proto::messages::SpawnSpec {
+                    argv: vec![
+                        String::from("/bin/sh"),
+                        String::from("-c"),
+                        String::from("sleep 0.1; exec </dev/null >/dev/null 2>&1; sleep 30"),
+                    ],
+                    cwd: None,
+                    env: Vec::new(),
+                    size: GridSize::new(80, 24).unwrap(),
+                    cell_px: CellPx::default(),
+                    scrollback_limit: 10,
+                    marks_key: None,
+                    resize_policy: ResizePolicy::LatestActive,
+                    record_dir: None,
+                    restore_from: None,
+                    image_files: false,
+                    kept: false,
+                }),
+            },
+            None,
+        );
+        assert!(runner.sessions.contains_key(&sid));
+
+        // Pause PTY reads and queue 32 KiB into the master write queue so `Interest::WRITE` arms.
+        {
+            let sess = runner.sessions.get_mut(&sid).unwrap();
+            sess.paused_by_stream = true;
+            let mut fx = Vec::new();
+            let blob = vec![b'x'; 8192];
+            for _ in 0..4 {
+                sess.machine.enqueue_pty_write(&blob, &mut fx);
+            }
+        }
+        runner.sync_pty_interest(sid);
+
+        // Wait until the child closes stdio and the real OS poller delivers `ev.hangup`.
+        let mut events = Vec::new();
+        let dl = Instant::now() + Duration::from_secs(3);
+        let mut saw_hangup = false;
+        while Instant::now() < dl && !saw_hangup {
+            events.clear();
+            let _ = runner.poller.poll(&mut events, Some(Duration::from_millis(50)));
+            saw_hangup = events.iter().any(|ev| ev.hangup);
+            if !events.is_empty() {
+                runner.handle_unix_poll_events(&events);
+            }
+        }
+        assert!(saw_hangup, "expected real OS POLLHUP/EPOLLHUP after child closed stdio");
+
+        // Post-hangup invariant: either write queue drained or `write_broken` latched true,
+        // and the poller MUST now block for the full 120ms timeout with 0 events (no busy spin!).
+        {
+            let sess = runner.sessions.get(&sid).unwrap();
+            let pending = sess.machine.pty_write_len();
+            let write_broken = match sess.pty.as_ref() {
+                Some(LivePty::Unix { write_broken, .. }) => *write_broken,
+                _ => false,
+            };
+            assert!(
+                pending == 0 || write_broken,
+                "hung-up paused PTY must drain or latch write_broken (pending={pending}, write_broken={write_broken})"
+            );
+        }
+        events.clear();
+        let t0 = Instant::now();
+        runner.poller.poll(&mut events, Some(Duration::from_millis(120))).expect("poll idle");
+        let elapsed = t0.elapsed();
+        assert!(events.is_empty(), "hung-up paused PTY spun the poller with events: {events:?}");
+        assert!(
+            elapsed >= Duration::from_millis(80),
+            "poller returned in {elapsed:?} instead of blocking on idle hung-up paused PTY"
+        );
+
+        runner.finish_and_remove_session(sid, Some(0), None);
+    }
 }

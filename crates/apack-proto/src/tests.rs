@@ -777,6 +777,8 @@ fn domain_invariants_reject_illegal_values() {
     assert_eq!(PackedRow::FLAG_PROMPT, 0x02);
     assert_eq!(PackedRow::FLAG_HAS_BLINK, 0x04);
     assert_eq!(PackedRow::FLAG_HAS_PLACEHOLDER, 0x08);
+    assert_eq!(PackedRow::FLAG_WRAP_SPACER, 0x10);
+    assert_eq!(PackedRow::ALL_FLAGS_MASK, 0x1F);
 
     // LeaseGraceMs, ResumeToken (redacted), and LeaseKind invariants
     assert!(LeaseGraceMs::new(0).is_none());

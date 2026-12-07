@@ -129,8 +129,12 @@ jobs:
         shell: bash
         run: |
           echo "GHOSTTY_VT_RS_SYS_OPTIMIZE=fast" >> "$GITHUB_ENV"
+          expected="aro-0.0.0-JSD1QtuBNwCASyBtNF3pqTl_W3oAJQGEVyFAtrBSE_Pa"
           hash=$(zig fetch https://deps.files.ghostty.org/aro-d0c8c4d9c55daa7ef6e40cf0f630a5b5e900989b.tar.gz | tr -d '\r')
-          test "$hash" = "aro-0.0.0-JSD1QtuBNwCASyBtNF3pqTl_W3oAJQGEVyFAtrBSE_Pa"
+          if [ "$hash" != "$expected" ]; then
+            echo "::error::unexpected Ghostty aro hash: got '$hash', expected '$expected'"
+            exit 1
+          fi
       # Saved from `master` only, as in `checks`
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -186,8 +190,12 @@ jobs:
       - shell: bash
         run: |
           echo "GHOSTTY_VT_RS_SYS_OPTIMIZE=fast" >> "$GITHUB_ENV"
+          expected="aro-0.0.0-JSD1QtuBNwCASyBtNF3pqTl_W3oAJQGEVyFAtrBSE_Pa"
           hash=$(zig fetch https://deps.files.ghostty.org/aro-d0c8c4d9c55daa7ef6e40cf0f630a5b5e900989b.tar.gz | tr -d '\r')
-          test "$hash" = "aro-0.0.0-JSD1QtuBNwCASyBtNF3pqTl_W3oAJQGEVyFAtrBSE_Pa"
+          if [ "$hash" != "$expected" ]; then
+            echo "::error::unexpected Ghostty aro hash: got '$hash', expected '$expected'"
+            exit 1
+          fi
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
