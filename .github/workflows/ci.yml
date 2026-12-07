@@ -122,10 +122,15 @@ jobs:
           version: 0.17.0
       # **And built for speed, as the library a Mac links was.** The crate otherwise follows this build's profile,
       # and a debug core under a debug suite is slow enough that the cases holding a hundred thousand lines of
-      # history do not finish. Naming a mode at all is what tells the crate to build from source
+      # history do not finish. Naming a mode at all is what tells the crate to build from source.
+      # Also pre-seed Ghostty's `aro` package from Ghostty's own mirror so Zig 0.17.0 never fetches `arocc`
+      # from Codeberg (which crashes `Maker/Fetch.zig` when Codeberg returns 503; ghostty-org/ghostty#15531).
       - if: runner.os != 'macOS'
         shell: bash
-        run: echo "GHOSTTY_VT_RS_SYS_OPTIMIZE=fast" >> "$GITHUB_ENV"
+        run: |
+          echo "GHOSTTY_VT_RS_SYS_OPTIMIZE=fast" >> "$GITHUB_ENV"
+          hash=$(zig fetch https://deps.files.ghostty.org/aro-d0c8c4d9c55daa7ef6e40cf0f630a5b5e900989b.tar.gz | tr -d '\r')
+          test "$hash" = "aro-0.0.0-JSD1QtuBNwCASyBtNF3pqTl_W3oAJQGEVyFAtrBSE_Pa"
       # Saved from `master` only, as in `checks`
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -179,7 +184,10 @@ jobs:
         with:
           version: 0.17.0
       - shell: bash
-        run: echo "GHOSTTY_VT_RS_SYS_OPTIMIZE=fast" >> "$GITHUB_ENV"
+        run: |
+          echo "GHOSTTY_VT_RS_SYS_OPTIMIZE=fast" >> "$GITHUB_ENV"
+          hash=$(zig fetch https://deps.files.ghostty.org/aro-d0c8c4d9c55daa7ef6e40cf0f630a5b5e900989b.tar.gz | tr -d '\r')
+          test "$hash" = "aro-0.0.0-JSD1QtuBNwCASyBtNF3pqTl_W3oAJQGEVyFAtrBSE_Pa"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}

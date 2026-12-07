@@ -130,9 +130,14 @@ jobs:
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: 0.17.0
+      # Pre-seed Ghostty's `aro` package from Ghostty's mirror so Zig 0.17.0 never fetches `arocc`
+      # from Codeberg (which crashes `Maker/Fetch.zig` when Codeberg returns 503; ghostty-org/ghostty#15531).
       - if: runner.os != 'macOS'
         shell: bash
-        run: echo "GHOSTTY_VT_RS_SYS_OPTIMIZE=fast" >> "$GITHUB_ENV"
+        run: |
+          echo "GHOSTTY_VT_RS_SYS_OPTIMIZE=fast" >> "$GITHUB_ENV"
+          hash=$(zig fetch https://deps.files.ghostty.org/aro-d0c8c4d9c55daa7ef6e40cf0f630a5b5e900989b.tar.gz | tr -d '\r')
+          test "$hash" = "aro-0.0.0-JSD1QtuBNwCASyBtNF3pqTl_W3oAJQGEVyFAtrBSE_Pa"
       # A completed CI run of `master` is the only event that saves a cache, in `master`'s scope (`workflow_run`
       # runs there); a dispatch of an older commit restores one and saves nothing
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -148,7 +153,7 @@ jobs:
         run: |
           zig=$(dirname "$(readlink -f "$(command -v zig)")")
           # The image by digest and rustup by version and checksum, so the build environment changes only in a commit
-          docker run --rm -v "$PWD:/w" -w /w -v "$zig:/opt/zig:ro" -e CARGO_TERM_COLOR -e GHOSTTY_VT_RS_SYS_OPTIMIZE \
+          docker run --rm -v "$PWD:/w" -w /w -v "$zig:/opt/zig:ro" -e CARGO_TERM_COLOR -e GHOSTTY_VT_RS_SYS_OPTIMIZE -e ZIG_GLOBAL_CACHE_DIR=/w/.zig-cache \
             quay.io/pypa/manylinux_2_28_x86_64:2026.11.27-1@sha256:138aa47510791068def4919c447e639cbcf5b40ccd70950015782bfda3f0503f bash -euc '
             curl --proto "=https" --tlsv1.2 -sSfo /tmp/rustup-init https://static.rust-lang.org/rustup/archive/1.29.3/x86_64-unknown-linux-gnu/rustup-init
             echo "b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55  /tmp/rustup-init" | sha256sum -c -
