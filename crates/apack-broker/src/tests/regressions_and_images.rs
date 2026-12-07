@@ -225,8 +225,14 @@ fn review_regressions_env_grace_pipelined_fin_teardown_spawn_and_seek_cell_px() 
                     for pending_writes in [0usize, 4] {
                         let next_broken =
                             crate::shard::unix_pty_write_broken_after_poll(write_broken, hangup, pending_writes);
+                        assert_eq!(
+                            next_broken,
+                            write_broken || (hangup && pending_writes != 0),
+                            "exact latch formula failed (write_broken={write_broken}, hangup={hangup}, pending={pending_writes})"
+                        );
                         let interest = crate::shard::unix_pty_interest(paused, next_broken, pending_writes);
                         assert_eq!(interest.readable, !paused);
+                        assert_eq!(interest.writable, !next_broken && pending_writes != 0);
                         if hangup {
                             assert!(
                                 !interest.writable,

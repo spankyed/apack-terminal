@@ -4700,6 +4700,7 @@ fn audit_16_text_of_batched_chunk_invariance_and_ris_resets_title() {
         ("all_blanks", 20, 8, b"\r\n\r\n\r\n"),
         ("mixed_blanks_and_wrap", 10, 12, b"\r\n\r\nalpha\r\n\r\n\r\n1234567890abcdef\r\n\r\n\r\nomega\r\n\r\n"),
         ("soft_wrapped_trailing_spaces", 10, 10, b"hi\r\nabc          \r\ndef\r\n"),
+        ("soft_wrapped_3row_trailing_spaces", 10, 10, b"hi\r\nabc                      \r\ndef\r\n"),
         ("soft_wrapped_only_spaces", 10, 10, b"hi\r\n               \r\ndef\r\n"),
         ("soft_wrapped_only_spaces_at_end", 10, 10, b"hi\r\n               "),
         ("written_spaces_trailing", 10, 10, b"hi\r\n   \r\n   \r\n"),

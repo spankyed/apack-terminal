@@ -597,7 +597,7 @@ impl GhosttyEngine {
         let mut pending_spaces: usize = 0;
         let mut in_wrapped_line = false;
         let mut cur_line = start_line;
-        while cur_line <= end_line && out.len() < max_bytes {
+        while cur_line <= end_line {
             let base_end = cur_line.saturating_add(step.saturating_sub(1)).min(end_line);
             let hard_end = cur_line.saturating_add(max_batch_rows.saturating_sub(1)).min(end_line);
             let mut ext = base_end;
@@ -670,16 +670,10 @@ impl GhosttyEngine {
                     for _ in 0..nl_take {
                         out.push('\n');
                     }
-                    if nl_take < pending_newlines {
-                        break;
-                    }
                     pending_newlines = 0;
                     let sp_take = pending_spaces.min(max_bytes.saturating_sub(out.len()));
                     for _ in 0..sp_take {
                         out.push(' ');
-                    }
-                    if sp_take < pending_spaces {
-                        break;
                     }
                     pending_spaces = 0;
                     let remaining = max_bytes.saturating_sub(out.len());

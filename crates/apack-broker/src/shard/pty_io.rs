@@ -340,21 +340,13 @@ impl ShardRunner {
                 // a full slave input buffer can return `EAGAIN` without `POLLOUT` ever firing again.
                 // Latch `write_broken` and re-sync poller interest so a paused PTY drops to
                 // `Interest::NONE` instead of spinning the shard at 100% CPU.
-                let mut latched = false;
                 if let Some(sess) = self.sessions.get_mut(&session_id) {
                     let pending_after_drain = sess.machine.pty_write_len();
                     if let Some(LivePty::Unix { write_broken, .. }) = sess.pty.as_mut() {
-                        let next_broken =
-                            unix_pty_write_broken_after_poll(*write_broken, ev.hangup, pending_after_drain);
-                        if next_broken != *write_broken {
-                            *write_broken = next_broken;
-                            latched = true;
-                        }
+                        *write_broken = unix_pty_write_broken_after_poll(*write_broken, ev.hangup, pending_after_drain);
                     }
                 }
-                if latched {
-                    self.sync_pty_interest(session_id);
-                }
+                self.sync_pty_interest(session_id);
             }
             if ev.readable || ev.hangup {
                 self.read_unix_pty_quantum(session_id);

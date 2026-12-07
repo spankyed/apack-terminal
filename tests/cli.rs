@@ -245,7 +245,7 @@ fn cli_binary_usage_version_serve_inspect_and_proxy() {
         record_dir: None,
         restore_from: None,
         image_files: false,
-        kept: false,
+        kept: true,
     };
     let (auth_sid, _) = auth_client.spawn(shell_spec).unwrap();
     let expected_key = if cfg!(windows) { "KEY=[%APACK_TERMINAL_AUTH_KEY%]" } else { "KEY=[]" };
@@ -253,6 +253,7 @@ fn cli_binary_usage_version_serve_inspect_and_proxy() {
         auth_client.wait(auth_sid, apack_proto::types::WaitCondition::Text(String::from(expected_key)), 5_000).unwrap(),
         apack_proto::types::WaitOutcome::Met
     );
+    let _ = auth_client.kill(auth_sid);
     let _ = auth_client.send_fin();
     drop(auth_client);
     // `auth_srv` MUST auto-exit cleanly with status 0 once its sole client disconnects (tearing down
