@@ -84,9 +84,9 @@ export class SearchController {
     this.inFlightNonEmpty += 1
     try {
       const snapshot = await this.host.source.setSearch(needle, this.matchCase)
+      if (this.host.isDisposed() || asked !== this.finding) return this.matches.length
       const alreadyCommitted = this.syncReplySnapshot === snapshot
       this.syncReplySnapshot = null
-      if (this.host.isDisposed() || asked !== this.finding) return this.matches.length
       this.brokerWatchActive = true
       this.state = 'active'
       if (!alreadyCommitted) this.commitSnapshot(snapshot)

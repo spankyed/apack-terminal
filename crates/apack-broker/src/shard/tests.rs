@@ -5034,7 +5034,7 @@ mod image_source_shard_tests {
                     argv: vec![
                         String::from("/bin/sh"),
                         String::from("-c"),
-                        String::from("sleep 0.1; exec </dev/null >/dev/null 2>&1; sleep 30"),
+                        String::from("sleep 0.1; exec </dev/null >/dev/null 2>&1; sleep 5"),
                     ],
                     cwd: None,
                     env: Vec::new(),
@@ -5119,6 +5119,6 @@ mod image_source_shard_tests {
             "poller returned in {elapsed:?} instead of blocking on idle hung-up paused PTY"
         );
 
-        runner.finish_and_remove_session(sid, Some(0), None);
+        runner.force_drop_session(sid);
     }
 }

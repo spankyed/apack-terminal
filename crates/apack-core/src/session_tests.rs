@@ -5152,7 +5152,7 @@ fn pr150_vt_reset_clears_title_and_claimed_cwd_while_protecting_keyed_marks_and_
     );
 
     // 2. Keyed mode: RIS clears title, but MUST NOT clear vouched CWD or vouched commands!
-    let key = MarksKey::parse("0123456789abcdef0123456789abcdef").unwrap();
+    let key = MarksKey::parse(b"0123456789abcdef0123456789abcdef").unwrap();
     let mut keyed =
         SessionMachine::new(sid(151), StubVt::new(40, 4), ResizePolicy::LatestActive, MarksMode::Keyed(key), cell_px);
     keyed.attach_stream(k1, att_for(k1), SubFlags::from_bits(SubFlags::EVENTS).unwrap(), None, &mut fx);
