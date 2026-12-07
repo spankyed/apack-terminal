@@ -95,7 +95,7 @@ impl WalReader {
     /// closed historical segments while always SHA-256-verifying the tail segment and any actively
     /// claimed recording), then releases them.
     pub fn open(dir: impl AsRef<Path>, registry: &RecordingRegistry) -> Result<Self, WalError> {
-        let dir = dir.as_ref().to_path_buf();
+        let dir = crate::safe_fs::normalize_dir_path(dir.as_ref())?;
         let meta = read_meta(&dir)?;
         let discovery = registry.discover_and_pin(&dir)?;
         let is_claimed = discovery.is_claimed;

@@ -19,8 +19,10 @@ type HarnessFn = fn(&[u8]);
 
 fn harness_table() -> BTreeMap<&'static str, HarnessFn> {
     BTreeMap::from([
+        ("v2_broker_core", harnesses::fuzz_v2_broker_core as HarnessFn),
         ("v2_kitty_apc", harnesses::fuzz_v2_kitty_apc as HarnessFn),
         ("v2_marks", harnesses::fuzz_v2_marks as HarnessFn),
+        ("v2_session_status", harnesses::fuzz_v2_session_status as HarnessFn),
         ("v2_snapshot", harnesses::fuzz_v2_snapshot as HarnessFn),
         ("v2_vt", harnesses::fuzz_v2_vt as HarnessFn),
         ("v2_wal", harnesses::fuzz_v2_wal as HarnessFn),
@@ -793,6 +795,107 @@ fn regenerate_fuzz_seeds() {
         "v2_marks",
         "claimed_restore_at_max_id",
         &keyframe(2, max, None, &[running(max)], b"\x1b]133;A\x07$ \x1b]133;C\x07out\r\n\x1b]133;D;0\x07"),
+    );
+
+    // --- 7. v2_broker_core seeds: `[config][op][len][payload]...` ---
+    let core_ops = |cfg: u8, list: &[(u8, &[u8])]| -> Vec<u8> {
+        let mut out = vec![cfg];
+        for (op, payload) in list {
+            out.push(*op);
+            out.push(u8::try_from(payload.len()).expect("short op payload"));
+            out.extend_from_slice(payload);
+        }
+        out
+    };
+    write_seed(
+        "v2_broker_core",
+        "auth_attach_frame_and_raw_output",
+        &core_ops(
+            0x07, // auth required + small 64 KiB cap + pre-auth conn1
+            &[
+                (1, &[2, 1]),                            // AcquireLease(BrokerGrace)
+                (1, &[0, SubFlags::ALL_MASK, 8, 2, 32]), // Attach(stream 1, ALL flags)
+                (4, &[0, 0]),                            // confirm_attach + publish normal frame
+                (4, &[1, 0]),                            // publish oversized frame -> degrade_frame_to_wire_cap
+                (5, b"hello \xF0\x9F\x9A\x80 world\n"),  // publish_raw_output UTF-8
+                (1, &[5, 1, 4, 64]),                     // FrameAck
+                (1, &[6, 32]),                           // OutputCredit
+                (3, &[]),                                // pop_outbound
+                (1, &[4, 1]),                            // SetKept
+                (4, &[1, 1]),                            // publish_final_frame oversized
+                (2, &[20]),                              // poll_timers
+                (1, &[1]),                               // Detach
+                (3, &[]),                                // pop_outbound
+            ],
+        ),
+    );
+    write_seed(
+        "v2_broker_core",
+        "pre_auth_raw_and_lifecycle",
+        &core_ops(
+            0x01, // auth required, raw pre-auth feeding
+            &[
+                (0, &wire_client_stream[..wire_client_stream.len().min(64)]),
+                (2, &[250]), // handshake timeout
+                (6, &[3]),   // reopen conn
+                (1, &[7]),   // ListSessions
+                (1, &[8]),   // Metrics
+                (6, &[1]),   // unregister + reregister session
+                (7, &[]),    // close + reopen
+                (3, &[]),
+            ],
+        ),
+    );
+
+    // --- 8. v2_session_status seeds: `[flags][op][len][payload]...` ---
+    write_seed(
+        "v2_session_status",
+        "osc7501_inheritance_and_confirm",
+        &core_ops(
+            0x01, // MinFit
+            &[
+                (1, b"state=working;app=claude-code;title=Root"),
+                (1, b"id=build;state=blocked;kind=permission;progress=50;message=Approve"),
+                (1, b"id=build/test;state=done;progress=100"),
+                (2, b"claude-code\0/usr/bin/node\0--no-warnings\0claude.js"),
+                (3, &[0]), // clear_active_on_command_finished -> freezes done record
+                (1, b"state=working;app=other"),
+                (1, b"id=build/test;state=working"), // unfreezes
+                (2, b"other\0python3\0-m\0other"),
+                (13, b"state=blocked;kind=auth;app=claude"),
+                (5, &[2]), // WaitCondition::Status(Blocked)
+                (2, b"claude\0claude"),
+                (8, &[]),  // try_publish_view
+                (3, &[1]), // on_session_exit
+            ],
+        ),
+    );
+    write_seed(
+        "v2_session_status",
+        "search_wait_resize_and_views",
+        &core_ops(
+            0x02, // FocusedOrLatest
+            &[
+                (0, b"alpha line 1\r\nbeta READY line 2\r\ngamma error line 3\r\n"),
+                (4, b"error"),     // SetSearch("error")
+                (5, b"\x00READY"), // WaitCondition::Text("READY")
+                (5, b"\x00LATER"), // WaitCondition::Text("LATER")
+                (0, b"LATER match\r\nerror again\r\n"),
+                (6, &[100, 30]),              // ViewportHint
+                (0x46, &[60, 16]),            // ExplicitResize
+                (7, &[20]),                   // poll_timers (search coalesce + text wait flush)
+                (8, &[]),                     // try_publish_view
+                (9, &[0, b'l', b's', b'\n']), // Write
+                (10, &[0]),                   // Scrollback
+                (10, &[1]),                   // GetText
+                (10, &[2]),                   // GetWord
+                (10, &[3]),                   // GetLine
+                (11, &[0]),                   // Pause
+                (11, &[1]),                   // Resume
+                (11, &[2]),                   // Detach + re-attach
+                (0x4C, &[]),                  // on_process_exit
+            ],
+        ),
     );
 }
 

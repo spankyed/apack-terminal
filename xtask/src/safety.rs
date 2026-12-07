@@ -33,8 +33,9 @@ pub fn check(root: &Path) -> Result<(), String> {
     let mut missing = Vec::new();
     for file in &files {
         let text = std::fs::read_to_string(file).map_err(|error| format!("{}: {error}", file.display()))?;
-        let shown = file.strip_prefix(root).unwrap_or(file).display();
-        let (file_sites, file_missing) = check_file_source(&text)
+        let rel_path = file.strip_prefix(root).unwrap_or(file);
+        let shown = rel_path.display();
+        let (file_sites, file_missing) = check_file_source_at(&text, rel_path)
             .map_err(|err| format!("{shown}: failed to parse Rust source in check-safety: {err}"))?;
         sites += file_sites;
         for (line_no, snippet) in file_missing {
@@ -666,6 +667,8 @@ fn block_is_single_expr_stmt(stream: TokenStream) -> bool {
 struct SafetyCollector<'a> {
     lines: &'a [&'a str],
     line_info: &'a [LineInfo<'a>],
+    rel_path: &'a Path,
+    inline_mod_dirs: Vec<Vec<String>>,
     /// First non-whitespace `(line, col)` of every leaf token, used to determine if ANY token
     /// precedes a unit on its own `start_line` (e.g. `safe(); unsafe {}`, `fn f() { unsafe {} }`,
     /// `x: Foo<Bar, y: Bar> Foo && unsafe {}`, `true => safe(), false => unsafe {}`).
@@ -674,10 +677,12 @@ struct SafetyCollector<'a> {
     seen_sites: HashSet<(usize, usize)>,
     sites: Vec<UnsafeSite>,
     include_lines: Vec<usize>,
+    path_violations: Vec<(usize, String)>,
+    checked_path_positions: HashSet<(usize, usize)>,
 }
 
 impl<'a> SafetyCollector<'a> {
-    fn new(stream: TokenStream, lines: &'a [&'a str], line_info: &'a [LineInfo<'a>]) -> Self {
+    fn new(stream: TokenStream, lines: &'a [&'a str], line_info: &'a [LineInfo<'a>], rel_path: &'a Path) -> Self {
         let mut leaf_spans = Vec::new();
         collect_leaf_spans(stream, lines, &mut leaf_spans);
         let mut first_token_col_on_line = HashMap::new();
@@ -694,11 +699,23 @@ impl<'a> SafetyCollector<'a> {
         Self {
             lines,
             line_info,
+            rel_path,
+            inline_mod_dirs: Vec::new(),
             first_token_col_on_line,
             unit_stack: Vec::new(),
             seen_sites: HashSet::new(),
             sites: Vec::new(),
             include_lines: Vec::new(),
+            path_violations: Vec::new(),
+            checked_path_positions: HashSet::new(),
+        }
+    }
+
+    fn current_mod_base_dirs(&self) -> Vec<String> {
+        if let Some(dirs) = self.inline_mod_dirs.last() {
+            dirs.clone()
+        } else {
+            vec![repo_rel_parent_dir(self.rel_path)]
         }
     }
 
@@ -1369,6 +1386,107 @@ impl<'ast> Visit<'ast> for SafetyCollector<'_> {
                 if let Some(u) = m.unsafety {
                     self.record_site(u.span(), false);
                 }
+                let mut found_paths = Vec::new();
+                for attr in &m.attrs {
+                    extract_path_attrs_from_attr(attr, &mut found_paths);
+                }
+                for p in &found_paths {
+                    self.checked_path_positions.insert((p.line, p.col));
+                }
+                let base_dirs = self.current_mod_base_dirs();
+                if m.content.is_none() {
+                    for found in found_paths {
+                        match found.value {
+                            None => self.path_violations.push((
+                                found.line,
+                                String::from(
+                                    "non-literal `#[path]` attribute on external `mod` cannot be verified inside ROOTS",
+                                ),
+                            )),
+                            Some(val) => {
+                                for base in &base_dirs {
+                                    match normalize_repo_rel(base, &val) {
+                                        Some(norm) if is_inside_roots(&norm) && has_valid_rs_filename(&norm) => {}
+                                        Some(norm) => self.path_violations.push((
+                                            found.line,
+                                            format!(
+                                                "`#[path = {val:?}]` resolves to `{norm}`, outside ROOTS or without `.rs` extension"
+                                            ),
+                                        )),
+                                        None => self.path_violations.push((
+                                            found.line,
+                                            format!("`#[path = {val:?}]` escapes repository root or uses an absolute/invalid path"),
+                                        )),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    visit::visit_item(self, item);
+                    self.pop_unit();
+                    return;
+                }
+                let mod_name = m.ident.to_string();
+                let mod_name = mod_name.strip_prefix("r#").unwrap_or(&mod_name);
+                let default_dirs = || {
+                    let mut dirs = Vec::new();
+                    if self.inline_mod_dirs.is_empty() {
+                        let file_dir = repo_rel_parent_dir(self.rel_path);
+                        dirs.push(join_rel_dir(&file_dir, mod_name));
+                        if let Some(stem) = non_root_module_stem(self.rel_path) {
+                            let sub = join_rel_dir(&file_dir, stem);
+                            dirs.push(join_rel_dir(&sub, mod_name));
+                        }
+                    } else {
+                        for base in &base_dirs {
+                            dirs.push(join_rel_dir(base, mod_name));
+                        }
+                    }
+                    dirs
+                };
+                let has_unconditional_path = found_paths.iter().any(|p| !p.conditional);
+                let mut next_dirs = if has_unconditional_path { Vec::new() } else { default_dirs() };
+                for found in found_paths {
+                    match found.value {
+                        None => self.path_violations.push((
+                            found.line,
+                            String::from(
+                                "non-literal `#[path]` attribute on inline `mod` cannot be verified inside ROOTS",
+                            ),
+                        )),
+                        Some(val) => {
+                            for base in &base_dirs {
+                                match normalize_repo_rel(base, &val) {
+                                    Some(norm) if is_inside_roots(&norm) => {
+                                        if !next_dirs.contains(&norm) {
+                                            next_dirs.push(norm);
+                                        }
+                                    }
+                                    Some(norm) => self.path_violations.push((
+                                        found.line,
+                                        format!(
+                                            "inline `mod` `#[path = {val:?}]` resolves to `{norm}` outside ROOTS"
+                                        ),
+                                    )),
+                                    None => self.path_violations.push((
+                                        found.line,
+                                        format!(
+                                            "inline `mod` `#[path = {val:?}]` escapes repository root or uses an absolute/invalid path"
+                                        ),
+                                    )),
+                                }
+                            }
+                        }
+                    }
+                }
+                if next_dirs.is_empty() {
+                    next_dirs = base_dirs;
+                }
+                self.inline_mod_dirs.push(next_dirs);
+                visit::visit_item(self, item);
+                self.inline_mod_dirs.pop();
+                self.pop_unit();
+                return;
             }
             _ => {}
         }
@@ -2526,21 +2644,349 @@ fn find_token_split_include_bang(stream: TokenStream) -> Option<usize> {
     if has_standalone_bang { bare_include_line } else { None }
 }
 
+#[derive(Debug, Clone)]
+struct FoundPathAttr {
+    line: usize,
+    col: usize,
+    value: Option<String>,
+    conditional: bool,
+}
+
+fn repo_rel_parent_dir(rel_path: &Path) -> String {
+    let parent = rel_path.parent().unwrap_or_else(|| Path::new(""));
+    parent
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn non_root_module_stem(rel_path: &Path) -> Option<&str> {
+    let name = rel_path.file_name()?.to_str()?;
+    if matches!(name, "lib.rs" | "main.rs" | "mod.rs") {
+        return None;
+    }
+    rel_path.file_stem()?.to_str()
+}
+
+fn join_rel_dir(base: &str, child: &str) -> String {
+    if base.is_empty() { child.to_owned() } else { format!("{base}/{child}") }
+}
+
+/// Lexically resolves a Rust `#[path = "..."]` string relative to repo-relative `base_dir`,
+/// rejecting backslashes (which Unix treats as literal filename characters while Windows treats as
+/// path separators), absolute paths (Unix `/...`, Windows drive `C:...`), NUL bytes, empty paths,
+/// and `..` traversals above the repository root.
+fn normalize_repo_rel(base_dir: &str, rel: &str) -> Option<String> {
+    if rel.is_empty()
+        || rel.contains('\0')
+        || rel.contains('\\')
+        || rel.starts_with('/')
+        || rel.as_bytes().get(1) == Some(&b':')
+    {
+        return None;
+    }
+    let mut parts: Vec<&str> = base_dir.split('/').filter(|s| !s.is_empty()).collect();
+    for seg in rel.split('/') {
+        if seg.contains(':') {
+            return None;
+        }
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            normal => parts.push(normal),
+        }
+    }
+    if parts.is_empty() { None } else { Some(parts.join("/")) }
+}
+
+fn is_inside_roots(normalized: &str) -> bool {
+    ROOTS
+        .iter()
+        .any(|root| normalized == *root || normalized.strip_prefix(root).is_some_and(|rest| rest.starts_with('/')))
+}
+
+fn has_valid_rs_filename(normalized: &str) -> bool {
+    Path::new(normalized).extension().is_some_and(|ext| ext == "rs")
+}
+
+fn unraw_ident_str(id: &proc_macro2::Ident) -> String {
+    let s = id.to_string();
+    s.strip_prefix("r#").unwrap_or(&s).to_owned()
+}
+
+fn extract_path_attrs_from_tokens(tokens: TokenStream, conditional: bool, out: &mut Vec<FoundPathAttr>) {
+    let tts: Vec<TokenTree> = tokens.into_iter().collect();
+    if tts.is_empty() {
+        return;
+    }
+    // Fail closed on metavariable attributes (`#[$a = $p]`, `#[$m]`, `#[cfg_attr(..., $m)]`,
+    // `#[$c(all(), path = $p)]`) because any of them can synthesize `#[path = "..."]` on expansion.
+    if let TokenTree::Punct(p) = &tts[0]
+        && p.as_char() == '$'
+    {
+        let pos = p.span().start();
+        out.push(FoundPathAttr { line: pos.line, col: pos.column, value: None, conditional });
+        return;
+    }
+    // Check for bare `path` / `r#path` (not `some_crate::path`, which is a non-builtin attribute).
+    if let TokenTree::Ident(first) = &tts[0] {
+        let name = unraw_ident_str(first);
+        if name == "path" {
+            let pos = first.span().start();
+            let value = if matches!(tts.get(1), Some(TokenTree::Punct(eq)) if eq.as_char() == '=') && tts.len() == 3 {
+                syn::parse2::<syn::LitStr>(TokenStream::from(tts[2].clone())).ok().map(|lit| lit.value())
+            } else {
+                None
+            };
+            out.push(FoundPathAttr { line: pos.line, col: pos.column, value, conditional });
+            return;
+        }
+    }
+    // Check for `cfg_attr(...)` or `...::cfg_attr(...)` (arbitrarily nested).
+    let mut i = 0usize;
+    if matches!((tts.first(), tts.get(1)), (Some(TokenTree::Punct(a)), Some(TokenTree::Punct(b))) if a.as_char() == ':' && b.as_char() == ':')
+    {
+        i = 2;
+    }
+    let mut last_ident: Option<String> = None;
+    while i < tts.len() {
+        if let TokenTree::Ident(id) = &tts[i] {
+            last_ident = Some(unraw_ident_str(id));
+            i += 1;
+            if matches!((tts.get(i), tts.get(i + 1)), (Some(TokenTree::Punct(a)), Some(TokenTree::Punct(b))) if a.as_char() == ':' && b.as_char() == ':')
+            {
+                i += 2;
+                continue;
+            }
+            break;
+        }
+        if let TokenTree::Punct(p) = &tts[i]
+            && p.as_char() == '$'
+        {
+            let pos = p.span().start();
+            out.push(FoundPathAttr { line: pos.line, col: pos.column, value: None, conditional });
+        }
+        return;
+    }
+    if last_ident.as_deref() == Some("cfg_attr") {
+        if let Some(TokenTree::Group(g)) = tts.get(i)
+            && g.delimiter() == proc_macro2::Delimiter::Parenthesis
+        {
+            let inner: Vec<TokenTree> = g.stream().into_iter().collect();
+            // Fail closed if any top-level `$` metavariable/repetition appears inside `cfg_attr(...)`
+            // (e.g., `#[cfg_attr($($args)*)]`, `#[cfg_attr(all() $($rest)*)]`, or
+            // `#[cfg_attr(all(), allow(dead_code) $($rest)*)]`).
+            if let Some(dollar) = inner.iter().find(|tt| matches!(tt, TokenTree::Punct(p) if p.as_char() == '$')) {
+                let pos = dollar.span().start();
+                out.push(FoundPathAttr { line: pos.line, col: pos.column, value: None, conditional: true });
+                return;
+            }
+            // Split top-level comma-separated clauses; clause 0 is the cfg predicate, clauses 1.. are attributes.
+            let mut clauses: Vec<TokenStream> = Vec::new();
+            let mut cur: Vec<TokenTree> = Vec::new();
+            for tt in inner {
+                if matches!(&tt, TokenTree::Punct(p) if p.as_char() == ',') {
+                    clauses.push(cur.into_iter().collect());
+                    cur = Vec::new();
+                } else {
+                    cur.push(tt);
+                }
+            }
+            if !cur.is_empty() {
+                clauses.push(cur.into_iter().collect());
+            }
+            for clause in clauses.into_iter().skip(1) {
+                extract_path_attrs_from_tokens(clause, true, out);
+            }
+        } else {
+            // Fail closed on non-parenthesized `#[cfg_attr $g]` / `#[cfg_attr $($g)*]`.
+            let pos = tts[0].span().start();
+            out.push(FoundPathAttr { line: pos.line, col: pos.column, value: None, conditional: true });
+        }
+    }
+}
+
+fn extract_path_attrs_from_attr(attr: &Attribute, out: &mut Vec<FoundPathAttr>) {
+    let tokens = quote_meta_tokens(&attr.meta);
+    extract_path_attrs_from_tokens(tokens, false, out);
+}
+
+fn quote_meta_tokens(meta: &syn::Meta) -> TokenStream {
+    match meta {
+        syn::Meta::Path(p) => syn::spanned::Spanned::span(p).into_token_stream_path(p),
+        syn::Meta::List(ml) => {
+            let mut out = syn::spanned::Spanned::span(&ml.path).into_token_stream_path(&ml.path);
+            let mut g = proc_macro2::Group::new(proc_macro2::Delimiter::Parenthesis, ml.tokens.clone());
+            g.set_span(ml.delimiter.span().join());
+            out.extend([TokenTree::Group(g)]);
+            out
+        }
+        syn::Meta::NameValue(nv) => {
+            let mut out = syn::spanned::Spanned::span(&nv.path).into_token_stream_path(&nv.path);
+            let mut eq = proc_macro2::Punct::new('=', proc_macro2::Spacing::Alone);
+            eq.set_span(nv.eq_token.span());
+            out.extend([TokenTree::Punct(eq)]);
+            if let Expr::Lit(el) = &nv.value
+                && let syn::Lit::Str(ls) = &el.lit
+            {
+                let mut lit = proc_macro2::Literal::string(&ls.value());
+                lit.set_span(ls.span());
+                out.extend([TokenTree::Literal(lit)]);
+            } else {
+                let mut id = proc_macro2::Ident::new("__non_literal", nv.value.span());
+                id.set_span(nv.value.span());
+                out.extend([TokenTree::Ident(id)]);
+            }
+            out
+        }
+    }
+}
+
+trait PathTokenExt {
+    fn into_token_stream_path(self, path: &syn::Path) -> TokenStream;
+}
+
+impl PathTokenExt for Span {
+    fn into_token_stream_path(self, path: &syn::Path) -> TokenStream {
+        let mut out = TokenStream::new();
+        if let Some(lc) = &path.leading_colon {
+            let mut c1 = proc_macro2::Punct::new(':', proc_macro2::Spacing::Joint);
+            c1.set_span(lc.spans[0]);
+            let mut c2 = proc_macro2::Punct::new(':', proc_macro2::Spacing::Alone);
+            c2.set_span(lc.spans[1]);
+            out.extend([TokenTree::Punct(c1), TokenTree::Punct(c2)]);
+        }
+        for (idx, seg) in path.segments.iter().enumerate() {
+            if idx > 0 {
+                let mut c1 = proc_macro2::Punct::new(':', proc_macro2::Spacing::Joint);
+                c1.set_span(seg.ident.span());
+                let mut c2 = proc_macro2::Punct::new(':', proc_macro2::Spacing::Alone);
+                c2.set_span(seg.ident.span());
+                out.extend([TokenTree::Punct(c1), TokenTree::Punct(c2)]);
+            }
+            out.extend([TokenTree::Ident(seg.ident.clone())]);
+        }
+        out
+    }
+}
+
+/// Fail-closed raw token pass for `#[path = ...]` / `#[cfg_attr(..., path = ...)]` inside macros
+/// (`macro_rules!`, `cfg_if!`, `Verbatim`) that were not already validated via AST `Item::Mod`,
+/// as well as standalone `#` tokens (which never appear in valid Rust outside macro attribute
+/// pasting like `# $b`, `#! $b`, or `load!(#)`).
+fn collect_raw_path_violations(
+    stream: TokenStream,
+    lines: &[&str],
+    rel_path: &Path,
+    checked: &HashSet<(usize, usize)>,
+    out: &mut Vec<(usize, String)>,
+) {
+    let file_dir = repo_rel_parent_dir(rel_path);
+    fn walk(
+        stream: TokenStream,
+        lines: &[&str],
+        file_dir: &str,
+        checked: &HashSet<(usize, usize)>,
+        out: &mut Vec<(usize, String)>,
+    ) {
+        let tts: Vec<TokenTree> = stream.into_iter().collect();
+        let mut i = 0usize;
+        while i < tts.len() {
+            if matches!(&tts[i], TokenTree::Punct(p) if p.as_char() == '#')
+                && !starts_at_slash(lines, tts[i].span().start())
+            {
+                let bracket_idx = if matches!(tts.get(i + 1), Some(TokenTree::Punct(b)) if b.as_char() == '!') {
+                    i + 2
+                } else {
+                    i + 1
+                };
+                if let Some(TokenTree::Group(g)) = tts.get(bracket_idx)
+                    && g.delimiter() == proc_macro2::Delimiter::Bracket
+                    && !starts_at_slash(lines, g.span_open().start())
+                {
+                    let mut found = Vec::new();
+                    extract_path_attrs_from_tokens(g.stream(), false, &mut found);
+                    for item in found {
+                        if checked.contains(&(item.line, item.col)) {
+                            continue;
+                        }
+                        match item.value {
+                            None => out.push((
+                                item.line,
+                                String::from("non-literal `#[path]` attribute cannot be verified inside ROOTS"),
+                            )),
+                            Some(val) => {
+                                let has_parent_dir = val.split(['/', '\\']).any(|s| s == "..");
+                                if has_parent_dir {
+                                    out.push((
+                                        item.line,
+                                        format!("macro-context `#[path = {val:?}]` uses `..` and cannot be verified across expansion sites"),
+                                    ));
+                                } else {
+                                    match normalize_repo_rel(file_dir, &val) {
+                                        Some(norm) if is_inside_roots(&norm) && has_valid_rs_filename(&norm) => {}
+                                        Some(norm) => out.push((
+                                            item.line,
+                                            format!(
+                                                "`#[path = {val:?}]` resolves to `{norm}`, outside ROOTS or without `.rs` extension"
+                                            ),
+                                        )),
+                                        None => out.push((
+                                            item.line,
+                                            format!("`#[path = {val:?}]` escapes repository root or uses an absolute/invalid path"),
+                                        )),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    walk(g.stream(), lines, file_dir, checked, out);
+                    i = bracket_idx + 1;
+                    continue;
+                }
+                let line = tts[i].span().start().line;
+                out.push((
+                    line,
+                    String::from("standalone `#` token can synthesize an unverifiable `#[path]` attribute"),
+                ));
+            }
+            if let TokenTree::Group(g) = &tts[i] {
+                walk(g.stream(), lines, file_dir, checked, out);
+            }
+            i += 1;
+        }
+    }
+    walk(stream, lines, &file_dir, checked, out);
+}
+
 fn collect_all_sites_with_includes(
     file: &syn::File,
     stream: TokenStream,
     lines: &[&str],
     line_info: &[LineInfo<'_>],
-) -> (Vec<UnsafeSite>, Vec<usize>) {
-    let mut collector = SafetyCollector::new(stream.clone(), lines, line_info);
+    rel_path: &Path,
+) -> (Vec<UnsafeSite>, Vec<usize>, Vec<(usize, String)>) {
+    let mut collector = SafetyCollector::new(stream.clone(), lines, line_info, rel_path);
     collector.visit_file(file);
 
-    // Fail-closed cross-check: any `unsafe` identifier token or `include!` invocation in `rustc`'s
-    // lexer stream that was not recorded by the AST visitor (e.g., `macro_rules!`, `cfg_if!`,
-    // single-line braced macros, or `Verbatim` nodes) is caught directly here.
+    // Fail-closed cross-check: any `unsafe` identifier token, `include!` invocation, or macro
+    // `#[path = ...]` in `rustc`'s lexer stream that was not recorded by the AST visitor is caught here.
     let mut raw_positions = Vec::new();
     collect_raw_unsafe_positions(stream.clone(), &mut raw_positions);
-    collect_raw_include_lines(stream, &mut collector.include_lines);
+    collect_raw_include_lines(stream.clone(), &mut collector.include_lines);
+    collect_raw_path_violations(
+        stream,
+        lines,
+        rel_path,
+        &collector.checked_path_positions,
+        &mut collector.path_violations,
+    );
     for (line, col) in raw_positions {
         if !collector.seen_sites.contains(&(line, col)) {
             collector.push_site(UnsafeSite {
@@ -2553,7 +2999,7 @@ fn collect_all_sites_with_includes(
             });
         }
     }
-    (collector.sites, collector.include_lines)
+    (collector.sites, collector.include_lines, collector.path_violations)
 }
 
 #[cfg(test)]
@@ -2563,15 +3009,21 @@ fn collect_all_sites(
     lines: &[&str],
     line_info: &[LineInfo<'_>],
 ) -> Vec<UnsafeSite> {
-    collect_all_sites_with_includes(file, stream, lines, line_info).0
+    collect_all_sites_with_includes(file, stream, lines, line_info, Path::new("src/lib.rs")).0
 }
 
+#[cfg(test)]
 fn check_file_source(source: &str) -> Result<(usize, Vec<(usize, String)>), String> {
+    check_file_source_at(source, Path::new("src/lib.rs"))
+}
+
+fn check_file_source_at(source: &str, rel_path: &Path) -> Result<(usize, Vec<(usize, String)>), String> {
     let file = syn::parse_file(source).map_err(|e| e.to_string())?;
     let stream = source.parse::<TokenStream>().map_err(|e| e.to_string())?;
     let lines: Vec<&str> = source.lines().collect();
     let line_info = analyze_lines(&lines, stream.clone());
-    let (sites, include_lines) = collect_all_sites_with_includes(&file, stream, &lines, &line_info);
+    let (sites, include_lines, path_violations) =
+        collect_all_sites_with_includes(&file, stream, &lines, &line_info, rel_path);
 
     let mut unsafe_count_on_line: HashMap<usize, usize> = HashMap::new();
     let mut unsafe_lines: HashSet<usize> = HashSet::new();
@@ -2586,6 +3038,12 @@ fn check_file_source(source: &str) -> Result<(usize, Vec<(usize, String)>), Stri
         if reported_lines.insert(line) {
             let snippet = lines.get(line.saturating_sub(1)).copied().unwrap_or("").trim().to_owned();
             missing.push((line, format!("forbidden `include!` macro (bypasses .rs safety scan): {snippet}")));
+        }
+    }
+    for (line, reason) in path_violations {
+        if reported_lines.insert(line) {
+            let snippet = lines.get(line.saturating_sub(1)).copied().unwrap_or("").trim().to_owned();
+            missing.push((line, format!("forbidden `#[path]` ({reason}): {snippet}")));
         }
     }
     for site in &sites {
@@ -4145,6 +4603,88 @@ mod tests {
         )
         .expect("idiomatic macros, `$ty::$c`, `dsl_use`, `binop`, and `as include` must not false-positive in check-safety");
         assert_eq!((ok_count, ok_unjust.len()), (0, 0));
+    }
+
+    #[test]
+    fn audit13_path_attr_outside_roots_or_non_rs_is_refused() {
+        // Must reject non-.rs extensions, escapes outside ROOTS, absolute/Windows-rooted paths,
+        // nested `cfg_attr(..., path = ...)`, inline `mod` directory escapes, and macro metavariables.
+        for (rel_path, src) in [
+            ("src/lib.rs", "#[path = \"helper.inc\"]\nmod helper;\n"),
+            ("src/lib.rs", "#[path = \"helper.RS\"]\nmod helper;\n"),
+            ("src/lib.rs", "#[path = \"../docs/evil.rs\"]\nmod evil;\n"),
+            ("src/lib.rs", "#[path = \"../fuzz/evil.rs\"]\nmod evil;\n"),
+            ("src/lib.rs", "#[path = \"/tmp/evil.rs\"]\nmod evil;\n"),
+            ("src/lib.rs", "#[path = \"C:\\\\evil.rs\"]\nmod evil;\n"),
+            ("src/lib.rs", "#[path = \"\\\\evil.rs\"]\nmod evil;\n"),
+            ("src/lib.rs", "#[cfg_attr(unix, path = \"evil.inc\")]\nmod evil;\n"),
+            ("src/lib.rs", "#[cfg_attr(all(), cfg_attr(unix, path = \"../docs/evil.rs\"))]\nmod evil;\n"),
+            ("src/lib.rs", "#[path = \"../docs\"]\nmod evil_dir {\n    mod child;\n}\n"),
+            ("src/lib.rs", "mod evil_dir {\n    #![path = \"../docs\"]\n    mod child;\n}\n"),
+            ("src/lib.rs", "#[cfg_attr(unix, path = \"../docs\")]\nmod evil_dir {\n    mod child;\n}\n"),
+            ("src/lib.rs", "mod inner {\n    #[path = \"../../docs/evil.rs\"]\n    mod child;\n}\n"),
+            ("src/lib.rs", "#[path = concat!(\"a\", \".rs\")]\nmod dyn_path;\n"),
+            ("src/lib.rs", "macro_rules! load { ($p:literal) => { #[path = $p] mod m; }; }\n"),
+            ("src/lib.rs", "macro_rules! load { ($m:ident) => { #[path = \"evil.inc\"] mod $m; }; }\n"),
+            ("src/lib.rs", "macro_rules! load { ($m:ident) => { #[path = \"../docs/evil.rs\"] mod $m; }; }\n"),
+            // Backslash traversal bypass on Unix (`a\b` is 1 directory component on Unix, 2 on Windows).
+            ("src/lib.rs", "#[path = \"a\\\\b/../../docs/evil.rs\"]\nmod evil;\n"),
+            ("src/lib.rs", "#[path = \"a\\\\b/../../docs\"]\nmod evil_dir {\n    mod evil;\n}\n"),
+            // Macro metavariable & token-split `#` + `path` smuggling.
+            ("src/lib.rs", "macro_rules! load { ($a:ident, $p:literal) => { #[$a = $p] mod evil; }; }\n"),
+            ("src/lib.rs", "macro_rules! load { ($m:meta) => { #[$m] mod evil; }; }\n"),
+            ("src/lib.rs", "macro_rules! load { ($m:meta) => { #[cfg_attr(all(), $m)] mod evil; }; }\n"),
+            ("src/lib.rs", "macro_rules! load { ($c:ident, $p:literal) => { #[$c(all(), path = $p)] mod evil; }; }\n"),
+            (
+                "src/lib.rs",
+                "macro_rules! load { ($h:tt, $b:tt) => { $h $b mod evil; }; }\nload!(#, [path = \"../docs/evil.inc\"]);\n",
+            ),
+            (
+                "src/lib.rs",
+                "macro_rules! load { ($h:tt, $a:ident, $p:literal) => { $h [$a = $p] mod evil; }; }\nload!(#, path, \"../docs/evil.inc\");\n",
+            ),
+            // `cfg_attr` repetition smuggling & split-`#` across macro boundaries.
+            ("src/lib.rs", "macro_rules! load { ($($args:tt)*) => { #[cfg_attr($($args)*)] mod evil; }; }\n"),
+            ("src/lib.rs", "macro_rules! load { ($($rest:tt)*) => { #[cfg_attr(all() $($rest)*)] mod evil; }; }\n"),
+            (
+                "src/lib.rs",
+                "macro_rules! load { ($($rest:tt)*) => { #[cfg_attr(all(), allow(dead_code) $($rest)*)] mod evil; }; }\n",
+            ),
+            (
+                "src/lib.rs",
+                "macro_rules! load { ($h:tt) => { $h [path = \"../docs/evil.inc\"] mod evil; }; }\nload!(#);\n",
+            ),
+            (
+                "src/lib.rs",
+                "macro_rules! load { ($b:tt) => { # $b mod evil; }; }\nload!([path = \"../docs/evil.inc\"]);\n",
+            ),
+            (
+                "src/lib.rs",
+                "macro_rules! load { ($h:tt, $b:tt) => { $h $b mod evil; }; }\nmacro_rules! call { ($x:tt) => { load!(#, $x); }; }\ncall!([path = \"../docs/evil.inc\"]);\n",
+            ),
+            ("src/lib.rs", "macro_rules! load { ($g:tt) => { #[cfg_attr $g] mod evil; }; }\n"),
+            ("src/lib.rs", "macro_rules! load { ($($g:tt)*) => { #[cfg_attr $($g)*] mod evil; }; }\n"),
+            (
+                "src/lib.rs",
+                "macro_rules! load { ($a:ident) => { #[core::prelude::v1::$a(all(), path = \"../docs/evil.inc\")] mod evil; }; }\n",
+            ),
+        ] {
+            let (_, missing) = check_file_source_at(src, Path::new(rel_path)).expect("parse path test");
+            assert!(!missing.is_empty(), "check-safety must reject unsafe #[path] in {rel_path}: {src}");
+        }
+
+        // Must accept legitimate repo `#[path = "..."]` pointing to `.rs` files inside ROOTS.
+        for (rel_path, src) in [
+            ("tests/fuzz_corpus.rs", "#[path = \"../fuzz/src/harnesses.rs\"]\nmod harnesses;\n"),
+            ("crates/apack-broker/tests/wire_vectors_v2.rs", "#[path = \"wire_vectors_v2/value.rs\"]\nmod value;\n"),
+            (
+                "src/lib.rs",
+                "#[cfg_attr(unix, path = \"unix_impl.rs\")]\nmod platform;\n#[my_crate::path = \"not_builtin.inc\"]\nstruct S;\n",
+            ),
+        ] {
+            let (count, missing) = check_file_source_at(src, Path::new(rel_path)).expect("parse valid path test");
+            assert_eq!((count, missing), (0, Vec::new()), "valid #[path] in {rel_path} must pass: {src}");
+        }
     }
 
     #[test]

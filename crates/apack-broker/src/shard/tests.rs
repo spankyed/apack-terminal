@@ -4887,4 +4887,64 @@ mod image_source_shard_tests {
         wake.wake();
         handle.join().expect("failed shard thread must exit cleanly on Shutdown");
     }
+
+    #[test]
+    fn audit13_wal_resize_and_marks_backpressure_arms_pending_wal_rollover() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rec_dir = tmp.path().join("rec");
+        let (mut runner, _rrx) = make_test_runner();
+        let sid = SessionId::new(132).unwrap();
+        insert_image_session(&mut runner, sid, false);
+
+        let writer = apack_wal::WalWriter::open_or_create(
+            &rec_dir,
+            [0x13; 16],
+            100,
+            apack_wal::WalConfig::default(),
+            runner.shared.wal_registry.clone(),
+        )
+        .unwrap();
+        let wal = apack_wal::WalWorker::spawn(writer);
+        let new_size = GridSize::new(100, 30).unwrap();
+        let cell_px = CellPx { width: 8, height: 16 };
+
+        {
+            let sess = runner.sessions.get_mut(&sid).unwrap();
+            sess.wal = Some(wal);
+            sess.wal_has_segment = true;
+            sess.pending_wal_rollover = false;
+
+            // 1. Accepted `write_resize` leaves `pending_wal_rollover == false`; dropped (`false`) arms it.
+            crate::shard::pty_io::record_wal_resize_with(sess, 101, new_size, cell_px, |_, _, _, _| true);
+            assert!(!sess.pending_wal_rollover, "accepted write_resize must not arm rollover");
+            crate::shard::pty_io::record_wal_resize_with(sess, 102, new_size, cell_px, |_, _, _, _| false);
+            assert!(sess.pending_wal_rollover, "dropped wal.write_resize must arm pending_wal_rollover");
+
+            // 2. When `wal_has_segment == false`, dropped `write_resize` / `write_marks` do not arm rollover.
+            sess.pending_wal_rollover = false;
+            sess.wal_has_segment = false;
+            crate::shard::pty_io::record_wal_resize_with(sess, 103, new_size, cell_px, |_, _, _, _| false);
+            assert!(!sess.pending_wal_rollover);
+
+            // 3. `write_marks` backpressure when `marks_last_seq` advances arms `pending_wal_rollover`;
+            //    unchanged `marks_last_seq` or accepted `write_marks` leaves it `false`.
+            sess.wal_has_segment = true;
+            let cur_seq = sess.machine.marks_last_seq();
+            crate::shard::pty_io::record_wal_marks_with(sess, 104, cur_seq, |_, _, _, _| false);
+            assert!(!sess.pending_wal_rollover, "unchanged marks_seq must not call write_marks or arm rollover");
+
+            let prev_seq = cur_seq.wrapping_sub(1);
+            crate::shard::pty_io::record_wal_marks_with(sess, 105, prev_seq, |_, _, _, _| true);
+            assert!(!sess.pending_wal_rollover, "accepted write_marks must not arm rollover");
+
+            crate::shard::pty_io::record_wal_marks_with(sess, 106, prev_seq, |_, _, _, _| false);
+            assert!(sess.pending_wal_rollover, "dropped wal.write_marks must arm pending_wal_rollover");
+            sess.pending_wal_rollover = false;
+        }
+
+        // Also exercise the live `apply_effects(ResizePty)` path so the real `WalHandle::write_resize` call stays covered.
+        runner.apply_effects(sid, vec![apack_core::session::SessionEffect::ResizePty { size: new_size, cell_px }]);
+        runner.finish_and_remove_session(sid, Some(0), None);
+        assert!(runner.shared.wal_reaper.drain_bounded(Duration::from_secs(3)));
+    }
 }

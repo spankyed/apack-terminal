@@ -739,7 +739,6 @@ impl ShardRunner {
                         );
                     } else {
                         sess.kept = kept;
-                        self.emit(ReactorEvent::SessionKeptUpdated { session: session_id, kept });
                         self.send_ok(conn, StreamId::CONTROL, req_id, permit);
                     }
                 } else {

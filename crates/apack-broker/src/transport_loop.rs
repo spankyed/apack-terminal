@@ -1878,10 +1878,6 @@ impl ReactorState {
             ReactorEvent::SpawnOrRewindFailed => {
                 self.pending_spawns = self.pending_spawns.saturating_sub(1);
             }
-            ReactorEvent::SessionKeptUpdated { session, kept } => {
-                self.session_kept.insert(session, kept);
-                self.core.set_session_kept(session, kept);
-            }
             ReactorEvent::SessionEnded { session } => {
                 self.session_shard.remove(&session);
                 self.session_kept.remove(&session);
@@ -2092,6 +2088,10 @@ impl ReactorState {
                 BrokerAction::SetSessionKept { conn, req_id, session, kept } => {
                     if let Some(&shard_idx) = self.session_shard.get(&session) {
                         if let Some(permit) = self.try_acquire_shard_permit(conn, StreamId::CONTROL, req_id, now) {
+                            // `SetKept` rides FIFO `Lane::Priority`, so record the dispatched value
+                            // synchronously: any later `Busy` rollback restores this exact state and
+                            // no stale async echo can clobber newer `Keep` transitions.
+                            self.session_kept.insert(session, kept);
                             self.shards[shard_idx].send_with_permit(
                                 ShardCmd::SetKept { session_id: session, conn, req_id, kept },
                                 Some(permit),
@@ -4246,6 +4246,53 @@ mod reactor_unit_tests {
         assert!(
             matches!(state.conns[&conn].stalled_frames.get(&att_bg), Some(StalledFrame::Buffered { .. })),
             "paused DeferredResync (`!can_pub`) must NOT evict sibling Buffered(Pacer) frame"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit13_set_kept_updates_synchronously_and_busy_rollback_uses_latest_dispatched() {
+        let (_tmp, sock, mut state, _mb) = make_test_reactor(65_536);
+        let now = TimestampMs::from_millis(20);
+        let sid = SessionId::new(131).unwrap();
+        let mut actions = Vec::new();
+        state.core.register_session(sid, SessionLifetime::Kept, false, &mut actions);
+        state.session_shard.insert(sid, 0);
+        state.session_kept.insert(sid, true);
+
+        let (conn, _st, _att, _peer) =
+            attach_conn_stream(&sock, &mut state, sid, FrameCredit { max_frames: 4, max_bytes: 65_536 });
+
+        // 1. Dispatching `SetSessionKept(false)` updates `session_kept` synchronously so no stale
+        //    async event or subsequent `Busy` rollback can restore `true`.
+        state.core.set_session_kept(sid, false);
+        state.execute_actions(
+            vec![BrokerAction::SetSessionKept { conn, req_id: RequestId::from_raw(10), session: sid, kept: false }],
+            now,
+        );
+        assert_eq!(state.session_kept.get(&sid).copied(), Some(false));
+
+        // 2. Saturate `inflight_shard_cmds` for `conn` so a follow-up `SetSessionKept(true)` hits
+        //    `Busy` and rolls back `BrokerCore` to `session_kept[sid]` (which MUST be `false`, not
+        //    the stale initial `true`!).
+        state.conns[&conn].inflight_shard_cmds.store(MAX_INFLIGHT_SHARD_CMDS_PER_CONN, Ordering::Relaxed);
+        state.core.set_session_kept(sid, true);
+        state.execute_actions(
+            vec![BrokerAction::SetSessionKept { conn, req_id: RequestId::from_raw(11), session: sid, kept: true }],
+            now,
+        );
+        // Verify `BrokerCore` rolled back to `LeaseBound` (`kept == false`), not the stale initial
+        // `Kept` (`true`), and that closing the last unleased connection emits `TeardownNonKeptSessions`.
+        assert!(
+            !state.core.is_session_kept(sid),
+            "Busy rollback after Keep(false) must restore kept=false in BrokerCore"
+        );
+        assert_eq!(state.session_kept.get(&sid).copied(), Some(false));
+        let mut detach_actions = Vec::new();
+        state.core.close_connection(conn, apack_core::broker::CloseReason::TransportClosed, now, &mut detach_actions);
+        assert!(
+            detach_actions.iter().any(|a| matches!(a, BrokerAction::TeardownNonKeptSessions)),
+            "closing the last connection after rollback to LeaseBound must emit TeardownNonKeptSessions: {detach_actions:?}"
         );
     }
 }

@@ -73,3 +73,17 @@ path = "fuzz_targets/v2_marks.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "v2_broker_core"
+path = "fuzz_targets/v2_broker_core.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "v2_session_status"
+path = "fuzz_targets/v2_session_status.rs"
+test = false
+doc = false
+bench = false
