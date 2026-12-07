@@ -518,8 +518,8 @@ fn scrollback_eviction_compression_word_delimiters_rect_wide_grapheme_and_search
     assert!(!dense.search_lines(5, 5, "a", true, 10, &mut dense_out));
     assert!(dense_out.is_empty());
 
-    // Audit-15: case-sensitive search must preserve trailing spaces (`TRIM = false`) and
-    // match non-alphabetic / all-space needles (e.g. `"$ "`, `"Password: "`, `"   "`).
+    // Audit-15: case-sensitive search must preserve trailing spaces and match
+    // non-alphabetic / all-space needles (e.g. `"$ "`, `"Password: "`, `"   "`).
     let mut prompt_vt = GhosttyEngine::new(GhosttyConfig::new(grid(40, 6))).unwrap();
     let mut prompt_ev = Vec::new();
     prompt_vt.feed(b"user@host:~$ echo hi\r\nPassword: ok\r\npassword: ok\r\na   b\r\n", &mut prompt_ev);
@@ -542,6 +542,59 @@ fn scrollback_eviction_compression_word_delimiters_rect_wide_grapheme_and_search
     assert!(!prompt_vt.search_lines(pm.oldest_line(), pm.total_lines(), "   ", true, 10, &mut phits));
     assert_eq!(phits.len(), 1, "all-space needle \"   \" must match without plain-formatter blank-line stripping");
     assert_eq!(phits[0].start.line, 3);
+
+    // PR #149 review: multi-line case-sensitive search with trailing spaces on earlier lines,
+    // plus trailing-space needles spanning empty cells (`\t` / CUF) and trailing blank lines.
+    let mut ml_vt = GhosttyEngine::new(GhosttyConfig::new(grid(40, 8))).unwrap();
+    let mut ml_ev = Vec::new();
+    ml_vt.feed(b"foo  \r\nbar\r\nalpha\r\n   \r\nbeta\r\ntab\tend\r\nPass:\x1b[1Cok\r\n", &mut ml_ev);
+    let mlm = ml_vt.meta();
+    let mut ml_hits = Vec::new();
+    assert!(!ml_vt.search_lines(mlm.oldest_line(), mlm.total_lines(), "foo\nbar", true, 10, &mut ml_hits));
+    assert_eq!(ml_hits.len(), 1, "multi-line needle must match across trailing-space row");
+    assert_eq!((ml_hits[0].start.line, ml_hits[0].end.line), (0, 1));
+
+    ml_hits.clear();
+    assert!(!ml_vt.search_lines(mlm.oldest_line(), mlm.total_lines(), "FOO\nbar", true, 10, &mut ml_hits));
+    assert!(ml_hits.is_empty(), "wrong-case multi-line needle must not match");
+
+    ml_hits.clear();
+    assert!(!ml_vt.search_lines(mlm.oldest_line(), mlm.total_lines(), "alpha\n\nbeta", true, 10, &mut ml_hits));
+    assert_eq!(ml_hits.len(), 1, "multi-line needle across space-filled blank middle line must match");
+
+    ml_hits.clear();
+    assert!(!ml_vt.search_lines(mlm.oldest_line(), mlm.total_lines(), "tab ", true, 10, &mut ml_hits));
+    assert_eq!(ml_hits.len(), 1, "trailing-space needle over tab empty cell must match");
+    assert_eq!(ml_hits[0].start.line, 5);
+
+    ml_hits.clear();
+    assert!(!ml_vt.search_lines(mlm.oldest_line(), mlm.total_lines(), "Pass: ", true, 10, &mut ml_hits));
+    assert_eq!(ml_hits.len(), 1, "trailing-space needle over CUF empty cell must match");
+    assert_eq!(ml_hits[0].start.line, 6);
+
+    ml_hits.clear();
+    assert!(!ml_vt.search_lines(mlm.oldest_line(), mlm.total_lines(), "PASS: ", true, 10, &mut ml_hits));
+    assert!(ml_hits.is_empty(), "wrong-case CUF trailing-space needle must not match");
+
+    ml_hits.clear();
+    assert!(!ml_vt.search_lines(mlm.oldest_line(), mlm.total_lines(), "foo\n", true, 10, &mut ml_hits));
+    assert_eq!(ml_hits.len(), 1, "needle ending in newline must match");
+    assert_eq!(ml_hits[0].start.line, 0);
+
+    // Multi-line needle ending in `\n ` where the trailing row has an explicit `0x20` space cell
+    // (Ghostty flushes `\n` before trimming `' '`, returning `b"foo\n"`).
+    let mut sp_nl_vt = GhosttyEngine::new(GhosttyConfig::new(grid(40, 6))).unwrap();
+    let mut sp_nl_ev = Vec::new();
+    sp_nl_vt.feed(b"foo\r\n bar\r\n", &mut sp_nl_ev);
+    let spm = sp_nl_vt.meta();
+    let mut sp_hits = Vec::new();
+    assert!(!sp_nl_vt.search_lines(spm.oldest_line(), spm.total_lines(), "foo\n ", true, 10, &mut sp_hits));
+    assert_eq!(sp_hits.len(), 1, "needle \"foo\\n \" with explicit space cell on next row must match");
+    assert_eq!((sp_hits[0].start.line, sp_hits[0].end.line), (0, 1));
+
+    sp_hits.clear();
+    assert!(!sp_nl_vt.search_lines(spm.oldest_line(), spm.total_lines(), "FOO\n ", true, 10, &mut sp_hits));
+    assert!(sp_hits.is_empty(), "wrong-case needle \"FOO\\n \" must not match");
 }
 
 #[test]

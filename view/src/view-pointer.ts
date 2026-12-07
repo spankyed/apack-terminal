@@ -402,12 +402,13 @@ export class PointerController {
       this.host.source.sendPointer(input)
       return
     }
-    const clicks = this.clicks(event)
     const mouseOverride = this.host.frame()?.modes.mouse === true && this.host.viewport.following
-    if (event.shiftKey && !mouseOverride && this.host.selection.span && clicks === 1) {
+    if (event.shiftKey && !mouseOverride && this.host.selection.span) {
+      this.lastPress = null
       this.host.selection.extendTo(at)
       return
     }
+    const clicks = this.clicks(event)
     const granularity: Granularity = clicks === 3 ? 'line' : clicks === 2 ? 'word' : 'cell'
     if (granularity === 'cell') this.host.selection.clear()
     else this.host.selection.begin(at, granularity)

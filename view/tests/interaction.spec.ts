@@ -794,6 +794,28 @@ describe('hovering a detected link', () => {
     expect(view.selection.span).toBeNull()
   })
 
+  it('PR #149 review: normal-mode Shift+click extend does not pollute click count for follow-up clicks', async () => {
+    const { source, view, painted, point } = mountedView({ mac: true })
+    source.send(frame({ seq: 1, size: { cols: 40, rows: 4 }, rows: [row(0, 'alpha beta gamma')] }))
+    painted()
+
+    // Select 'alpha' (cols 0..4), then Shift+click col 7 twice rapidly (within 500ms) -> stays extended,
+    // never discards anchor to double-click 'beta'.
+    view.selection.begin({ line: 0, col: 0 }, 'word')
+    point('pointerdown', 7, 0, { button: 0, shiftKey: true, at: 1000 })
+    point('pointerup', 7, 0, { button: 0, shiftKey: true, at: 1002 })
+    expect(await view.selection.text()).toBe('alpha beta')
+
+    point('pointerdown', 7, 0, { button: 0, shiftKey: true, at: 1150 })
+    point('pointerup', 7, 0, { button: 0, shiftKey: true, at: 1152 })
+    expect(await view.selection.text()).toBe('alpha beta')
+
+    // Releasing Shift and plain-clicking col 7 within 500ms clears selection (does not double-click 'beta').
+    point('pointerdown', 7, 0, { button: 0, shiftKey: false, at: 1300 })
+    point('pointerup', 7, 0, { button: 0, shiftKey: false, at: 1302 })
+    expect(view.selection.span).toBeNull()
+  })
+
   it('Audit-15: horizontal-only wheel events (deltaY === 0) preserve wheelOwed and do not preventDefault', () => {
     const { source, view, painted } = mountedView({ mac: true })
     const alt = { altScreen: true, mouse: false, reverseVideo: false, bracketedPaste: false }

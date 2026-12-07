@@ -708,7 +708,7 @@ struct ParsedAttrs {
     cfg_line: Option<usize>,
     cfg_attrs_seen: usize,
     clauses: Vec<CfgClause>,
-    explicit_path: Option<String>,
+    explicit_paths: Vec<String>,
     cfg_attr_paths: Vec<(usize, Vec<CfgPred>, String)>,
     errors: Vec<(usize, String)>,
 }
@@ -730,7 +730,7 @@ fn parse_attr_group(attrs: &[Attribute], inner_only: bool) -> ParsedAttrs {
     let mut cfg_line = None;
     let mut cfg_attrs_seen = 0usize;
     let mut has_test = false;
-    let mut explicit_path = None;
+    let mut explicit_paths = Vec::new();
     let mut cfg_attr_paths = Vec::new();
     let mut errors = Vec::new();
 
@@ -789,7 +789,7 @@ fn parse_attr_group(attrs: &[Attribute], inner_only: bool) -> ParsedAttrs {
             match &attr.meta {
                 syn::Meta::NameValue(nv) => {
                     if let Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. }) = &nv.value {
-                        explicit_path = Some(s.value());
+                        explicit_paths.push(s.value());
                     } else {
                         errors.push((line, "unsupported non-literal #[path = ...] attribute".to_owned()));
                     }
@@ -812,7 +812,7 @@ fn parse_attr_group(attrs: &[Attribute], inner_only: bool) -> ParsedAttrs {
         cfg_line,
         cfg_attrs_seen,
         clauses,
-        explicit_path,
+        explicit_paths,
         cfg_attr_paths,
         errors,
     }
@@ -1776,7 +1776,9 @@ struct HygieneVisitor<'a> {
     local_macros: HashSet<String>,
     local_mods: HashSet<String>,
     shadowed_names: HashSet<String>,
+    cfg_if_aliases: HashSet<String>,
     has_untrusted_macro_glob: bool,
+    macro_depth: usize,
     seen_violations: HashSet<(usize, String)>,
     result: ScanResult,
 }
@@ -2673,7 +2675,9 @@ impl<'a> HygieneVisitor<'a> {
             local_macros: HashSet::new(),
             local_mods: HashSet::new(),
             shadowed_names: HashSet::new(),
+            cfg_if_aliases: HashSet::new(),
             has_untrusted_macro_glob: false,
+            macro_depth: 0,
             seen_violations: HashSet::new(),
             result: ScanResult::default(),
         }
@@ -2821,18 +2825,48 @@ impl<'a> HygieneVisitor<'a> {
             }
         }
 
+        if !parsed.explicit_paths.is_empty() {
+            // Check every unconditional `#[path = "..."]` under `base_clauses` (never masked by a
+            // later `#[cfg_attr(all(), path = "...")]` because `rustc` uses first-wins semantics).
+            let explicit_win_prod = possible_on_win_prod(&base_clauses);
+            let explicit_win_only = (self.file_is_windows_only && explicit_win_prod)
+                || classify_cfg_group(&base_clauses, false) == CfgKind::WindowsOnly;
+            for explicit in &parsed.explicit_paths {
+                if explicit_win_prod {
+                    self.check_prod_mod_skipped_path(fallback_line, mod_name, Some(explicit));
+                }
+                if explicit_win_only {
+                    if let Some(candidates) = self.external_mod_candidates(mod_name, Some(explicit)) {
+                        self.result.external_windows_mods.push(ExternalWindowsMod {
+                            line: fallback_line,
+                            name: mod_name.to_owned(),
+                            candidates,
+                        });
+                    } else {
+                        self.push_raw_violation(
+                            fallback_line,
+                            format!(
+                                "Windows-only external module `mod {mod_name};` inside metavariable module cannot be statically verified against .cargo/windows-only"
+                            ),
+                        );
+                    }
+                }
+            }
+            return;
+        }
+
         let mut default_clauses = base_clauses;
         for (_, preds, _) in &parsed.cfg_attr_paths {
             default_clauses.push(CfgClause::Direct(CfgPred::Not(Box::new(CfgPred::All(preds.clone())))));
         }
         let default_win_prod = possible_on_win_prod(&default_clauses);
         if default_win_prod {
-            self.check_prod_mod_skipped_path(fallback_line, mod_name, parsed.explicit_path.as_deref());
+            self.check_prod_mod_skipped_path(fallback_line, mod_name, None);
         }
         if (self.file_is_windows_only && default_win_prod)
             || classify_cfg_group(&default_clauses, false) == CfgKind::WindowsOnly
         {
-            if let Some(candidates) = self.external_mod_candidates(mod_name, parsed.explicit_path.as_deref()) {
+            if let Some(candidates) = self.external_mod_candidates(mod_name, None) {
                 self.result.external_windows_mods.push(ExternalWindowsMod {
                     line: fallback_line,
                     name: mod_name.to_owned(),
@@ -2885,44 +2919,57 @@ impl<'a> HygieneVisitor<'a> {
             }
         }
 
+        if !parsed.explicit_paths.is_empty() {
+            let explicit_win_prod = possible_on_win_prod(&base_clauses);
+            let explicit_win_only = (self.file_is_windows_only && explicit_win_prod)
+                || classify_cfg_group(&base_clauses, false) == CfgKind::WindowsOnly;
+            for explicit in &parsed.explicit_paths {
+                if explicit_win_prod {
+                    self.check_prod_mod_skipped_path(fallback_line, "$metavar", Some(explicit));
+                }
+                if explicit_win_only {
+                    if let Some(candidates) = self.external_mod_candidates("$metavar", Some(explicit)) {
+                        self.result.external_windows_mods.push(ExternalWindowsMod {
+                            line: fallback_line,
+                            name: "$metavar".to_owned(),
+                            candidates,
+                        });
+                    } else {
+                        self.push_raw_violation(
+                            fallback_line,
+                            "Windows-only macro external `mod $...;` cannot be statically verified against .cargo/windows-only"
+                                .to_owned(),
+                        );
+                    }
+                }
+            }
+            return;
+        }
+
         let mut default_clauses = base_clauses;
         for (_, preds, _) in &parsed.cfg_attr_paths {
             default_clauses.push(CfgClause::Direct(CfgPred::Not(Box::new(CfgPred::All(preds.clone())))));
         }
         let default_win_prod = possible_on_win_prod(&default_clauses);
         if default_win_prod {
-            if let Some(explicit) = parsed.explicit_path.as_deref() {
-                self.check_prod_mod_skipped_path(fallback_line, "$metavar", Some(explicit));
-            } else {
-                // Bare `mod $m;` in production code (without `#[cfg(test)]`) could expand to a
-                // skipped test/bench/target module name and cannot be statically verified.
-                self.push_raw_violation(
-                    fallback_line,
-                    "production macro external `mod $...;` cannot be statically verified against skipped test/bench paths"
-                        .to_owned(),
-                );
-            }
+            // Bare `mod $m;` in production code (without `#[cfg(test)]`) could expand to a
+            // skipped test/bench/target module name and cannot be statically verified.
+            self.push_raw_violation(
+                fallback_line,
+                "production macro external `mod $...;` cannot be statically verified against skipped test/bench paths"
+                    .to_owned(),
+            );
         }
         if (self.file_is_windows_only && default_win_prod)
             || classify_cfg_group(&default_clauses, false) == CfgKind::WindowsOnly
         {
-            if let Some(explicit) = parsed.explicit_path.as_deref()
-                && let Some(candidates) = self.external_mod_candidates("$metavar", Some(explicit))
-            {
-                self.result.external_windows_mods.push(ExternalWindowsMod {
-                    line: fallback_line,
-                    name: "$metavar".to_owned(),
-                    candidates,
-                });
-            } else {
-                // Fail closed even in `.cargo/windows-only`: `mod $m;` without an explicit resolvable
-                // `#[path]` cannot be statically verified against `.cargo/windows-only`.
-                self.push_raw_violation(
-                    fallback_line,
-                    "Windows-only macro external `mod $...;` cannot be statically verified against .cargo/windows-only"
-                        .to_owned(),
-                );
-            }
+            // Fail closed even in `.cargo/windows-only`: `mod $m;` without an explicit resolvable
+            // `#[path]` cannot be statically verified against `.cargo/windows-only`.
+            self.push_raw_violation(
+                fallback_line,
+                "Windows-only macro external `mod $...;` cannot be statically verified against .cargo/windows-only"
+                    .to_owned(),
+            );
         }
     }
 
@@ -2956,6 +3003,18 @@ impl<'a> HygieneVisitor<'a> {
                 dirs.push((self.inline_mod_dir_for(mod_name, Some(p)), path_clauses));
             }
         }
+        if !parsed.explicit_paths.is_empty() {
+            // Check every unconditional `#[path]` / `#![path]` under `parent_path_clauses` without
+            // letting a later `cfg_attr(all(), path = ...)` mask an earlier `rustc` first-wins path.
+            let mut check = active_and_item;
+            check.extend(parent_path_clauses.iter().cloned());
+            if possible_on_win_prod(&check) || dirs.is_empty() {
+                for explicit in &parsed.explicit_paths {
+                    dirs.push((self.inline_mod_dir_for(mod_name, Some(explicit)), parent_path_clauses.to_vec()));
+                }
+            }
+            return dirs;
+        }
         let mut default_path_clauses = parent_path_clauses.to_vec();
         for (_, preds, _) in &parsed.cfg_attr_paths {
             default_path_clauses.push(CfgClause::Direct(CfgPred::Not(Box::new(CfgPred::All(preds.clone())))));
@@ -2963,10 +3022,10 @@ impl<'a> HygieneVisitor<'a> {
         let mut default_check = active_and_item;
         default_check.extend(default_path_clauses.iter().cloned());
         if possible_on_win_prod(&default_check) || dirs.is_empty() {
-            let default_dir = if parsed.explicit_path.is_none() && mod_name.is_none() && preserve_current_on_none {
+            let default_dir = if mod_name.is_none() && preserve_current_on_none {
                 self.current_default_mod_dir().map(Path::to_path_buf)
             } else {
-                self.inline_mod_dir_for(mod_name, parsed.explicit_path.as_deref())
+                self.inline_mod_dir_for(mod_name, None)
             };
             dirs.push((default_dir, default_path_clauses));
         }
@@ -2980,26 +3039,42 @@ impl<'a> HygieneVisitor<'a> {
         let parsed = parse_attr_group(attrs, true);
         self.result.cfg_attrs_seen += parsed.cfg_attrs_seen;
         self.report_parse_errors(&parsed);
-        match self.classify_with_active(&parsed) {
-            CfgKind::Test => None,
+        let result = match self.classify_with_active(&parsed) {
+            CfgKind::Test => return None,
             CfgKind::WindowsOnly => {
                 if !self.file_is_windows_only {
                     self.push_violation(
                         parsed.cfg_line.unwrap_or(fallback_line),
                         "Windows-only inner attribute `#![cfg(...)]` outside .cargo/windows-only",
                     );
-                    None
-                } else {
-                    Some(parsed)
+                    return None;
                 }
+                parsed
             }
-            CfgKind::NotCfg | CfgKind::Other => Some(parsed),
+            CfgKind::NotCfg | CfgKind::Other => parsed,
+        };
+        if (!result.explicit_paths.is_empty() || !result.cfg_attr_paths.is_empty())
+            && self.macro_depth > 0
+            && possible_on_win_prod(&self.active_clauses)
+        {
+            let line = result
+                .cfg_line
+                .or_else(|| {
+                    attrs.iter().find(|a| matches!(a.style, AttrStyle::Inner(_))).map(|a| a.span().start().line)
+                })
+                .unwrap_or(fallback_line);
+            self.push_raw_violation(
+                line,
+                "inner `#![path]` / `#![cfg_attr(..., path = ...)]` inside macro tokens cannot be statically verified without #[cfg(test)]"
+                    .to_string(),
+            );
         }
+        Some(result)
     }
 
     fn check_inner_attrs(&mut self, attrs: &[Attribute], fallback_line: usize) -> Option<Vec<CfgClause>> {
         let parsed = self.check_inner_attrs_parsed(attrs, fallback_line)?;
-        if (parsed.explicit_path.is_some() || !parsed.cfg_attr_paths.is_empty())
+        if (!parsed.explicit_paths.is_empty() || !parsed.cfg_attr_paths.is_empty())
             && possible_on_win_prod(&self.active_clauses)
         {
             self.push_raw_violation(
@@ -3014,29 +3089,22 @@ impl<'a> HygieneVisitor<'a> {
     /// Scans raw macro body tokens (including `macro_rules!` expansion arms) for nested `#[cfg(...)]`
     /// / `#[cfg_attr(...)]` attributes so macros can never hide Windows-only items or logic.
     fn scan_macro_tokens_for_cfg(&mut self, tokens: TokenStream) {
+        self.macro_depth += 1;
         if let Ok(file) = syn::parse2::<syn::File>(tokens.clone()) {
-            let inner = parse_attr_group(&file.attrs, true);
-            if (inner.explicit_path.is_some() || !inner.cfg_attr_paths.is_empty())
-                && possible_on_win_prod(&self.active_clauses)
-            {
-                let line = inner.cfg_line.or_else(|| file.attrs.first().map(|a| a.span().start().line)).unwrap_or(1);
-                self.push_raw_violation(
-                    line,
-                    "inner `#![path]` / `#![cfg_attr(..., path = ...)]` inside macro tokens cannot be statically verified without #[cfg(test)]"
-                        .to_string(),
-                );
-            }
             self.visit_file(&file);
+            self.macro_depth -= 1;
             return;
         }
         if let Ok(stmts) = syn::Block::parse_within.parse2(tokens.clone()) {
             for stmt in &stmts {
                 self.visit_stmt(stmt);
             }
+            self.macro_depth -= 1;
             return;
         }
         let tts: Vec<TokenTree> = tokens.into_iter().collect();
         self.scan_token_slice_for_cfg_inner(&tts, false);
+        self.macro_depth -= 1;
     }
 
     fn scan_token_slice_for_cfg_inner(&mut self, tts: &[TokenTree], in_generic_params: bool) {
@@ -3131,7 +3199,7 @@ impl<'a> HygieneVisitor<'a> {
                         self.push_raw_violation(u_line, u_msg);
                     }
                     self.active_clauses.extend(inner.clauses);
-                    if (inner.explicit_path.is_some() || !inner.cfg_attr_paths.is_empty())
+                    if (!inner.explicit_paths.is_empty() || !inner.cfg_attr_paths.is_empty())
                         && possible_on_win_prod(&self.active_clauses)
                     {
                         self.push_raw_violation(
@@ -3268,7 +3336,7 @@ impl<'a> HygieneVisitor<'a> {
                     // before a non-module or macro-interleaved token sequence (e.g.
                     // `#[path = "tests/x.rs"] $(#[$meta])* #[allow(...)] mod secret;`) so path
                     // overrides can never be silently dropped on recursion.
-                    if (outer.explicit_path.is_some() || !outer.cfg_attr_paths.is_empty())
+                    if (!outer.explicit_paths.is_empty() || !outer.cfg_attr_paths.is_empty())
                         && possible_on_win_prod(&self.active_clauses)
                     {
                         self.push_raw_violation(
@@ -3463,8 +3531,9 @@ impl<'a> HygieneVisitor<'a> {
                 if !self.file_is_windows_only && !self.is_known_safe_attr_scoping_macro_segs(&segs) {
                     self.check_custom_macro_tokens_for_windows_logic(g.stream());
                 }
-                if is_cfg_if_macro_segs(&segs) || looks_like_cfg_if_tokens(g.stream()) {
-                    self.scan_cfg_if_tokens(g.stream());
+                let is_cfg_if = self.is_cfg_if_invocation(&segs);
+                if is_cfg_if || looks_like_cfg_if_tokens(g.stream()) {
+                    self.scan_cfg_if_tokens(g.stream(), is_cfg_if, mac_ident.span().start().line);
                     i += 3;
                     continue;
                 }
@@ -3644,10 +3713,20 @@ impl<'a> HygieneVisitor<'a> {
         }
     }
 
+    fn is_cfg_if_invocation(&self, segs: &[String]) -> bool {
+        segs.last().is_some_and(|last| last == "cfg_if" || self.cfg_if_aliases.contains(last))
+    }
+
     /// Scans a `cfg_if!` / `cfg_if::cfg_if!` invocation tracking negated predicates across
     /// `if #[cfg(P1)] { ... } else if #[cfg(P2)] { ... } else { ... }` arms so an `else` or
     /// `else if` branch after `if #[cfg(unix)]` inherits `not(unix)`.
-    fn scan_cfg_if_tokens(&mut self, tokens: TokenStream) {
+    fn scan_cfg_if_tokens(&mut self, tokens: TokenStream, is_named_cfg_if: bool, fallback_line: usize) {
+        self.macro_depth += 1;
+        self.scan_cfg_if_tokens_inner(tokens, is_named_cfg_if, fallback_line);
+        self.macro_depth -= 1;
+    }
+
+    fn scan_cfg_if_tokens_inner(&mut self, tokens: TokenStream, is_named_cfg_if: bool, fallback_line: usize) {
         let tts: Vec<TokenTree> = tokens.into_iter().collect();
         let mut pos = 0usize;
         let mut negated_clauses: Vec<CfgClause> = Vec::new();
@@ -3751,6 +3830,18 @@ impl<'a> HygieneVisitor<'a> {
         let rest: TokenStream = tts[pos..].iter().cloned().collect();
         let saved = self.active_clauses.len();
         self.active_clauses.extend(negated_clauses);
+        let is_internal_items_arm = matches!(tts.get(pos), Some(TokenTree::Punct(p)) if p.as_char() == '@')
+            && matches!(tts.get(pos + 1), Some(TokenTree::Ident(id)) if ident_unraw_str(id) == "__items");
+        if (is_named_cfg_if || is_internal_items_arm)
+            && !self.file_is_windows_only
+            && possible_on_win_prod(&self.active_clauses)
+        {
+            let err_line = tts.get(pos).map_or(fallback_line, |t| t.span().start().line);
+            self.push_violation(
+                err_line,
+                "unrecognized `cfg_if!` syntax (e.g. `@__items`) outside .cargo/windows-only cannot be statically cfg-verified",
+            );
+        }
         if !self.file_is_windows_only {
             self.check_custom_macro_tokens_for_windows_logic(rest);
         }
@@ -3874,40 +3965,33 @@ impl<'a> HygieneVisitor<'a> {
         if !self.file_is_windows_only && !is_macro_rules_def && !self.is_known_safe_attr_scoping_macro_segs(&segs) {
             self.check_custom_macro_tokens_for_windows_logic(mac.tokens.clone());
         }
-        if !is_macro_rules_def && (is_cfg_if_macro_segs(&segs) || looks_like_cfg_if_tokens(mac.tokens.clone())) {
-            self.scan_cfg_if_tokens(mac.tokens.clone());
+        let is_cfg_if = self.is_cfg_if_invocation(&segs);
+        if !is_macro_rules_def && (is_cfg_if || looks_like_cfg_if_tokens(mac.tokens.clone())) {
+            self.scan_cfg_if_tokens(mac.tokens.clone(), is_cfg_if, mac.path.span().start().line);
         } else {
             self.scan_macro_tokens_for_cfg(mac.tokens.clone());
         }
     }
 
     fn record_local_shadowing_file(&mut self, file: &syn::File) {
-        fn tokens_mention_macro_use(stream: TokenStream) -> bool {
-            for tt in stream {
-                match tt {
-                    TokenTree::Ident(id) if ident_unraw_str(&id) == "macro_use" => return true,
-                    TokenTree::Group(g) if tokens_mention_macro_use(g.stream()) => return true,
-                    _ => {}
-                }
-            }
-            false
-        }
-        fn attrs_have_macro_use(attrs: &[Attribute]) -> bool {
-            attrs.iter().any(|attr| {
-                is_builtin_attr_path(attr.path(), "macro_use")
-                    || (is_builtin_attr_path(attr.path(), "cfg_attr")
-                        && matches!(&attr.meta, syn::Meta::List(ml) if tokens_mention_macro_use(ml.tokens.clone())))
-            })
-        }
-        fn record_use_renames(tree: &syn::UseTree, shadowed: &mut HashSet<String>) {
+        fn record_use_renames(
+            tree: &syn::UseTree,
+            shadowed: &mut HashSet<String>,
+            cfg_if_aliases: &mut HashSet<String>,
+        ) {
             match tree {
-                syn::UseTree::Path(p) => record_use_renames(&p.tree, shadowed),
+                syn::UseTree::Path(p) => record_use_renames(&p.tree, shadowed, cfg_if_aliases),
                 syn::UseTree::Rename(r) => {
-                    shadowed.insert(ident_unraw_str(&r.rename));
+                    let orig = ident_unraw_str(&r.ident);
+                    let alias = ident_unraw_str(&r.rename);
+                    if orig == "cfg_if" || cfg_if_aliases.contains(&orig) {
+                        cfg_if_aliases.insert(alias.clone());
+                    }
+                    shadowed.insert(alias);
                 }
                 syn::UseTree::Group(g) => {
                     for sub in &g.items {
-                        record_use_renames(sub, shadowed);
+                        record_use_renames(sub, shadowed, cfg_if_aliases);
                     }
                 }
                 syn::UseTree::Name(_) | syn::UseTree::Glob(_) => {}
@@ -3974,12 +4058,117 @@ impl<'a> HygieneVisitor<'a> {
             let attrs = item_attrs(item);
             parse_attr_group(attrs, false).kind == CfgKind::Test || parse_attr_group(attrs, true).kind == CfgKind::Test
         }
+        fn is_trusted_item_macro_path(path: &syn::Path) -> bool {
+            let segs: Vec<String> = path.segments.iter().map(|s| ident_unraw_str(&s.ident)).collect();
+            let is_std_macro = |name: &str| {
+                matches!(
+                    name,
+                    "thread_local"
+                        | "cfg_if"
+                        | "assert"
+                        | "assert_eq"
+                        | "assert_ne"
+                        | "debug_assert"
+                        | "debug_assert_eq"
+                        | "debug_assert_ne"
+                        | "println"
+                        | "eprintln"
+                        | "print"
+                        | "eprint"
+                        | "write"
+                        | "writeln"
+                        | "format"
+                        | "format_args"
+                        | "panic"
+                        | "todo"
+                        | "unimplemented"
+                        | "unreachable"
+                        | "vec"
+                        | "matches"
+                        | "dbg"
+                        | "compile_error"
+                        | "concat"
+                        | "stringify"
+                        | "env"
+                        | "option_env"
+                        | "include_str"
+                        | "include_bytes"
+                        | "cfg"
+                )
+            };
+            match segs.as_slice() {
+                [name] => is_std_macro(name),
+                [pkg, name] if matches!(pkg.as_str(), "std" | "core" | "alloc") => is_std_macro(name),
+                [pkg, name] if pkg == "cfg_if" && name == "cfg_if" => true,
+                _ => false,
+            }
+        }
+        fn collect_cfg_if_arm_files(tokens: TokenStream, out: &mut Vec<syn::File>, has_unparsed: &mut bool) {
+            let tts: Vec<TokenTree> = tokens.into_iter().collect();
+            let mut pos = 0usize;
+            let mut parsed_any = false;
+            while pos < tts.len() {
+                let is_else = if parsed_any {
+                    if !is_raw_kw(tts.get(pos), "else") {
+                        *has_unparsed = true;
+                        return;
+                    }
+                    pos += 1;
+                    true
+                } else {
+                    false
+                };
+                if is_else
+                    && let Some(TokenTree::Group(body)) = tts.get(pos)
+                    && body.delimiter() == Delimiter::Brace
+                {
+                    if let Ok(f) = syn::parse2::<syn::File>(body.stream()) {
+                        out.push(f);
+                    } else {
+                        *has_unparsed = true;
+                    }
+                    pos += 1;
+                    if pos < tts.len() {
+                        *has_unparsed = true;
+                    }
+                    return;
+                }
+                if !is_raw_kw(tts.get(pos), "if") {
+                    *has_unparsed = true;
+                    return;
+                }
+                pos += 1;
+                while pos + 1 < tts.len()
+                    && matches!(&tts[pos], TokenTree::Punct(p) if p.as_char() == '#')
+                    && matches!(&tts[pos + 1], TokenTree::Group(g) if g.delimiter() == Delimiter::Bracket)
+                {
+                    pos += 2;
+                }
+                let Some(TokenTree::Group(body)) = tts.get(pos) else {
+                    *has_unparsed = true;
+                    return;
+                };
+                if body.delimiter() != Delimiter::Brace {
+                    *has_unparsed = true;
+                    return;
+                }
+                if let Ok(f) = syn::parse2::<syn::File>(body.stream()) {
+                    out.push(f);
+                } else {
+                    *has_unparsed = true;
+                }
+                pos += 1;
+                parsed_any = true;
+            }
+        }
         struct Pass1<'a, 'ast> {
             local_macros: &'a mut HashSet<String>,
             local_mods: &'a mut HashSet<String>,
             shadowed_names: &'a mut HashSet<String>,
+            cfg_if_aliases: &'a mut HashSet<String>,
             has_untrusted_macro_glob: &'a mut bool,
             uses: Vec<(bool, &'ast syn::UseTree)>,
+            extra_files: Vec<syn::File>,
         }
         impl<'ast> Visit<'ast> for Pass1<'_, 'ast> {
             fn visit_item(&mut self, item: &'ast Item) {
@@ -3990,16 +4179,29 @@ impl<'a> HygieneVisitor<'a> {
                     Item::Macro(m) => {
                         if let Some(ident) = &m.ident {
                             self.local_macros.insert(ident_unraw_str(ident));
+                        } else if looks_like_cfg_if_tokens(m.mac.tokens.clone()) {
+                            collect_cfg_if_arm_files(
+                                m.mac.tokens.clone(),
+                                &mut self.extra_files,
+                                self.has_untrusted_macro_glob,
+                            );
+                            if !is_trusted_item_macro_path(&m.mac.path) {
+                                *self.has_untrusted_macro_glob = true;
+                            }
+                        } else if !is_trusted_item_macro_path(&m.mac.path) {
+                            // A custom item-level macro invocation (e.g. `imp!(evil);`) can expand
+                            // arbitrary `use` / `mod` / `macro_rules!` shadowing items.
+                            *self.has_untrusted_macro_glob = true;
                         }
                     }
                     Item::Mod(m) => {
                         self.local_mods.insert(ident_unraw_str(&m.ident));
-                        if attrs_have_macro_use(&m.attrs) {
+                        if attrs_have_macro_use(&m.attrs, false) || attrs_have_macro_use(&m.attrs, true) {
                             *self.has_untrusted_macro_glob = true;
                         }
                     }
                     Item::Use(u) => {
-                        record_use_renames(&u.tree, self.shadowed_names);
+                        record_use_renames(&u.tree, self.shadowed_names, self.cfg_if_aliases);
                         self.uses.push((u.leading_colon.is_some(), &u.tree));
                     }
                     Item::ExternCrate(ec) => {
@@ -4008,7 +4210,7 @@ impl<'a> HygieneVisitor<'a> {
                             ec.rename.as_ref().map(|(_, id)| ident_unraw_str(id)).unwrap_or_else(|| orig.clone());
                         if bound != orig || !matches!(orig.as_str(), "std" | "core" | "alloc" | "cfg_if") {
                             self.shadowed_names.insert(bound);
-                            if attrs_have_macro_use(&ec.attrs) {
+                            if attrs_have_macro_use(&ec.attrs, false) {
                                 *self.has_untrusted_macro_glob = true;
                             }
                         }
@@ -4017,21 +4219,50 @@ impl<'a> HygieneVisitor<'a> {
                 }
                 visit::visit_item(self, item);
             }
+            fn visit_stmt(&mut self, stmt: &'ast Stmt) {
+                if let Stmt::Macro(sm) = stmt {
+                    if parse_attr_group(&sm.attrs, false).kind == CfgKind::Test {
+                        return;
+                    }
+                    if looks_like_cfg_if_tokens(sm.mac.tokens.clone()) {
+                        collect_cfg_if_arm_files(
+                            sm.mac.tokens.clone(),
+                            &mut self.extra_files,
+                            self.has_untrusted_macro_glob,
+                        );
+                        if !is_trusted_item_macro_path(&sm.mac.path) {
+                            *self.has_untrusted_macro_glob = true;
+                        }
+                    } else if !is_trusted_item_macro_path(&sm.mac.path) {
+                        *self.has_untrusted_macro_glob = true;
+                    }
+                }
+                visit::visit_stmt(self, stmt);
+            }
         }
-        let uses = {
+        let (uses, extra_files) = {
             let mut pass1 = Pass1 {
                 local_macros: &mut self.local_macros,
                 local_mods: &mut self.local_mods,
                 shadowed_names: &mut self.shadowed_names,
+                cfg_if_aliases: &mut self.cfg_if_aliases,
                 has_untrusted_macro_glob: &mut self.has_untrusted_macro_glob,
                 uses: Vec::new(),
+                extra_files: Vec::new(),
             };
             pass1.visit_file(file);
-            pass1.uses
+            (pass1.uses, pass1.extra_files)
         };
         loop {
-            let before = (self.shadowed_names.len(), self.has_untrusted_macro_glob);
+            let before = (
+                self.local_macros.len(),
+                self.local_mods.len(),
+                self.shadowed_names.len(),
+                self.cfg_if_aliases.len(),
+                self.has_untrusted_macro_glob,
+            );
             for &(leading_colon, tree) in &uses {
+                record_use_renames(tree, &mut self.shadowed_names, &mut self.cfg_if_aliases);
                 record_use_leaves(
                     tree,
                     0,
@@ -4042,7 +4273,17 @@ impl<'a> HygieneVisitor<'a> {
                     &mut self.has_untrusted_macro_glob,
                 );
             }
-            if (self.shadowed_names.len(), self.has_untrusted_macro_glob) == before {
+            for extra in &extra_files {
+                self.record_local_shadowing_file(extra);
+            }
+            if (
+                self.local_macros.len(),
+                self.local_mods.len(),
+                self.shadowed_names.len(),
+                self.cfg_if_aliases.len(),
+                self.has_untrusted_macro_glob,
+            ) == before
+            {
                 break;
             }
         }
@@ -4178,14 +4419,36 @@ fn macro_rep_end(tts: &[TokenTree], dollar_idx: usize) -> usize {
     }
 }
 
-fn is_cfg_if_macro_segs(segs: &[String]) -> bool {
-    matches!(segs, [name] if name == "cfg_if") || matches!(segs, [pkg, name] if pkg == "cfg_if" && name == "cfg_if")
+fn tokens_mention_macro_use(stream: TokenStream) -> bool {
+    for tt in stream {
+        match tt {
+            TokenTree::Ident(id) if ident_unraw_str(&id) == "macro_use" => return true,
+            TokenTree::Group(g) if tokens_mention_macro_use(g.stream()) => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
-/// Returns `true` when `tokens` starts with `if #[...] { ... }` (the `cfg_if!` arm shape), so
-/// aliased/re-exported `cfg_if!` invocations also propagate negated predicates across `else` arms.
+fn attrs_have_macro_use(attrs: &[Attribute], inner_only: bool) -> bool {
+    attrs.iter().any(|attr| {
+        matches!(attr.style, AttrStyle::Inner(_)) == inner_only
+            && (is_builtin_attr_path(attr.path(), "macro_use")
+                || (is_builtin_attr_path(attr.path(), "cfg_attr")
+                    && matches!(&attr.meta, syn::Meta::List(ml) if tokens_mention_macro_use(ml.tokens.clone()))))
+    })
+}
+
+/// Returns `true` when `tokens` starts with `if #[...] { ... }` or `@__items` (the `cfg_if!` arm
+/// shapes), so aliased/re-exported `cfg_if!` invocations also propagate negated predicates and
+/// reject `@__items` internal arms.
 fn looks_like_cfg_if_tokens(tokens: TokenStream) -> bool {
     let tts: Vec<TokenTree> = tokens.into_iter().collect();
+    if matches!(tts.first(), Some(TokenTree::Punct(p)) if p.as_char() == '@')
+        && matches!(tts.get(1), Some(TokenTree::Ident(id)) if ident_unraw_str(id) == "__items")
+    {
+        return true;
+    }
     if !is_raw_kw(tts.first(), "if") {
         return false;
     }
@@ -4248,8 +4511,8 @@ fn is_raw_meta_item_start(tts: &[TokenTree], mut pos: usize) -> bool {
 }
 
 /// Returns `true` when `rest` (immediately following `$u` or `$($u)*`) starts a `use`-like tree
-/// (`core::...`, `::core::...`, `::$c::...`, `{ ... }`, `::{ ... }`, `$c::$m ...`, `$p as ...`,
-/// `$t;`, `$($p)* ...`) that could expand a metavariable `use` import.
+/// (`core::...`, `include as ...`, `::core::...`, `::$c::...`, `{ ... }`, `::{ ... }`,
+/// `$c::$m ...`, `$p as ...`, `$t;`, `$($p)* ...`) that could expand a metavariable `use` import.
 fn is_meta_use_tree_start(rest: &[TokenTree]) -> bool {
     let is_dc = |idx: usize| {
         matches!(
@@ -4258,10 +4521,16 @@ fn is_meta_use_tree_start(rest: &[TokenTree]) -> bool {
         )
     };
     let is_brace = |idx: usize| matches!(rest.get(idx), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace);
-    (matches!(rest.first(), Some(TokenTree::Ident(_))) && is_dc(1))
+    let ident_starts_use = |idx: usize| {
+        matches!(rest.get(idx), Some(TokenTree::Ident(_)))
+            && (is_dc(idx + 1)
+                || matches!(rest.get(idx + 1), Some(TokenTree::Ident(kw)) if kw == "as")
+                || matches!(rest.get(idx + 1), Some(TokenTree::Punct(p)) if matches!(p.as_char(), ';' | '$')))
+    };
+    ident_starts_use(0)
         || (is_dc(0)
             && (is_brace(2)
-                || (matches!(rest.get(2), Some(TokenTree::Ident(_))) && is_dc(3))
+                || ident_starts_use(2)
                 || matches!(rest.get(2), Some(TokenTree::Punct(d)) if d.as_char() == '$')))
         || is_brace(0)
         || (matches!(rest.first(), Some(TokenTree::Punct(d)) if d.as_char() == '$')
@@ -4269,11 +4538,7 @@ fn is_meta_use_tree_start(rest: &[TokenTree]) -> bool {
                 || (matches!(rest.get(1), Some(TokenTree::Ident(_)))
                     && (is_dc(2)
                         || matches!(rest.get(2), Some(TokenTree::Ident(kw)) if kw == "as")
-                        || matches!(rest.get(2), Some(TokenTree::Punct(semi)) if semi.as_char() == ';')
-                        || matches!(
-                            (rest.get(2), rest.get(3)),
-                            (Some(TokenTree::Punct(d2)), Some(TokenTree::Ident(_))) if d2.as_char() == '$'
-                        )))))
+                        || matches!(rest.get(2), Some(TokenTree::Punct(p)) if matches!(p.as_char(), ';' | '$'))))))
 }
 
 /// Returns the line of an imported `include` / `r#include` leaf in a `syn::UseTree`
@@ -4303,24 +4568,42 @@ fn raw_use_imports_include_rest(rest: &[TokenTree], require_semi: bool) -> Optio
             (Some(TokenTree::Punct(p1)), Some(TokenTree::Punct(p2))) if p1.as_char() == ':' && p2.as_char() == ':'
         )
     }
+    fn starts_next_item_after_meta_semi(slice: &[TokenTree], idx: usize) -> bool {
+        match slice.get(idx) {
+            None => true,
+            Some(TokenTree::Punct(p)) => matches!(p.as_char(), ';' | '#' | '$'),
+            Some(TokenTree::Group(g)) => g.delimiter() == Delimiter::Brace,
+            Some(TokenTree::Ident(id)) => id != "as",
+            Some(TokenTree::Literal(_)) => true,
+        }
+    }
     fn is_valid_use_tree_tokens_until_semi(slice: &[TokenTree], need_semi: bool) -> bool {
         let mut i = 0usize;
         let mut saw_semi = false;
+        let mut after_leaf = false;
         while i < slice.len() {
             match &slice[i] {
                 TokenTree::Punct(p) if p.as_char() == ';' => {
                     saw_semi = true;
                     break;
                 }
-                TokenTree::Ident(_) => {}
+                TokenTree::Ident(id) => {
+                    after_leaf = id != "as";
+                }
                 TokenTree::Punct(p) if p.as_char() == ':' => {
                     if is_double_colon(slice, i) {
+                        after_leaf = false;
                         i += 2;
                         continue;
                     }
                     return false;
                 }
-                TokenTree::Punct(p) if matches!(p.as_char(), ',' | '*') => {}
+                TokenTree::Punct(p) if p.as_char() == ',' => {
+                    after_leaf = false;
+                }
+                TokenTree::Punct(p) if p.as_char() == '*' => {
+                    after_leaf = true;
+                }
                 TokenTree::Punct(p) if p.as_char() == '$' => {
                     if let Some(TokenTree::Group(g)) = slice.get(i + 1)
                         && g.delimiter() == Delimiter::Parenthesis
@@ -4329,11 +4612,27 @@ fn raw_use_imports_include_rest(rest: &[TokenTree], require_semi: bool) -> Optio
                         if !is_valid_use_tree_tokens_until_semi(&inner, false) {
                             return false;
                         }
+                        let was_after_leaf = after_leaf;
+                        after_leaf = true;
                         i = macro_rep_end(slice, i);
+                        if need_semi
+                            && ((was_after_leaf && !matches!(slice.get(i), Some(TokenTree::Ident(kw)) if kw == "as"))
+                                || starts_next_item_after_meta_semi(slice, i))
+                        {
+                            return true;
+                        }
                         continue;
                     }
                     if matches!(slice.get(i + 1), Some(TokenTree::Ident(_))) {
+                        let was_after_leaf = after_leaf;
+                        after_leaf = true;
                         i += 2;
+                        if need_semi
+                            && ((was_after_leaf && !matches!(slice.get(i), Some(TokenTree::Ident(kw)) if kw == "as"))
+                                || starts_next_item_after_meta_semi(slice, i))
+                        {
+                            return true;
+                        }
                         continue;
                     }
                     return false;
@@ -4343,6 +4642,7 @@ fn raw_use_imports_include_rest(rest: &[TokenTree], require_semi: bool) -> Optio
                     if !is_valid_use_tree_tokens_until_semi(&inner, false) {
                         return false;
                     }
+                    after_leaf = true;
                 }
                 _ => return false,
             }
@@ -4350,16 +4650,18 @@ fn raw_use_imports_include_rest(rest: &[TokenTree], require_semi: bool) -> Optio
         }
         !need_semi || saw_semi
     }
-    fn scan_use_tokens(slice: &[TokenTree], top_level: bool) -> Option<usize> {
+    fn scan_use_tokens(slice: &[TokenTree], top_level: bool, require_semi: bool) -> Option<usize> {
         let mut i = 0usize;
+        let mut after_leaf = false;
         while i < slice.len() {
             match &slice[i] {
                 TokenTree::Punct(p) if p.as_char() == ';' => break,
                 TokenTree::Group(g) if g.delimiter() == Delimiter::Brace => {
                     let inner: Vec<TokenTree> = g.stream().into_iter().collect();
-                    if let Some(line) = scan_use_tokens(&inner, false) {
+                    if let Some(line) = scan_use_tokens(&inner, false, false) {
                         return Some(line);
                     }
+                    after_leaf = true;
                     if top_level {
                         break;
                     }
@@ -4369,10 +4671,19 @@ fn raw_use_imports_include_rest(rest: &[TokenTree], require_semi: bool) -> Optio
                         && g.delimiter() == Delimiter::Parenthesis
                     {
                         let inner: Vec<TokenTree> = g.stream().into_iter().collect();
-                        if let Some(line) = scan_use_tokens(&inner, false) {
+                        if let Some(line) = scan_use_tokens(&inner, false, false) {
                             return Some(line);
                         }
-                        i += 2;
+                        let was_after_leaf = after_leaf;
+                        after_leaf = true;
+                        i = macro_rep_end(slice, i);
+                        if top_level
+                            && require_semi
+                            && ((was_after_leaf && !matches!(slice.get(i), Some(TokenTree::Ident(kw)) if kw == "as"))
+                                || starts_next_item_after_meta_semi(slice, i))
+                        {
+                            break;
+                        }
                         continue;
                     }
                     if matches!(slice.get(i + 1), Some(TokenTree::Ident(_))) {
@@ -4390,6 +4701,16 @@ fn raw_use_imports_include_rest(rest: &[TokenTree], require_semi: bool) -> Optio
                         if !preceded_by_as && !followed_by_path && !followed_by_call {
                             return Some(p.span().start().line);
                         }
+                        let was_after_leaf = after_leaf;
+                        after_leaf = true;
+                        if top_level
+                            && require_semi
+                            && ((was_after_leaf
+                                && !matches!(slice.get(i + 2), Some(TokenTree::Ident(kw)) if kw == "as"))
+                                || starts_next_item_after_meta_semi(slice, i + 2))
+                        {
+                            break;
+                        }
                     }
                 }
                 TokenTree::Ident(id) if ident_unraw_str(id) == "include" => {
@@ -4402,6 +4723,21 @@ fn raw_use_imports_include_rest(rest: &[TokenTree], require_semi: bool) -> Optio
                     if !preceded_by_as && !followed_by_path && !followed_by_call {
                         return Some(id.span().start().line);
                     }
+                    after_leaf = true;
+                }
+                TokenTree::Ident(id) => {
+                    after_leaf = id != "as";
+                }
+                TokenTree::Punct(p) if p.as_char() == ':' && is_double_colon(slice, i) => {
+                    after_leaf = false;
+                    i += 2;
+                    continue;
+                }
+                TokenTree::Punct(p) if p.as_char() == ',' => {
+                    after_leaf = false;
+                }
+                TokenTree::Punct(p) if p.as_char() == '*' => {
+                    after_leaf = true;
                 }
                 _ => {}
             }
@@ -4415,7 +4751,7 @@ fn raw_use_imports_include_rest(rest: &[TokenTree], require_semi: bool) -> Optio
     if require_semi && !is_valid_use_tree_tokens_until_semi(rest, true) {
         return None;
     }
-    scan_use_tokens(rest, true)
+    scan_use_tokens(rest, true, require_semi)
 }
 
 /// Scans a raw token slice starting at a `use` keyword up to `;` for any leaf `include` /
@@ -4431,10 +4767,21 @@ impl<'ast> Visit<'ast> for HygieneVisitor<'_> {
         let Some(inner) = self.check_inner_attrs_parsed(&file.attrs, 1) else {
             return;
         };
+        if attrs_have_macro_use(&file.attrs, true)
+            && !self.file_is_windows_only
+            && possible_on_win_prod(&self.active_clauses)
+        {
+            let line =
+                file.attrs.iter().find(|a| matches!(a.style, AttrStyle::Inner(_))).map_or(1, |a| a.span().start().line);
+            self.push_violation(
+                line,
+                "inner `#![macro_use]` outside .cargo/windows-only can shadow stdlib macros across parent modules",
+            );
+        }
         self.record_local_shadowing_file(file);
         let saved = self.active_clauses.len();
         self.active_clauses.extend(inner.clauses.iter().cloned());
-        if inner.explicit_path.is_some() || !inner.cfg_attr_paths.is_empty() {
+        if !inner.explicit_paths.is_empty() || !inner.cfg_attr_paths.is_empty() {
             let dirs = self.reachable_mod_dirs(&inner, None, true);
             for (idx, dir) in dirs.into_iter().enumerate() {
                 self.inline_mod_dirs.push(dir);
@@ -4522,13 +4869,7 @@ impl<'ast> Visit<'ast> for HygieneVisitor<'_> {
                     let mut merged = parsed.clone();
                     merged.clauses.extend(inner.clauses);
                     merged.cfg_attr_paths.extend(inner.cfg_attr_paths);
-                    if let Some(inner_path) = inner.explicit_path {
-                        if merged.explicit_path.is_some() {
-                            merged.cfg_attr_paths.push((inner.cfg_line.unwrap_or(line), Vec::new(), inner_path));
-                        } else {
-                            merged.explicit_path = Some(inner_path);
-                        }
-                    }
+                    merged.explicit_paths.extend(inner.explicit_paths);
                     let mod_name = ident_unraw_str(&m.ident);
                     let dirs = self.reachable_inline_mod_dirs(&merged, Some(&mod_name));
                     for (idx, dir) in dirs.into_iter().enumerate() {
