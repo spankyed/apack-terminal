@@ -3992,3 +3992,27 @@ fn audit13_trailing_slash_dot_symlink_bypass_and_bad_meta_no_stray_lock() {
         assert!(!bad_sym_meta.join(".lock").exists(), "must not write .lock into rejected dir with symlink meta.apkm");
     }
 }
+
+#[test]
+fn audit14_dir_lock_drop_unlocks_while_duplicated_fd_remains_open() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("lock_unlock");
+    crate::safe_fs::create_private_dir(&dir).unwrap();
+
+    let lock1 = crate::directory::lock_recording_dir(&dir).expect("initial dir lock");
+    // Simulate a forked child mid-`exec` retaining a reference to the same open file description.
+    let dup = lock1._file.try_clone().expect("duplicate lock fd");
+
+    assert!(
+        matches!(crate::directory::lock_recording_dir(&dir), Err(WalError::AlreadyClaimed)),
+        "second lock must fail while DirLock is held"
+    );
+
+    // Dropping `DirLock` must explicitly unlock the open file description so a new open succeeds
+    // even while `dup` is still alive.
+    drop(lock1);
+    let lock2 = crate::directory::lock_recording_dir(&dir)
+        .expect("DirLock::drop must unlock even while a duplicated fd stays open");
+    drop(dup);
+    drop(lock2);
+}

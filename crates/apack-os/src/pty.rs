@@ -8,9 +8,9 @@
 use std::io;
 
 use apack_proto::types::{CellPx, ForegroundProcess, GridSize};
-#[cfg(unix)]
-use portable_pty::native_pty_system;
-use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize};
+#[cfg(any(windows, test))]
+use portable_pty::CommandBuilder;
+use portable_pty::{Child, ChildKiller, MasterPty, PtySize};
 
 use crate::OsError;
 use crate::tree::{TreeGuard, foreground_argv, foreground_process};
@@ -56,7 +56,7 @@ pub struct PtySpawnConfig {
 pub struct PtyMaster {
     pub(crate) master: Box<dyn MasterPty + Send>,
     #[cfg(unix)]
-    raw_fd: std::os::fd::RawFd,
+    pub(crate) raw_fd: std::os::fd::RawFd,
 }
 
 impl PtyMaster {
@@ -140,6 +140,7 @@ pub struct SpawnedPty {
 /// Builds the command a session runs: `config`'s program (or the platform default shell) and
 /// arguments, `TERM=xterm-256color`, the marks key stripped, then `config`'s environment, unsets and
 /// working directory.
+#[cfg(any(windows, test))]
 pub(crate) fn command_for(config: &PtySpawnConfig) -> Result<CommandBuilder, OsError> {
     let mut cmd = match &config.shell {
         Some(program) => CommandBuilder::new(program),
@@ -180,43 +181,8 @@ pub fn spawn_pty(config: &PtySpawnConfig) -> Result<SpawnedPty, OsError> {
     }
     #[cfg(unix)]
     {
-        spawn_unix_pty(config)
+        crate::pty_unix::spawn(config)
     }
-}
-
-#[cfg(unix)]
-fn spawn_unix_pty(config: &PtySpawnConfig) -> Result<SpawnedPty, OsError> {
-    let cmd = command_for(config)?;
-    let pair = native_pty_system()
-        .openpty(to_pty_size(config.size, config.cell_px))
-        .map_err(|err| OsError::io("opening pty", io::Error::other(err.to_string())))?;
-
-    let mut child = pair
-        .slave
-        .spawn_command(cmd)
-        .map_err(|err| OsError::io("spawning shell", io::Error::other(err.to_string())))?;
-    // Drop the slave handle immediately so the master sees EOF as soon as the child exits.
-    drop(pair.slave);
-
-    let pid = child.process_id().unwrap_or(0);
-    let tree = TreeGuard::attach(pid);
-    let killer = child.clone_killer();
-
-    let Some(raw_fd) = pair.master.as_raw_fd() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(OsError::io("reading pty master fd", io::Error::other("unix master pty did not expose a raw fd")));
-    };
-    // SAFETY: `raw_fd` is owned by `pair.master` which stays alive for this call.
-    let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(raw_fd) };
-    if let Err(err) = set_fd_nonblocking(borrowed, true) {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(OsError::io("setting pty master O_NONBLOCK", err));
-    }
-    let master = PtyMaster { master: pair.master, raw_fd };
-
-    Ok(SpawnedPty { pid, tree, master, child, killer })
 }
 
 /// Converts protocol [`GridSize`] and [`CellPx`] into a `portable_pty::PtySize`.

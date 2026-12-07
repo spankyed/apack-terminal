@@ -4295,4 +4295,74 @@ mod reactor_unit_tests {
             "closing the last connection after rollback to LeaseBound must emit TeardownNonKeptSessions: {detach_actions:?}"
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit14_pipelined_keep_true_busy_still_emits_session_unpinned_on_release_lease() {
+        let (_tmp, sock, mut state, _mb) = make_test_reactor(65_536);
+        let now = TimestampMs::from_millis(200);
+        let sid = SessionId::new(141).unwrap();
+        let mut init_actions = Vec::new();
+        state.core.register_session(sid, SessionLifetime::LeaseBound, false, &mut init_actions);
+        state.session_shard.insert(sid, 0);
+        state.session_kept.insert(sid, false);
+
+        let encode_client = |stream: StreamId, req_id: RequestId, msg: &ClientMsg| -> Vec<u8> {
+            let mut w = apack_proto::codec::Writer::new();
+            msg.encode(&mut w);
+            let mut framed = Vec::new();
+            apack_proto::frame::encode_frame(stream, msg.msg_type(), req_id, w.as_slice(), &mut framed).unwrap();
+            framed
+        };
+
+        // Open two ready connections (neither attached to `sid`, so `sid` has 0 attached streams).
+        let (conn1, _peer1) = {
+            let sid_dummy = SessionId::new(142).unwrap();
+            state.core.register_session(sid_dummy, SessionLifetime::Kept, false, &mut init_actions);
+            state.session_shard.insert(sid_dummy, 0);
+            state.session_kept.insert(sid_dummy, true);
+            let (c, _st, _att, p) =
+                attach_conn_stream(&sock, &mut state, sid_dummy, FrameCredit { max_frames: 4, max_bytes: 65_536 });
+            (c, p)
+        };
+        let (_conn2, _peer2) = {
+            let sid_dummy = SessionId::new(142).unwrap();
+            let (c, _st, _att, p) =
+                attach_conn_stream(&sock, &mut state, sid_dummy, FrameCredit { max_frames: 4, max_bytes: 65_536 });
+            (c, p)
+        };
+        while state.core.pop_outbound(conn1).is_some() {}
+
+        // conn1 acquires LeaseKind::Session(sid).
+        let mut lease_actions = Vec::new();
+        let acq = encode_client(
+            StreamId::CONTROL,
+            RequestId::from_raw(10),
+            &ClientMsg::AcquireLease { kind: apack_proto::types::LeaseKind::Session(sid) },
+        );
+        state.core.feed_bytes(conn1, &acq, now, &mut lease_actions);
+        let lease_id = match state.core.pop_outbound(conn1).expect("LeaseAck").msg {
+            BrokerMsg::LeaseAck { lease_id, .. } => lease_id,
+            other => panic!("expected LeaseAck, got {other:?}"),
+        };
+
+        // Saturate conn1's shard command permits so Keep(true) hits Busy, then pipeline
+        // Keep(true) + ReleaseLease(lease_id) in one read batch.
+        state.conns[&conn1].inflight_shard_cmds.store(MAX_INFLIGHT_SHARD_CMDS_PER_CONN, Ordering::Relaxed);
+        let mut batch =
+            encode_client(StreamId::CONTROL, RequestId::from_raw(11), &ClientMsg::Keep { session: sid, kept: true });
+        batch.extend_from_slice(&encode_client(
+            StreamId::CONTROL,
+            RequestId::from_raw(12),
+            &ClientMsg::ReleaseLease { lease_id },
+        ));
+        let mut actions = Vec::new();
+        state.core.feed_bytes(conn1, &batch, now, &mut actions);
+        assert!(
+            actions.iter().any(|a| matches!(a, BrokerAction::SessionUnpinned(s) if *s == sid)),
+            "pipelined Keep(true) + ReleaseLease must still emit SessionUnpinned in case Keep hits Busy: {actions:?}"
+        );
+        state.execute_actions(actions, now);
+        assert!(!state.core.is_session_kept(sid), "Busy Keep(true) must roll back to LeaseBound");
+    }
 }

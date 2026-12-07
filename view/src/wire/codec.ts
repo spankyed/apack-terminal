@@ -60,7 +60,8 @@ export class WireWriter {
   private len = 0
 
   constructor(initialCapacity = 128) {
-    this.buf = new Uint8Array(Math.max(16, initialCapacity))
+    const cap = Number.isFinite(initialCapacity) ? Math.max(16, Math.floor(initialCapacity)) : 128
+    this.buf = new Uint8Array(cap)
     this.view = new DataView(this.buf.buffer)
   }
 
@@ -82,7 +83,7 @@ export class WireWriter {
   private ensure(extra: number): void {
     const needed = this.len + extra
     if (needed <= this.buf.length) return
-    let nextCap = this.buf.length * 2
+    let nextCap = Math.max(16, this.buf.length * 2)
     while (nextCap < needed) nextCap *= 2
     const next = new Uint8Array(nextCap)
     next.set(this.buf.subarray(0, this.len))
@@ -242,7 +243,10 @@ export class WireReader {
   }
 
   take(len: number): Uint8Array {
-    if (len < 0 || this.offset + len > this.bytesBuf.length) {
+    if (!Number.isInteger(len) || len < 0) {
+      throw new WireError('InvalidValue', `invalid take length: ${len}`)
+    }
+    if (this.offset + len > this.bytesBuf.length) {
       throw new WireError('UnexpectedEof', 'unexpected end of wire input')
     }
     const slice = this.bytesBuf.subarray(this.offset, this.offset + len)
@@ -378,8 +382,12 @@ export class WireReader {
   }
 
   vecBounded<T>(maxItems: number, label: string, decode: (r: WireReader) => T): T[] {
+    if (!Number.isFinite(maxItems) || maxItems < 0) {
+      throw new WireError('InvalidValue', `invalid vec max items: ${maxItems}`)
+    }
+    const cap = Math.min(maxItems, MAX_VEC_ITEMS)
     const count = this.varU32()
-    if (count > maxItems || count > MAX_VEC_ITEMS) {
+    if (!(count <= cap)) {
       throw new WireError('LimitExceeded', `wire limit exceeded: ${label}`)
     }
     const out: T[] = []

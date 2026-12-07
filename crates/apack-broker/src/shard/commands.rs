@@ -628,6 +628,7 @@ impl ShardRunner {
         attachment_id: StreamAttachmentId,
         flags: SubFlags,
         initial_viewport: Option<ViewportHint>,
+        already_detached: bool,
         permit: Option<Arc<ShardCmdPermit>>,
     ) {
         let mut effects = Vec::new();
@@ -636,12 +637,17 @@ impl ShardRunner {
                 self.send_no_such_session(conn, req_id, permit);
                 return;
             };
-            sess.machine.attach_stream((conn, stream_id), attachment_id, flags, initial_viewport, &mut effects);
-            if flags.contains(SubFlags::VIEW) {
-                sess.view_slot_free.insert(attachment_id);
-            }
-            if flags.contains(SubFlags::RAW_OUTPUT) {
-                sess.raw_output_subs.insert(attachment_id);
+            // If a priority `Detach` already overtook this queued `Attach`, skip mutating session
+            // state (`attach_stream`, viewport resize / `SIGWINCH`, WAL `Resize`, and view publish)
+            // and emit only the correlated `Attached` reply so the stream's request ID resolves cleanly.
+            if !already_detached {
+                sess.machine.attach_stream((conn, stream_id), attachment_id, flags, initial_viewport, &mut effects);
+                if flags.contains(SubFlags::VIEW) {
+                    sess.view_slot_free.insert(attachment_id);
+                }
+                if flags.contains(SubFlags::RAW_OUTPUT) {
+                    sess.raw_output_subs.insert(attachment_id);
+                }
             }
             let meta = sess.machine.vt().meta();
             let foreground = match &sess.pty {
@@ -660,6 +666,18 @@ impl ShardRunner {
                 statuses: sess.machine.active_statuses(),
             }
         };
+        if already_detached {
+            self.emit(ReactorEvent::SendMsg {
+                conn,
+                stream_id: StreamId::CONTROL,
+                attachment: Some(attachment_id),
+                req_id,
+                priority: OutboundPriority::Control,
+                msg: reply,
+                permit,
+            });
+            return;
+        }
         self.emit(ReactorEvent::SendMsg {
             conn,
             stream_id: StreamId::CONTROL,

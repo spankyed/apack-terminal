@@ -121,11 +121,18 @@ fn inspect_or_clean_recording_dir(dir: &Path) -> Result<Option<RecordingMeta>, W
 }
 
 /// An exclusive OS lock on a recording directory's [`LOCK_FILENAME`], held for as long as a writer
-/// owns the directory: `flock` on Unix, `LockFileEx` on Windows (`File::try_lock`), released when
-/// dropped or when the process ends however it ends.
+/// owns the directory: `flock` on Unix, `LockFileEx` on Windows (`File::try_lock`), explicitly
+/// unlocked on drop so forked child processes mid-`exec` cannot keep `<dir>/.lock` pinned past
+/// [`WriterClaim`] release.
 #[derive(Debug)]
 pub(crate) struct DirLock {
-    _file: File,
+    pub(crate) _file: File,
+}
+
+impl Drop for DirLock {
+    fn drop(&mut self) {
+        let _ = self._file.unlock();
+    }
 }
 
 /// Takes the exclusive OS lock on `<dir>/.lock` without waiting, creating the file (`0o600`) if it

@@ -759,10 +759,18 @@ impl ShardRunner {
                 }
             }
             ShardCmd::Attach { session_id, conn, req_id, stream_id, attachment_id, flags, initial_viewport } => {
-                self.handle_attach(session_id, conn, req_id, stream_id, attachment_id, flags, initial_viewport, permit);
-                if self.detached_before_attach.remove(&(conn, attachment_id)) {
-                    self.detach(session_id, conn, stream_id, attachment_id);
-                }
+                let already_detached = self.detached_before_attach.remove(&(conn, attachment_id));
+                self.handle_attach(
+                    session_id,
+                    conn,
+                    req_id,
+                    stream_id,
+                    attachment_id,
+                    flags,
+                    initial_viewport,
+                    already_detached,
+                    permit,
+                );
             }
             ShardCmd::Detach { session_id, conn, stream_id, attachment_id } => {
                 let attached = self

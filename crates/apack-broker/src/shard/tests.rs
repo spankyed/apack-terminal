@@ -3767,6 +3767,7 @@ mod image_source_shard_tests {
             att,
             apack_proto::types::SubFlags::from_bits(apack_proto::types::SubFlags::VIEW).unwrap(),
             None,
+            false,
             None,
         );
         while rrx.try_recv().is_ok() {}
@@ -3863,6 +3864,7 @@ mod image_source_shard_tests {
             )
             .unwrap(),
             None,
+            false,
             None,
         );
         while rrx.try_recv().is_ok() {}
@@ -4946,5 +4948,75 @@ mod image_source_shard_tests {
         runner.apply_effects(sid, vec![apack_core::session::SessionEffect::ResizePty { size: new_size, cell_px }]);
         runner.finish_and_remove_session(sid, Some(0), None);
         assert!(runner.shared.wal_reaper.drain_bounded(Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn audit14_priority_detach_overtaking_attach_skips_resize_and_view_publish() {
+        let (mut runner, rrx) = make_test_runner();
+        let sid = SessionId::new(142).unwrap();
+        insert_image_session(&mut runner, sid, false);
+        let initial_size = runner.sessions[&sid].machine.current_size();
+        assert_eq!((initial_size.cols.get(), initial_size.rows.get()), (80, 24));
+
+        let conn = ConnId::new(1).unwrap();
+        let stream_id = NonZeroStreamId::new(1).unwrap();
+        let attachment_id = StreamAttachmentId::new(1).unwrap();
+        let req_id = RequestId::from_raw(42);
+        let big_viewport = apack_proto::types::ViewportHint {
+            size: GridSize::new(120, 40).unwrap(),
+            cell_px: CellPx { width: 8, height: 16 },
+            visible: true,
+            focused: true,
+        };
+
+        // Enqueue Attach on client lane, then let priority Detach overtake it before Attach runs.
+        runner.mailbox.lock().unwrap().push_back(
+            ShardCmd::Attach {
+                session_id: sid,
+                conn,
+                req_id,
+                stream_id,
+                attachment_id,
+                flags: apack_proto::types::SubFlags::from_bits(
+                    apack_proto::types::SubFlags::VIEW | apack_proto::types::SubFlags::RAW_OUTPUT,
+                )
+                .unwrap(),
+                initial_viewport: Some(big_viewport),
+            },
+            None,
+        );
+        runner.handle_cmd(ShardCmd::Detach { session_id: sid, conn, stream_id, attachment_id }, None);
+        assert!(runner.detached_before_attach.contains(&(conn, attachment_id)));
+
+        // Drain the queued Attach command.
+        let (cmd, permit) = runner.mailbox.lock().unwrap().pop_front().expect("queued Attach");
+        runner.handle_cmd(cmd, permit);
+
+        // Session geometry must remain untouched at 80x24, no subscriber must remain, and no
+        // PublishFrame may have been emitted — only the correlated `BrokerMsg::Attached` reply.
+        let after_size = runner.sessions[&sid].machine.current_size();
+        assert_eq!(
+            (after_size.cols.get(), after_size.rows.get()),
+            (80, 24),
+            "already-detached Attach must not resize session PTY/VT"
+        );
+        assert!(runner.sessions[&sid].machine.attachment_of((conn, stream_id)).is_none());
+        assert!(runner.sessions[&sid].view_slot_free.is_empty());
+        assert!(runner.sessions[&sid].raw_output_subs.is_empty());
+
+        let mut saw_attached = false;
+        while let Ok(ev) = rrx.try_recv() {
+            match ev {
+                ReactorEvent::SendMsg { msg: BrokerMsg::Attached { size, .. }, .. } => {
+                    assert_eq!((size.cols.get(), size.rows.get()), (80, 24));
+                    saw_attached = true;
+                }
+                ReactorEvent::PublishFrame { .. } => {
+                    panic!("already-detached Attach must not extract or emit PublishFrame");
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_attached, "already-detached Attach must still emit correlated Attached reply");
     }
 }
