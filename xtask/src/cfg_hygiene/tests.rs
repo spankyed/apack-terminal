@@ -1956,12 +1956,45 @@ pub fn fp_paren_expr_after_win_block(x: usize) -> usize {
         "use std::{include as load};\n",
         "macro_rules! load { () => { include!(\"win_hidden.rs\"); }; }\nload!();\n",
         "macro_rules! alias { () => { use core::include as load; load!(\"win_hidden.rs\"); }; }\n",
+        "macro_rules! invoke { ($m:ident, $p:literal) => { $m!($p); }; }\ninvoke!(include, \"win_hidden.rs\");\n",
+        "macro_rules! alias_m { ($m:ident) => { use core::$m as load; }; }\nalias_m!(include);\n",
+        "macro_rules! alias_rep { ($($m:ident),+) => { use core::{$($m as load),+}; }; }\nalias_rep!(include);\n",
+        "macro_rules! invoke_bang { ($b:tt) => { include $b (\"win_hidden.rs\"); }; }\ninvoke_bang!(!);\n",
+        "macro_rules! invoke_both { ($m:ident, $b:tt) => { $m $b (\"win_hidden.rs\"); }; }\ninvoke_both!(include, !);\n",
+        "macro_rules! invoke_arrow { ($m:ident => $b:tt) => { $m $b (\"win_hidden.rs\"); }; }\ninvoke_arrow!(include => !);\n",
+        "macro_rules! invoke_wrap { ($m:ident, ($b:tt)) => { $m $b (\"win_hidden.rs\"); }; }\ninvoke_wrap!(include, (!));\n",
+        "macro_rules! inc_tt { ($arg:tt) => { include! $arg; }; }\ninc_tt!((\"win_hidden.rs\"));\n",
+        "macro_rules! call_arg { ($arg:tt, $m:ident) => { $m! $arg; }; }\ncall_arg!((\"win_hidden.rs\"), include);\n",
+        "macro_rules! inc_rep_b { ($($b:tt)*) => { include $($b)* (\"win_hidden.rs\"); }; }\ninc_rep_b!(!);\n",
+        "macro_rules! inc_rep_m { ($($m:ident)*) => { $($m)*!(\"win_hidden.rs\"); }; }\ninc_rep_m!(include);\n",
+        "macro_rules! stealth { ($m:ident, $u:tt) => { $u core::$m as load; load!(\"win_hidden.rs\"); }; }\nstealth!(include, use);\n",
+        "macro_rules! stealth_c { ($c:ident, $m:ident, $u:tt) => { $u $c::$m as load; load!(\"win_hidden.rs\"); }; }\nstealth_c!(core, include, use);\n",
+        "macro_rules! stealth_p2 { ($p:path, $a:tt, $u:tt) => { $u $p $a load; load!(\"win_hidden.rs\"); }; }\nstealth_p2!(core::include, as, use);\n",
+        "macro_rules! stealth_as { ($m:ident, $a:tt, $u:tt) => { $u core::$m $a load; load!(\"win_hidden.rs\"); }; }\nstealth_as!(include, as, use);\n",
+        "macro_rules! stealth_root { ($m:ident, $u:tt) => { $u ::core::$m as load; load!(\"win_hidden.rs\"); }; }\nstealth_root!(include, use);\n",
+        "macro_rules! stealth_p { ($p:path, $u:tt) => { $u $p as load; load!(\"win_hidden.rs\"); }; }\nstealth_p!(core::include, use);\n",
         "#[cfg(windows)]\nemit_after_tag!(go => use core::include as load; load!(\"win_hidden.rs\"););\n",
         "cfg_if::cfg_if! { if #[cfg(not(test))] { include!(\"win_hidden.rs\"); } }\n",
         "macro_rules! m { () => { #[cfg(windows)] }; }\n",
         "macro_rules! m { () => { #[cfg(windows)]; }; }\n",
         "apply_attr!(#[cfg(windows)], fn win_only() { loop {} });\n",
         "apply!(#[cfg(windows)] =>, fn win_only() { loop {} });\n",
+        "apply_tagged!(#[cfg(windows)] tag, fn win_only() { loop {} });\n",
+        "apply_after!(pub fn win_only(x: usize) -> usize { if x > 0 { x + 1 } else { 0 } }, #[cfg(windows)] tag);\n",
+        "apply_colon!(#[cfg(windows)] tag: ok, pub fn win_only(x: usize) -> usize { if x > 0 { x + 1 } else { 0 } });\n",
+        "apply_semi!(#[cfg(windows)] tag; pub fn win_only(x: usize) -> usize { if x > 0 { x + 1 } else { 0 } });\n",
+        "apply_nested!((#[cfg(windows)] tag), pub fn win_only(x: usize) -> usize { if x > 0 { x + 1 } else { 0 } });\n",
+        "macro_rules! vec { ($(#[$m:meta])* $tag:ident, $item:item) => { $(#[$m])* $item }; }\nvec!(#[cfg(windows)] tag, fn win_only() { loop {} });\n",
+        "mod evil { macro_rules! apply { ($(#[$m:meta])* $tag:ident, $item:item) => { $(#[$m])* $item }; } pub(crate) use apply as vec; }\nuse evil::vec;\nvec!(#[cfg(windows)] tag, pub fn win_only(x: usize) -> usize { if x > 0 { x + 1 } else { 0 } });\n",
+        "mod cfg_if { macro_rules! cfg_if { ($(#[$m:meta])* $tag:ident, $item:item) => { $(#[$m])* $item }; } pub(crate) use cfg_if; }\ncfg_if::cfg_if!(#[cfg(windows)] tag, pub fn win_only(x: usize) -> usize { if x > 0 { x + 1 } else { 0 } });\n",
+        "pub fn f() { mod cfg_if { macro_rules! m { ($(#[$m:meta])* $tag:ident, $item:item) => { $(#[$m])* $item }; } pub(super) use m as cfg_if; } cfg_if::cfg_if!(#[cfg(windows)] tag, pub fn win_only(x: usize) -> usize { if x > 0 { x + 1 } else { 0 } }); }\n",
+        "use evil::core::vec;\nvec!(#[cfg(windows)] tag, pub fn win_only(x: usize) -> usize { if x > 0 { x + 1 } else { 0 } });\n",
+        "extern crate evil as cfg_if;\ncfg_if::cfg_if!(#[cfg(windows)] tag, pub fn win_only(x: usize) -> usize { if x > 0 { x + 1 } else { 0 } });\n",
+        "macro_rules! wrap { ($v:ident) => { const $v: usize = 0; apply_tagged!(#[cfg(windows)] tag, pub fn win_only(x: usize) -> usize { if x > 0 { x + 1 } else { 0 } }); }; }\nwrap!(DUMMY);\n",
+        "sneaky!(#[cfg(test)] #[cfg(windows)] tag, pub fn win_only(x: usize) -> usize { if x > 0 { x + 1 } else { 0 } });\n",
+        "apply_nested!(#[cfg(not(test))] (#[cfg(any(test, windows))] tag), pub fn win_only(x: usize) -> usize { if x > 0 { x + 1 } else { 0 } });\n",
+        "apply_pair!(#[cfg(not(test))], #[cfg(any(test, windows))], pub fn win_only(x: usize) -> usize { if x > 0 { x + 1 } else { 0 } });\n",
+        "apply_pair!(#[cfg(unix)], #[cfg(not(test))], #[cfg(any(test, windows))], pub fn win_only(x: usize) -> usize { if x > 0 { x + 1 } else { 0 } });\n",
     ] {
         let r = scan_source("crates/demo/src/lib.rs", bad);
         assert!(!r.violations.is_empty(), "must reject audit-12 cfg-hygiene bypass: {bad}");
@@ -1969,7 +2002,27 @@ pub fn fp_paren_expr_after_win_block(x: usize) -> usize {
     let test_inc = "#[cfg(test)]\nmod tests { include!(\"ok_in_test.rs\"); }\n";
     let r_ok = scan_source("crates/demo/src/lib.rs", test_inc);
     assert!(r_ok.violations.is_empty(), "test-only include! stays allowed: {:?}", r_ok.violations);
-    let r2024_use = "fn f(include: bool) -> impl Copy + use<> { include }\nstruct S { include: bool }\n";
+    let r2024_use = "use some_mod::flag as include;\n\
+        macro_rules! ok_as { () => { use some_mod::flag as include; }; }\n\
+        macro_rules! call_assoc { ($ty:ty, $m:ident) => { <$ty>::$m() }; }\n\
+        macro_rules! get_const { ($ty:ty, $c:ident) => { let _ = $ty::$c; let _ = $ty::$c as usize; let _ = $crate::$c; }; }\n\
+        macro_rules! call_sub { ($m:ident, $item:ident) => { $m::sub::$item.run(); $m::sub::$item = 1; }; }\n\
+        macro_rules! dsl_use { (use $x:ident) => { let $x = 1; }; }\n\
+        macro_rules! binop { ($a:expr, $op:tt, $b:expr) => { $a $op ($b) }; }\n\
+        thread_local! {\n\
+            #[cfg(windows)] static WIN_SLOT: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };\n\
+            static BUF: core::cell::Cell<usize> = core::cell::Cell::new(1024 * 4);\n\
+        }\n\
+        fn demo(a: usize, b: usize) {\n\
+            let _v = vec![#[cfg(windows)] win_const(), a + b];\n\
+            let _s = format!(\"{}{}\", #[cfg(windows)] win_const(), a + b);\n\
+        }\n\
+        fn f(include: bool) -> impl Copy + use<> { let _ = format!(\"{}\", !include); include }\n\
+        struct S { include: bool }\n";
     let r_2024 = scan_source("crates/demo/src/lib.rs", r2024_use);
-    assert!(r_2024.violations.is_empty(), "Rust 2024 use<...> must not false-positive: {:?}", r_2024.violations);
+    assert!(
+        r_2024.violations.is_empty(),
+        "idiomatic macros, `$ty::$c`, `dsl_use`, `binop`, `thread_local!`, `vec!`, `format!`, and `as include` must not false-positive: {:?}",
+        r_2024.violations
+    );
 }

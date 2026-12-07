@@ -2214,28 +2214,144 @@ fn collect_raw_include_lines(stream: TokenStream, out: &mut Vec<usize>) {
         let s = id.to_string();
         s.strip_prefix("r#").unwrap_or(&s) == "include"
     }
-    fn scan_use_include_lines(slice: &[TokenTree], top_level: bool, out: &mut Vec<usize>) {
+    fn is_item_start(tts: &[TokenTree], i: usize) -> bool {
+        if i == 0 {
+            return true;
+        }
+        match &tts[i - 1] {
+            TokenTree::Punct(p) => matches!(p.as_char(), ';' | ','),
+            TokenTree::Group(g) => {
+                // After `{ ... }`, `#[attr]`, or `pub(...)`.
+                matches!(g.delimiter(), proc_macro2::Delimiter::Brace | proc_macro2::Delimiter::Bracket)
+                    || (g.delimiter() == proc_macro2::Delimiter::Parenthesis
+                        && i >= 2
+                        && matches!(&tts[i - 2], TokenTree::Ident(kw) if kw == "pub"))
+            }
+            TokenTree::Ident(kw) => kw == "pub",
+            _ => false,
+        }
+    }
+    fn is_single_colon(slice: &[TokenTree], idx: usize) -> bool {
+        matches!(slice.get(idx), Some(TokenTree::Punct(p)) if p.as_char() == ':')
+            && !matches!(slice.get(idx + 1), Some(TokenTree::Punct(p)) if p.as_char() == ':')
+    }
+    fn is_double_colon(slice: &[TokenTree], idx: usize) -> bool {
+        matches!(
+            (slice.get(idx), slice.get(idx + 1)),
+            (Some(TokenTree::Punct(p1)), Some(TokenTree::Punct(p2))) if p1.as_char() == ':' && p2.as_char() == ':'
+        )
+    }
+    fn is_valid_use_tree_tokens_until_semi(slice: &[TokenTree], require_semi: bool) -> bool {
+        let mut i = 0usize;
+        let mut saw_semi = false;
+        while i < slice.len() {
+            match &slice[i] {
+                TokenTree::Punct(p) if p.as_char() == ';' => {
+                    saw_semi = true;
+                    break;
+                }
+                TokenTree::Ident(_) => {}
+                TokenTree::Punct(p) if p.as_char() == ':' => {
+                    if is_double_colon(slice, i) {
+                        i += 2;
+                        continue;
+                    }
+                    return false;
+                }
+                TokenTree::Punct(p) if matches!(p.as_char(), ',' | '*') => {}
+                TokenTree::Punct(p) if p.as_char() == '$' => {
+                    if let Some(TokenTree::Group(g)) = slice.get(i + 1)
+                        && g.delimiter() == proc_macro2::Delimiter::Parenthesis
+                    {
+                        let inner: Vec<TokenTree> = g.stream().into_iter().collect();
+                        if !is_valid_use_tree_tokens_until_semi(&inner, false) {
+                            return false;
+                        }
+                        i += 2;
+                        if matches!(slice.get(i), Some(TokenTree::Punct(op)) if matches!(op.as_char(), ',' | '*' | '+' | '?'))
+                        {
+                            i += 1;
+                            if matches!(slice.get(i), Some(TokenTree::Punct(op)) if matches!(op.as_char(), '*' | '+')) {
+                                i += 1;
+                            }
+                        }
+                        continue;
+                    }
+                    if matches!(slice.get(i + 1), Some(TokenTree::Ident(_))) {
+                        i += 2;
+                        continue;
+                    }
+                    return false;
+                }
+                TokenTree::Group(g) if g.delimiter() == proc_macro2::Delimiter::Brace => {
+                    let inner: Vec<TokenTree> = g.stream().into_iter().collect();
+                    if !is_valid_use_tree_tokens_until_semi(&inner, false) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+            i += 1;
+        }
+        !require_semi || saw_semi
+    }
+    fn scan_use_include_lines(slice: &[TokenTree], top_level: bool, require_semi: bool, out: &mut Vec<usize>) {
         if top_level && matches!(slice.first(), Some(TokenTree::Punct(p)) if p.as_char() == '<') {
             // Rust 2024 `impl Trait + use<...>` precise-capturing bound, not a `use` import.
             return;
         }
-        for (i, tt) in slice.iter().enumerate() {
-            match tt {
+        if top_level && require_semi && !is_valid_use_tree_tokens_until_semi(slice, true) {
+            return;
+        }
+        let mut i = 0usize;
+        while i < slice.len() {
+            match &slice[i] {
                 TokenTree::Punct(p) if p.as_char() == ';' => break,
                 TokenTree::Group(g) if g.delimiter() == proc_macro2::Delimiter::Brace => {
                     let inner: Vec<TokenTree> = g.stream().into_iter().collect();
-                    scan_use_include_lines(&inner, false, out);
+                    scan_use_include_lines(&inner, false, false, out);
                     if top_level {
                         break;
                     }
                 }
+                // Macro repetition `$(...)*` / `$(...)+` inside a `use` tree (e.g. `use core::{$($m as load),+};`).
+                TokenTree::Punct(p) if p.as_char() == '$' => {
+                    if let Some(TokenTree::Group(g)) = slice.get(i + 1)
+                        && g.delimiter() == proc_macro2::Delimiter::Parenthesis
+                    {
+                        let inner: Vec<TokenTree> = g.stream().into_iter().collect();
+                        scan_use_include_lines(&inner, false, false, out);
+                        i += 2;
+                        continue;
+                    }
+                    if matches!(slice.get(i + 1), Some(TokenTree::Ident(_))) {
+                        // Ignore `macro_rules!` matcher bindings like `(use $x:ident)`.
+                        if is_single_colon(slice, i + 2) {
+                            i += 3;
+                            continue;
+                        }
+                        let preceded_by_as = i > 0 && matches!(&slice[i - 1], TokenTree::Ident(prev) if prev == "as");
+                        let followed_by_path = is_double_colon(slice, i + 2);
+                        let followed_by_call = matches!(
+                            slice.get(i + 2),
+                            Some(TokenTree::Group(g)) if g.delimiter() == proc_macro2::Delimiter::Parenthesis
+                        );
+                        if !preceded_by_as && !followed_by_path && !followed_by_call {
+                            let line = p.span().start().line;
+                            if !out.contains(&line) {
+                                out.push(line);
+                            }
+                        }
+                    }
+                }
                 TokenTree::Ident(id) if is_unraw_include(id) => {
-                    let followed_by_path = matches!(
-                        (slice.get(i + 1), slice.get(i + 2)),
-                        (Some(TokenTree::Punct(p1)), Some(TokenTree::Punct(p2)))
-                            if p1.as_char() == ':' && p2.as_char() == ':'
+                    let preceded_by_as = i > 0 && matches!(&slice[i - 1], TokenTree::Ident(prev) if prev == "as");
+                    let followed_by_path = is_double_colon(slice, i + 1);
+                    let followed_by_call = matches!(
+                        slice.get(i + 1),
+                        Some(TokenTree::Group(g)) if g.delimiter() == proc_macro2::Delimiter::Parenthesis
                     );
-                    if !followed_by_path {
+                    if !preceded_by_as && !followed_by_path && !followed_by_call {
                         let line = id.span().start().line;
                         if !out.contains(&line) {
                             out.push(line);
@@ -2244,29 +2360,133 @@ fn collect_raw_include_lines(stream: TokenStream, out: &mut Vec<usize>) {
                 }
                 _ => {}
             }
+            i += 1;
         }
     }
-    let tts: Vec<TokenTree> = stream.into_iter().collect();
-    for (i, tt) in tts.iter().enumerate() {
-        match tt {
-            TokenTree::Ident(id)
-                if is_unraw_include(id)
-                    && matches!(tts.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!')
-                    && matches!(tts.get(i + 2), Some(TokenTree::Group(_))) =>
-            {
-                let line = id.span().start().line;
-                if !out.contains(&line) {
-                    out.push(line);
+    fn walk_tokens(
+        stream: TokenStream,
+        out: &mut Vec<usize>,
+        bare_include_line: &mut Option<usize>,
+        has_standalone_bang: &mut bool,
+    ) {
+        let tts: Vec<TokenTree> = stream.into_iter().collect();
+        for (i, tt) in tts.iter().enumerate() {
+            match tt {
+                TokenTree::Ident(id) if is_unraw_include(id) => {
+                    let preceded_by_as = i > 0 && matches!(&tts[i - 1], TokenTree::Ident(prev) if prev == "as");
+                    if !preceded_by_as && bare_include_line.is_none() {
+                        *bare_include_line = Some(id.span().start().line);
+                    }
+                    // `include!(...)`, `include! $arg;`, `include $b (...)`, `include $($b)* (...)`.
+                    let bang_not_neq = matches!(tts.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!')
+                        && !matches!(tts.get(i + 2), Some(TokenTree::Punct(p)) if p.as_char() == '=');
+                    let meta_bang = matches!(tts.get(i + 1), Some(TokenTree::Punct(d)) if d.as_char() == '$')
+                        && (matches!(
+                            (tts.get(i + 2), tts.get(i + 3)),
+                            (Some(TokenTree::Ident(_)), Some(TokenTree::Group(_) | TokenTree::Punct(_)))
+                        ) || matches!(
+                            tts.get(i + 2),
+                            Some(TokenTree::Group(g)) if g.delimiter() == proc_macro2::Delimiter::Parenthesis
+                        ));
+                    if bang_not_neq || meta_bang {
+                        let line = id.span().start().line;
+                        if !out.contains(&line) {
+                            out.push(line);
+                        }
+                    }
                 }
-            }
-            TokenTree::Ident(id) if id == "use" => {
-                if let Some(rest) = tts.get(i + 1..) {
-                    scan_use_include_lines(rest, true, out);
+                TokenTree::Punct(p) if p.as_char() == '!' => {
+                    let prev = i.checked_sub(1).and_then(|idx| tts.get(idx));
+                    let next = tts.get(i + 1);
+                    let is_neq = matches!(next, Some(TokenTree::Punct(np)) if np.as_char() == '=');
+                    let is_inner_attr = matches!(prev, Some(TokenTree::Punct(pp)) if pp.as_char() == '#');
+                    let is_never_ret = i >= 2
+                        && matches!(
+                            (tts.get(i - 2), prev),
+                            (Some(TokenTree::Punct(a)), Some(TokenTree::Punct(b)))
+                                if a.as_char() == '-' && b.as_char() == '>'
+                        );
+                    let is_macro_or_neg = matches!(prev, Some(TokenTree::Ident(_)))
+                        || matches!(next, Some(TokenTree::Ident(_) | TokenTree::Literal(_) | TokenTree::Group(_)));
+                    if !is_neq && !is_inner_attr && !is_never_ret && !is_macro_or_neg {
+                        *has_standalone_bang = true;
+                    }
                 }
+                // `$m!(...)`, `$m! $arg;`, `$($m)*!(...)`, `$($m)*! $arg;`, and metavariable `use`.
+                TokenTree::Punct(p) if p.as_char() == '$' => {
+                    if let Some(TokenTree::Group(g)) = tts.get(i + 1)
+                        && g.delimiter() == proc_macro2::Delimiter::Parenthesis
+                    {
+                        // Repetition `$($m)*!(...)` / `$($m)+! $arg;`.
+                        let rep_end = match tts.get(i + 2) {
+                            Some(TokenTree::Punct(op)) if matches!(op.as_char(), '*' | '+' | '?') => i + 3,
+                            Some(TokenTree::Punct(_)) if matches!(tts.get(i + 3), Some(TokenTree::Punct(op)) if matches!(op.as_char(), '*' | '+')) => {
+                                i + 4
+                            }
+                            _ => i + 2,
+                        };
+                        let rep_bang_call = matches!(tts.get(rep_end), Some(TokenTree::Punct(b)) if b.as_char() == '!')
+                            && matches!(tts.get(rep_end + 1), Some(TokenTree::Group(_)) | Some(TokenTree::Punct(_)))
+                            && !matches!(tts.get(rep_end + 1), Some(TokenTree::Punct(eq)) if eq.as_char() == '=');
+                        if rep_bang_call {
+                            let line = p.span().start().line;
+                            if !out.contains(&line) {
+                                out.push(line);
+                            }
+                        }
+                    } else if let Some(TokenTree::Ident(meta_id)) = tts.get(i + 1) {
+                        // `$m!(...)` or `$m! $arg;`.
+                        let is_meta_bang_call = matches!(tts.get(i + 2), Some(TokenTree::Punct(b)) if b.as_char() == '!')
+                            && (matches!(tts.get(i + 3), Some(TokenTree::Group(_)))
+                                || matches!(tts.get(i + 3), Some(TokenTree::Punct(d)) if d.as_char() == '$'));
+                        if is_meta_bang_call {
+                            let line = p.span().start().line;
+                            if !out.contains(&line) {
+                                out.push(line);
+                            }
+                        }
+                        // Metavariable `use` keyword at statement/item start (never `$crate`, never
+                        // expression-position `$ty::$c` or `$m::sub::$item.run();`):
+                        // `$u core::$m as load;`, `$u core::$m $a load;`, `$u ::core::$m as load;`,
+                        // `$u $c::$m as load;`, `$u $p as load;`, `$u $p $a load;`.
+                        if meta_id != "crate" && is_item_start(&tts, i) {
+                            let meta_use_path = (matches!(tts.get(i + 2), Some(TokenTree::Ident(_)))
+                                && is_double_colon(&tts, i + 3))
+                                || (is_double_colon(&tts, i + 2)
+                                    && matches!(tts.get(i + 4), Some(TokenTree::Ident(_)))
+                                    && is_double_colon(&tts, i + 5))
+                                || (matches!(tts.get(i + 2), Some(TokenTree::Punct(d)) if d.as_char() == '$')
+                                    && matches!(tts.get(i + 3), Some(TokenTree::Ident(_)))
+                                    && (is_double_colon(&tts, i + 4)
+                                        || matches!(tts.get(i + 4), Some(TokenTree::Ident(kw)) if kw == "as")
+                                        || matches!(
+                                            (tts.get(i + 4), tts.get(i + 5)),
+                                            (Some(TokenTree::Punct(d2)), Some(TokenTree::Ident(_))) if d2.as_char() == '$'
+                                        )));
+                            if meta_use_path && let Some(rest) = tts.get(i + 2..) {
+                                scan_use_include_lines(rest, true, true, out);
+                            }
+                        }
+                    }
+                }
+                TokenTree::Ident(id) if id == "use" => {
+                    if let Some(rest) = tts.get(i + 1..) {
+                        scan_use_include_lines(rest, true, false, out);
+                    }
+                }
+                TokenTree::Group(g) => walk_tokens(g.stream(), out, bare_include_line, has_standalone_bang),
+                _ => {}
             }
-            TokenTree::Group(g) => collect_raw_include_lines(g.stream(), out),
-            _ => {}
         }
+    }
+    let mut bare_include_line = None;
+    let mut has_standalone_bang = false;
+    walk_tokens(stream, out, &mut bare_include_line, &mut has_standalone_bang);
+    if has_standalone_bang
+        && let Some(line) = bare_include_line
+        && !out.contains(&line)
+    {
+        out.push(line);
     }
 }
 
@@ -3853,14 +4073,39 @@ mod tests {
             "use std::{include as load};\n",
             "macro_rules! load { () => { include!(\"evil.inc\"); }; }\nload!();\n",
             "macro_rules! alias { () => { use core::include as load; load!(\"evil.inc\"); }; }\n",
+            "macro_rules! invoke { ($m:ident, $p:literal) => { $m!($p); }; }\ninvoke!(include, \"evil.inc\");\n",
+            "macro_rules! alias_m { ($m:ident) => { use core::$m as load; }; }\nalias_m!(include);\n",
+            "macro_rules! alias_rep { ($($m:ident),+) => { use core::{$($m as load),+}; }; }\nalias_rep!(include);\n",
+            "macro_rules! invoke_bang { ($b:tt) => { include $b (\"evil.inc\"); }; }\ninvoke_bang!(!);\n",
+            "macro_rules! invoke_both { ($m:ident, $b:tt) => { $m $b (\"evil.inc\"); }; }\ninvoke_both!(include, !);\n",
+            "macro_rules! invoke_arrow { ($m:ident => $b:tt) => { $m $b (\"evil.inc\"); }; }\ninvoke_arrow!(include => !);\n",
+            "macro_rules! invoke_wrap { ($m:ident, ($b:tt)) => { $m $b (\"evil.inc\"); }; }\ninvoke_wrap!(include, (!));\n",
+            "macro_rules! inc_tt { ($arg:tt) => { include! $arg; }; }\ninc_tt!((\"evil.inc\"));\n",
+            "macro_rules! call_arg { ($arg:tt, $m:ident) => { $m! $arg; }; }\ncall_arg!((\"evil.inc\"), include);\n",
+            "macro_rules! inc_rep_b { ($($b:tt)*) => { include $($b)* (\"evil.inc\"); }; }\ninc_rep_b!(!);\n",
+            "macro_rules! inc_rep_m { ($($m:ident)*) => { $($m)*!(\"evil.inc\"); }; }\ninc_rep_m!(include);\n",
+            "macro_rules! stealth { ($m:ident, $u:tt) => { $u core::$m as load; load!(\"evil.inc\"); }; }\nstealth!(include, use);\n",
+            "macro_rules! stealth_c { ($c:ident, $m:ident, $u:tt) => { $u $c::$m as load; load!(\"evil.inc\"); }; }\nstealth_c!(core, include, use);\n",
+            "macro_rules! stealth_p2 { ($p:path, $a:tt, $u:tt) => { $u $p $a load; load!(\"evil.inc\"); }; }\nstealth_p2!(core::include, as, use);\n",
+            "macro_rules! stealth_as { ($m:ident, $a:tt, $u:tt) => { $u core::$m $a load; load!(\"evil.inc\"); }; }\nstealth_as!(include, as, use);\n",
+            "macro_rules! stealth_root { ($m:ident, $u:tt) => { $u ::core::$m as load; load!(\"evil.inc\"); }; }\nstealth_root!(include, use);\n",
+            "macro_rules! stealth_p { ($p:path, $u:tt) => { $u $p as load; load!(\"evil.inc\"); }; }\nstealth_p!(core::include, use);\n",
             "foo! { include!(\"evil.inc\"); }\n",
         ] {
             let (_, missing) = check_file_source(src).expect("parse include test");
             assert!(!missing.is_empty(), "check-safety must reject include!: {src}");
         }
-        let (ok_count, ok_unjust) =
-            check_file_source("fn f(include: bool) -> impl Copy + use<> { include }\nstruct S { include: bool }\n")
-                .expect("Rust 2024 use<...> must not false-positive in check-safety");
+        let (ok_count, ok_unjust) = check_file_source(
+            "use some_mod::flag as include;\n\
+             macro_rules! call_assoc { ($ty:ty, $m:ident) => { <$ty>::$m() }; }\n\
+             macro_rules! get_const { ($ty:ty, $c:ident) => { let _ = $ty::$c; let _ = $ty::$c as usize; let _ = $crate::$c; }; }\n\
+             macro_rules! call_sub { ($m:ident, $item:ident) => { $m::sub::$item.run(); $m::sub::$item = 1; }; }\n\
+             macro_rules! dsl_use { (use $x:ident) => { let $x = 1; }; }\n\
+             macro_rules! binop { ($a:expr, $op:tt, $b:expr) => { $a $op ($b) }; }\n\
+             fn f(include: bool) -> impl Copy + use<> { let _ = format!(\"{}\", !include); include }\n\
+             struct S { include: bool }\n",
+        )
+        .expect("idiomatic macros, `$ty::$c`, `dsl_use`, `binop`, and `as include` must not false-positive in check-safety");
         assert_eq!((ok_count, ok_unjust.len()), (0, 0));
     }
 
