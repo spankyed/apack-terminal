@@ -674,7 +674,11 @@ impl ClosedPolicyVisitor {
             }
             let parsed = syn::parse::Parser::parse2(
                 |input: syn::parse::ParseStream<'_>| {
-                    let _cond: Meta = input.parse()?;
+                    if input.peek(syn::LitBool) {
+                        let _: syn::LitBool = input.parse()?;
+                    } else {
+                        let _cond: Meta = input.parse()?;
+                    }
                     let mut nested = Vec::new();
                     while input.peek(syn::Token![,]) {
                         let _comma: syn::Token![,] = input.parse()?;

@@ -5034,7 +5034,7 @@ mod image_source_shard_tests {
                     argv: vec![
                         String::from("/bin/sh"),
                         String::from("-c"),
-                        String::from("sleep 0.1; exec </dev/null >/dev/null 2>&1; sleep 5"),
+                        String::from("exec </dev/null >/dev/null 2>&1; sleep 5"),
                     ],
                     cwd: None,
                     env: Vec::new(),
@@ -5053,7 +5053,23 @@ mod image_source_shard_tests {
         );
         assert!(runner.sessions.contains_key(&sid));
 
-        // Pause PTY reads and queue 32 KiB into the master write queue so `Interest::WRITE` arms.
+        // 1. Wait until the child closes its slave PTY and the real OS poller observes `ev.hangup`
+        //    (without calling `handle_unix_poll_events` yet so `eof` stays false).
+        let mut events = Vec::new();
+        let dl = Instant::now() + Duration::from_secs(3);
+        let mut saw_slave_close = false;
+        while Instant::now() < dl && !saw_slave_close {
+            events.clear();
+            let _ = runner.poller.poll(&mut events, Some(Duration::from_millis(50)));
+            saw_slave_close = events.iter().any(|ev| ev.hangup);
+            if !saw_slave_close && !events.is_empty() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(saw_slave_close, "expected real OS POLLHUP/EPOLLHUP after child closed stdio");
+
+        // 2. Now pause PTY reads, queue 32 KiB into the master write queue, and arm `Interest::WRITE`
+        //    on the hung-up master fd.
         {
             let sess = runner.sessions.get_mut(&sid).unwrap();
             let conn = ConnId::new(1).unwrap();
@@ -5081,19 +5097,12 @@ mod image_source_shard_tests {
         }
         runner.sync_pty_interest(sid);
 
-        // Wait until the child closes stdio and the real OS poller delivers `ev.hangup`.
-        let mut events = Vec::new();
-        let dl = Instant::now() + Duration::from_secs(3);
-        let mut saw_hangup = false;
-        while Instant::now() < dl && !saw_hangup {
-            events.clear();
-            let _ = runner.poller.poll(&mut events, Some(Duration::from_millis(50)));
-            saw_hangup = events.iter().any(|ev| ev.hangup);
-            if !events.is_empty() {
-                runner.handle_unix_poll_events(&events);
-            }
-        }
-        assert!(saw_hangup, "expected real OS POLLHUP/EPOLLHUP after child closed stdio");
+        // 3. Poll with `Interest::WRITE` armed on the hung-up paused PTY and feed the real OS event
+        //    into `handle_unix_poll_events`.
+        events.clear();
+        runner.poller.poll(&mut events, Some(Duration::from_millis(200))).expect("poll hangup");
+        assert!(events.iter().any(|ev| ev.hangup), "expected ev.hangup with Interest::WRITE armed: {events:?}");
+        runner.handle_unix_poll_events(&events);
 
         // Post-hangup invariant: either write queue drained or `write_broken` latched true,
         // and the poller MUST now block for the full 120ms timeout with 0 events (no busy spin!).
