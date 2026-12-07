@@ -590,7 +590,6 @@ impl GhosttyEngine {
         let start_col = clamped.start.col;
         let end_col = clamped.end.col;
         let step = cols_aware_batch_rows(self.size.cols.get(), batch_lines);
-        let max_batch_rows = step.saturating_mul(2).min(MAX_FORMAT_BATCH_ROWS);
         let max_col = self.size.cols.get().saturating_sub(1);
         let mut out = String::new();
         let mut pending_newlines: usize = 0;
@@ -599,21 +598,16 @@ impl GhosttyEngine {
         let mut cur_line = start_line;
         while cur_line <= end_line {
             let base_end = cur_line.saturating_add(step.saturating_sub(1)).min(end_line);
-            let hard_end = cur_line.saturating_add(max_batch_rows.saturating_sub(1)).min(end_line);
-            let mut ext = base_end;
-            while ext < hard_end && self.screen_row_is_wrapped(ext) {
-                ext += 1;
-            }
             // Never mix earlier unwrapped lines with a mid-wrap cut in the same formatter batch,
             // because `FormatterOption::TRIM = false` applies to every line in the batch.
-            let batch_end = if self.screen_row_is_wrapped(ext) {
-                let mut logical_start = ext;
+            let batch_end = if self.screen_row_is_wrapped(base_end) {
+                let mut logical_start = base_end;
                 while logical_start > cur_line && self.screen_row_is_wrapped(logical_start - 1) {
                     logical_start -= 1;
                 }
-                if logical_start > cur_line { logical_start - 1 } else { ext }
+                if logical_start > cur_line { logical_start - 1 } else { base_end }
             } else {
-                ext
+                base_end
             };
             let sub = CellSpan {
                 start: CellPos { line: cur_line, col: if cur_line == start_line { start_col } else { 0 } },

@@ -4705,6 +4705,7 @@ fn audit_16_text_of_batched_chunk_invariance_and_ris_resets_title() {
         ("soft_wrapped_only_spaces_at_end", 10, 10, b"hi\r\n               "),
         ("written_spaces_trailing", 10, 10, b"hi\r\n   \r\n   \r\n"),
         ("written_spaces_only", 10, 10, b"   \r\n   \r\n"),
+        ("wrapped_from_line_zero", 10, 5, b"1234567890123456789012345"),
         ("wide_1000_cols", 1000, 12, b"hello\r\n\r\n\r\n\r\n\r\nworld\r\n\r\n"),
     ];
     for &(name, cols, rows, stream) in cases {

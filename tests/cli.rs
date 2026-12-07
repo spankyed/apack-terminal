@@ -227,12 +227,16 @@ fn cli_binary_usage_version_serve_inspect_and_proxy() {
     }
     let shell_spec = apack_proto::messages::SpawnSpec {
         argv: if cfg!(windows) {
-            vec![String::from("cmd.exe"), String::from("/C"), String::from("echo KEY=[%APACK_TERMINAL_AUTH_KEY%]")]
+            vec![
+                String::from("cmd.exe"),
+                String::from("/C"),
+                String::from("echo KEY=[%APACK_TERMINAL_AUTH_KEY%]& ping -n 30 127.0.0.1 >nul"),
+            ]
         } else {
             vec![
                 String::from("/bin/sh"),
                 String::from("-c"),
-                String::from("printf 'KEY=[%s]\\r\\n' \"$APACK_TERMINAL_AUTH_KEY\""),
+                String::from("printf 'KEY=[%s]\\r\\n' \"$APACK_TERMINAL_AUTH_KEY\"; exec sleep 30"),
             ]
         },
         cwd: None,
@@ -245,7 +249,7 @@ fn cli_binary_usage_version_serve_inspect_and_proxy() {
         record_dir: None,
         restore_from: None,
         image_files: false,
-        kept: true,
+        kept: false,
     };
     let (auth_sid, _) = auth_client.spawn(shell_spec).unwrap();
     let expected_key = if cfg!(windows) { "KEY=[%APACK_TERMINAL_AUTH_KEY%]" } else { "KEY=[]" };
