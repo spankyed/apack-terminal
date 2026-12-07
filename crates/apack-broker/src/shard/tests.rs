@@ -5031,11 +5031,7 @@ mod image_source_shard_tests {
                 conn: ConnId::new(1).unwrap(),
                 req_id: RequestId::from_raw(1),
                 spec: Box::new(apack_proto::messages::SpawnSpec {
-                    argv: vec![
-                        String::from("/bin/sh"),
-                        String::from("-c"),
-                        String::from("exec </dev/null >/dev/null 2>&1; sleep 5"),
-                    ],
+                    argv: vec![String::from("/bin/sh"), String::from("-c"), String::from("exit 0")],
                     cwd: None,
                     env: Vec::new(),
                     size: GridSize::new(80, 24).unwrap(),
@@ -5053,8 +5049,9 @@ mod image_source_shard_tests {
         );
         assert!(runner.sessions.contains_key(&sid));
 
-        // 1. Wait until the child closes its slave PTY and the real OS poller observes `ev.hangup`
-        //    (without calling `handle_unix_poll_events` yet so `eof` stays false).
+        // 1. Wait until the child exits and drops the last slave PTY reference so the real OS
+        //    poller reports `ev.hangup` (`EPOLLHUP` on Linux, `POLLHUP` on macOS — note XNU holds
+        //    a controlling-tty reference while the session leader is alive).
         let mut events = Vec::new();
         let dl = Instant::now() + Duration::from_secs(3);
         let mut saw_slave_close = false;
@@ -5066,12 +5063,16 @@ mod image_source_shard_tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
-        assert!(saw_slave_close, "expected real OS POLLHUP/EPOLLHUP after child closed stdio");
+        assert!(saw_slave_close, "expected real OS POLLHUP/EPOLLHUP after child released slave PTY");
 
-        // 2. Now pause PTY reads, queue 32 KiB into the master write queue, and arm `Interest::WRITE`
-        //    on the hung-up master fd.
+        // 2. Reap the exited child handle directly so `try_reap_session` does not remove the
+        //    session while we exercise the paused-with-pending-writes hangup path on the live
+        //    OS poller, then pause PTY reads, queue 32 KiB, and arm `Interest::WRITE`.
         {
             let sess = runner.sessions.get_mut(&sid).unwrap();
+            if let Some(mut child) = sess.child.take() {
+                let _ = child.wait();
+            }
             let conn = ConnId::new(1).unwrap();
             let st = NonZeroStreamId::new(1).unwrap();
             let att = StreamAttachmentId::new(1).unwrap();
