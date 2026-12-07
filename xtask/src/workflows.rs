@@ -27,6 +27,41 @@ fn is_yaml_quote_start(bytes: &[u8], i: usize) -> bool {
     i == 0 || bytes[i - 1].is_ascii_whitespace() || matches!(bytes[i - 1], b':' | b',' | b'{' | b'[' | b'-')
 }
 
+/// Unquotes a single-line YAML double-quoted (`"..."`) or single-quoted (`'...'`) scalar value
+/// into its logical string content so quoted `run:` scripts tokenize as POSIX shell rather than a
+/// single shell-quoted word.
+fn unquote_yaml_scalar(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some('r') => out.push('\r'),
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        return out;
+    }
+    if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+        return trimmed[1..trimmed.len() - 1].replace("''", "'");
+    }
+    trimmed.to_owned()
+}
+
 /// Quote-aware YAML comment splitter: splits `line` at the first `#` outside YAML `'...'` (with
 /// `''` escape) and `"..."` (with `\"` escape) strings that sits at index 0 or after whitespace.
 /// Returns `(code, comment)` where `comment` is the trimmed text *after* `#`.
@@ -250,6 +285,22 @@ fn split_unquoted<'a>(s: &'a str, delims: &[u8]) -> Vec<&'a str> {
     parts
 }
 
+/// Returns `true` iff `clean_line` opens a YAML flow collection at a valid YAML value position
+/// (line start after optional `- `, or mapping value immediately after `:`). Plain scalar values
+/// containing `{` or `[` mid-text (such as `name: Validate { image: foo }` or `name: Fix [issue 123`)
+/// return `false` and never corrupt `flow_depth`.
+fn starts_flow_collection_at_top_level(clean_line: &str) -> bool {
+    let trimmed = clean_line.trim_start();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return true;
+    }
+    if let Some((_, rhs)) = trimmed.split_once(':') {
+        let val = rhs.trim_start();
+        return val.starts_with('{') || val.starts_with('[');
+    }
+    false
+}
+
 /// Updates YAML flow nesting depth (`{`/`[` vs `}`/`]`) outside YAML quoted scalars and returns
 /// whether any flow opener/closer appeared on `clean_code`.
 fn update_flow_depth(clean_code: &str, depth: &mut usize) -> bool {
@@ -332,12 +383,15 @@ fn check_image_ref(at: &str, raw_value: &str, found: &mut Vec<String>) {
     }
 }
 
-/// Extracts flow-mapping `uses:` / `image:` / `container:` entries on a YAML line (including
-/// flow sequences `steps: [{ uses: ... }]`, nested mappings `services: { db: { image: ... } }`,
-/// and continuation lines of multi-line flow mappings).
+/// Extracts flow-mapping `uses:` / `image:` / `container:` / `run:` entries on a YAML line
+/// (including flow sequences `steps: [{ uses: ... }]`, nested mappings
+/// `services: { db: { image: ... } }`, and continuation lines of multi-line flow mappings).
 fn check_flow_entries(at: &str, clean_code: &str, comment: &str, found: &mut Vec<String>) {
     for segment in split_unquoted(clean_code, b",{}[]") {
         let trimmed = segment.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
         if let Some(val) = trimmed.strip_prefix("uses:") {
             check_uses_parts(at, val, comment, found);
         } else if let Some(val) = trimmed.strip_prefix("image:").or_else(|| trimmed.strip_prefix("container:")) {
@@ -345,29 +399,50 @@ fn check_flow_entries(at: &str, clean_code: &str, comment: &str, found: &mut Vec
             if !val_trimmed.is_empty() {
                 check_image_ref(at, val_trimmed, found);
             }
+        } else if let Some(val) = trimmed.strip_prefix("run:") {
+            let script = unquote_yaml_scalar(val);
+            check_shell_snippet(at, &script, 0, found);
+        } else {
+            // Check non-directive flow values (e.g. `env: { IMG: ghcr.io/... }`,
+            // `matrix: { img: [quay.io/...] }`) for unpinned registry image references.
+            let raw_val = match trimmed.split_once(':') {
+                Some((_, rhs)) if rhs.is_empty() || rhs.starts_with(char::is_whitespace) => rhs.trim(),
+                _ => trimmed,
+            };
+            let unquoted = unquote_yaml_scalar(raw_val);
+            for tok in unquoted.split_whitespace() {
+                let candidate = tok.split_once('=').map_or(tok, |(_, rhs)| rhs);
+                if REGISTRIES.iter().any(|registry| candidate.starts_with(registry)) && !pinned_image(candidate) {
+                    found.push(format!("{at}: image `{candidate}` names no digest"));
+                }
+            }
         }
     }
 }
 
-/// Returns `true` when `yaml_code` (already comment-stripped) opens a YAML block scalar (`|`, `>`,
-/// `|-`, `|+`, `>-`, `>+`, `|2`, etc.) as the value of a mapping key (e.g. `run: |`).
-fn opens_block_scalar(yaml_code: &str) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlockScalarKind {
+    ShellOrOther,
+    Uses,
+    Image,
+}
+
+/// If `yaml_code` (already comment-stripped) opens a YAML block scalar (`|`, `>`, `|-`, `|+`,
+/// `>-`, `>+`, `|2`, etc.), returns which directive key opened it.
+fn block_scalar_kind(yaml_code: &str) -> Option<BlockScalarKind> {
     let trimmed = yaml_code.trim_end();
-    let Some((_, rhs)) = trimmed.split_once(':') else {
-        return false;
-    };
+    let (key, rhs) = trimmed.split_once(':')?;
     let indicator = rhs.trim();
-    if indicator.is_empty() {
-        return false;
-    }
     let mut chars = indicator.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if first != '|' && first != '>' {
-        return false;
+    let first = chars.next()?;
+    if (first != '|' && first != '>') || !chars.all(|c| c == '-' || c == '+' || c.is_ascii_digit()) {
+        return None;
     }
-    chars.all(|c| c == '-' || c == '+' || c.is_ascii_digit())
+    Some(match key.trim() {
+        "uses" => BlockScalarKind::Uses,
+        "image" | "container" => BlockScalarKind::Image,
+        _ => BlockScalarKind::ShellOrOther,
+    })
 }
 
 /// Strips a leading YAML sequence item marker (`- ` / `-\t`) from a trimmed line.
@@ -483,7 +558,14 @@ fn tokenize_shell_commands(input: &str) -> Vec<Vec<String>> {
                 }
                 flush_cmd(&mut cmds, &mut cur_cmd);
             }
-            '#' if !in_word => break,
+            '#' if !in_word => {
+                for next in chars.by_ref() {
+                    if next == '\n' {
+                        break;
+                    }
+                }
+                flush_cmd(&mut cmds, &mut cur_cmd);
+            }
             _ => {
                 cur_word.push(ch);
                 in_word = true;
@@ -562,7 +644,14 @@ fn is_shell_env_assignment(word: &str) -> bool {
         .is_some_and(|(lhs, _)| !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
 }
 
-fn check_shell_command(at: &str, words: &[String], found: &mut Vec<String>) {
+fn is_posix_shell_binary(cmd: &str) -> bool {
+    let base = cmd.rsplit('/').next().unwrap_or(cmd);
+    matches!(base, "sh" | "bash" | "dash" | "zsh" | "ash" | "ksh")
+}
+
+/// Inspects a shell command word vector, recursing up to depth 4 into `sh -c <script>` /
+/// `bash -lc <script>` subshell strings.
+fn check_shell_command(at: &str, words: &[String], depth: usize, found: &mut Vec<String>) {
     let mut checked_indices = std::collections::HashSet::new();
     // Skip leading shell keywords, wrappers (`sudo`, `env`, `exec`, `nohup`, `time`, `command`),
     // and `KEY=VAL` assignments before inspecting the invoked executable.
@@ -619,41 +708,66 @@ fn check_shell_command(at: &str, words: &[String], found: &mut Vec<String>) {
             break;
         }
     }
-    if let Some(cmd_word) = words.get(cmd_idx)
-        && (cmd_word == "docker" || cmd_word.ends_with("/docker"))
-    {
-        let mut j = cmd_idx + 1;
-        while j < words.len() && words[j].starts_with('-') {
-            if words[j] == "--" {
-                j += 1;
-                break;
-            }
-            if docker_global_flag_takes_next_token(&words[j]) {
-                j += 2;
-            } else {
-                j += 1;
-            }
-        }
-        let sub_start = match (words.get(j).map(String::as_str), words.get(j + 1).map(String::as_str)) {
-            (Some("pull" | "run"), _) => Some(j + 1),
-            (Some("container"), Some("run")) | (Some("image"), Some("pull")) => Some(j + 2),
-            _ => None,
-        };
-        if let Some(mut k) = sub_start {
-            while k < words.len() && words[k].starts_with('-') {
-                if words[k] == "--" {
-                    k += 1;
+    if let Some(cmd_word) = words.get(cmd_idx) {
+        if depth < 4 && is_posix_shell_binary(cmd_word) {
+            let mut j = cmd_idx + 1;
+            while j < words.len() && (words[j].starts_with('-') || words[j].starts_with('+')) {
+                let f = words[j].as_str();
+                if f == "--" {
                     break;
                 }
-                if docker_subcmd_flag_takes_no_next_token(&words[k]) {
-                    k += 1;
+                if f == "-o" || f == "+o" {
+                    j += 2;
+                    continue;
+                }
+                let is_c_flag = f == "-c"
+                    || (f.starts_with('-')
+                        && !f.starts_with("--")
+                        && f[1..].chars().all(|c| c.is_ascii_alphabetic())
+                        && f[1..].contains('c'));
+                if is_c_flag {
+                    if let Some(script) = words.get(j + 1) {
+                        checked_indices.insert(j + 1);
+                        check_shell_snippet(at, script, depth + 1, found);
+                    }
+                    break;
+                }
+                j += 1;
+            }
+        } else if cmd_word == "docker" || cmd_word.ends_with("/docker") {
+            let mut j = cmd_idx + 1;
+            while j < words.len() && words[j].starts_with('-') {
+                if words[j] == "--" {
+                    j += 1;
+                    break;
+                }
+                if docker_global_flag_takes_next_token(&words[j]) {
+                    j += 2;
                 } else {
-                    k += 2;
+                    j += 1;
                 }
             }
-            if let Some(img) = words.get(k) {
-                checked_indices.insert(k);
-                check_image_ref(at, img, found);
+            let sub_start = match (words.get(j).map(String::as_str), words.get(j + 1).map(String::as_str)) {
+                (Some("pull" | "run"), _) => Some(j + 1),
+                (Some("container"), Some("run")) | (Some("image"), Some("pull")) => Some(j + 2),
+                _ => None,
+            };
+            if let Some(mut k) = sub_start {
+                while k < words.len() && words[k].starts_with('-') {
+                    if words[k] == "--" {
+                        k += 1;
+                        break;
+                    }
+                    if docker_subcmd_flag_takes_no_next_token(&words[k]) {
+                        k += 1;
+                    } else {
+                        k += 2;
+                    }
+                }
+                if let Some(img) = words.get(k) {
+                    checked_indices.insert(k);
+                    check_image_ref(at, img, found);
+                }
             }
         }
     }
@@ -668,24 +782,50 @@ fn check_shell_command(at: &str, words: &[String], found: &mut Vec<String>) {
     }
 }
 
+fn check_shell_snippet(at: &str, snippet: &str, depth: usize, found: &mut Vec<String>) {
+    for words in tokenize_shell_commands(snippet) {
+        check_shell_command(at, &words, depth, found);
+    }
+}
+
+fn flush_block_scalar(pending: Option<(usize, BlockScalarKind, String, String, Vec<String>)>, found: &mut Vec<String>) {
+    let Some((_, kind, at, comment, lines)) = pending else {
+        return;
+    };
+    let joined = lines.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+    if joined.is_empty() {
+        return;
+    }
+    match kind {
+        BlockScalarKind::Uses => check_uses_parts(&at, &joined, &comment, found),
+        BlockScalarKind::Image => check_image_ref(&at, &joined, found),
+        BlockScalarKind::ShellOrOther => {}
+    }
+}
+
 /// Every unpinned `uses:` or image in one file's text, as `path:line: why`
 pub fn violations(path: &str, text: &str) -> Vec<String> {
     let mut found = Vec::new();
     let raw_lines: Vec<&str> = text.lines().collect();
 
     // Pass 1: quote-aware, block-scalar-aware, multi-line-flow-aware YAML directive check.
-    let mut block_scalar_indent: Option<usize> = None;
+    let mut active_block: Option<(usize, BlockScalarKind, String, String, Vec<String>)> = None;
     let mut flow_depth = 0usize;
-    let mut is_block_line = vec![false; raw_lines.len()];
+    let mut is_shell_block_line = vec![false; raw_lines.len()];
+    let mut is_flow_line = vec![false; raw_lines.len()];
     for (idx, &raw) in raw_lines.iter().enumerate() {
         let trimmed = raw.trim_start();
         let indent = raw.len() - trimmed.len();
-        if let Some(base_indent) = block_scalar_indent {
+        if let Some((base_indent, kind, _, _, ref mut body)) = active_block {
             if trimmed.is_empty() || indent > base_indent {
-                is_block_line[idx] = true;
+                if kind == BlockScalarKind::ShellOrOther {
+                    is_shell_block_line[idx] = true;
+                } else {
+                    body.push(trimmed.to_owned());
+                }
                 continue;
             }
-            block_scalar_indent = None;
+            flush_block_scalar(active_block.take(), &mut found);
         }
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
@@ -695,8 +835,10 @@ pub fn violations(path: &str, text: &str) -> Vec<String> {
         let line = strip_yaml_seq_dash(code.trim_start());
         let key_indent = indent + (trimmed.len() - strip_yaml_seq_dash(trimmed).len());
 
-        if flow_depth == 0 && opens_block_scalar(line) {
-            block_scalar_indent = Some(key_indent);
+        if flow_depth == 0
+            && let Some(kind) = block_scalar_kind(line)
+        {
+            active_block = Some((key_indent, kind, at, comment.to_owned(), Vec::new()));
             continue;
         }
         if flow_depth == 0
@@ -711,9 +853,13 @@ pub fn violations(path: &str, text: &str) -> Vec<String> {
         }
         let clean = strip_gha_expressions(line);
         let in_flow_before = flow_depth > 0;
-        let saw_flow = update_flow_depth(&clean, &mut flow_depth);
-        if in_flow_before || saw_flow {
-            check_flow_entries(&at, &clean, comment, &mut found);
+        let enters_flow = in_flow_before || starts_flow_collection_at_top_level(&clean);
+        if enters_flow {
+            let saw_flow = update_flow_depth(&clean, &mut flow_depth);
+            if in_flow_before || saw_flow {
+                is_flow_line[idx] = true;
+                check_flow_entries(&at, &clean, comment, &mut found);
+            }
         }
         if !in_flow_before && let Some(rest) = line.strip_prefix("image:").or_else(|| line.strip_prefix("container:")) {
             let val = rest.trim();
@@ -722,6 +868,7 @@ pub fn violations(path: &str, text: &str) -> Vec<String> {
             }
         }
     }
+    flush_block_scalar(active_block.take(), &mut found);
 
     // Pass 2: shell commands (`docker run`/`pull` + registry-prefixed tokens) with shell-aware
     // odd-backslash line continuations and POSIX word tokenization.
@@ -730,11 +877,12 @@ pub fn violations(path: &str, text: &str) -> Vec<String> {
         let start_line = idx + 1;
         let raw = raw_lines[idx];
         let trimmed = raw.trim_start();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        if trimmed.is_empty() || trimmed.starts_with('#') || is_flow_line[idx] {
             idx += 1;
             continue;
         }
-        let shell_part = if is_block_line[idx] {
+        let owned_unquoted;
+        let shell_part = if is_shell_block_line[idx] {
             split_shell_comment(trimmed)
         } else {
             let (code, _) = split_yaml_comment(trimmed);
@@ -744,13 +892,14 @@ pub fn violations(path: &str, text: &str) -> Vec<String> {
                     let t = r.trim();
                     !t.is_empty() && !t.starts_with('{')
                 })
-                || opens_block_scalar(unseq)
+                || block_scalar_kind(unseq).is_some()
             {
                 idx += 1;
                 continue;
             }
             if let Some(after_run) = unseq.strip_prefix("run:") {
-                split_shell_comment(after_run.trim_start())
+                owned_unquoted = unquote_yaml_scalar(after_run);
+                owned_unquoted.as_str()
             } else {
                 split_shell_comment(code)
             }
@@ -758,7 +907,7 @@ pub fn violations(path: &str, text: &str) -> Vec<String> {
         let mut combined = shell_part.to_owned();
         while has_shell_line_continuation(&combined)
             && idx + 1 < raw_lines.len()
-            && (is_block_line[idx + 1] || !starts_new_yaml_entry(raw_lines[idx + 1]))
+            && (is_shell_block_line[idx + 1] || !starts_new_yaml_entry(raw_lines[idx + 1]))
         {
             let trimmed_len = combined.trim_end().len();
             combined.truncate(trimmed_len - 1);
@@ -768,9 +917,7 @@ pub fn violations(path: &str, text: &str) -> Vec<String> {
         }
         idx += 1;
         let at = format!("{path}:{start_line}");
-        for words in tokenize_shell_commands(&combined) {
-            check_shell_command(&at, &words, &mut found);
-        }
+        check_shell_snippet(&at, &combined, 0, &mut found);
     }
     found
 }
@@ -937,6 +1084,42 @@ container: ubuntu:22.04
             violations("w.yml", "  run: jq '{image: .tag}'\n  run: |\n    node -e 'console.log({ image: \"ok\" })'\n"),
             Vec::<String>::new(),
             "shell `run:` scripts containing `{{ image: ... }}` must not false-positive"
+        );
+        // Final Reviewer 4 regressions: quoted `run:`, `sh -c`, flow `run:`, block scalars on
+        // `uses:`/`image:`/`container:`, and plain scalar `{`/`[` not corrupting `flow_depth`.
+        for bad_extra in [
+            "- run: \"docker run --rm quay.io/pypa/manylinux_2_28_x86_64 bash\"\n",
+            "- run: 'docker pull ubuntu:24.04'\n",
+            "- run: \"# setup\\ndocker pull ubuntu:24.04\"\n",
+            "- run: \"echo ok # note\\ndocker run --rm quay.io/pypa/manylinux_2_28_x86_64 bash\"\n",
+            "  run: sh -c \"docker run --rm quay.io/pypa/manylinux_2_28_x86_64 bash\"\n",
+            "  run: sh -ce 'docker pull ubuntu:24.04'\n",
+            "  run: bash -ceu 'docker run ubuntu:24.04'\n",
+            "  run: bash -ec 'docker pull ubuntu:24.04'\n",
+            "- { name: step, run: docker run --rm ubuntu:24.04 }\n",
+            "- { name: step, run: \"docker pull postgres:16\" }\n",
+            "- { name: step, run: \"# setup\\ndocker pull ubuntu:24.04\" }\n",
+            "env: { IMG: ghcr.io/org/tool:latest }\n",
+            "matrix: { img: [quay.io/org/tool:latest] }\n",
+            "- { name: step, with: { tool: ghcr.io/org/tool:latest } }\n",
+            "steps:\n  - uses: |-\n      actions/checkout@v4\n",
+            "container: >-\n  ubuntu:24.04\n",
+            "services:\n  db:\n    image: |-\n      postgres:16\n",
+        ] {
+            assert_eq!(violations("w.yml", bad_extra).len(), 1, "must catch unpinned form: {bad_extra}");
+        }
+        assert_eq!(
+            violations(
+                "w.yml",
+                "- name: Validate { image: foo }\n- name: Fix [issue 123\n  run: |\n    cat <<EOF\n    { image: foo }\n    EOF\n"
+            ),
+            Vec::<String>::new(),
+            "plain YAML scalars containing `{{` or `[` mid-text must not corrupt flow_depth"
+        );
+        assert_eq!(
+            violations("w.yml", &format!("steps:\n  - uses: |- # v4\n      actions/checkout@{SHA}\n")),
+            Vec::<String>::new(),
+            "pinned block-scalar `uses:` with tag comment must pass"
         );
         for bad_docker in [
             "  run: docker run --rm --user $UID ubuntu:24.04\n",
