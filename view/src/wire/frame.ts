@@ -3,7 +3,6 @@
  * `crates/apack-proto/src/frame.rs`.
  */
 import {
-  FIN_FRAME,
   FRAME_HEADER_LEN,
   INNER_HEADER_LEN,
   MAX_FRAME_PAYLOAD,
@@ -66,7 +65,7 @@ export function encodeFrame(
 }
 
 export function encodeFin(): Uint8Array {
-  return FIN_FRAME.slice()
+  return new Uint8Array(4)
 }
 
 type DecoderState =

@@ -22,8 +22,10 @@ import {
 } from './constants.ts'
 import {
   WireError,
+  assertUnreachable,
   decodeUtf8Strict,
   encodeUtf8,
+  isUint32Array,
   type WireReader,
   type WireWriter,
 } from './codec.ts'
@@ -468,6 +470,7 @@ export type SignalScope =
 
 export function encodeSignalScope(w: WireWriter, v: SignalScope): void {
   w.atomic((w) => {
+    if (v === null || v === undefined || typeof v !== 'object') return assertUnreachable(v as never, 'SignalScope')
     switch (v.kind) {
       case 'leader':
         w.u8(0)
@@ -479,6 +482,8 @@ export function encodeSignalScope(w: WireWriter, v: SignalScope): void {
         w.u8(2)
         encodeSignalTarget(w, v.pid)
         return
+      default:
+        return assertUnreachable(v, 'SignalScope')
     }
   })
 }
@@ -508,6 +513,7 @@ export type CommandOutcome =
 
 export function encodeCommandOutcome(w: WireWriter, v: CommandOutcome): void {
   w.atomic((w) => {
+    if (v === null || v === undefined || typeof v !== 'object') return assertUnreachable(v as never, 'CommandOutcome')
     switch (v.kind) {
       case 'running':
         w.u8(0)
@@ -524,6 +530,8 @@ export function encodeCommandOutcome(w: WireWriter, v: CommandOutcome): void {
         w.u8(3)
         w.opt(v.code, (wr, item) => { wr.i32(item) })
         return
+      default:
+        return assertUnreachable(v, 'CommandOutcome')
     }
   })
 }
@@ -557,6 +565,7 @@ export type LeaseKind =
 
 export function encodeLeaseKind(w: WireWriter, v: LeaseKind): void {
   w.atomic((w) => {
+    if (v === null || v === undefined || typeof v !== 'object') return assertUnreachable(v as never, 'LeaseKind')
     switch (v.kind) {
       case 'brokerImmediate':
         w.u8(0)
@@ -573,6 +582,8 @@ export function encodeLeaseKind(w: WireWriter, v: LeaseKind): void {
         w.u8(2)
         encodeSessionId(w, v.session)
         return
+      default:
+        return assertUnreachable(v, 'LeaseKind')
     }
   })
 }
@@ -606,6 +617,7 @@ export type WaitCondition =
 
 export function encodeWaitCondition(w: WireWriter, v: WaitCondition): void {
   w.atomic((w) => {
+    if (v === null || v === undefined || typeof v !== 'object') return assertUnreachable(v as never, 'WaitCondition')
     switch (v.kind) {
       case 'idle':
         w.u8(0)
@@ -624,6 +636,8 @@ export function encodeWaitCondition(w: WireWriter, v: WaitCondition): void {
       case 'exit':
         w.u8(3)
         return
+      default:
+        return assertUnreachable(v, 'WaitCondition')
     }
   })
 }
@@ -1230,6 +1244,9 @@ export function encodePackedRow(w: WireWriter, row: PackedRow): void {
     if (utf8.length > MAX_PACKED_ROW_TEXT_BYTES) {
       throw new WireError('LimitExceeded', 'wire limit exceeded: packed row text')
     }
+    if (!isUint32Array(row.runs)) {
+      throw new WireError('InvalidValue', 'PackedRow.runs must be a Uint32Array')
+    }
     if (row.runs.length % 4 !== 0) {
       throw new WireError('InvalidValue', 'PackedRow.runs length must be a multiple of 4')
     }
@@ -1237,12 +1254,18 @@ export function encodePackedRow(w: WireWriter, row: PackedRow): void {
     if (runCount > MAX_PACKED_RUNS) {
       throw new WireError('LimitExceeded', 'wire limit exceeded: packed runs')
     }
+    if (!isUint32Array(row.styles)) {
+      throw new WireError('InvalidValue', 'PackedRow.styles must be a Uint32Array')
+    }
     if (row.styles.length % 4 !== 0) {
       throw new WireError('InvalidValue', 'PackedRow.styles length must be a multiple of 4')
     }
     const styleCount = row.styles.length >>> 2
     if (styleCount > MAX_PACKED_STYLES) {
       throw new WireError('LimitExceeded', 'wire limit exceeded: packed styles')
+    }
+    if (!Array.isArray(row.links)) {
+      throw new WireError('InvalidValue', 'PackedRow.links must be an array')
     }
     if (row.links.length > MAX_PACKED_LINKS) {
       throw new WireError('LimitExceeded', 'wire limit exceeded: packed links')
@@ -1252,10 +1275,11 @@ export function encodePackedRow(w: WireWriter, row: PackedRow): void {
     }
     let totalLinkBytes = 0
     for (let i = 1; i < row.links.length; i += 1) {
-      if (row.links[i] === '') {
+      const link = row.links[i]
+      if (typeof link !== 'string' || link === '') {
         throw new WireError('InvalidValue', 'non-zero link entry must be non-empty')
       }
-      totalLinkBytes += encodeUtf8(row.links[i]!).length
+      totalLinkBytes += encodeUtf8(link).length
       if (totalLinkBytes > MAX_PACKED_ROW_LINK_BYTES) {
         throw new WireError('LimitExceeded', 'wire limit exceeded: packed row links')
       }

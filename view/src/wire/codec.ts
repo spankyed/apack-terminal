@@ -54,6 +54,20 @@ export class WireError extends Error {
 const textEncoder = new TextEncoder()
 const textDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 
+function isUint8Array(value: unknown): value is Uint8Array {
+  return (
+    value instanceof Uint8Array ||
+    (ArrayBuffer.isView(value) && Object.prototype.toString.call(value) === '[object Uint8Array]')
+  )
+}
+
+export function isUint32Array(value: unknown): value is Uint32Array {
+  return (
+    value instanceof Uint32Array ||
+    (ArrayBuffer.isView(value) && Object.prototype.toString.call(value) === '[object Uint32Array]')
+  )
+}
+
 export class WireWriter {
   private buf: Uint8Array
   private view: DataView
@@ -178,12 +192,18 @@ export class WireWriter {
   }
 
   raw(bytes: Uint8Array): void {
+    if (!isUint8Array(bytes)) {
+      throw new WireError('InvalidValue', 'wire bytes must be a Uint8Array')
+    }
     this.ensure(bytes.length)
     this.buf.set(bytes, this.len)
     this.len += bytes.length
   }
 
   bytes(bytes: Uint8Array): void {
+    if (!isUint8Array(bytes)) {
+      throw new WireError('InvalidValue', 'wire bytes must be a Uint8Array')
+    }
     if (bytes.length > MAX_BLOB_BYTES) {
       throw new WireError('LimitExceeded', 'wire limit exceeded: blob bytes')
     }
@@ -196,6 +216,9 @@ export class WireWriter {
   }
 
   strBounded(text: string, maxLen: number, label: string): void {
+    if (typeof text !== 'string') {
+      throw new WireError('InvalidValue', `wire string must be a string: ${label}`)
+    }
     if (!Number.isFinite(maxLen) || maxLen < 0) {
       throw new WireError('InvalidValue', `invalid string max length: ${maxLen}`)
     }
@@ -411,5 +434,20 @@ export function decodeUtf8Strict(bytes: Uint8Array): string {
 }
 
 export function encodeUtf8(text: string): Uint8Array {
+  if (typeof text !== 'string') {
+    throw new WireError('InvalidValue', 'encodeUtf8 requires a string')
+  }
   return textEncoder.encode(text)
+}
+
+/**
+ * Compile-time exhaustiveness guard (`value: never`) that also fails closed with
+ * `WireError('InvalidTag', ...)` when an untyped/JS caller supplies an unknown discriminant.
+ */
+export function assertUnreachable(value: never, label: string): never {
+  const kind =
+    value !== null && typeof value === 'object' && 'kind' in value
+      ? String((value as { readonly kind?: unknown }).kind)
+      : String(value)
+  throw new WireError('InvalidTag', `invalid ${label} kind: ${kind}`)
 }

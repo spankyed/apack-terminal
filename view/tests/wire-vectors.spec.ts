@@ -14,6 +14,7 @@ import {
   decodePackedRow,
   encodeBrokerFrame,
   encodeClientFrame,
+  encodeFin,
   encodeHeader,
   encodePackedRow,
   verifyServerProof,
@@ -1091,5 +1092,88 @@ describe('v2 golden wire vectors (Rust <-> TypeScript parity)', () => {
     expectWireErr(() => wSlice.slice([1, 2, 300], (wr, n) => wr.u8(n)), 'InvalidValue')
     expect(wSlice.length).toBe(1)
     expect(wSlice.toBytes()).toEqual(new Uint8Array([0xaa]))
+
+    // 6. Audit-16: fail-closed runtime validation at WireWriter boundary, sparse links, unknown union/msg kinds, and immutable encodeFin().
+    const wStr = new WireWriter()
+    expectWireErr(() => wStr.str(undefined as unknown as string), 'InvalidValue')
+    expectWireErr(() => wStr.bytes(undefined as unknown as Uint8Array), 'InvalidValue')
+    expect(wStr.length).toBe(0)
+
+    const sparseLinks: string[] = ['', ,] as unknown as string[]
+    const wSparse = new WireWriter()
+    expectWireErr(
+      () =>
+        encodePackedRow(wSparse, {
+          line: 1,
+          flags: 0,
+          text: 'hi',
+          runs: new Uint32Array(0),
+          styles: new Uint32Array(0),
+          links: sparseLinks,
+        }),
+      'InvalidValue',
+    )
+    expect(wSparse.length).toBe(0)
+
+    const wUnion = new WireWriter()
+    wUnion.u8(0x55)
+    expectWireErr(() => encodeSignalScope(wUnion, { kind: 'bogus' } as never), 'InvalidTag')
+    expectWireErr(() => encodeSignalScope(wUnion, null as never), 'InvalidTag')
+    expectWireErr(() => encodeLeaseKind(wUnion, { kind: 'bogus' } as never), 'InvalidTag')
+    expectWireErr(() => encodeLeaseKind(wUnion, undefined as never), 'InvalidTag')
+    expect(wUnion.toBytes()).toEqual(new Uint8Array([0x55]))
+
+    expectWireErr(() => encodeClientPayload({ kind: 'bogus' } as never), 'InvalidTag')
+    expectWireErr(() => encodeClientPayload(null as never), 'InvalidTag')
+    expectWireErr(() => encodeClientFrame(0, 1, { kind: 'bogus' } as never), 'InvalidTag')
+    expectWireErr(() => encodeBrokerPayload({ kind: 'bogus' } as never), 'InvalidTag')
+    expectWireErr(() => encodeBrokerPayload(undefined as never), 'InvalidTag')
+    expectWireErr(() => encodeBrokerFrame(0, 1, { kind: 'bogus' } as never), 'InvalidTag')
+
+    // PackedRow must reject non-Uint32Array runs/styles and non-Array links with WireError('InvalidValue').
+    expectWireErr(
+      () =>
+        encodePackedRow(new WireWriter(), {
+          line: 1,
+          flags: 0,
+          text: 'hi',
+          runs: new Int32Array([-65536, 0, 0, 0]) as unknown as Uint32Array,
+          styles: new Uint32Array(0),
+          links: [],
+        }),
+      'InvalidValue',
+    )
+    expectWireErr(
+      () =>
+        encodePackedRow(new WireWriter(), {
+          line: 1,
+          flags: 0,
+          text: 'hi',
+          runs: new Uint32Array(0),
+          styles: [0, 0, 0, 0] as unknown as Uint32Array,
+          links: [],
+        }),
+      'InvalidValue',
+    )
+    expectWireErr(
+      () =>
+        encodePackedRow(new WireWriter(), {
+          line: 1,
+          flags: 0,
+          text: 'hi',
+          runs: new Uint32Array(0),
+          styles: new Uint32Array(0),
+          links: null as unknown as string[],
+        }),
+      'InvalidValue',
+    )
+
+    const savedFin0 = FIN_FRAME[0]!
+    try {
+      FIN_FRAME[0] = 0x99
+      expect(encodeFin()).toEqual(new Uint8Array([0, 0, 0, 0]))
+    } finally {
+      FIN_FRAME[0] = savedFin0
+    }
   })
 })

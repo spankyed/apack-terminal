@@ -588,6 +588,7 @@ fn emit_tagged_union(out: &mut String, u: &TaggedUnionSchema) {
 
     writeln!(out, "export function encode{}(w: WireWriter, v: {}): void {{", u.name, u.name).unwrap();
     writeln!(out, "  w.atomic((w) => {{").unwrap();
+    writeln!(out, "    if (v === null || v === undefined || typeof v !== 'object') return assertUnreachable(v as never, '{}')", u.name).unwrap();
     writeln!(out, "    switch (v.kind) {{").unwrap();
     for v in &u.variants {
         writeln!(out, "      case '{}':", v.kind).unwrap();
@@ -603,6 +604,8 @@ fn emit_tagged_union(out: &mut String, u: &TaggedUnionSchema) {
         }
         writeln!(out, "        return").unwrap();
     }
+    writeln!(out, "      default:").unwrap();
+    writeln!(out, "        return assertUnreachable(v, '{}')", u.name).unwrap();
     writeln!(out, "    }}").unwrap();
     writeln!(out, "  }})").unwrap();
     writeln!(out, "}}").unwrap();
@@ -663,6 +666,7 @@ fn emit_msg_codecs(out: &mut String, name: &str, type_name: &str, variants: &[Ms
         "export function encode{name}Payload(msg: {type_name}): {{ readonly msgType: number; readonly payload: Uint8Array }} {{"
     )
     .unwrap();
+    writeln!(out, "  if (msg === null || msg === undefined || typeof msg !== 'object') return assertUnreachable(msg as never, '{type_name}')").unwrap();
     writeln!(out, "  const w = new WireWriter()").unwrap();
     writeln!(out, "  switch (msg.kind) {{").unwrap();
     for v in variants {
@@ -678,6 +682,8 @@ fn emit_msg_codecs(out: &mut String, name: &str, type_name: &str, variants: &[Ms
         }
         writeln!(out, "      return {{ msgType: MsgType.{}, payload: w.toBytes() }}", v.const_name).unwrap();
     }
+    writeln!(out, "    default:").unwrap();
+    writeln!(out, "      return assertUnreachable(msg, '{type_name}')").unwrap();
     writeln!(out, "  }}").unwrap();
     writeln!(out, "}}\n").unwrap();
 
@@ -1273,6 +1279,9 @@ export function encodePackedRow(w: WireWriter, row: PackedRow): void {
     if (utf8.length > MAX_PACKED_ROW_TEXT_BYTES) {
       throw new WireError('LimitExceeded', 'wire limit exceeded: packed row text')
     }
+    if (!isUint32Array(row.runs)) {
+      throw new WireError('InvalidValue', 'PackedRow.runs must be a Uint32Array')
+    }
     if (row.runs.length % 4 !== 0) {
       throw new WireError('InvalidValue', 'PackedRow.runs length must be a multiple of 4')
     }
@@ -1280,12 +1289,18 @@ export function encodePackedRow(w: WireWriter, row: PackedRow): void {
     if (runCount > MAX_PACKED_RUNS) {
       throw new WireError('LimitExceeded', 'wire limit exceeded: packed runs')
     }
+    if (!isUint32Array(row.styles)) {
+      throw new WireError('InvalidValue', 'PackedRow.styles must be a Uint32Array')
+    }
     if (row.styles.length % 4 !== 0) {
       throw new WireError('InvalidValue', 'PackedRow.styles length must be a multiple of 4')
     }
     const styleCount = row.styles.length >>> 2
     if (styleCount > MAX_PACKED_STYLES) {
       throw new WireError('LimitExceeded', 'wire limit exceeded: packed styles')
+    }
+    if (!Array.isArray(row.links)) {
+      throw new WireError('InvalidValue', 'PackedRow.links must be an array')
     }
     if (row.links.length > MAX_PACKED_LINKS) {
       throw new WireError('LimitExceeded', 'wire limit exceeded: packed links')
@@ -1295,10 +1310,11 @@ export function encodePackedRow(w: WireWriter, row: PackedRow): void {
     }
     let totalLinkBytes = 0
     for (let i = 1; i < row.links.length; i += 1) {
-      if (row.links[i] === '') {
+      const link = row.links[i]
+      if (typeof link !== 'string' || link === '') {
         throw new WireError('InvalidValue', 'non-zero link entry must be non-empty')
       }
-      totalLinkBytes += encodeUtf8(row.links[i]!).length
+      totalLinkBytes += encodeUtf8(link).length
       if (totalLinkBytes > MAX_PACKED_ROW_LINK_BYTES) {
         throw new WireError('LimitExceeded', 'wire limit exceeded: packed row links')
       }
@@ -1824,8 +1840,10 @@ import {
 } from './constants.ts'
 import {
   WireError,
+  assertUnreachable,
   decodeUtf8Strict,
   encodeUtf8,
+  isUint32Array,
   type WireReader,
   type WireWriter,
 } from './codec.ts'
@@ -2780,7 +2798,7 @@ fn render_messages_ts() -> String {
         writeln!(out, "  {c},").unwrap();
     }
     writeln!(out, "}} from './constants.ts'").unwrap();
-    writeln!(out, "import {{ WireError, WireReader, WireWriter }} from './codec.ts'").unwrap();
+    writeln!(out, "import {{ WireError, WireReader, WireWriter, assertUnreachable }} from './codec.ts'").unwrap();
     writeln!(out, "import {{ encodeFrame }} from './frame.ts'").unwrap();
 
     // Imports from `./types.ts`.

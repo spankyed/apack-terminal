@@ -21,7 +21,7 @@ import {
   MAX_SPAWN_ENV,
   MAX_STATUSES,
 } from './constants.ts'
-import { WireError, WireReader, WireWriter } from './codec.ts'
+import { WireError, WireReader, WireWriter, assertUnreachable } from './codec.ts'
 import { encodeFrame } from './frame.ts'
 import {
   decodeBlobHash,
@@ -440,6 +440,7 @@ export type BrokerMsg =
   | { readonly kind: 'streamClosed'; readonly reason: string }
 
 export function encodeClientPayload(msg: ClientMsg): { readonly msgType: number; readonly payload: Uint8Array } {
+  if (msg === null || msg === undefined || typeof msg !== 'object') return assertUnreachable(msg as never, 'ClientMsg')
   const w = new WireWriter()
   switch (msg.kind) {
     case 'hello':
@@ -585,6 +586,8 @@ export function encodeClientPayload(msg: ClientMsg): { readonly msgType: number;
       w.varU32(msg.offset)
       w.varU32(msg.maxBytes)
       return { msgType: MsgType.GET_IMAGE_BLOB, payload: w.toBytes() }
+    default:
+      return assertUnreachable(msg, 'ClientMsg')
   }
 }
 
@@ -886,6 +889,7 @@ export function decodeClientMsg(msgType: number, payload: Uint8Array): ClientMsg
 }
 
 export function encodeBrokerPayload(msg: BrokerMsg): { readonly msgType: number; readonly payload: Uint8Array } {
+  if (msg === null || msg === undefined || typeof msg !== 'object') return assertUnreachable(msg as never, 'BrokerMsg')
   const w = new WireWriter()
   switch (msg.kind) {
     case 'helloOk':
@@ -1064,6 +1068,8 @@ export function encodeBrokerPayload(msg: BrokerMsg): { readonly msgType: number;
     case 'streamClosed':
       w.str(msg.reason)
       return { msgType: MsgType.STREAM_CLOSED, payload: w.toBytes() }
+    default:
+      return assertUnreachable(msg, 'BrokerMsg')
   }
 }
 

@@ -17,6 +17,8 @@ export class CommandFoldController {
   private commandList: CommandRecord[] = []
   private commandStarts: readonly CommandLine[] = []
   private commandPrompts: readonly CommandLine[] = []
+  private pendingLive: CommandRecord[] = []
+  private fetchingCommands = false
   private foldList: readonly Fold[] = []
   private readonly foldRows = new Map<string, PackedRow>()
   private readonly foldDrawings = new Map<PackedRow, RowDrawing>()
@@ -125,16 +127,68 @@ export class CommandFoldController {
     this.commandList = []
     this.commandStarts = []
     this.commandPrompts = []
+    this.pendingLive = []
+    this.fetchingCommands = false
+  }
+
+  beginCommandsFetch(): void {
+    this.pendingLive = []
+    this.fetchingCommands = true
+  }
+
+  cancelCommandsFetch(): void {
+    this.pendingLive = []
+    this.fetchingCommands = false
   }
 
   setCommands(commands: readonly CommandRecord[]): void {
+    this.pendingLive = []
+    this.fetchingCommands = false
     this.commandList =
       commands.length > MAX_COMMANDS ? commands.slice(commands.length - MAX_COMMANDS) : [...commands]
     this.rebuildCommandIndex()
     this.onCommands?.(this.commandList)
   }
 
+  /**
+   * Reconciles an asynchronous `Commands` RPC snapshot with any live `commandStarted` /
+   * `commandFinished` pushes received while this fetch was in flight. Preserves exact broker
+   * chronological order (including wrapped / non-monotonic `MarksTracker` IDs) and never
+   * resurrects stale pre-unmount commands.
+   */
+  mergeCommands(snapshot: readonly CommandRecord[]): void {
+    const merged = [...snapshot]
+    const livePushes = this.pendingLive
+    this.pendingLive = []
+    this.fetchingCommands = false
+    for (const live of livePushes) {
+      const idx = merged.findIndex((c) => c.id === live.id)
+      if (idx !== -1) {
+        const snap = merged[idx]!
+        if (!(snap.outcome.kind !== 'running' && live.outcome.kind === 'running')) {
+          merged[idx] = live
+        }
+      } else {
+        merged.push(live)
+      }
+    }
+    this.commandList = merged.length > MAX_COMMANDS ? merged.slice(merged.length - MAX_COMMANDS) : merged
+    this.rebuildCommandIndex()
+    this.onCommands?.(this.commandList)
+  }
+
   upsertCommand(record: CommandRecord): void {
+    if (this.fetchingCommands) {
+      const pIdx = this.pendingLive.findIndex((c) => c.id === record.id)
+      if (pIdx === -1) {
+        this.pendingLive.push(record)
+        if (this.pendingLive.length > MAX_COMMANDS) {
+          this.pendingLive.splice(0, this.pendingLive.length - MAX_COMMANDS)
+        }
+      } else {
+        this.pendingLive[pIdx] = record
+      }
+    }
     const idx = this.commandList.findIndex((c) => c.id === record.id)
     if (idx === -1) {
       this.commandList.push(record)

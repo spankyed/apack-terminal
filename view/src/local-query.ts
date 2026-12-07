@@ -128,10 +128,7 @@ export function localWordAt(store: RowStore, pos: CellPos, wordDelimiters: strin
     const cells = row ? cellsOfRow(row) : []
     const nextRow = line < logical.end.line ? store.row(line + 1) : undefined
     const hasTrailingWideSpacer =
-      row !== undefined
-      && nextRow !== undefined
-      && !hasPieceAt(row, cols - 1)
-      && firstCellWidthAtZero(nextRow) === 2
+      row !== undefined && isTrailingWideSpacer(row, nextRow, cols - 1)
     let cursor = 0
     let cIdx = 0
     while (cursor < cols) {
@@ -200,6 +197,10 @@ function firstCellWidthAtZero(row: PackedRow | undefined): number {
   return cells[0]?.col === 0 ? cells[0]!.width : 0
 }
 
+function isTrailingWideSpacer(row: PackedRow, nextRow: PackedRow | undefined, maxCol: number): boolean {
+  return nextRow !== undefined && !hasPieceAt(row, maxCol) && firstCellWidthAtZero(nextRow) === 2
+}
+
 function sliceRowText(
   row: PackedRow,
   fromCol: number,
@@ -220,11 +221,11 @@ function sliceRowText(
     out += c.text
     col = c.col + c.width
   }
-  if (!trimTrailingSpaces && col <= toColInclusive) {
-    const missing = toColInclusive - col + 1
-    if (!(wideWrapSpacer && missing === 1)) {
-      out += ' '.repeat(missing)
-    }
+  // An explicit cell at `toColInclusive` (e.g. a real space or unresolved placeholder emitted by
+  // `rows.rs`) is already preserved above; only omitted trailing cells exclude a trailing `SPACER_HEAD`.
+  const padEnd = wideWrapSpacer ? toColInclusive - 1 : toColInclusive
+  if (!trimTrailingSpaces && col <= padEnd) {
+    out += ' '.repeat(padEnd - col + 1)
   }
   return trimTrailingSpaces ? out.replace(/[ ]+$/, '') : out
 }
@@ -244,11 +245,7 @@ export function localTextOf(store: RowStore, span: CellSpan): string | null {
     const fromCol = line === span.start.line ? span.start.col : 0
     const toCol = line === span.end.line ? span.end.col : maxCol
     const wrapped = (row.flags & RowFlag.WRAPPED) !== 0 && line < span.end.line
-    const wideWrapSpacer =
-      wrapped
-      && toCol === maxCol
-      && !hasPieceAt(row, maxCol)
-      && firstCellWidthAtZero(resolveLocalRow(store, line + 1)) === 2
+    const wideWrapSpacer = wrapped && toCol === maxCol && isTrailingWideSpacer(row, resolveLocalRow(store, line + 1), maxCol)
     parts.push(sliceRowText(row, fromCol, toCol, !wrapped, wideWrapSpacer))
     if (line < span.end.line && !wrapped) {
       parts.push('\n')

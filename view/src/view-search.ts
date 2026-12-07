@@ -15,6 +15,9 @@ export interface SearchHost {
  * Incremental server-side `SearchWatch` state (zero client-side polling).
  */
 export class SearchController {
+  private state: 'idle' | 'syncing' | 'active' = 'idle'
+  private brokerWatchActive = false
+  private inFlightNonEmpty = 0
   private needle = ''
   private matchCase = false
   private matches: CellSpan[] = []
@@ -50,7 +53,7 @@ export class SearchController {
    * Leaves the viewport where it is.
    */
   resync(): void {
-    if (this.needle === '' || this.host.isDisposed()) return
+    if (this.state === 'idle' || this.needle === '' || this.host.isDisposed()) return
     void this.install(this.needle, this.matchCase, false)
   }
 
@@ -62,17 +65,26 @@ export class SearchController {
   private async install(needle: string, matchCase: boolean, reveal: boolean): Promise<number> {
     if (this.host.isDisposed()) return 0
     const asked = (this.finding += 1)
-    this.needle = needle
-    this.matchCase = matchCase
     if (needle === '') {
+      this.needle = ''
+      this.matchCase = matchCase
+      this.state = 'idle'
+      this.brokerWatchActive = false
       this.clear()
       void this.host.source.setSearch('', this.matchCase).catch(() => {})
       return 0
     }
+    const mayHaveBrokerWatch = this.brokerWatchActive || this.inFlightNonEmpty > 0
+    this.needle = needle
+    this.matchCase = matchCase
+    this.state = 'syncing'
     this.sinkSnapshots.clear()
+    this.inFlightNonEmpty += 1
     try {
       const snapshot = await this.host.source.setSearch(needle, this.matchCase)
       if (this.host.isDisposed() || asked !== this.finding) return this.matches.length
+      this.brokerWatchActive = true
+      this.state = 'active'
       if (!this.sinkSnapshots.has(snapshot)) this.commitSnapshot(snapshot)
       const epoch = this.host.epoch()
       if (epoch >= 0 && snapshot.epoch !== epoch) {
@@ -84,8 +96,18 @@ export class SearchController {
       if (reveal) this.reveal()
       return this.matches.length
     } catch {
-      if (!this.host.isDisposed() && asked === this.finding) this.clear()
+      if (!this.host.isDisposed() && asked === this.finding) {
+        this.needle = ''
+        this.state = 'idle'
+        this.clear()
+        if (mayHaveBrokerWatch) {
+          this.brokerWatchActive = false
+          void this.host.source.setSearch('', false).catch(() => {})
+        }
+      }
       return 0
+    } finally {
+      this.inFlightNonEmpty = Math.max(0, this.inFlightNonEmpty - 1)
     }
   }
 
@@ -124,7 +146,7 @@ export class SearchController {
   }
 
   private commitSnapshot(snapshot: SearchSnapshot): void {
-    if (this.needle === '') return
+    if (this.state === 'idle' || this.needle === '') return
     const epoch = this.host.epoch()
     if (epoch >= 0 && snapshot.epoch !== epoch) return
     const sorted = sortMatchesNewestFirst(snapshot.matches)
@@ -133,7 +155,7 @@ export class SearchController {
   }
 
   applyDelta(patch: SearchPatch): void {
-    if (this.needle === '') return
+    if (this.state === 'idle' || (this.state === 'syncing' && this.sinkSnapshots.size === 0) || this.needle === '') return
     const epoch = this.host.epoch()
     if (epoch >= 0 && patch.epoch !== epoch) return
     if (patch.fromLine >= patch.toLine && patch.added.length === 0) {
