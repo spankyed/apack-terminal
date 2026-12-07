@@ -102,17 +102,16 @@ pub fn is_allowed_macro_segs(segs: &[String]) -> bool {
         [root, leaf] if matches!(root.as_str(), "core" | "std" | "alloc") => is_allowed_macro_name(leaf),
         [root, leaf] if root == "libfuzzer_sys" && leaf == "fuzz_target" => true,
         [root, leaf] if root == "anyhow" && matches!(leaf.as_str(), "anyhow" | "bail" | "ensure") => true,
-        [root, leaf] if root == "syn" && matches!(leaf.as_str(), "Token" | "parenthesized" | "bracketed" | "braced") => {
+        [root, leaf]
+            if root == "syn" && matches!(leaf.as_str(), "Token" | "parenthesized" | "bracketed" | "braced") =>
+        {
             true
         }
         [root, mid, leaf]
             if matches!(root.as_str(), "core" | "std")
                 && matches!(
                     (mid.as_str(), leaf.as_str()),
-                    ("ptr", "addr_of" | "addr_of_mut")
-                        | ("mem", "offset_of")
-                        | ("pin", "pin")
-                        | ("prelude", _)
+                    ("ptr", "addr_of" | "addr_of_mut") | ("mem", "offset_of") | ("pin", "pin") | ("prelude", _)
                 ) =>
         {
             is_allowed_macro_name(leaf)
@@ -321,10 +320,7 @@ impl ClosedPolicyVisitor {
         let segs: Vec<String> = mac.path.segments.iter().map(|s| ident_unraw_str(&s.ident)).collect();
         if !is_allowed_macro_segs(&segs) || self.path_uses_shadowed_root(&segs, mac.path.leading_colon.is_some()) {
             let name = segs.join("::");
-            self.push(
-                line,
-                format!("macro `{name}!` is not in the closed allowlist (cannot be statically verified)"),
-            );
+            self.push(line, format!("macro `{name}!` is not in the closed allowlist (cannot be statically verified)"));
             return;
         }
         self.scan_allowed_macro_tokens(mac.tokens.clone());
@@ -380,16 +376,14 @@ impl ClosedPolicyVisitor {
                         i += 3;
                         continue;
                     }
-                    self.push(
-                        p.span().start().line,
-                        "standalone `#` token inside macro invocation (closed policy)",
-                    );
+                    self.push(p.span().start().line, "standalone `#` token inside macro invocation (closed policy)");
                     i += 1;
                 }
                 TokenTree::Ident(id) => {
                     let raw_name = id.to_string();
                     let name = ident_unraw_str(id);
-                    if name == "macro_rules" && matches!(tts.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!')
+                    if name == "macro_rules"
+                        && matches!(tts.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!')
                     {
                         self.push(
                             id.span().start().line,
@@ -474,10 +468,7 @@ impl ClosedPolicyVisitor {
             }
             end += 1;
         }
-        self.push(
-            tts[use_idx].span().start().line,
-            "unterminated `use` inside macro invocation (closed policy)",
-        );
+        self.push(tts[use_idx].span().start().line, "unterminated `use` inside macro invocation (closed policy)");
     }
 
     fn check_use_tree(&mut self, tree: &UseTree, prefix: &mut Vec<String>) {
@@ -518,17 +509,11 @@ impl ClosedPolicyVisitor {
 
     fn check_imported_binding(&mut self, prefix: &[String], orig: &str, alias: &str, line: usize) {
         if orig == "include" || orig == "macro_rules" {
-            self.push(
-                line,
-                format!("importing `{orig}` via `use` is forbidden in checked code (closed macro policy)"),
-            );
+            self.push(line, format!("importing `{orig}` via `use` is forbidden in checked code (closed macro policy)"));
             return;
         }
-        let effective_alias = if orig == "self" && alias == "self" {
-            prefix.last().map(String::as_str).unwrap_or(alias)
-        } else {
-            alias
-        };
+        let effective_alias =
+            if orig == "self" && alias == "self" { prefix.last().map(String::as_str).unwrap_or(alias) } else { alias };
         if is_reserved_macro_root(effective_alias) {
             self.push(
                 line,
@@ -589,10 +574,8 @@ fn is_reserved_macro_root(name: &str) -> bool {
 
 /// Every leaf name permitted by [`is_allowed_macro_segs`] (bare or qualified) plus `macro_rules`.
 fn is_protected_macro_leaf(name: &str) -> bool {
-    matches!(
-        name,
-        "macro_rules" | "Token" | "anyhow" | "bail" | "ensure" | "parenthesized" | "bracketed" | "braced"
-    ) || is_allowed_macro_name(name)
+    matches!(name, "macro_rules" | "Token" | "anyhow" | "bail" | "ensure" | "parenthesized" | "bracketed" | "braced")
+        || is_allowed_macro_name(name)
 }
 
 /// Parses Rust 2024 `unsafe extern "C" { [attrs] [vis] (safe|unsafe) (fn|static) ...; }` items
@@ -752,9 +735,7 @@ impl<'ast> Visit<'ast> for ClosedPolicyVisitor {
                 return;
             }
             Item::Mod(m) => {
-                if self.skip_attrs(&m.attrs)
-                    || (self.policy.skip_cfg_test && has_pure_cfg_test_attr(&m.attrs, true))
-                {
+                if self.skip_attrs(&m.attrs) || (self.policy.skip_cfg_test && has_pure_cfg_test_attr(&m.attrs, true)) {
                     return;
                 }
                 let name = ident_unraw_str(&m.ident);

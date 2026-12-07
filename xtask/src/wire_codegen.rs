@@ -588,7 +588,12 @@ fn emit_tagged_union(out: &mut String, u: &TaggedUnionSchema) {
 
     writeln!(out, "export function encode{}(w: WireWriter, v: {}): void {{", u.name, u.name).unwrap();
     writeln!(out, "  w.atomic((w) => {{").unwrap();
-    writeln!(out, "    if (v === null || v === undefined || typeof v !== 'object') return assertUnreachable(v as never, '{}')", u.name).unwrap();
+    writeln!(
+        out,
+        "    if (v === null || v === undefined || typeof v !== 'object') return assertUnreachable(v as never, '{}')",
+        u.name
+    )
+    .unwrap();
     writeln!(out, "    switch (v.kind) {{").unwrap();
     for v in &u.variants {
         writeln!(out, "      case '{}':", v.kind).unwrap();

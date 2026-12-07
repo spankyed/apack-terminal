@@ -4758,10 +4758,7 @@ fn audit_16_text_of_batched_chunk_invariance_and_ris_resets_title() {
         ev.iter().any(|e| matches!(e, VtEvent::Title(t) if t.is_empty())),
         "RIS must emit VtEvent::Title(\"\") to clear stale SessionMachine title; got {ev:?}"
     );
-    assert!(
-        ev.iter().any(|e| matches!(e, VtEvent::SyncOutput(false))),
-        "RIS must release held SyncOutput; got {ev:?}"
-    );
+    assert!(ev.iter().any(|e| matches!(e, VtEvent::SyncOutput(false))), "RIS must release held SyncOutput; got {ev:?}");
     assert!(!vt_ris.meta().modes.bracketed_paste);
     assert!(vt_ris.palette_overrides().palette.is_empty());
 
