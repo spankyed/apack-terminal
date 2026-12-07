@@ -211,16 +211,20 @@ export class WireWriter {
     if (value === null || value === undefined) {
       this.u8(0)
     } else {
-      this.u8(1)
-      encode(this, value)
+      this.atomic(() => {
+        this.u8(1)
+        encode(this, value)
+      })
     }
   }
 
   slice<T>(items: readonly T[], encode: (w: WireWriter, item: T) => void): void {
-    this.varU32(items.length)
-    for (let i = 0; i < items.length; i += 1) {
-      encode(this, items[i]!)
-    }
+    this.atomic(() => {
+      this.varU32(items.length)
+      for (let i = 0; i < items.length; i += 1) {
+        encode(this, items[i]!)
+      }
+    })
   }
 }
 

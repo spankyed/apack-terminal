@@ -1078,5 +1078,18 @@ describe('v2 golden wire vectors (Rust <-> TypeScript parity)', () => {
     expectWireErr(() => encodePackedRows(w, [validRow, invalidRow]), 'InvalidValue')
     expect(w.length).toBe(1)
     expect(w.toBytes()).toEqual(new Uint8Array([0xaa]))
+
+    // 5. Audit-15: WireWriter.opt() and WireWriter.slice() are atomic on inner encoder error.
+    const wOpt = new WireWriter()
+    wOpt.u8(0xaa)
+    expectWireErr(() => wOpt.opt(300, (wr, n) => wr.u8(n)), 'InvalidValue')
+    expect(wOpt.length).toBe(1)
+    expect(wOpt.toBytes()).toEqual(new Uint8Array([0xaa]))
+
+    const wSlice = new WireWriter()
+    wSlice.u8(0xaa)
+    expectWireErr(() => wSlice.slice([1, 2, 300], (wr, n) => wr.u8(n)), 'InvalidValue')
+    expect(wSlice.length).toBe(1)
+    expect(wSlice.toBytes()).toEqual(new Uint8Array([0xaa]))
   })
 })

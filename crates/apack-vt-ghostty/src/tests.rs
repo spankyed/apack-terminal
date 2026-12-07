@@ -517,6 +517,31 @@ fn scrollback_eviction_compression_word_delimiters_rect_wide_grapheme_and_search
     let mut dense_out = Vec::new();
     assert!(!dense.search_lines(5, 5, "a", true, 10, &mut dense_out));
     assert!(dense_out.is_empty());
+
+    // Audit-15: case-sensitive search must preserve trailing spaces (`TRIM = false`) and
+    // match non-alphabetic / all-space needles (e.g. `"$ "`, `"Password: "`, `"   "`).
+    let mut prompt_vt = GhosttyEngine::new(GhosttyConfig::new(grid(40, 6))).unwrap();
+    let mut prompt_ev = Vec::new();
+    prompt_vt.feed(b"user@host:~$ echo hi\r\nPassword: ok\r\npassword: ok\r\na   b\r\n", &mut prompt_ev);
+    let pm = prompt_vt.meta();
+    let mut phits = Vec::new();
+    assert!(!prompt_vt.search_lines(pm.oldest_line(), pm.total_lines(), "$ ", true, 10, &mut phits));
+    assert_eq!(phits.len(), 1, "prompt needle \"$ \" must match case-sensitively");
+    assert_eq!(phits[0].start.line, 0);
+
+    phits.clear();
+    assert!(!prompt_vt.search_lines(pm.oldest_line(), pm.total_lines(), "Password: ", true, 10, &mut phits));
+    assert_eq!(phits.len(), 1, "needle \"Password: \" must match exactly one cased line");
+    assert_eq!(phits[0].start.line, 1);
+
+    phits.clear();
+    assert!(!prompt_vt.search_lines(pm.oldest_line(), pm.total_lines(), "PASSWORD: ", true, 10, &mut phits));
+    assert!(phits.is_empty(), "wrong-case needle \"PASSWORD: \" must not match case-sensitively");
+
+    phits.clear();
+    assert!(!prompt_vt.search_lines(pm.oldest_line(), pm.total_lines(), "   ", true, 10, &mut phits));
+    assert_eq!(phits.len(), 1, "all-space needle \"   \" must match without plain-formatter blank-line stripping");
+    assert_eq!(phits[0].start.line, 3);
 }
 
 #[test]

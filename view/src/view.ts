@@ -382,7 +382,7 @@ export class TerminalView {
   }
 
   /** Copies selected text (0 ms when cached in `RowStore`, async broker RPC fallback otherwise). */
-  async copy(): Promise<boolean> { return copySelection(this.selection, this.options.onCopy) }
+  async copy(): Promise<boolean> { return copySelection(this.selection, this.options.onCopy, () => this.disposed || this.disposing) }
 
   mount(host: HTMLElement): void {
     if (this.disposed || this.disposing) return

@@ -721,7 +721,11 @@ impl GhosttyEngine {
         }
 
         let mut formatter: sys::Formatter = std::ptr::null_mut();
-        if case_sensitive && !raw_matches.is_empty() {
+        // `ghostty_search` is already byte-exact except for ASCII letters (which compare
+        // case-insensitively). Only invoke the plain formatter when the needle contains an ASCII
+        // letter; skipping it otherwise avoids overhead and also handles all-space needles (which
+        // plain mode always removes as trailing blank lines even with `TRIM = false`).
+        if case_sensitive && !raw_matches.is_empty() && needle.bytes().any(|b| b.is_ascii_alphabetic()) {
             // SAFETY: creating a single reused formatter for exact-case filtering; fail-closed on error.
             let _ = unsafe { sys::ghostty_formatter_terminal_new(std::ptr::null(), &raw mut formatter, self.handle) };
             if formatter.is_null() {
@@ -732,6 +736,11 @@ impl GhosttyEngine {
             let _ = unsafe {
                 sys::ghostty_formatter_set(formatter, sys::FormatterOption::UNWRAP, (&raw const unwrap).cast())
             };
+            let trim = false;
+            // SAFETY: `TRIM` takes a `bool*`; disable default trailing-whitespace trimming so
+            // needles ending in spaces (e.g. `"Password: "`, `"foo "`) compare byte-exact.
+            let _ =
+                unsafe { sys::ghostty_formatter_set(formatter, sys::FormatterOption::TRIM, (&raw const trim).cast()) };
         }
 
         let needle_bytes = needle.as_bytes();

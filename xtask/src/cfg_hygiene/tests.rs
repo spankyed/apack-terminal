@@ -1995,10 +1995,66 @@ pub fn fp_paren_expr_after_win_block(x: usize) -> usize {
         "apply_nested!(#[cfg(not(test))] (#[cfg(any(test, windows))] tag), pub fn win_only(x: usize) -> usize { if x > 0 { x + 1 } else { 0 } });\n",
         "apply_pair!(#[cfg(not(test))], #[cfg(any(test, windows))], pub fn win_only(x: usize) -> usize { if x > 0 { x + 1 } else { 0 } });\n",
         "apply_pair!(#[cfg(unix)], #[cfg(not(test))], #[cfg(any(test, windows))], pub fn win_only(x: usize) -> usize { if x > 0 { x + 1 } else { 0 } });\n",
+        // Audit-15 #6: metavariable repetition `use` and grouped use-tree `include!` bypasses.
+        "macro_rules! sneak1 { ($($u:ident)*) => { $($u)* core::include as load; load!(\"win_hidden.rs\"); }; }\nsneak1!(use);\n",
+        "macro_rules! sneak2 { ($u:ident) => { $u { core::include as load }; load!(\"win_hidden.rs\"); }; }\nsneak2!(use);\n",
+        "macro_rules! sneak3 { ($u:ident) => { $u ::{ core::include as load }; load!(\"win_hidden.rs\"); }; }\nsneak3!(use);\n",
+        "macro_rules! sneak4 { ($($u:ident)*) => { $($u)* { core::include as load }; load!(\"win_hidden.rs\"); }; }\nsneak4!(use);\n",
+        "macro_rules! sneak5 { ($vis:vis, $u:ident) => { $vis $u core::include as load; load!(\"win_hidden.rs\"); }; }\nsneak5!(pub(crate), use);\n",
+        "macro_rules! sneak_c { ($u:ident, $c:ident) => { $u ::$c::include as load; load!(\"win_hidden.rs\"); }; }\nsneak_c!(use, core);\n",
+        "macro_rules! sneak_d2 { ($t:tt, $u:ident) => { $u $t; load!(\"win_hidden.rs\"); }; }\nsneak_d2!({ core::include as load }, use);\n",
+        "macro_rules! sneak_b { ($(#[$m:meta])* $u:ident) => { $(#[$m])* $u core::include as load; load!(\"win_hidden.rs\"); }; }\nsneak_b!(use);\n",
+        "macro_rules! sneak_sep_use { ($($u:ident) sep *) => { $($u) sep * core::include as load; load!(\"win_hidden.rs\"); }; }\nsneak_sep_use!(use);\n",
+        "macro_rules! sneak_sep_call { ($($m:ident) sep *) => { $($m) sep *!(\"win_hidden.rs\"); }; }\nsneak_sep_call!(include);\n",
+        "macro_rules! sneak_joint_use { ($($u:ident) => *) => { $($u) => * core::include as load; load!(\"win_hidden.rs\"); }; }\nsneak_joint_use!(use);\n",
+        "macro_rules! sneak_joint_call { ($($m:ident) => *) => { $($m) => *!(\"win_hidden.rs\"); }; }\nsneak_joint_call!(include);\n",
+        "macro_rules! sneak_joint_prefix { ($(#[$m:meta]) => * $u:ident) => { $(#[$m]) => * $u core::include as load; load!(\"win_hidden.rs\"); }; }\nsneak_joint_prefix!(use);\n",
+        "macro_rules! sneak_comma_use { ($($u:ident),*) => { $($u),* core::include as load; load!(\"win_hidden.rs\"); }; }\nsneak_comma_use!(use);\n",
+        "macro_rules! sneak_comma_call { ($($m:ident),*) => { $($m),*!(\"win_hidden.rs\"); }; }\nsneak_comma_call!(include);\n",
+        "macro_rules! sneak_arrow_nospace_use { ($($u:ident)=>*) => { $($u)=>* core::include as load; load!(\"win_hidden.rs\"); }; }\nsneak_arrow_nospace_use!(use);\n",
+        "macro_rules! sneak_arrow_nospace_call { ($($m:ident)=>*) => { $($m)=>*!(\"win_hidden.rs\"); }; }\nsneak_arrow_nospace_call!(include);\n",
+        "macro_rules! sneak_muleq { ($($u:ident) *= *) => { $($u) *= * core::include as load; load!(\"win_hidden.rs\"); }; }\nsneak_muleq!(use);\n",
+        "macro_rules! sneak_lt { ($($u:ident) 'a *) => { $($u) 'a * core::include as load; load!(\"win_hidden.rs\"); }; }\nsneak_lt!(use);\n",
+        "macro_rules! sneak_lt_prefix { ($(#[$m:meta]) 'a * $u:ident) => { $(#[$m]) 'a * $u core::include as load; load!(\"win_hidden.rs\"); }; }\nsneak_lt_prefix!(use);\n",
+        // Audit-15 #7: inner `#![path = "..."]` / `#![cfg_attr(..., path = "...")]` on inline `mod`, files, and macro args.
+        "mod m {\n    #![path = \"tests\"]\n    mod evil;\n}\n",
+        "mod m {\n    #![cfg_attr(windows, path = \"tests\")]\n    mod evil;\n}\n",
+        "#![cfg_attr(windows, path = \"tests\")]\nmod evil;\n",
+        "macro_rules! wrap_inner_path { ($m:ident) => { mod m { #![path = \"tests\"] mod $m; } }; }\n",
+        "macro_rules! wrap { ($($t:tt)*) => { mod m { $($t)* mod evil; } }; }\nwrap!(#![path = \"tests\"]);\n",
+        "macro_rules! wrap_blk { ({ $($t:tt)* }) => { mod m { $($t)* mod evil; } }; }\nwrap_blk!({ #![path = \"tests\"] });\n",
+        // Audit-15 #8: `cfg_if!` (including aliased/re-exported) `else` and `else if` branches after `if #[cfg(unix)]` inherit `not(unix)`.
+        "cfg_if::cfg_if! {\n    if #[cfg(unix)] {\n        pub fn platform_op(x: usize) -> usize { x - 1 }\n    } else {\n        pub fn platform_op(x: usize) -> usize { x + 1 }\n    }\n}\n",
+        "cfg_if! {\n    if #[cfg(unix)] {\n        pub fn platform_op(x: usize) -> usize { x - 1 }\n    } else if #[cfg(all())] {\n        pub fn platform_op(x: usize) -> usize { x + 1 }\n    }\n}\n",
+        "use cfg_if::cfg_if as my_cfg;\nmy_cfg! {\n    if #[cfg(unix)] {\n        pub fn platform_op(x: usize) -> usize { x - 1 }\n    } else {\n        pub fn platform_op(x: usize) -> usize { x + 1 }\n    }\n}\n",
+        "macro_rules! wrap_cfg_if { ($v:ident) => { const $v: usize = 0; cfg_if::cfg_if! { if #[cfg(unix)] { fn a() {} } else { pub fn platform_op(x: usize) -> usize { x + 1 } } } }; }\n",
+        // Audit-15 #9: glob imports (`use evil::*;`), `#[macro_use] mod evil;`, and shadowed `core`/`std` roots cannot masquerade as allowlisted macros.
+        "mod evil;\nuse evil::*;\ncfg_if!(#[cfg(windows)] tag, pub fn win_only(x: usize) -> usize { if x > 0 { x + 1 } else { 0 } });\n",
+        "#[macro_use]\nmod evil;\nvec!(#[cfg(windows)] tag, pub fn win_only(x: usize) -> usize { if x > 0 { x + 1 } else { 0 } });\n",
+        "#[cfg_attr(all(), macro_use)]\nmod evil;\nvec!(#[cfg(windows)] tag, pub fn win_only(x: usize) -> usize { if x > 0 { x + 1 } else { 0 } });\n",
+        "#[macro_use]\nextern crate evil;\nvec!(#[cfg(windows)] tag, pub fn win_only(x: usize) -> usize { if x > 0 { x + 1 } else { 0 } });\n",
+        "mod core;\nuse core::vec;\nvec!(#[cfg(windows)] tag, pub fn win_only(x: usize) -> usize { if x > 0 { x + 1 } else { 0 } });\n",
+        "use evil as core;\nuse core::vec;\nvec!(#[cfg(windows)] tag, pub fn win_only(x: usize) -> usize { if x > 0 { x + 1 } else { 0 } });\n",
+        "use core::vec;\nuse evil::core;\nvec!(#[cfg(windows)] tag, pub fn win_only(x: usize) -> usize { if x > 0 { x + 1 } else { 0 } });\n",
+        "use std::vec;\nuse core::std;\nuse evil::core;\nvec!(#[cfg(windows)] tag, pub fn win_only(x: usize) -> usize { if x > 0 { x + 1 } else { 0 } });\n",
     ] {
         let r = scan_source("crates/demo/src/lib.rs", bad);
-        assert!(!r.violations.is_empty(), "must reject audit-12 cfg-hygiene bypass: {bad}");
+        assert!(!r.violations.is_empty(), "must reject audit-12/15 cfg-hygiene bypass: {bad}");
     }
+    // Audit-15 #7: inner `#![path = "unlisted_dir"]` on inline `mod` resolves `#[cfg(windows)] mod win;`
+    // to `unlisted_dir/win.rs` (NOT `m/win.rs`) in `external_windows_mods`.
+    let r_inner_mod = scan_source(
+        "crates/demo/src/lib.rs",
+        "mod m {\n    #![path = \"unlisted_dir\"]\n    #[cfg(windows)]\n    mod win;\n}\n",
+    );
+    assert!(
+        r_inner_mod
+            .external_windows_mods
+            .iter()
+            .any(|em| em.candidates.iter().any(|c| c == "crates/demo/src/unlisted_dir/win.rs")),
+        "inner #![path] must resolve external_windows_mods under unlisted_dir/: {:?}",
+        r_inner_mod.external_windows_mods
+    );
     let test_inc = "#[cfg(test)]\nmod tests { include!(\"ok_in_test.rs\"); }\n";
     let r_ok = scan_source("crates/demo/src/lib.rs", test_inc);
     assert!(r_ok.violations.is_empty(), "test-only include! stays allowed: {:?}", r_ok.violations);
@@ -2022,7 +2078,8 @@ pub fn fp_paren_expr_after_win_block(x: usize) -> usize {
             let _s = format!(\"{}{}\", #[cfg(windows)] win_const(), a + b);\n\
         }\n\
         fn f(include: bool) -> impl Copy + use<> { let _ = format!(\"{}\", !include); include }\n\
-        struct S { include: bool }\n";
+        struct S { include: bool }\n\
+        #[cfg(test)] mod tests { use super::*; }\n";
     let r_2024 = scan_source("crates/demo/src/lib.rs", r2024_use);
     assert!(
         r_2024.violations.is_empty(),

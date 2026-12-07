@@ -238,6 +238,7 @@ export class PointerController {
         : event.deltaMode === 2
           ? event.deltaY * this.host.rows()
           : event.deltaY / cellHeight
+    if (lines === 0 || !Number.isFinite(lines)) return
     const toProgram = frame.modes.mouse && !event.shiftKey && this.host.viewport.following
     if (!toProgram && !frame.modes.altScreen) {
       if (this.host.store.scrollback === 0) return
@@ -401,11 +402,12 @@ export class PointerController {
       this.host.source.sendPointer(input)
       return
     }
-    if (event.shiftKey && this.host.selection.span) {
+    const clicks = this.clicks(event)
+    const mouseOverride = this.host.frame()?.modes.mouse === true && this.host.viewport.following
+    if (event.shiftKey && !mouseOverride && this.host.selection.span && clicks === 1) {
       this.host.selection.extendTo(at)
       return
     }
-    const clicks = this.clicks(event)
     const granularity: Granularity = clicks === 3 ? 'line' : clicks === 2 ? 'word' : 'cell'
     if (granularity === 'cell') this.host.selection.clear()
     else this.host.selection.begin(at, granularity)
