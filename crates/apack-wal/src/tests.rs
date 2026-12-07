@@ -3914,3 +3914,105 @@ fn audit12_wal_visibility_first_degrade_styles_accounting_blob_self_heal_and_pre
     }
     handle.shutdown().unwrap();
 }
+
+#[test]
+fn audit13_trailing_slash_dot_symlink_bypass_and_bad_meta_no_stray_lock() {
+    let tmp = tempdir().unwrap();
+    let reg = RecordingRegistry::new();
+
+    // 1. `normalize_dir_path` rejects empty and `..` traversal paths.
+    assert!(matches!(
+        WalWriter::open_or_create("", [1; 16], 1, WalConfig::default(), reg.clone()),
+        Err(WalError::InvalidFormat(_))
+    ));
+    assert!(matches!(
+        WalWriter::open_or_create(tmp.path().join("a/../b"), [1; 16], 1, WalConfig::default(), reg.clone()),
+        Err(WalError::InvalidFormat(_))
+    ));
+    assert!(matches!(WalReader::open(tmp.path().join("a/../b"), &reg), Err(WalError::InvalidFormat(_))));
+
+    // 2. Trailing `/` or `/.` on a symlinked directory must STILL fail with SymlinkRefused.
+    #[cfg(unix)]
+    {
+        let target = tmp.path().join("real_rec");
+        let w = WalWriter::open_or_create(&target, [2; 16], 10, WalConfig::default(), reg.clone()).unwrap();
+        drop(w);
+        let sym = tmp.path().join("sym_rec");
+        std::os::unix::fs::symlink(&target, &sym).unwrap();
+        let sym_str = sym.to_str().unwrap();
+        for variant in [format!("{sym_str}/"), format!("{sym_str}///"), format!("{sym_str}/."), format!("{sym_str}/./")]
+        {
+            assert!(
+                matches!(
+                    WalWriter::open_or_create(&variant, [2; 16], 10, WalConfig::default(), reg.clone()),
+                    Err(WalError::SymlinkRefused)
+                ),
+                "WalWriter must refuse symlink with trailing slash/dot: {variant}"
+            );
+            assert!(
+                matches!(WalReader::open(&variant, &reg), Err(WalError::SymlinkRefused)),
+                "WalReader must refuse symlink with trailing slash/dot: {variant}"
+            );
+            assert!(
+                matches!(read_meta(Path::new(&variant)), Err(WalError::SymlinkRefused)),
+                "read_meta must refuse symlink with trailing slash/dot: {variant}"
+            );
+            assert!(
+                sync_dir(Path::new(&variant)).is_err(),
+                "sync_dir must refuse symlink with trailing slash/dot: {variant}"
+            );
+        }
+    }
+
+    // 3. Invalid/hostile `meta.apkm` (wrong bytes, directory, or symlink) must fail BEFORE
+    //    creating `<dir>/.lock`.
+    let bad_file_dir = tmp.path().join("bad_meta_file");
+    crate::safe_fs::create_private_dir(&bad_file_dir).unwrap();
+    fs::write(bad_file_dir.join(META_FILENAME), b"not a wal metadata file").unwrap();
+    assert!(WalWriter::open_or_create(&bad_file_dir, [3; 16], 1, WalConfig::default(), reg.clone()).is_err());
+    assert!(!bad_file_dir.join(".lock").exists(), "must not write .lock into rejected dir with invalid meta.apkm");
+
+    let bad_dir_meta = tmp.path().join("bad_meta_subdir");
+    crate::safe_fs::create_private_dir(&bad_dir_meta).unwrap();
+    crate::safe_fs::create_private_dir(&bad_dir_meta.join(META_FILENAME)).unwrap();
+    assert!(WalWriter::open_or_create(&bad_dir_meta, [4; 16], 1, WalConfig::default(), reg.clone()).is_err());
+    assert!(!bad_dir_meta.join(".lock").exists(), "must not write .lock into rejected dir with meta.apkm subdirectory");
+
+    #[cfg(unix)]
+    {
+        let bad_sym_meta = tmp.path().join("bad_meta_symlink");
+        crate::safe_fs::create_private_dir(&bad_sym_meta).unwrap();
+        let target_meta = tmp.path().join("outside_meta");
+        fs::write(&target_meta, b"x").unwrap();
+        std::os::unix::fs::symlink(&target_meta, bad_sym_meta.join(META_FILENAME)).unwrap();
+        assert!(matches!(
+            WalWriter::open_or_create(&bad_sym_meta, [5; 16], 1, WalConfig::default(), reg.clone()),
+            Err(WalError::SymlinkRefused)
+        ));
+        assert!(!bad_sym_meta.join(".lock").exists(), "must not write .lock into rejected dir with symlink meta.apkm");
+    }
+}
+
+#[test]
+fn audit14_dir_lock_drop_unlocks_while_duplicated_fd_remains_open() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("lock_unlock");
+    crate::safe_fs::create_private_dir(&dir).unwrap();
+
+    let lock1 = crate::directory::lock_recording_dir(&dir).expect("initial dir lock");
+    // Simulate a forked child mid-`exec` retaining a reference to the same open file description.
+    let dup = lock1._file.try_clone().expect("duplicate lock fd");
+
+    assert!(
+        matches!(crate::directory::lock_recording_dir(&dir), Err(WalError::AlreadyClaimed)),
+        "second lock must fail while DirLock is held"
+    );
+
+    // Dropping `DirLock` must explicitly unlock the open file description so a new open succeeds
+    // even while `dup` is still alive.
+    drop(lock1);
+    let lock2 = crate::directory::lock_recording_dir(&dir)
+        .expect("DirLock::drop must unlock even while a duplicated fd stays open");
+    drop(dup);
+    drop(lock2);
+}

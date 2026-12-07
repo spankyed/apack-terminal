@@ -564,7 +564,12 @@ impl BrokerCore {
                 Some(SessionLifetime::ConnBound(owner)) if !self.conns.contains_key(&owner) => {
                     actions.push(BrokerAction::TeardownSession(sid));
                 }
-                Some(SessionLifetime::LeaseBound) if !self.has_attached_streams(sid) => {
+                Some(SessionLifetime::LeaseBound | SessionLifetime::Kept) if !self.has_attached_streams(sid) => {
+                    // Always emit `SessionUnpinned` for non-rewound sessions losing their last
+                    // session pin with no attached streams: if a pipelined `Keep(true)` in the same
+                    // batch hits `Busy` and rolls back to `LeaseBound`, the shard still receives
+                    // `SessionUnpinned` (FIFO on `Lane::Priority`) and tears down the unpinned
+                    // session, while genuinely `Kept` sessions ignore it on the shard.
                     actions.push(BrokerAction::SessionUnpinned(sid));
                 }
                 _ => {}

@@ -15,7 +15,8 @@ use apack_os::pty::{NonBlockingRead, PtyMaster};
 #[cfg(unix)]
 use apack_os::pty_poller::{Interest, PollEvent};
 use apack_proto::messages::{BrokerMsg, FrameUpdate};
-use apack_proto::types::{ErrorCode, RequestId, SessionId};
+use apack_proto::types::{CellPx, ErrorCode, GridSize, MarksKey, RequestId, SessionId};
+use apack_wal::WalHandle;
 
 #[cfg(windows)]
 use crate::shard_windows::drain_windows_pty_writes;
@@ -23,7 +24,7 @@ use crate::{now_monotonic_ms, now_unix_ms};
 
 use super::images::{ImageRefusal, probe_named_image_load};
 use super::protocol::{FgVerifyReq, InflightCredit, ShardCmdPermit};
-use super::{LivePty, ReactorEvent, ShardRunner};
+use super::{LivePty, LiveSession, ReactorEvent, ShardRunner};
 #[cfg(unix)]
 use super::{PTY_READ_QUANTUM_BYTES, PTY_WRITE_CHUNK_BYTES};
 
@@ -130,11 +131,8 @@ impl ShardRunner {
                             }
                             None => {}
                         }
-                        if !super::replay::detach_failed_wal(sess, &self.shared.wal_reaper)
-                            && sess.wal_has_segment
-                            && let Some(wal) = &sess.wal
-                        {
-                            let _ = wal.write_resize(now_unix_ms(), size, cell_px);
+                        if !super::replay::detach_failed_wal(sess, &self.shared.wal_reaper) {
+                            record_wal_resize_with(sess, now_unix_ms(), size, cell_px, WalHandle::write_resize);
                         }
                     }
                 }
@@ -530,13 +528,7 @@ impl ShardRunner {
             // Flush staged VT output and marks first, then run rollover + blob sync in canonical
             // order so inline `t=d` blobs neither crowd out PTY output nor double-charge rollover.
             sess.flush_wal_output(now_ms);
-            let marks_seq = sess.machine.marks_last_seq();
-            if sess.wal_has_segment
-                && marks_seq != prev_marks_seq
-                && let Some(wal) = &sess.wal
-            {
-                let _ = wal.write_marks(now_ms, sess.machine.marks_key(), marks_seq);
-            }
+            record_wal_marks_with(sess, now_ms, prev_marks_seq, WalHandle::write_marks);
             let at_ground = sess.machine.vt().at_ground();
             super::replay::flush_wal_rollover_and_blobs(
                 sess,
@@ -682,6 +674,39 @@ pub(crate) fn drain_unix_pty_nonblocking(
             }
             _ => break,
         }
+    }
+}
+
+/// Records a WAL resize event and arms `pending_wal_rollover` if backpressure drops the control record.
+pub(super) fn record_wal_resize_with(
+    sess: &mut LiveSession,
+    at_ms: u64,
+    size: GridSize,
+    cell_px: CellPx,
+    write_resize: impl FnOnce(&WalHandle, u64, GridSize, CellPx) -> bool,
+) {
+    if sess.wal_has_segment
+        && let Some(wal) = &sess.wal
+        && !write_resize(wal, at_ms, size, cell_px)
+    {
+        sess.pending_wal_rollover = true;
+    }
+}
+
+/// Records a WAL marks-sequence update and arms `pending_wal_rollover` if backpressure drops it.
+pub(super) fn record_wal_marks_with(
+    sess: &mut LiveSession,
+    at_ms: u64,
+    prev_marks_seq: u64,
+    write_marks: impl FnOnce(&WalHandle, u64, Option<MarksKey>, u64) -> bool,
+) {
+    let marks_seq = sess.machine.marks_last_seq();
+    if sess.wal_has_segment
+        && marks_seq != prev_marks_seq
+        && let Some(wal) = &sess.wal
+        && !write_marks(wal, at_ms, sess.machine.marks_key(), marks_seq)
+    {
+        sess.pending_wal_rollover = true;
     }
 }
 

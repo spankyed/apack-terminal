@@ -28,6 +28,7 @@ import {
   MAX_WAIT_STATUSES,
 } from '../src/wire/constants.ts'
 import { encodeBrokerPayload, encodeClientPayload } from '../src/wire/messages.ts'
+import { encodePackedRows } from '../src/wire/types.ts'
 import {
   SubFlags,
   decodeImagePlacement,
@@ -1017,5 +1018,65 @@ describe('v2 golden wire vectors (Rust <-> TypeScript parity)', () => {
       expect(row0.pieces![0]!.srcRect).toEqual([0, 16, 64, 32])
       expect(row0.pieces![0]!.dstPx).toEqual([32, 16])
     }
+  })
+
+  it('hardens WireWriter(NaN), WireReader.take/vecBounded(NaN/non-integer), and encodePackedRows atomicity', () => {
+    const expectWireErr = (fn: () => void, kind: WireError['kind']) => {
+      try {
+        fn()
+      } catch (err) {
+        expect(err).toBeInstanceOf(WireError)
+        expect((err as WireError).kind).toBe(kind)
+        return
+      }
+      throw new Error(`expected WireError(${kind})`)
+    }
+
+    // 1. WireWriter(NaN / Infinity / negative) must initialize safely and grow without looping.
+    for (const cap of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -10, 0, 3.7]) {
+      const w = new WireWriter(cap)
+      w.u32(0x12345678)
+      expect(w.length).toBe(4)
+      expect(new WireReader(w.toBytes()).u32()).toBe(0x12345678)
+    }
+
+    // 2. WireReader.take rejects NaN, Infinity, negative, and fractional lengths without corrupting offset.
+    for (const badLen of [Number.NaN, Number.POSITIVE_INFINITY, -1, 1.5]) {
+      const r = new WireReader(new Uint8Array([1, 2, 3]))
+      expectWireErr(() => r.take(badLen), 'InvalidValue')
+      expect(r.remaining).toBe(3)
+      expect(r.u8()).toBe(1)
+    }
+
+    // 3. WireReader.vecBounded rejects NaN, Infinity, and negative caps instead of failing open.
+    for (const badMax of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -1]) {
+      const r = new WireReader(new Uint8Array([2, 10, 20]))
+      expectWireErr(() => r.vecBounded(badMax, 'bad-cap', (rd) => rd.u8()), 'InvalidValue')
+      expect(r.remaining).toBe(3)
+    }
+
+    // 4. encodePackedRows is atomic on mid-array validation errors.
+    const validRow = {
+      line: 1,
+      flags: 0,
+      text: 'ok',
+      runs: new Uint32Array(0),
+      styles: new Uint32Array(0),
+      links: [],
+    }
+    const invalidRow = {
+      line: 2,
+      flags: 0xff, // invalid PackedRow flag bits
+      text: 'bad',
+      runs: new Uint32Array(0),
+      styles: new Uint32Array(0),
+      links: [],
+    }
+    const w = new WireWriter()
+    w.u8(0xaa)
+    expect(w.length).toBe(1)
+    expectWireErr(() => encodePackedRows(w, [validRow, invalidRow]), 'InvalidValue')
+    expect(w.length).toBe(1)
+    expect(w.toBytes()).toEqual(new Uint8Array([0xaa]))
   })
 })

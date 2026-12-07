@@ -39,7 +39,8 @@ use crate::format::{
 use crate::reader::read_sealed_header_and_footer;
 use crate::reaper::{WalReaper, global_reaper};
 use crate::safe_fs::{
-    check_file_size, create_private_append_file, open_regular_append, read_regular_file_bounded, sync_dir,
+    check_file_size, create_private_append_file, normalize_dir_path, open_regular_append, read_regular_file_bounded,
+    sync_dir,
 };
 use crate::{
     DEFAULT_BUDGET_BYTES, DEFAULT_MAX_BACKLOG_BYTES, DEFAULT_MAX_NON_GROUND_BYTES, DEFAULT_SEGMENT_TARGET_BYTES,
@@ -215,7 +216,7 @@ impl WalWriter {
         registry: RecordingRegistry,
         max_file_bytes: u64,
     ) -> Result<Self, WalError> {
-        let dir = dir.as_ref().to_path_buf();
+        let dir = normalize_dir_path(dir.as_ref())?;
         ensure_recording_dir(&dir)?;
         let claim = registry.claim_writer(&dir)?;
         // A foreign directory is refused before the lock file is written into it; then no other
@@ -1624,12 +1625,16 @@ impl WalHandle {
         true
     }
 
-    /// Enqueues a `Resize` record.
+    /// Enqueues a `Resize` record. Returns `false` if the control queue is saturated or closed
+    /// (caller must arm rollover so the next ground keyframe restores exact geometry).
+    #[must_use]
     pub fn write_resize(&self, at_ms: u64, size: GridSize, cell_px: CellPx) -> bool {
         self.push_control(WorkerCmd::Resize { at_ms, size, cell_px })
     }
 
-    /// Enqueues a `Marks` record.
+    /// Enqueues a `Marks` record. Returns `false` if the control queue is saturated or closed
+    /// (caller must arm rollover so the next ground keyframe restores mark sequence state).
+    #[must_use]
     pub fn write_marks(&self, at_ms: u64, key: Option<MarksKey>, last_seq: u64) -> bool {
         self.push_control(WorkerCmd::Marks { at_ms, key, last_seq })
     }

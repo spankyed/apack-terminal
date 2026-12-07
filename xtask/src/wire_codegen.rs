@@ -1392,14 +1392,16 @@ export function decodePackedRow(r: WireReader): PackedRow {
 }
 
 export function encodePackedRows(w: WireWriter, rows: readonly PackedRow[]): void {
-  let totalLinks = 0
-  for (let i = 0; i < rows.length; i += 1) {
-    totalLinks += rows[i]!.links.length
-    if (totalLinks > MAX_TOTAL_PACKED_LINKS) {
-      throw new WireError('LimitExceeded', 'wire limit exceeded: total packed links')
+  w.atomic((w) => {
+    let totalLinks = 0
+    for (let i = 0; i < rows.length; i += 1) {
+      totalLinks += rows[i]!.links.length
+      if (totalLinks > MAX_TOTAL_PACKED_LINKS) {
+        throw new WireError('LimitExceeded', 'wire limit exceeded: total packed links')
+      }
     }
-  }
-  w.slice(rows, encodePackedRow)
+    w.slice(rows, encodePackedRow)
+  })
 }
 
 export function decodePackedRows(r: WireReader, maxRows: number, label: string): PackedRow[] {

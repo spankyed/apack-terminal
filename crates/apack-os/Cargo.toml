@@ -7,6 +7,7 @@ license = "MIT OR Apache-2.0"
 description = "OS drivers for apack-terminal v2: PTYs, non-blocking pollers, process trees, signals, local transports, and sandboxed image sources"
 
 [dependencies]
+anyhow = "1.0.104"
 apack-proto = { path = "../apack-proto" }
 interprocess = "2.4.7"
 portable-pty = { git = "https://github.com/wez/wezterm", rev = "8afe0ad30739c5aa106c19e8a75b1dfc83bcfb56" }
@@ -16,7 +17,6 @@ libc = "0.2.191"
 sysinfo = { version = "0.40.1", default-features = false, features = ["system"] }
 
 [target.'cfg(windows)'.dependencies]
-anyhow = "1.0.104"
 widestring = "1.0.2"
 windows-sys = { version = "0.61", features = [
     "Wdk_Foundation",

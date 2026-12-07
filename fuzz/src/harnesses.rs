@@ -5,20 +5,31 @@ use std::cell::RefCell;
 use std::num::NonZeroU16;
 use std::sync::{Arc, Mutex};
 
+use apack_core::auth::{AuthConfig, AuthSecret, compute_client_proof};
+use apack_core::broker::{BrokerAction, BrokerCore, MAX_WIRE_FRAME_BYTES, SessionLifetime};
+use apack_core::lease::ConnId;
 use apack_core::marks::{MarkEffect, MarksMode, MarksTracker};
-use apack_core::session::{ReplayRecord, RestoreKeyframe, SessionMachine};
-use apack_core::status::parse_osc7501;
-use apack_core::time::WallMs;
+use apack_core::session::{ReplayRecord, RestoreKeyframe, SessionMachine, StreamAttachmentId};
+use apack_core::status::{StatusTable, confirm_foreground_app, parse_osc7501};
+use apack_core::time::{TimestampMs, WallMs};
 use apack_core::vt::VtEngine;
 use apack_os::image_sources::{Base64, Decoded, Load, PATH_BYTES, Scanner, Source, encoded, rules, shared_memory_name};
 use apack_proto::codec::{Reader, Writer};
-use apack_proto::frame::{DecodedFrame, FrameDecoder};
-use apack_proto::messages::{BrokerMsg, ClientMsg};
+use apack_proto::frame::{DecodedFrame, FrameDecoder, encode_frame};
+use apack_proto::messages::{BrokerMsg, ClientMsg, FrameUpdate, SpawnSpec};
 use apack_proto::types::{
-    CellPos, CellPx, CellSpan, CommandOutcome, CommandRecord, GridSize, MarksKey, ResizePolicy, SessionId,
+    CellPos, CellPx, CellSpan, CommandOutcome, CommandRecord, CursorShape, CursorState, FrameCredit, GridSize,
+    KeyAction, KeyInput, LeaseGraceMs, LeaseKind, MarksKey, NonZeroStreamId, PackedRow, PackedStyle, RequestId,
+    ResizePolicy, ResumeToken, SessionId, SignalKind, SignalScope, StatusState, StreamId, SubFlags, ViewModes,
+    ViewportHint, WaitCondition, modifier,
 };
 use apack_vt_ghostty::{GhosttyConfig, GhosttyEngine, ImageStore};
-use apack_wal::format::{RecordingMeta, SegmentFooter, decode_one_record, encode_framed_record, scan_segment};
+use apack_wal::crc32c::crc32c;
+use apack_wal::format::{
+    FORMAT_VERSION, MAX_WAL_TIMESTAMP_MS, META_LEN, META_MAGIC, RECORD_FLAG_ZLIB, RECORD_HEADER_LEN,
+    RECORD_TRAILER_LEN, RecordingMeta, SEGMENT_FOOTER_LEN, SEGMENT_FOOTER_MAGIC, SegmentFooter, decode_one_record,
+    encode_framed_record, hash_segment_records, scan_segment,
+};
 
 /// Fuzzes the v2 binary frame decoder across arbitrary chunk splits and directly exercises
 /// both client and broker message decoders on raw payloads, verifying totality and round-trips.
@@ -80,21 +91,9 @@ fn decode_all(data: &[u8], chunk_size: usize) -> Result<Vec<DecodedFrame>, apack
     Ok(out)
 }
 
-/// Fuzzes every v2 WAL on-disk decoder (`meta.apkm`, `SegmentFooter`, individual framed records,
-/// and full segment scans with torn tails and zlib keyframe decompression caps).
-pub fn fuzz_v2_wal(data: &[u8]) {
-    if let Ok(meta) = RecordingMeta::decode(data) {
-        let encoded = meta.encode();
-        assert_eq!(RecordingMeta::decode(&encoded).expect("meta round-trip"), meta);
-    }
-
-    if let Ok(footer) = SegmentFooter::decode(data) {
-        let encoded = footer.encode();
-        assert_eq!(SegmentFooter::decode(&encoded).expect("footer round-trip"), footer);
-    }
-
-    if let Ok((timed, consumed)) = decode_one_record(data) {
-        assert!(consumed <= data.len());
+fn check_wal_record(bytes: &[u8]) {
+    if let Ok((timed, consumed)) = decode_one_record(bytes) {
+        assert!(consumed <= bytes.len());
         let mut reencoded = Vec::new();
         if encode_framed_record(timed.at_ms, &timed.record, &mut reencoded).is_ok() {
             let (reparsed, re_consumed) = decode_one_record(&reencoded).expect("encoded WAL record must round-trip");
@@ -119,9 +118,107 @@ pub fn fuzz_v2_wal(data: &[u8]) {
             assert_eq!(deg_decoded.record, degraded_rec);
         }
     }
+}
+
+fn build_repaired_wal_record(kind: u8, flags: u8, at_ms: u64, payload: &[u8]) -> Vec<u8> {
+    let payload_len = u32::try_from(payload.len()).expect("capped payload fits u32");
+    let mut framed = Vec::with_capacity(RECORD_HEADER_LEN + payload.len() + RECORD_TRAILER_LEN);
+    framed.push(kind);
+    framed.push(flags);
+    framed.extend_from_slice(&0u16.to_le_bytes());
+    framed.extend_from_slice(&at_ms.to_le_bytes());
+    framed.extend_from_slice(&payload_len.to_le_bytes());
+    framed.extend_from_slice(payload);
+    let checksum = crc32c(&framed);
+    framed.extend_from_slice(&checksum.to_le_bytes());
+    framed
+}
+
+/// Fuzzes every v2 WAL on-disk decoder (`meta.apkm`, `SegmentFooter`, individual framed records,
+/// and full segment scans with torn tails and zlib keyframe decompression caps), including a
+/// CRC32C/SHA-256-repaired pass so libFuzzer mutations reach deep inner decoders directly.
+pub fn fuzz_v2_wal(data: &[u8]) {
+    // 1. Raw byte pass (covers framing errors, bad magic, bad CRC32C, torn tails, and SHA-256 mismatch).
+    if let Ok(meta) = RecordingMeta::decode(data) {
+        let encoded = meta.encode();
+        assert_eq!(RecordingMeta::decode(&encoded).expect("meta round-trip"), meta);
+    }
+
+    if let Ok(footer) = SegmentFooter::decode(data) {
+        let encoded = footer.encode();
+        assert_eq!(SegmentFooter::decode(&encoded).expect("footer round-trip"), footer);
+    }
+
+    check_wal_record(data);
 
     let scan = scan_segment(data);
     assert!(scan.valid_records_end <= data.len());
+
+    // 2. Checksum-repaired pass: synthesize valid magic + CRC32C + SHA-256 wrappers around fuzzed
+    //    inner payloads so coverage-guided mutations explore `VisualKeyframe`, `KeyframeV2`, zlib
+    //    inflation caps, `SegmentFooter` bounds, and sealed `scan_segment` paths without stalling on
+    //    32-bit CRC32C or 256-bit SHA-256 walls.
+    let mut meta_buf = [0u8; META_LEN];
+    meta_buf[0..8].copy_from_slice(&META_MAGIC);
+    let copy_meta = data.len().min(META_LEN - 12);
+    meta_buf[8..8 + copy_meta].copy_from_slice(&data[..copy_meta]);
+    let meta_crc = crc32c(&meta_buf[0..36]);
+    meta_buf[36..40].copy_from_slice(&meta_crc.to_le_bytes());
+    if let Ok(meta) = RecordingMeta::decode(&meta_buf) {
+        assert_eq!(RecordingMeta::decode(&meta.encode()).expect("repaired meta round-trip"), meta);
+    }
+    meta_buf[8..10].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+    meta_buf[10..12].copy_from_slice(&0u16.to_le_bytes());
+    let meta_crc2 = crc32c(&meta_buf[0..36]);
+    meta_buf[36..40].copy_from_slice(&meta_crc2.to_le_bytes());
+    if let Ok(meta) = RecordingMeta::decode(&meta_buf) {
+        assert_eq!(RecordingMeta::decode(&meta.encode()).expect("repaired meta v2 round-trip"), meta);
+    }
+
+    let mut ftr_buf = [0u8; SEGMENT_FOOTER_LEN];
+    ftr_buf[0..8].copy_from_slice(&SEGMENT_FOOTER_MAGIC);
+    let copy_ftr = data.len().min(SEGMENT_FOOTER_LEN - 12);
+    ftr_buf[8..8 + copy_ftr].copy_from_slice(&data[..copy_ftr]);
+    let ftr_crc = crc32c(&ftr_buf[0..68]);
+    ftr_buf[68..72].copy_from_slice(&ftr_crc.to_le_bytes());
+    if let Ok(footer) = SegmentFooter::decode(&ftr_buf) {
+        assert_eq!(SegmentFooter::decode(&footer.encode()).expect("repaired footer round-trip"), footer);
+    }
+
+    if data.len() >= 2 {
+        let kind = (data[0] % 5) + 1;
+        let flags = data[1] & RECORD_FLAG_ZLIB;
+        let mut ts_bytes = [0u8; 8];
+        let ts_take = data.len().saturating_sub(2).min(8);
+        ts_bytes[..ts_take].copy_from_slice(&data[2..2 + ts_take]);
+        let raw_ts = u64::from_le_bytes(ts_bytes);
+        let at_ms = if (data[1] & 2) == 0 { raw_ts & MAX_WAL_TIMESTAMP_MS } else { raw_ts };
+        let payload_start = if (data[1] & 4) == 0 { 2 } else { (2 + ts_take).min(data.len()) };
+        let payload = &data[payload_start..data.len().min(payload_start + 64 * 1024)];
+
+        let framed = build_repaired_wal_record(kind, flags, at_ms, payload);
+        check_wal_record(&framed);
+
+        let clamped_ms = at_ms.min(MAX_WAL_TIMESTAMP_MS);
+        let mut sealed = framed.clone();
+        let mut record_count = 1u32;
+        if (data[1] & 8) != 0 && payload.len() >= 2 {
+            let rec2 = build_repaired_wal_record(2, 0, clamped_ms, &payload[..payload.len().min(64)]);
+            sealed.extend_from_slice(&rec2);
+            record_count = 2;
+        }
+        let records_end = sealed.len();
+        let footer = SegmentFooter {
+            first_ms: clamped_ms,
+            last_ms: clamped_ms,
+            records_end_offset: records_end as u64,
+            record_count,
+            records_sha256: hash_segment_records(&sealed),
+        };
+        sealed.extend_from_slice(&footer.encode());
+        let repaired_scan = scan_segment(&sealed);
+        assert!(repaired_scan.valid_records_end <= sealed.len());
+    }
 }
 
 fn new_fuzz_vt(cols: u16, rows: u16, scrollback_lines: usize, image_bytes: usize) -> GhosttyEngine {
@@ -535,4 +632,582 @@ fn fuzz_marks_restore(mode: MarksMode, data: &[u8]) {
         &tail,
     );
     check_commands(&machine.commands());
+}
+
+fn encode_client_wire_frame(stream: StreamId, req_id: RequestId, msg: &ClientMsg) -> Vec<u8> {
+    let mut w = Writer::new();
+    msg.encode(&mut w);
+    let mut framed = Vec::new();
+    encode_frame(stream, msg.msg_type(), req_id, w.as_slice(), &mut framed).expect("client frame encodes");
+    framed
+}
+
+fn check_outbound_broker_msg(msg: &BrokerMsg) {
+    let mut w = Writer::new();
+    msg.encode(&mut w);
+    assert!(w.as_slice().len() <= apack_proto::MAX_FRAME_PAYLOAD, "broker message payload must stay within wire cap");
+    let decoded = BrokerMsg::decode(msg.msg_type(), w.as_slice()).expect("outbound BrokerMsg must round-trip decode");
+    assert_eq!(decoded, *msg);
+}
+
+fn check_broker_invariants(broker: &BrokerCore, conns: &[ConnId]) {
+    let cap = broker.max_queue_bytes();
+    for &conn in conns {
+        if let Some(used) = broker.connection_budget_used(conn) {
+            assert!(used <= cap, "connection budget used {used} exceeded cap {cap}");
+        }
+    }
+    let _ = broker.metrics_snapshot();
+}
+
+/// Stateful sans-IO fuzzer for `BrokerCore`, `AuthConfig`, `LeaseTable`, `OutboundQueue`,
+/// `MemoryBudget`, `FramePacer`, `RawOutputFlow`, and `degrade_frame_to_wire_cap`.
+pub fn fuzz_v2_broker_core(data: &[u8]) {
+    let Some((&config_byte, mut ops)) = data.split_first() else { return };
+    let secret = AuthSecret::new([0x5A; 32]);
+    let auth = if (config_byte & 1) == 1 { AuthConfig::Required(secret.clone()) } else { AuthConfig::None };
+    let queue_cap = if (config_byte & 2) == 2 { 64 * 1024 } else { 512 * 1024 };
+    let mut broker = BrokerCore::with_queue_cap(auth, queue_cap);
+
+    let conn1 = ConnId::new(1).expect("1");
+    let conn2 = ConnId::new(2).expect("2");
+    let conns = [conn1, conn2];
+    let sess1 = SessionId::new(1).expect("1");
+    let sess2 = SessionId::new(2).expect("2");
+    let sessions = [sess1, sess2];
+    let mut now = TimestampMs::from_millis(1_000);
+    let mut actions = Vec::new();
+    let mut next_req = 1u32;
+
+    let _ = broker.open_connection(conn1, [0x22; 32], now);
+    let _ = broker.open_connection(conn2, [0x33; 32], now);
+    broker.register_session(sess1, SessionLifetime::LeaseBound, false, &mut actions);
+    broker.register_session(sess2, SessionLifetime::Kept, false, &mut actions);
+
+    // Optional pre-authenticated fast path on conn1 so mutations immediately reach post-auth
+    // lease, attach/detach, flow-control, and frame-degradation state transitions.
+    if (config_byte & 4) != 0 {
+        let client_nonce = [0x11; 32];
+        let hello = encode_client_wire_frame(
+            StreamId::CONTROL,
+            RequestId::from_raw(next_req),
+            &ClientMsg::Hello {
+                protocol_version: apack_proto::PROTOCOL_VERSION,
+                client_nonce,
+                client_name: String::from("fuzz-core"),
+            },
+        );
+        next_req = next_req.wrapping_add(1).max(1);
+        broker.feed_bytes(conn1, &hello, now, &mut actions);
+        if (config_byte & 1) == 1 {
+            let proof = compute_client_proof(&secret, &client_nonce, &[0x22; 32]);
+            let auth_frame = encode_client_wire_frame(
+                StreamId::CONTROL,
+                RequestId::from_raw(next_req),
+                &ClientMsg::AuthProof { hmac: proof },
+            );
+            next_req = next_req.wrapping_add(1).max(1);
+            broker.feed_bytes(conn1, &auth_frame, now, &mut actions);
+        }
+    }
+
+    let grid = GridSize { cols: NonZeroU16::new(80).unwrap(), rows: NonZeroU16::new(24).unwrap() };
+    let cell_px = CellPx { width: 8, height: 16 };
+    let mut pending_attaches: Vec<(ConnId, NonZeroStreamId, StreamAttachmentId)> = Vec::new();
+    let mut active_attaches: Vec<(ConnId, NonZeroStreamId, StreamAttachmentId)> = Vec::new();
+    let mut oversized_remaining = 2usize;
+    let mut steps = 0usize;
+
+    while let [op, len, tail @ ..] = ops {
+        if steps >= 128 {
+            break;
+        }
+        steps += 1;
+        let take = usize::from(*len).min(tail.len());
+        let (payload, next) = tail.split_at(take);
+        ops = next;
+
+        let conn = conns[usize::from(*op >> 6) & 1];
+        let sess = sessions[usize::from(*op >> 5) & 1];
+        let stream_num = u32::from((*op >> 3) & 3) + 1;
+        let stream_nz = NonZeroStreamId::new(stream_num).expect("1..=4");
+        let stream_id = stream_nz.as_stream_id();
+
+        match op & 0x07 {
+            0 => {
+                // Raw byte feeding (tests framing, FIN handling, handshake/auth errors, slow readers).
+                broker.feed_bytes(conn, payload, now, &mut actions);
+            }
+            1 => {
+                // Structured framed client operations.
+                let sub_op = payload.first().copied().unwrap_or(0);
+                let req = RequestId::from_raw(next_req);
+                next_req = next_req.wrapping_add(1).max(1);
+                let (target_stream, msg) = match sub_op % 12 {
+                    0 => {
+                        let bits = payload.get(1).copied().unwrap_or(SubFlags::VIEW | SubFlags::EVENTS);
+                        let flags = SubFlags::from_bits(bits & SubFlags::ALL_MASK)
+                            .unwrap_or_else(|| SubFlags::from_bits(SubFlags::VIEW).unwrap());
+                        let credit = u32::from(payload.get(2).copied().unwrap_or(64)) * 1024;
+                        let max_frames = u16::from(payload.get(3).copied().unwrap_or(4));
+                        let max_bytes = u32::from(payload.get(4).copied().unwrap_or(64)) * 1024;
+                        let vp_flags = payload.get(5).copied().unwrap_or(0);
+                        (
+                            StreamId::CONTROL,
+                            ClientMsg::Attach {
+                                session: sess,
+                                stream_id: stream_nz,
+                                flags,
+                                initial_viewport: Some(ViewportHint {
+                                    size: grid,
+                                    cell_px,
+                                    visible: (vp_flags & 1) == 0,
+                                    focused: (vp_flags & 2) == 0,
+                                }),
+                                initial_output_credit: credit,
+                                initial_frame_credit: FrameCredit { max_frames, max_bytes },
+                            },
+                        )
+                    }
+                    1 => (StreamId::CONTROL, ClientMsg::Detach { stream_id: stream_nz }),
+                    2 => {
+                        let kind = match payload.get(1).copied().unwrap_or(0) % 3 {
+                            0 => LeaseKind::BrokerImmediate,
+                            1 => LeaseKind::BrokerGrace {
+                                grace_ms: LeaseGraceMs::new(500).expect("500ms valid"),
+                                resume_token: ResumeToken::new([0x77; 32]).expect("non-zero token"),
+                            },
+                            _ => LeaseKind::Session(sess),
+                        };
+                        (StreamId::CONTROL, ClientMsg::AcquireLease { kind })
+                    }
+                    3 => {
+                        let lease_id = u64::from(payload.get(1).copied().unwrap_or(1));
+                        (StreamId::CONTROL, ClientMsg::ReleaseLease { lease_id })
+                    }
+                    4 => (
+                        StreamId::CONTROL,
+                        ClientMsg::Keep { session: sess, kept: payload.get(1).is_some_and(|&b| (b & 1) == 1) },
+                    ),
+                    5 => {
+                        let seq = u64::from(payload.get(1).copied().unwrap_or(1));
+                        let max_frames = u16::from(payload.get(2).copied().unwrap_or(4));
+                        let max_bytes = u32::from(payload.get(3).copied().unwrap_or(64)) * 1024;
+                        (stream_id, ClientMsg::FrameAck { seq, credit: FrameCredit { max_frames, max_bytes } })
+                    }
+                    6 => {
+                        let bytes = u32::from(payload.get(1).copied().unwrap_or(64)) * 1024;
+                        (stream_id, ClientMsg::OutputCredit { bytes })
+                    }
+                    7 => (StreamId::CONTROL, ClientMsg::ListSessions),
+                    8 => (StreamId::CONTROL, ClientMsg::Metrics),
+                    9 => (StreamId::CONTROL, ClientMsg::Kill { session: sess }),
+                    10 => (
+                        StreamId::CONTROL,
+                        ClientMsg::Signal { session: sess, signal: SignalKind::Term, scope: SignalScope::Group },
+                    ),
+                    _ => (
+                        StreamId::CONTROL,
+                        ClientMsg::Spawn(Box::new(SpawnSpec {
+                            argv: vec![String::from("/bin/sh")],
+                            cwd: None,
+                            env: Vec::new(),
+                            size: grid,
+                            cell_px,
+                            scrollback_limit: 64,
+                            marks_key: None,
+                            resize_policy: ResizePolicy::LatestActive,
+                            record_dir: None,
+                            restore_from: None,
+                            image_files: false,
+                            kept: payload.get(1).is_some_and(|&b| (b & 1) == 1),
+                        })),
+                    ),
+                };
+                let frame = encode_client_wire_frame(target_stream, req, &msg);
+                broker.feed_bytes(conn, &frame, now, &mut actions);
+            }
+            2 => {
+                // Advance monotonic clock and poll timers (handshake timeouts + lease graces).
+                let delta = u64::from(payload.first().copied().unwrap_or(50)) * 50;
+                now = now.saturating_add(delta);
+                broker.poll_timers(now, &mut actions);
+            }
+            3 => {
+                // Drain outbound frames and verify strict wire cap + lossless round-trip.
+                for _ in 0..8 {
+                    let Some(qm) = broker.pop_outbound(conn) else { break };
+                    assert!(
+                        qm.encoded_bytes <= MAX_WIRE_FRAME_BYTES,
+                        "outbound queued frame {} exceeded wire cap",
+                        qm.encoded_bytes
+                    );
+                    check_outbound_broker_msg(&qm.msg);
+                }
+            }
+            4 => {
+                // Confirm pending attaches and publish view frames (including oversized degradation cases).
+                for (c, s, att) in pending_attaches.drain(..) {
+                    if broker.confirm_attach(c, s, att) {
+                        active_attaches.push((c, s, att));
+                    }
+                }
+                active_attaches.retain(|&(c, s, att)| broker.is_attachment_active(c, s, att));
+                if let Some(&(c, s, att)) = active_attaches.last() {
+                    let oversized = oversized_remaining > 0 && payload.first().is_some_and(|&b| (b & 1) == 1);
+                    if oversized {
+                        oversized_remaining -= 1;
+                    }
+                    let rows = if oversized {
+                        // 65 rows x 1_024 links = 66_560 > MAX_TOTAL_PACKED_LINKS (65_536), so
+                        // `degrade_frame_to_wire_cap` actually fires and shrinks the frame to fit
+                        // cleanly within both `MAX_TOTAL_PACKED_LINKS` and `queue_cap`.
+                        let mut links = Vec::with_capacity(1_024);
+                        links.push(String::new());
+                        for _ in 1..1_024 {
+                            links.push(String::from("a"));
+                        }
+                        (0..65u64)
+                            .map(|line| PackedRow {
+                                line,
+                                flags: 0,
+                                text: String::from("x"),
+                                runs: Vec::new(),
+                                styles: vec![PackedStyle::default()],
+                                links: links.clone(),
+                                pieces: Vec::new(),
+                            })
+                            .collect()
+                    } else {
+                        let mut text = String::from_utf8_lossy(payload).into_owned();
+                        if text.len() > apack_proto::MAX_PACKED_ROW_TEXT_BYTES {
+                            text.truncate(text.floor_char_boundary(apack_proto::MAX_PACKED_ROW_TEXT_BYTES));
+                        }
+                        vec![PackedRow {
+                            line: 0,
+                            flags: 0,
+                            text,
+                            runs: Vec::new(),
+                            styles: vec![PackedStyle::default()],
+                            links: vec![String::new()],
+                            pieces: Vec::new(),
+                        }]
+                    };
+                    let frame = Box::new(FrameUpdate {
+                        seq: 0,
+                        epoch: 1,
+                        size: grid,
+                        first_active_line: 0,
+                        scrollback_lines: 0,
+                        scroll_delta: 0,
+                        cursor: CursorState {
+                            col: 0,
+                            row: 0,
+                            shape: CursorShape::Block,
+                            blinking: false,
+                            hidden: false,
+                        },
+                        modes: ViewModes::default(),
+                        palette: None,
+                        rows,
+                        images_gen: 0,
+                        full_sync: true,
+                    });
+                    if payload.get(1).is_some_and(|&b| (b & 1) == 1) {
+                        broker.publish_final_frame(c, s, att, frame, now, &mut actions);
+                    } else {
+                        let _ = broker.try_publish_frame(c, s, att, frame, now, &mut actions);
+                    }
+                }
+            }
+            5 => {
+                // Publish raw PTY output (exercises UTF-8 splitting, credit debt, and OutputDropped).
+                broker.publish_raw_output(sess, payload, now, &mut actions);
+            }
+            6 => {
+                // Re-open or close connection / update kept / unregister+re-register session.
+                match payload.first().copied().unwrap_or(0) % 4 {
+                    0 => broker.set_session_kept(sess, payload.get(1).is_some_and(|&b| (b & 1) == 1)),
+                    1 => {
+                        broker.unregister_session(sess, "fuzz-exit", now, &mut actions);
+                        broker.register_session(sess, SessionLifetime::LeaseBound, false, &mut actions);
+                    }
+                    2 => {
+                        if let Some((c, s, att)) = pending_attaches.pop() {
+                            broker.abort_attach(c, s, att);
+                        }
+                    }
+                    _ => {
+                        let _ = broker.open_connection(conn, [0x44; 32], now);
+                    }
+                }
+            }
+            _ => {
+                broker.close_connection(conn, apack_core::broker::CloseReason::TransportClosed, now, &mut actions);
+                let _ = broker.open_connection(conn, [0x55; 32], now);
+            }
+        }
+
+        for action in actions.drain(..) {
+            if let BrokerAction::StreamAttached { conn, stream_id, attachment_id, .. } = action {
+                pending_attaches.push((conn, stream_id, attachment_id));
+            }
+        }
+        check_broker_invariants(&broker, &conns);
+    }
+
+    // Drain any remaining outbound messages on both connections and verify round-trips.
+    for &conn in &conns {
+        while let Some(qm) = broker.pop_outbound(conn) {
+            assert!(qm.encoded_bytes <= MAX_WIRE_FRAME_BYTES);
+            check_outbound_broker_msg(&qm.msg);
+        }
+    }
+    check_broker_invariants(&broker, &conns);
+}
+
+fn check_status_table_invariants(table: &StatusTable) {
+    let all = table.all();
+    assert!(all.len() <= apack_proto::MAX_STATUSES, "StatusTable exceeded MAX_STATUSES: {}", all.len());
+    for rec in all {
+        if rec.state != StatusState::Blocked {
+            assert!(rec.kind.is_none(), "non-Blocked StatusRecord must have kind == None: {rec:?}");
+        }
+        if let Some(p) = rec.progress {
+            assert!(p <= 100, "StatusRecord progress must be <= 100: {p}");
+        }
+        check_outbound_broker_msg(&BrokerMsg::ProgramStatus(Box::new(rec)));
+    }
+}
+
+/// Stateful sans-IO fuzzer for `SessionMachine` (live PTY feed, `SearchWatch` deltas,
+/// `WaitCondition::Text`/`Status`/`Prompt`, `ViewSubscriber::apply_dirty`, `budget_frame_rows`,
+/// resize arbitration, DEC 2026 sync holds) and `StatusTable` (`parse_osc7501`, ancestor `app`
+/// inheritance, LRU eviction, freeze/unfreeze, and `confirm_foreground_app`).
+pub fn fuzz_v2_session_status(data: &[u8]) {
+    let Some((&flags, mut ops)) = data.split_first() else { return };
+
+    // 1. Direct `StatusTable` + `confirm_foreground_app` stress pass (high-density OSC 7501 fuzzing).
+    let mut table = StatusTable::new();
+    let mut status_effects = Vec::new();
+    let mut wall = WallMs::from_millis(1_700_000_000_000);
+    if let Ok(as_str) = std::str::from_utf8(ops) {
+        let _ = parse_osc7501(as_str);
+    }
+
+    // 2. Live `SessionMachine<MockVt>` with two multiplexed streams.
+    let policy = match flags % 3 {
+        0 => ResizePolicy::LatestActive,
+        1 => ResizePolicy::MinFit,
+        _ => ResizePolicy::ExplicitOverride,
+    };
+    let grid = GridSize { cols: NonZeroU16::new(40).unwrap(), rows: NonZeroU16::new(12).unwrap() };
+    let cell_px = CellPx { width: 8, height: 16 };
+    let vt = apack_sim::mock_vt::MockVt::new(grid, 64);
+    let mut session = SessionMachine::with_pty_write_cap(
+        SessionId::new(1).expect("1"),
+        vt,
+        policy,
+        MarksMode::Claimed,
+        cell_px,
+        8 * 1024,
+    );
+    let mut effects = Vec::new();
+    let mut now = TimestampMs::from_millis(1_000);
+    let conn1 = ConnId::new(1).expect("1");
+    let conn2 = ConnId::new(2).expect("2");
+    let s1 = (conn1, NonZeroStreamId::new(1).expect("1"));
+    let s2 = (conn2, NonZeroStreamId::new(2).expect("2"));
+    let att1 = StreamAttachmentId::new(1).expect("1");
+    let att2 = StreamAttachmentId::new(2).expect("2");
+    let view_flags = SubFlags::from_bits(SubFlags::VIEW | SubFlags::EVENTS).expect("flags");
+    session.attach_stream(
+        s1,
+        att1,
+        view_flags,
+        Some(ViewportHint { size: grid, cell_px, visible: true, focused: true }),
+        &mut effects,
+    );
+    session.attach_stream(s2, att2, view_flags, None, &mut effects);
+
+    let mut next_req = 1u32;
+    let mut steps = 0usize;
+    while let [op, len, tail @ ..] = ops {
+        if steps >= 128 {
+            break;
+        }
+        steps += 1;
+        let take = usize::from(*len).min(tail.len());
+        let (payload, next) = tail.split_at(take);
+        ops = next;
+
+        wall = WallMs::from_millis(wall.as_millis().saturating_add(u64::from(*len) + 1));
+        let (key, att) = if (*op & 0x80) == 0 { (s1, att1) } else { (s2, att2) };
+        let req = RequestId::from_raw(next_req);
+        next_req = next_req.wrapping_add(1).max(1);
+
+        match op & 0x0F {
+            0 => {
+                // Feed raw PTY output into SessionMachine (exercises VT, marks, OSC 7501, search dirtying, waiters).
+                session.on_pty_output(payload, now, wall, &mut effects);
+            }
+            1 => {
+                // Direct OSC 7501 ingest into standalone StatusTable.
+                let text = String::from_utf8_lossy(payload);
+                table.ingest(&text, wall, &mut status_effects);
+                check_status_table_invariants(&table);
+            }
+            2 => {
+                // Confirm foreground process on pending status entries + fuzz `confirm_foreground_app`.
+                let text = String::from_utf8_lossy(payload);
+                let argv: Vec<String> = text.split('\0').map(str::to_owned).collect();
+                let confirmed = confirm_foreground_app(
+                    argv.first().map_or("claude", String::as_str),
+                    if argv.len() > 1 { Some(&argv[1..]) } else { None },
+                );
+                for (id, changed, _) in table.pending_fg_verifications() {
+                    let _ = table.apply_confirmation(&id, changed, confirmed, &mut status_effects);
+                }
+                for (id, changed, _) in session.pending_fg_verifications() {
+                    session.apply_status_confirmation(&id, changed, confirmed, now, &mut effects);
+                }
+                check_status_table_invariants(&table);
+            }
+            3 => {
+                // StatusTable lifecycle boundaries: command finished, session exit, or clear_all.
+                match payload.first().copied().unwrap_or(0) % 3 {
+                    0 => table.clear_active_on_command_finished(&mut status_effects),
+                    1 => table.on_session_exit(&mut status_effects),
+                    _ => table.clear_all(&mut status_effects),
+                }
+                check_status_table_invariants(&table);
+            }
+            4 => {
+                // Incremental SearchWatch registration/update/clear.
+                let query = String::from_utf8_lossy(payload).into_owned();
+                let case_sensitive = (*op & 0x40) != 0;
+                session.handle_stream_msg(key, att, req, ClientMsg::SetSearch { query, case_sensitive }, &mut effects);
+            }
+            5 => {
+                // Register reactive Wait (Text, Idle, Status, Exit).
+                let cond = match payload.first().copied().unwrap_or(0) % 4 {
+                    0 => WaitCondition::Text(String::from_utf8_lossy(&payload[1.min(payload.len())..]).into_owned()),
+                    1 => WaitCondition::Idle,
+                    2 => WaitCondition::Status(vec![StatusState::Blocked, StatusState::Done]),
+                    _ => WaitCondition::Exit,
+                };
+                session.register_wait(key.0, req, cond, 250, now, &mut effects);
+            }
+            6 => {
+                // ViewportHint arbitration / ExplicitResize.
+                let cols = u16::from(payload.first().copied().unwrap_or(80)).clamp(4, 160);
+                let rows = u16::from(payload.get(1).copied().unwrap_or(24)).clamp(2, 60);
+                let size = GridSize { cols: NonZeroU16::new(cols).unwrap(), rows: NonZeroU16::new(rows).unwrap() };
+                let msg = if (*op & 0x40) == 0 {
+                    ClientMsg::ViewportHint(ViewportHint {
+                        size,
+                        cell_px,
+                        visible: (*op & 0x20) == 0,
+                        focused: (*op & 0x10) == 0,
+                    })
+                } else {
+                    ClientMsg::ExplicitResize { size, cell_px }
+                };
+                session.handle_stream_msg(key, att, req, msg, &mut effects);
+            }
+            7 => {
+                // Advance time and poll SessionMachine timers (sync hold, search coalesce, text wait, wait timeout).
+                let delta = u64::from(payload.first().copied().unwrap_or(50)) * 20;
+                now = now.saturating_add(delta);
+                session.poll_timers(now, &mut effects);
+            }
+            8 => {
+                // Publish view frame (exercises ViewSubscriber::apply_dirty + budget_frame_rows) and verify wire round-trip.
+                let _ = session.try_publish_view(key, |frame| {
+                    check_outbound_broker_msg(&BrokerMsg::Frame(frame));
+                    true
+                });
+            }
+            9 => {
+                // PTY Write / Key / Paste + drain PTY write buffer.
+                let msg = match payload.first().copied().unwrap_or(0) % 3 {
+                    0 => ClientMsg::Write { data: payload.to_vec() },
+                    1 => ClientMsg::Paste {
+                        text: String::from_utf8_lossy(payload).into_owned(),
+                        allow_unsafe: (*op & 0x40) != 0,
+                    },
+                    _ => ClientMsg::Key(KeyInput {
+                        code: String::from("Enter"),
+                        action: KeyAction::Press,
+                        modifiers: modifier::CTRL,
+                        text: String::from("\r"),
+                        unshifted_codepoint: 13,
+                        composed: false,
+                    }),
+                };
+                session.handle_stream_msg(key, att, req, msg, &mut effects);
+                let _ = session.drain_pty_write(256);
+            }
+            10 => {
+                // FetchRows / TextOf / TextOfRect / WordAt / LineAt queries.
+                let meta = session.vt().meta();
+                let end_line = meta.first_active_line.saturating_add(u64::from(meta.size.rows.get().saturating_sub(1)));
+                let span = CellSpan {
+                    start: CellPos { line: meta.first_active_line, col: 0 },
+                    end: CellPos { line: end_line, col: meta.size.cols.get().saturating_sub(1) },
+                };
+                let msg = match payload.first().copied().unwrap_or(0) % 5 {
+                    0 => ClientMsg::FetchRows {
+                        epoch: meta.epoch,
+                        from_line: meta.first_active_line.saturating_sub(8),
+                        count: 8,
+                    },
+                    1 => ClientMsg::TextOf { epoch: meta.epoch, span },
+                    2 => ClientMsg::TextOfRect { epoch: meta.epoch, span },
+                    3 => ClientMsg::WordAt { epoch: meta.epoch, pos: CellPos { line: meta.first_active_line, col: 0 } },
+                    _ => ClientMsg::LineAt { epoch: meta.epoch, line: meta.first_active_line },
+                };
+                session.handle_stream_msg(key, att, req, msg, &mut effects);
+            }
+            11 => {
+                // Pause / Resume / Detach + Re-attach.
+                match payload.first().copied().unwrap_or(0) % 3 {
+                    0 => session.handle_stream_msg(key, att, req, ClientMsg::Pause, &mut effects),
+                    1 => session.handle_stream_msg(key, att, req, ClientMsg::Resume, &mut effects),
+                    _ => {
+                        session.detach_stream(key, &mut effects);
+                        session.attach_stream(key, att, view_flags, None, &mut effects);
+                    }
+                }
+            }
+            12 => {
+                // Process exit + cancel waiters.
+                if (*op & 0x40) == 0 {
+                    session.cancel_waiters_for_conn(key.0);
+                } else {
+                    session.on_process_exit(Some(0), None, Vec::new(), wall, &mut effects);
+                }
+            }
+            _ => {
+                // Synthesize an OSC 7501 status sequence directly into the live session's VT!
+                let body = String::from_utf8_lossy(payload);
+                let seq = format!("\x1b]7501;{body}\x07");
+                session.on_pty_output(seq.as_bytes(), now, wall, &mut effects);
+            }
+        }
+
+        effects.clear();
+        status_effects.clear();
+        assert!(session.active_statuses().len() <= apack_proto::MAX_STATUSES);
+        assert!(session.commands().len() <= apack_proto::MAX_COMMANDS);
+    }
+
+    // Final view publish check on both streams.
+    for key in [s1, s2] {
+        let _ = session.try_publish_view(key, |frame| {
+            check_outbound_broker_msg(&BrokerMsg::Frame(frame));
+            true
+        });
+    }
+    check_status_table_invariants(&table);
 }

@@ -6,9 +6,28 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use crate::WalError;
+
+/// Normalizes a recording directory path before `symlink_metadata` / `open(O_NOFOLLOW | O_DIRECTORY)`:
+/// strips trailing separators and trailing `.` components (preventing POSIX `lstat("/sym/")` and
+/// `lstat("/sym/.")` from following leaf symlinks) and refuses empty paths or `..` traversal.
+pub(crate) fn normalize_dir_path(dir: &Path) -> Result<PathBuf, WalError> {
+    let mut normalized = PathBuf::new();
+    let mut any = false;
+    for comp in dir.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(WalError::InvalidFormat("recording directory must not contain `..`"));
+        }
+        normalized.push(comp.as_os_str());
+        any = true;
+    }
+    if !any {
+        return Err(WalError::InvalidFormat("recording directory path is empty"));
+    }
+    Ok(normalized)
+}
 
 /// Checks that `len <= max_bytes`, returning [`WalError::LimitExceeded`] otherwise.
 pub(crate) fn check_file_size(len: u64, max_bytes: u64, what: &'static str) -> Result<(), WalError> {
@@ -46,7 +65,8 @@ pub(crate) fn verify_private_dir_meta(meta: &fs::Metadata, non_dir_err: WalError
 
 /// Validates that `dir` is a real, user-owned, non-group/world-writable directory (not a symlink or file).
 pub(crate) fn verify_real_dir(dir: &Path) -> Result<(), WalError> {
-    let meta = fs::symlink_metadata(dir)?;
+    let dir = normalize_dir_path(dir)?;
+    let meta = fs::symlink_metadata(&dir)?;
     verify_private_dir_meta(&meta, WalError::InvalidFormat("path is not a directory"))
 }
 
@@ -210,7 +230,8 @@ pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY).open(dir)?.sync_all()
+        let dir = normalize_dir_path(dir).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid dir"))?;
+        OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY).open(&dir)?.sync_all()
     }
     #[cfg(not(unix))]
     {

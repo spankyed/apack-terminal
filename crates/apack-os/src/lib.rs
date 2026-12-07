@@ -29,6 +29,8 @@ pub mod pty;
 pub mod pty_poller;
 #[cfg(target_os = "linux")]
 pub mod pty_poller_epoll;
+#[cfg(unix)]
+mod pty_unix;
 #[cfg(windows)]
 pub mod pty_windows;
 pub mod security;

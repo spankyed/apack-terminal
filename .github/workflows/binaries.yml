@@ -334,7 +334,12 @@ jobs:
           path: out
       - name: Sums
         working-directory: out
-        run: sha256sum -- * | tee SHA256SUMS
+        run: |
+          export LC_ALL=C
+          sha256sum -- * > ../SHA256SUMS
+          mv ../SHA256SUMS SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
       # **A release per commit, written once.** One that is published keeps its files: the pin of every app that
       # copied its sums is to those bytes, and replacing them would break each of those installs. A draft is what a run
       # stopped mid-upload leaves, which nobody can have pinned, so it is made again. Any other failure to read the

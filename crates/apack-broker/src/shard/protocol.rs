@@ -245,13 +245,6 @@ pub enum ReactorEvent {
     },
     /// Notify the Control Reactor that a pending `Spawn` or `Rewind` failed before registration.
     SpawnOrRewindFailed,
-    /// Confirm a session's `kept` flag changed.
-    SessionKeptUpdated {
-        /// Session ID.
-        session: SessionId,
-        /// New kept flag.
-        kept: bool,
-    },
     /// Notify the Control Reactor that `session` exited (or rewound session closed) and was removed.
     SessionEnded {
         /// Ended session ID.

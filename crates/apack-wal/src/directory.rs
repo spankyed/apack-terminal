@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use crate::WalError;
 use crate::format::{META_LEN, RecordingMeta};
 use crate::safe_fs::{
-    create_private_dir, create_private_file, open_regular_rw, read_regular_file_bounded, sync_dir,
+    create_private_dir, create_private_file, normalize_dir_path, open_regular_rw, read_regular_file_bounded, sync_dir,
     verify_private_dir_meta, verify_real_dir,
 };
 
@@ -64,10 +64,11 @@ pub fn parse_segment_id(name: &str) -> Option<u64> {
 /// [`prepare_claimed_recording_dir`] so a concurrent writer cannot delete an in-flight `.meta.tmp-*`
 /// staging file before failing with [`WalError::AlreadyClaimed`].
 pub(crate) fn ensure_recording_dir(dir: &Path) -> Result<(), WalError> {
-    match fs::symlink_metadata(dir) {
+    let dir = normalize_dir_path(dir)?;
+    match fs::symlink_metadata(&dir) {
         Ok(meta) => verify_private_dir_meta(&meta, WalError::ForeignDirectory),
         Err(_) => {
-            create_private_dir(dir)?;
+            create_private_dir(&dir)?;
             Ok(())
         }
     }
@@ -75,7 +76,7 @@ pub(crate) fn ensure_recording_dir(dir: &Path) -> Result<(), WalError> {
 
 /// What a directory about to hold a recording holds, read without changing it.
 pub(crate) enum DirContents {
-    /// `meta.apkm` exists: a recording.
+    /// `meta.apkm` exists and validated as a real WAL metadata file.
     Recording,
     /// No `meta.apkm`; nothing but these `.meta.tmp-*` files left by a crash mid-creation, and
     /// perhaps the `.lock` file.
@@ -83,14 +84,17 @@ pub(crate) enum DirContents {
 }
 
 /// Reads what `dir` holds without changing it, refusing a directory with files of its own
-/// ([`WalError::ForeignDirectory`]) before anything is written into it.
+/// ([`WalError::ForeignDirectory`]) or an invalid/symlink `meta.apkm` before anything is written
+/// into it.
 pub(crate) fn inspect_recording_dir(dir: &Path) -> Result<DirContents, WalError> {
+    let dir = normalize_dir_path(dir)?;
     let meta_path = dir.join(META_FILENAME);
     if fs::symlink_metadata(&meta_path).is_ok() {
+        read_meta(&dir)?;
         return Ok(DirContents::Recording);
     }
     let mut stale_temps = Vec::new();
-    for entry in fs::read_dir(dir)? {
+    for entry in fs::read_dir(&dir)? {
         let entry = entry?;
         let path = entry.path();
         let name = entry.file_name();
@@ -117,11 +121,18 @@ fn inspect_or_clean_recording_dir(dir: &Path) -> Result<Option<RecordingMeta>, W
 }
 
 /// An exclusive OS lock on a recording directory's [`LOCK_FILENAME`], held for as long as a writer
-/// owns the directory: `flock` on Unix, `LockFileEx` on Windows (`File::try_lock`), released when
-/// dropped or when the process ends however it ends.
+/// owns the directory: `flock` on Unix, `LockFileEx` on Windows (`File::try_lock`), explicitly
+/// unlocked on drop so forked child processes mid-`exec` cannot keep `<dir>/.lock` pinned past
+/// [`WriterClaim`] release.
 #[derive(Debug)]
 pub(crate) struct DirLock {
-    _file: File,
+    pub(crate) _file: File,
+}
+
+impl Drop for DirLock {
+    fn drop(&mut self) {
+        let _ = self._file.unlock();
+    }
 }
 
 /// Takes the exclusive OS lock on `<dir>/.lock` without waiting, creating the file (`0o600`) if it
