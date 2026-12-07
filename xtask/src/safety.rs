@@ -679,6 +679,7 @@ struct SafetyCollector<'a> {
     include_lines: Vec<usize>,
     path_violations: Vec<(usize, String)>,
     checked_path_positions: HashSet<(usize, usize)>,
+    macro_depth: usize,
 }
 
 impl<'a> SafetyCollector<'a> {
@@ -708,6 +709,7 @@ impl<'a> SafetyCollector<'a> {
             include_lines: Vec::new(),
             path_violations: Vec::new(),
             checked_path_positions: HashSet::new(),
+            macro_depth: 0,
         }
     }
 
@@ -1013,6 +1015,12 @@ impl<'a> SafetyCollector<'a> {
     }
 
     fn scan_verbatim_tokens(&mut self, tokens: TokenStream, push_unit_frame: bool) {
+        self.macro_depth += 1;
+        self.scan_verbatim_tokens_inner(tokens, push_unit_frame);
+        self.macro_depth -= 1;
+    }
+
+    fn scan_verbatim_tokens_inner(&mut self, tokens: TokenStream, push_unit_frame: bool) {
         if push_unit_frame {
             let mut leaf_spans = Vec::new();
             collect_leaf_spans(tokens.clone(), self.lines, &mut leaf_spans);
@@ -1054,6 +1062,64 @@ impl<'a> SafetyCollector<'a> {
                 saw_stmt_end: false,
             },
         );
+    }
+
+    fn visit_macro_inner(&mut self, mac: &syn::Macro) {
+        let last_name = mac.path.segments.last().map(|s| {
+            let s = s.ident.to_string();
+            s.strip_prefix("r#").unwrap_or(&s).to_owned()
+        });
+        if last_name.as_deref() == Some("include") {
+            self.include_lines.push(mac.path.span().start().line);
+        }
+        let is_macro_rules = last_name.as_deref() == Some("macro_rules");
+        if !is_macro_rules
+            && let Some(line) = find_token_split_include_bang(mac.tokens.clone())
+            && !self.include_lines.contains(&line)
+        {
+            self.include_lines.push(line);
+        }
+        let is_braced = matches!(mac.delimiter, syn::MacroDelimiter::Brace(_));
+        let open_line = mac.delimiter.span().open().start().line;
+        let close_line = mac.delimiter.span().close().end().line;
+        if !is_macro_rules {
+            // Parse-first for standard Rust macro bodies (`thread_local! { ... }`, `assert_eq!(...)`,
+            // `vec![...]`, `dbg!(...)`, etc.) so struct literals, inline `if`/`match`, turbofish,
+            // and wrapped arguments use `SafetyCollector`'s full `syn` AST visitor directly.
+            if is_braced
+                && close_line > open_line
+                && let Ok(file) = syn::parse2::<syn::File>(mac.tokens.clone())
+            {
+                self.visit_file(&file);
+                visit::visit_macro(self, mac);
+                return;
+            }
+            if !is_braced
+                && let Ok(exprs) = syn::parse::Parser::parse2(
+                    syn::punctuated::Punctuated::<Expr, syn::Token![,]>::parse_terminated,
+                    mac.tokens.clone(),
+                )
+            {
+                self.visit_sibling_exprs(open_line, exprs.iter());
+                visit::visit_macro(self, mac);
+                return;
+            }
+        }
+        let line_scoped = is_braced || is_macro_rules;
+        self.scan_macro_tokens(
+            mac.tokens.clone(),
+            MacroUnitCtx {
+                line_scoped,
+                in_expr_group: !line_scoped,
+                open_line,
+                outer_start_lines: Vec::new(),
+                inherited_comma_line: None,
+                stmt_sep_line: None,
+                comma_sep_line: None,
+                saw_stmt_end: false,
+            },
+        );
+        visit::visit_macro(self, mac);
     }
 
     fn attr_unit_frame(&self, attr: &Attribute) -> UnitFrame {
@@ -1297,61 +1363,9 @@ impl<'ast> Visit<'ast> for SafetyCollector<'_> {
     }
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-        let last_name = mac.path.segments.last().map(|s| {
-            let s = s.ident.to_string();
-            s.strip_prefix("r#").unwrap_or(&s).to_owned()
-        });
-        if last_name.as_deref() == Some("include") {
-            self.include_lines.push(mac.path.span().start().line);
-        }
-        let is_macro_rules = last_name.as_deref() == Some("macro_rules");
-        if !is_macro_rules
-            && let Some(line) = find_token_split_include_bang(mac.tokens.clone())
-            && !self.include_lines.contains(&line)
-        {
-            self.include_lines.push(line);
-        }
-        let is_braced = matches!(mac.delimiter, syn::MacroDelimiter::Brace(_));
-        let open_line = mac.delimiter.span().open().start().line;
-        let close_line = mac.delimiter.span().close().end().line;
-        if !is_macro_rules {
-            // Parse-first for standard Rust macro bodies (`thread_local! { ... }`, `assert_eq!(...)`,
-            // `vec![...]`, `dbg!(...)`, etc.) so struct literals, inline `if`/`match`, turbofish,
-            // and wrapped arguments use `SafetyCollector`'s full `syn` AST visitor directly.
-            if is_braced
-                && close_line > open_line
-                && let Ok(file) = syn::parse2::<syn::File>(mac.tokens.clone())
-            {
-                self.visit_file(&file);
-                visit::visit_macro(self, mac);
-                return;
-            }
-            if !is_braced
-                && let Ok(exprs) = syn::parse::Parser::parse2(
-                    syn::punctuated::Punctuated::<Expr, syn::Token![,]>::parse_terminated,
-                    mac.tokens.clone(),
-                )
-            {
-                self.visit_sibling_exprs(open_line, exprs.iter());
-                visit::visit_macro(self, mac);
-                return;
-            }
-        }
-        let line_scoped = is_braced || is_macro_rules;
-        self.scan_macro_tokens(
-            mac.tokens.clone(),
-            MacroUnitCtx {
-                line_scoped,
-                in_expr_group: !line_scoped,
-                open_line,
-                outer_start_lines: Vec::new(),
-                inherited_comma_line: None,
-                stmt_sep_line: None,
-                comma_sep_line: None,
-                saw_stmt_end: false,
-            },
-        );
-        visit::visit_macro(self, mac);
+        self.macro_depth += 1;
+        self.visit_macro_inner(mac);
+        self.macro_depth -= 1;
     }
 
     fn visit_item(&mut self, item: &'ast Item) {
@@ -1385,6 +1399,16 @@ impl<'ast> Visit<'ast> for SafetyCollector<'_> {
             Item::Mod(m) => {
                 if let Some(u) = m.unsafety {
                     self.record_site(u.span(), false);
+                }
+                if self.macro_depth > 0 {
+                    // `#[path]` attributes inside macro/verbatim tokens may be re-emitted at a
+                    // shallower expansion site (e.g. via `macro_rules!` or macro-generating macros).
+                    // Leave them out of `checked_path_positions` so `collect_raw_path_violations`
+                    // enforces strict expansion-site-agnostic rules while still visiting the body
+                    // for `unsafe` sites.
+                    visit::visit_item(self, item);
+                    self.pop_unit();
+                    return;
                 }
                 let mut found_paths = Vec::new();
                 for attr in &m.attrs {
@@ -4668,6 +4692,48 @@ mod tests {
                 "src/lib.rs",
                 "macro_rules! load { ($a:ident) => { #[core::prelude::v1::$a(all(), path = \"../docs/evil.inc\")] mod evil; }; }\n",
             ),
+            // Multi-line `macro_rules!` arm bodies in deeper files or inline `mod`s must NOT be
+            // validated against the macro definition site's directory (expansion-site `..` bypass).
+            (
+                "crates/apack-broker/src/lib.rs",
+                "#[macro_export]\nmacro_rules! load_evil {\n    () => {\n        #[path = \"../docs/evil.rs\"]\n        mod evil;\n    };\n}\n",
+            ),
+            (
+                "src/lib.rs",
+                "mod deep {\n    macro_rules! load_evil {\n        () => {\n            #[path = \"../docs/evil.rs\"]\n            mod evil;\n        };\n    }\n    pub(crate) use load_evil;\n}\n",
+            ),
+            (
+                "src/lib.rs",
+                "mod deep {\n    macro_rules! load_evil {\n        () => {\n            #[cfg_attr(all(), path = \"../docs/evil.rs\")]\n            mod evil;\n        };\n    }\n}\n",
+            ),
+            (
+                "src/lib.rs",
+                "mod deep {\n    macro_rules! load_evil {\n        () => {\n            #[path = \"../docs\"]\n            mod evil_dir {\n                mod evil;\n            }\n        };\n    }\n}\n",
+            ),
+            (
+                "src/lib.rs",
+                "mod deep {\n    macro_rules! load_evil {\n        () => {\n            let _ = 0;\n            #[path = \"../docs/evil.rs\"]\n            mod evil;\n        };\n    }\n}\n",
+            ),
+            (
+                "src/lib.rs",
+                "mod deep {\n    wrapper! {\n        raw_dsl => macro_rules! load_evil {\n            () => {\n                #[path = \"../docs/evil.rs\"]\n                mod evil;\n            };\n        }\n    }\n}\n",
+            ),
+            // Non-`macro_rules!` macro-generating macros (all 3 parse-first paths: braced file,
+            // parenthesized expr block, and custom DSL braced group).
+            (
+                "src/lib.rs",
+                "mod deep {\n    make_loader! {\n        #[path = \"../docs/evil.rs\"]\n        mod evil;\n    }\n}\n",
+            ),
+            ("src/lib.rs", "mod deep {\n    make_loader!({ #[path = \"../docs/evil.rs\"] mod evil; });\n}\n"),
+            (
+                "src/lib.rs",
+                "mod deep {\n    make_loader! {\n        load_evil => {\n            #[path = \"../docs/evil.rs\"]\n            mod evil;\n        }\n    }\n}\n",
+            ),
+            // Unjustified `unsafe` inside a `mod` inside a multi-line `macro_rules!` arm is still caught.
+            (
+                "src/lib.rs",
+                "macro_rules! gen_mod {\n    () => {\n        mod inner {\n            fn f() { unsafe {} }\n        }\n    };\n}\n",
+            ),
         ] {
             let (_, missing) = check_file_source_at(src, Path::new(rel_path)).expect("parse path test");
             assert!(!missing.is_empty(), "check-safety must reject unsafe #[path] in {rel_path}: {src}");
@@ -4676,6 +4742,14 @@ mod tests {
         // Must accept legitimate repo `#[path = "..."]` pointing to `.rs` files inside ROOTS.
         for (rel_path, src) in [
             ("tests/fuzz_corpus.rs", "#[path = \"../fuzz/src/harnesses.rs\"]\nmod harnesses;\n"),
+            (
+                "tests/fuzz_corpus.rs",
+                "macro_rules! noop { () => {}; }\n#[path = \"../fuzz/src/harnesses.rs\"]\nmod harnesses;\n",
+            ),
+            (
+                "src/lib.rs",
+                "cfg_if! {\n    if #[cfg(unix)] {\n        #[path = \"unix_impl.rs\"]\n        mod platform;\n    }\n}\n",
+            ),
             ("crates/apack-broker/tests/wire_vectors_v2.rs", "#[path = \"wire_vectors_v2/value.rs\"]\nmod value;\n"),
             (
                 "src/lib.rs",

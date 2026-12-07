@@ -715,6 +715,7 @@ pub fn fuzz_v2_broker_core(data: &[u8]) {
     let cell_px = CellPx { width: 8, height: 16 };
     let mut pending_attaches: Vec<(ConnId, NonZeroStreamId, StreamAttachmentId)> = Vec::new();
     let mut active_attaches: Vec<(ConnId, NonZeroStreamId, StreamAttachmentId)> = Vec::new();
+    let mut oversized_remaining = 2usize;
     let mut steps = 0usize;
 
     while let [op, len, tail @ ..] = ops {
@@ -851,8 +852,12 @@ pub fn fuzz_v2_broker_core(data: &[u8]) {
                         active_attaches.push((c, s, att));
                     }
                 }
+                active_attaches.retain(|&(c, s, att)| broker.is_attachment_active(c, s, att));
                 if let Some(&(c, s, att)) = active_attaches.last() {
-                    let oversized = payload.first().is_some_and(|&b| (b & 1) == 1);
+                    let oversized = oversized_remaining > 0 && payload.first().is_some_and(|&b| (b & 1) == 1);
+                    if oversized {
+                        oversized_remaining -= 1;
+                    }
                     let rows = if oversized {
                         // 65 rows x 1_024 links = 66_560 > MAX_TOTAL_PACKED_LINKS (65_536), so
                         // `degrade_frame_to_wire_cap` actually fires and shrinks the frame to fit
