@@ -445,10 +445,10 @@ describe('search: resync when pushes may have been missed', () => {
 
   it('supersedes pre-snapshot epoch/evicted commands via wire-ordered onCommandsSnapshot (PR #150 H5/M4)', async () => {
     const source = new FakeSource()
-    let sinkRef: import('../src/source.ts').SourceSink | null = null
+    const sinkBox: { current: import('../src/source.ts').SourceSink | null } = { current: null }
     const origSub = source.subscribe.bind(source)
     source.subscribe = (sink, opts) => {
-      sinkRef = sink
+      sinkBox.current = sink
       return origSub(sink, opts)
     }
 
@@ -483,7 +483,7 @@ describe('search: resync when pushes may have been missed', () => {
     // Wire-ordered CommandsReply arrives synchronously on the sink, followed in the same read by
     // post-snapshot command 514.
     const snapshot = [mkCmd(5, [null, null, null]), mkCmd(258, [0, 0, 0])]
-    sinkRef?.onCommandsSnapshot?.(snapshot)
+    sinkBox.current?.onCommandsSnapshot?.(snapshot)
     source.pushEvent({ kind: 'commandStarted', record: { ...mkCmd(514, [0, null, null]), outcome: { kind: 'running' }, finishedMs: null } })
     resolveCmds(snapshot)
     await settled()

@@ -5056,11 +5056,27 @@ mod image_source_shard_tests {
         // Pause PTY reads and queue 32 KiB into the master write queue so `Interest::WRITE` arms.
         {
             let sess = runner.sessions.get_mut(&sid).unwrap();
-            sess.paused_by_stream = true;
+            let conn = ConnId::new(1).unwrap();
+            let st = NonZeroStreamId::new(1).unwrap();
+            let att = StreamAttachmentId::new(1).unwrap();
             let mut fx = Vec::new();
+            sess.machine.attach_stream(
+                (conn, st),
+                att,
+                apack_proto::types::SubFlags::from_bits(apack_proto::types::SubFlags::RAW_OUTPUT).unwrap(),
+                None,
+                &mut fx,
+            );
+            sess.paused_by_stream = true;
             let blob = vec![b'x'; 8192];
             for _ in 0..4 {
-                sess.machine.enqueue_pty_write(&blob, &mut fx);
+                sess.machine.handle_stream_msg(
+                    (conn, st),
+                    att,
+                    RequestId::PUSH,
+                    apack_proto::messages::ClientMsg::Write { data: blob.clone() },
+                    &mut fx,
+                );
             }
         }
         runner.sync_pty_interest(sid);

@@ -93,13 +93,13 @@ export function safeDescribe(value: unknown): string {
   }
 }
 
-export function expectObject(value: unknown, label: string): void {
+export function expectObject(value: unknown, label: string): asserts value is object {
   if (value === null || value === undefined || typeof value !== 'object') {
     throw new WireError('InvalidValue', `${label} must be an object`)
   }
 }
 
-export function expectArray(value: unknown, label: string): void {
+export function expectArray(value: unknown, label: string): asserts value is readonly unknown[] {
   if (!Array.isArray(value)) {
     throw new WireError('InvalidValue', `${label} must be an array`)
   }

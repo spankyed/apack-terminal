@@ -5138,7 +5138,7 @@ fn pr150_vt_reset_clears_title_and_claimed_cwd_while_protecting_keyed_marks_and_
 
     // CommandsReply must be scheduled on `OutboundPriority::Event` (same FIFO lane as CommandStarted/Finished).
     fx.clear();
-    claimed.on_client_msg(k1, RequestId::from_raw(7), ClientMsg::Commands, ts(25), wall(25), &mut fx);
+    claimed.handle_stream_msg(k1, att_for(k1), RequestId::from_raw(7), ClientMsg::Commands, &mut fx);
     assert!(
         fx.iter().any(|e| matches!(
             e,
@@ -5152,7 +5152,7 @@ fn pr150_vt_reset_clears_title_and_claimed_cwd_while_protecting_keyed_marks_and_
     );
 
     // 2. Keyed mode: RIS clears title, but MUST NOT clear vouched CWD or vouched commands!
-    let key = MarksKey::new("0123456789abcdef0123456789abcdef").unwrap();
+    let key = MarksKey::parse("0123456789abcdef0123456789abcdef").unwrap();
     let mut keyed =
         SessionMachine::new(sid(151), StubVt::new(40, 4), ResizePolicy::LatestActive, MarksMode::Keyed(key), cell_px);
     keyed.attach_stream(k1, att_for(k1), SubFlags::from_bits(SubFlags::EVENTS).unwrap(), None, &mut fx);

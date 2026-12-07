@@ -13,16 +13,15 @@ import {
   decodeBrokerMsg,
   decodeClientMsg,
   decodePackedRow,
-  decodeUtf8Strict,
   encodeBrokerFrame,
   encodeClientFrame,
   encodeFin,
   encodeFrame,
   encodeHeader,
   encodePackedRow,
-  encodeUtf8,
   verifyServerProof,
 } from '../src/index.ts'
+import { decodeUtf8Strict, encodeUtf8 } from '../src/wire/codec.ts'
 import {
   MAX_BLOB_BYTES,
   MAX_PACKED_ROW_TEXT_BYTES,
@@ -1211,7 +1210,7 @@ describe('v2 golden wire vectors (Rust <-> TypeScript parity)', () => {
     )
     const ab = new ArrayBuffer(4)
     const detached = new Uint8Array(ab)
-    ab.transfer()
+    ;(ab as ArrayBuffer & { transfer(): ArrayBuffer }).transfer()
     expectWireErr(() => wKeep.bytes(detached), 'InvalidValue')
     expect(wKeep.toBytes()).toEqual(new Uint8Array([0xaa])) // atomic: no leaked varint 0x00!
     // Cross-realm Uint8Array/Uint32Array & Node Buffer remain accepted:
