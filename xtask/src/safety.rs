@@ -2389,24 +2389,42 @@ fn collect_raw_include_lines(stream: TokenStream, out: &mut Vec<usize>) {
             (Some(TokenTree::Punct(p1)), Some(TokenTree::Punct(p2))) if p1.as_char() == ':' && p2.as_char() == ':'
         )
     }
+    fn starts_next_item_after_meta_semi(slice: &[TokenTree], idx: usize) -> bool {
+        match slice.get(idx) {
+            None => true,
+            Some(TokenTree::Punct(p)) => matches!(p.as_char(), ';' | '#' | '$'),
+            Some(TokenTree::Group(g)) => g.delimiter() == proc_macro2::Delimiter::Brace,
+            Some(TokenTree::Ident(id)) => id != "as",
+            Some(TokenTree::Literal(_)) => true,
+        }
+    }
     fn is_valid_use_tree_tokens_until_semi(slice: &[TokenTree], require_semi: bool) -> bool {
         let mut i = 0usize;
         let mut saw_semi = false;
+        let mut after_leaf = false;
         while i < slice.len() {
             match &slice[i] {
                 TokenTree::Punct(p) if p.as_char() == ';' => {
                     saw_semi = true;
                     break;
                 }
-                TokenTree::Ident(_) => {}
+                TokenTree::Ident(id) => {
+                    after_leaf = id != "as";
+                }
                 TokenTree::Punct(p) if p.as_char() == ':' => {
                     if is_double_colon(slice, i) {
+                        after_leaf = false;
                         i += 2;
                         continue;
                     }
                     return false;
                 }
-                TokenTree::Punct(p) if matches!(p.as_char(), ',' | '*') => {}
+                TokenTree::Punct(p) if p.as_char() == ',' => {
+                    after_leaf = false;
+                }
+                TokenTree::Punct(p) if p.as_char() == '*' => {
+                    after_leaf = true;
+                }
                 TokenTree::Punct(p) if p.as_char() == '$' => {
                     if let Some(TokenTree::Group(g)) = slice.get(i + 1)
                         && g.delimiter() == proc_macro2::Delimiter::Parenthesis
@@ -2415,18 +2433,27 @@ fn collect_raw_include_lines(stream: TokenStream, out: &mut Vec<usize>) {
                         if !is_valid_use_tree_tokens_until_semi(&inner, false) {
                             return false;
                         }
-                        i += 2;
-                        if matches!(slice.get(i), Some(TokenTree::Punct(op)) if matches!(op.as_char(), ',' | '*' | '+' | '?'))
+                        let was_after_leaf = after_leaf;
+                        after_leaf = true;
+                        i = macro_rep_end(slice, i);
+                        if require_semi
+                            && ((was_after_leaf && !matches!(slice.get(i), Some(TokenTree::Ident(kw)) if kw == "as"))
+                                || starts_next_item_after_meta_semi(slice, i))
                         {
-                            i += 1;
-                            if matches!(slice.get(i), Some(TokenTree::Punct(op)) if matches!(op.as_char(), '*' | '+')) {
-                                i += 1;
-                            }
+                            return true;
                         }
                         continue;
                     }
                     if matches!(slice.get(i + 1), Some(TokenTree::Ident(_))) {
+                        let was_after_leaf = after_leaf;
+                        after_leaf = true;
                         i += 2;
+                        if require_semi
+                            && ((was_after_leaf && !matches!(slice.get(i), Some(TokenTree::Ident(kw)) if kw == "as"))
+                                || starts_next_item_after_meta_semi(slice, i))
+                        {
+                            return true;
+                        }
                         continue;
                     }
                     return false;
@@ -2436,6 +2463,7 @@ fn collect_raw_include_lines(stream: TokenStream, out: &mut Vec<usize>) {
                     if !is_valid_use_tree_tokens_until_semi(&inner, false) {
                         return false;
                     }
+                    after_leaf = true;
                 }
                 _ => return false,
             }
@@ -2452,12 +2480,14 @@ fn collect_raw_include_lines(stream: TokenStream, out: &mut Vec<usize>) {
             return;
         }
         let mut i = 0usize;
+        let mut after_leaf = false;
         while i < slice.len() {
             match &slice[i] {
                 TokenTree::Punct(p) if p.as_char() == ';' => break,
                 TokenTree::Group(g) if g.delimiter() == proc_macro2::Delimiter::Brace => {
                     let inner: Vec<TokenTree> = g.stream().into_iter().collect();
                     scan_use_include_lines(&inner, false, false, out);
+                    after_leaf = true;
                     if top_level {
                         break;
                     }
@@ -2469,7 +2499,16 @@ fn collect_raw_include_lines(stream: TokenStream, out: &mut Vec<usize>) {
                     {
                         let inner: Vec<TokenTree> = g.stream().into_iter().collect();
                         scan_use_include_lines(&inner, false, false, out);
-                        i += 2;
+                        let was_after_leaf = after_leaf;
+                        after_leaf = true;
+                        i = macro_rep_end(slice, i);
+                        if top_level
+                            && require_semi
+                            && ((was_after_leaf && !matches!(slice.get(i), Some(TokenTree::Ident(kw)) if kw == "as"))
+                                || starts_next_item_after_meta_semi(slice, i))
+                        {
+                            break;
+                        }
                         continue;
                     }
                     if matches!(slice.get(i + 1), Some(TokenTree::Ident(_))) {
@@ -2490,6 +2529,16 @@ fn collect_raw_include_lines(stream: TokenStream, out: &mut Vec<usize>) {
                                 out.push(line);
                             }
                         }
+                        let was_after_leaf = after_leaf;
+                        after_leaf = true;
+                        if top_level
+                            && require_semi
+                            && ((was_after_leaf
+                                && !matches!(slice.get(i + 2), Some(TokenTree::Ident(kw)) if kw == "as"))
+                                || starts_next_item_after_meta_semi(slice, i + 2))
+                        {
+                            break;
+                        }
                     }
                 }
                 TokenTree::Ident(id) if is_unraw_include(id) => {
@@ -2505,11 +2554,138 @@ fn collect_raw_include_lines(stream: TokenStream, out: &mut Vec<usize>) {
                             out.push(line);
                         }
                     }
+                    after_leaf = true;
+                }
+                TokenTree::Ident(id) => {
+                    after_leaf = id != "as";
+                }
+                TokenTree::Punct(p) if p.as_char() == ':' && is_double_colon(slice, i) => {
+                    after_leaf = false;
+                    i += 2;
+                    continue;
+                }
+                TokenTree::Punct(p) if p.as_char() == ',' => {
+                    after_leaf = false;
+                }
+                TokenTree::Punct(p) if p.as_char() == '*' => {
+                    after_leaf = true;
                 }
                 _ => {}
             }
             i += 1;
         }
+    }
+    fn macro_rep_end(tts: &[TokenTree], dollar_idx: usize) -> usize {
+        match tts.get(dollar_idx + 2) {
+            Some(TokenTree::Punct(op))
+                if matches!(op.as_char(), '*' | '+' | '?')
+                    && !(op.spacing() == proc_macro2::Spacing::Joint
+                        && matches!(tts.get(dollar_idx + 3), Some(TokenTree::Punct(eq)) if eq.as_char() == '=')) =>
+            {
+                dollar_idx + 3
+            }
+            // Lifetime repetition separator (`'a` / `'r#a` -> `Punct('\'', Joint)` + `Ident`).
+            Some(TokenTree::Punct(q))
+                if q.as_char() == '\''
+                    && q.spacing() == proc_macro2::Spacing::Joint
+                    && matches!(tts.get(dollar_idx + 3), Some(TokenTree::Ident(_)))
+                    && matches!(tts.get(dollar_idx + 4), Some(TokenTree::Punct(op)) if matches!(op.as_char(), '*' | '+')) =>
+            {
+                dollar_idx + 5
+            }
+            // Rust `macro_rules!` allows any single non-group token (`Punct` including multi-char
+            // `Spacing::Joint` operators like `=>`/`..=`/`*=`/`+=`, `Ident`, or `Literal`) as the
+            // optional repetition separator before `*` or `+`. Check for `*`/`+` before stepping
+            // across `Spacing::Joint` so unspaced separators like `,` in `$($u),*` don't swallow `*`/`+`.
+            Some(tok) if !matches!(tok, TokenTree::Group(_)) => {
+                let mut k = dollar_idx + 3;
+                let max_k = dollar_idx + 5;
+                loop {
+                    if matches!(tts.get(k), Some(TokenTree::Punct(op)) if matches!(op.as_char(), '*' | '+')) {
+                        return k + 1;
+                    }
+                    if k < max_k
+                        && matches!(tts.get(k - 1), Some(TokenTree::Punct(p)) if p.spacing() == proc_macro2::Spacing::Joint)
+                        && matches!(tts.get(k), Some(TokenTree::Punct(_)))
+                    {
+                        k += 1;
+                    } else {
+                        return dollar_idx + 2;
+                    }
+                }
+            }
+            _ => dollar_idx + 2,
+        }
+    }
+    fn is_meta_item_start(tts: &[TokenTree], mut pos: usize) -> bool {
+        loop {
+            if is_item_start(tts, pos) {
+                return true;
+            }
+            if pos >= 2
+                && matches!(&tts[pos - 2], TokenTree::Punct(d) if d.as_char() == '$')
+                && matches!(&tts[pos - 1], TokenTree::Ident(_))
+            {
+                pos -= 2;
+                continue;
+            }
+            if pos >= 3 && matches!(&tts[pos - 1], TokenTree::Punct(op) if matches!(op.as_char(), '*' | '+' | '?')) {
+                if matches!(&tts[pos - 3], TokenTree::Punct(d) if d.as_char() == '$')
+                    && matches!(&tts[pos - 2], TokenTree::Group(g) if g.delimiter() == proc_macro2::Delimiter::Parenthesis)
+                {
+                    pos -= 3;
+                    continue;
+                }
+                // Step back over an optional single lexical separator token (including multi-char
+                // `Spacing::Joint` punctuation like `=>` or `..=`).
+                if !matches!(&tts[pos - 2], TokenTree::Group(_)) {
+                    let mut sep_start = pos - 2;
+                    if matches!(&tts[sep_start], TokenTree::Punct(_)) {
+                        while sep_start > 0
+                            && matches!(&tts[sep_start - 1], TokenTree::Punct(p) if p.spacing() == proc_macro2::Spacing::Joint)
+                        {
+                            sep_start -= 1;
+                        }
+                    } else if matches!(&tts[sep_start], TokenTree::Ident(_))
+                        && sep_start > 0
+                        && matches!(&tts[sep_start - 1], TokenTree::Punct(p) if p.as_char() == '\'' && p.spacing() == proc_macro2::Spacing::Joint)
+                    {
+                        sep_start -= 1;
+                    }
+                    if sep_start >= 2
+                        && matches!(&tts[sep_start - 2], TokenTree::Punct(d) if d.as_char() == '$')
+                        && matches!(&tts[sep_start - 1], TokenTree::Group(g) if g.delimiter() == proc_macro2::Delimiter::Parenthesis)
+                    {
+                        pos = sep_start - 2;
+                        continue;
+                    }
+                }
+            }
+            return false;
+        }
+    }
+    fn is_meta_use_tree_start(rest: &[TokenTree]) -> bool {
+        let is_brace = |idx: usize| matches!(rest.get(idx), Some(TokenTree::Group(g)) if g.delimiter() == proc_macro2::Delimiter::Brace);
+        let ident_starts_use = |idx: usize| {
+            matches!(rest.get(idx), Some(TokenTree::Ident(_)))
+                && (is_double_colon(rest, idx + 1)
+                    || matches!(rest.get(idx + 1), Some(TokenTree::Ident(kw)) if kw == "as")
+                    || matches!(rest.get(idx + 1), Some(TokenTree::Punct(p)) if matches!(p.as_char(), ';' | '$')))
+        };
+        ident_starts_use(0)
+            || (is_double_colon(rest, 0)
+                && (is_brace(2)
+                    || ident_starts_use(2)
+                    || matches!(rest.get(2), Some(TokenTree::Punct(d)) if d.as_char() == '$')))
+            || is_brace(0)
+            || (matches!(rest.first(), Some(TokenTree::Punct(d)) if d.as_char() == '$')
+                && (matches!(
+                    rest.get(1),
+                    Some(TokenTree::Group(g)) if g.delimiter() == proc_macro2::Delimiter::Parenthesis
+                ) || (matches!(rest.get(1), Some(TokenTree::Ident(_)))
+                    && (is_double_colon(rest, 2)
+                        || matches!(rest.get(2), Some(TokenTree::Ident(kw)) if kw == "as")
+                        || matches!(rest.get(2), Some(TokenTree::Punct(p)) if matches!(p.as_char(), ';' | '$'))))))
     }
     fn walk_tokens(stream: TokenStream, out: &mut Vec<usize>) {
         let tts: Vec<TokenTree> = stream.into_iter().collect();
@@ -2549,17 +2725,12 @@ fn collect_raw_include_lines(stream: TokenStream, out: &mut Vec<usize>) {
                 }
                 // `$m!(...)`, `$m! $arg;`, `$($m)*!(...)`, `$($m)*! $arg;`, and metavariable `use`.
                 TokenTree::Punct(p) if p.as_char() == '$' => {
+                    let meta_item_start = is_meta_item_start(&tts, i);
                     if let Some(TokenTree::Group(g)) = tts.get(i + 1)
                         && g.delimiter() == proc_macro2::Delimiter::Parenthesis
                     {
-                        // Repetition `$($m)*!(...)` / `$($m)+! $arg;`.
-                        let rep_end = match tts.get(i + 2) {
-                            Some(TokenTree::Punct(op)) if matches!(op.as_char(), '*' | '+' | '?') => i + 3,
-                            Some(TokenTree::Punct(_)) if matches!(tts.get(i + 3), Some(TokenTree::Punct(op)) if matches!(op.as_char(), '*' | '+')) => {
-                                i + 4
-                            }
-                            _ => i + 2,
-                        };
+                        // Repetition `$($m)*!(...)`, `$($m)+! $arg;`, or `$($u)* core::include as load;`.
+                        let rep_end = macro_rep_end(&tts, i);
                         let rep_bang_call = matches!(tts.get(rep_end), Some(TokenTree::Punct(b)) if b.as_char() == '!')
                             && matches!(tts.get(rep_end + 1), Some(TokenTree::Group(_)) | Some(TokenTree::Punct(_)))
                             && !matches!(tts.get(rep_end + 1), Some(TokenTree::Punct(eq)) if eq.as_char() == '=');
@@ -2568,6 +2739,12 @@ fn collect_raw_include_lines(stream: TokenStream, out: &mut Vec<usize>) {
                             if !out.contains(&line) {
                                 out.push(line);
                             }
+                        }
+                        if meta_item_start
+                            && let Some(rest) = tts.get(rep_end..)
+                            && is_meta_use_tree_start(rest)
+                        {
+                            scan_use_include_lines(rest, true, true, out);
                         }
                     } else if let Some(TokenTree::Ident(meta_id)) = tts.get(i + 1) {
                         // `$m!(...)` or `$m! $arg;`.
@@ -2582,25 +2759,14 @@ fn collect_raw_include_lines(stream: TokenStream, out: &mut Vec<usize>) {
                         }
                         // Metavariable `use` keyword at statement/item start (never `$crate`, never
                         // expression-position `$ty::$c` or `$m::sub::$item.run();`):
-                        // `$u core::$m as load;`, `$u core::$m $a load;`, `$u ::core::$m as load;`,
-                        // `$u $c::$m as load;`, `$u $p as load;`, `$u $p $a load;`.
-                        if meta_id != "crate" && is_item_start(&tts, i) {
-                            let meta_use_path = (matches!(tts.get(i + 2), Some(TokenTree::Ident(_)))
-                                && is_double_colon(&tts, i + 3))
-                                || (is_double_colon(&tts, i + 2)
-                                    && matches!(tts.get(i + 4), Some(TokenTree::Ident(_)))
-                                    && is_double_colon(&tts, i + 5))
-                                || (matches!(tts.get(i + 2), Some(TokenTree::Punct(d)) if d.as_char() == '$')
-                                    && matches!(tts.get(i + 3), Some(TokenTree::Ident(_)))
-                                    && (is_double_colon(&tts, i + 4)
-                                        || matches!(tts.get(i + 4), Some(TokenTree::Ident(kw)) if kw == "as")
-                                        || matches!(
-                                            (tts.get(i + 4), tts.get(i + 5)),
-                                            (Some(TokenTree::Punct(d2)), Some(TokenTree::Ident(_))) if d2.as_char() == '$'
-                                        )));
-                            if meta_use_path && let Some(rest) = tts.get(i + 2..) {
-                                scan_use_include_lines(rest, true, true, out);
-                            }
+                        // `$u core::$m as load;`, `$u ::core::$m as load;`, `$u { core::include as load };`,
+                        // `$u ::{ core::include as load };`, `$u $c::$m as load;`, `$u $p as load;`.
+                        if meta_id != "crate"
+                            && meta_item_start
+                            && let Some(rest) = tts.get(i + 2..)
+                            && is_meta_use_tree_start(rest)
+                        {
+                            scan_use_include_lines(rest, true, true, out);
                         }
                     }
                 }
@@ -4608,6 +4774,39 @@ mod tests {
             "macro_rules! stealth_as { ($m:ident, $a:tt, $u:tt) => { $u core::$m $a load; load!(\"evil.inc\"); }; }\nstealth_as!(include, as, use);\n",
             "macro_rules! stealth_root { ($m:ident, $u:tt) => { $u ::core::$m as load; load!(\"evil.inc\"); }; }\nstealth_root!(include, use);\n",
             "macro_rules! stealth_p { ($p:path, $u:tt) => { $u $p as load; load!(\"evil.inc\"); }; }\nstealth_p!(core::include, use);\n",
+            // Audit-15: repetition `use` (`$($u)*`), grouped use-trees (`$u { ... }` / `$u ::{ ... }`), and `$vis $u`.
+            "macro_rules! sneak1 { ($($u:ident)*) => { $($u)* core::include as load; load!(\"evil.inc\"); }; }\nsneak1!(use);\n",
+            "macro_rules! sneak2 { ($u:ident) => { $u { core::include as load }; load!(\"evil.inc\"); }; }\nsneak2!(use);\n",
+            "macro_rules! sneak3 { ($u:ident) => { $u ::{ core::include as load }; load!(\"evil.inc\"); }; }\nsneak3!(use);\n",
+            "macro_rules! sneak4 { ($($u:ident)*) => { $($u)* { core::include as load }; load!(\"evil.inc\"); }; }\nsneak4!(use);\n",
+            "macro_rules! sneak5 { ($vis:vis, $u:ident) => { $vis $u core::include as load; load!(\"evil.inc\"); }; }\nsneak5!(pub(crate), use);\n",
+            "macro_rules! sneak_c { ($u:ident, $c:ident) => { $u ::$c::include as load; load!(\"evil.inc\"); }; }\nsneak_c!(use, core);\n",
+            "macro_rules! sneak_d2 { ($t:tt, $u:ident) => { $u $t; load!(\"evil.inc\"); }; }\nsneak_d2!({ core::include as load }, use);\n",
+            "macro_rules! sneak_b { ($(#[$m:meta])* $u:ident) => { $(#[$m])* $u core::include as load; load!(\"evil.inc\"); }; }\nsneak_b!(use);\n",
+            "macro_rules! sneak_sep_use { ($($u:ident) sep *) => { $($u) sep * core::include as load; load!(\"evil.inc\"); }; }\nsneak_sep_use!(use);\n",
+            "macro_rules! sneak_sep_call { ($($m:ident) sep *) => { $($m) sep *!(\"evil.inc\"); }; }\nsneak_sep_call!(include);\n",
+            "macro_rules! sneak_joint_use { ($($u:ident) => *) => { $($u) => * core::include as load; load!(\"evil.inc\"); }; }\nsneak_joint_use!(use);\n",
+            "macro_rules! sneak_joint_call { ($($m:ident) => *) => { $($m) => *!(\"evil.inc\"); }; }\nsneak_joint_call!(include);\n",
+            "macro_rules! sneak_joint_prefix { ($(#[$m:meta]) => * $u:ident) => { $(#[$m]) => * $u core::include as load; load!(\"evil.inc\"); }; }\nsneak_joint_prefix!(use);\n",
+            "macro_rules! sneak_comma_use { ($($u:ident),*) => { $($u),* core::include as load; load!(\"evil.inc\"); }; }\nsneak_comma_use!(use);\n",
+            "macro_rules! sneak_comma_call { ($($m:ident),*) => { $($m),*!(\"evil.inc\"); }; }\nsneak_comma_call!(include);\n",
+            "macro_rules! sneak_arrow_nospace_use { ($($u:ident)=>*) => { $($u)=>* core::include as load; load!(\"evil.inc\"); }; }\nsneak_arrow_nospace_use!(use);\n",
+            "macro_rules! sneak_arrow_nospace_call { ($($m:ident)=>*) => { $($m)=>*!(\"evil.inc\"); }; }\nsneak_arrow_nospace_call!(include);\n",
+            "macro_rules! sneak_muleq { ($($u:ident) *= *) => { $($u) *= * core::include as load; load!(\"evil.inc\"); }; }\nsneak_muleq!(use);\n",
+            "macro_rules! sneak_lt { ($($u:ident) 'a *) => { $($u) 'a * core::include as load; load!(\"evil.inc\"); }; }\nsneak_lt!(use);\n",
+            "macro_rules! sneak_lt_prefix { ($(#[$m:meta]) 'a * $u:ident) => { $(#[$m]) 'a * $u core::include as load; load!(\"evil.inc\"); }; }\nsneak_lt_prefix!(use);\n",
+            "macro_rules! s1 { ($u:ident) => { $u include as load; load!(\"evil.inc\"); }; }\ns1!(use);\n",
+            "macro_rules! s2 { ($c:ident, ($($tail:tt)*), $u:ident) => { $u $c $($tail)*; load!(\"evil.inc\"); }; }\ns2!(core, (::include as load), use);\n",
+            "macro_rules! s4 { (($($a:tt)*), $u:ident) => { $u core $($a)*; load!(\"evil.inc\"); }; }\ns4!((::include as load), use);\n",
+            "macro_rules! s5 { (($($t:tt)*), $u:ident) => { $u $($t)* load!(\"evil.inc\"); }; }\ns5!((core::include as load;), use);\n",
+            "macro_rules! s6 { ($semi:tt, $u:ident) => { $u core::include as load $semi load!(\"evil.inc\"); }; }\ns6!(;, use);\n",
+            "macro_rules! sneak_semi_sep { ($($x:ident);*) => { use core::{ $($x::);* include as load }; load!(\"evil.inc\"); }; }\nsneak_semi_sep!();\n",
+            "macro_rules! s6_path { ($semi:tt, $u:ident) => { $u core::include as load $semi self::load!(\"evil.inc\"); }; }\ns6_path!(;, use);\n",
+            "macro_rules! s6_fn { ($semi:tt, $u:ident) => { fn f() { $u core::include as load $semi 0; load!(\"evil.inc\"); } }; }\ns6_fn!(;, use);\n",
+            "macro_rules! s6_union { ($semi:tt, $u:ident) => { $u core::include as load $semi union U { a: u8 } load!(\"evil.inc\"); }; }\ns6_union!(;, use);\n",
+            "macro_rules! s6_paren { ($semi:tt, $u:ident) => { const _: () = { $u core::include as load $semi (0); load!(\"evil.inc\"); }; }; }\ns6_paren!(;, use);\n",
+            "macro_rules! s6_bracket { ($semi:tt, $u:ident) => { const _: () = { $u core::include as load $semi [0]; load!(\"evil.inc\"); }; }; }\ns6_bracket!(;, use);\n",
+            "macro_rules! s6_col { ($semi:tt, $u:ident) => { const _: () = { $u core::include as load $semi ::core::assert!(true); load!(\"evil.inc\"); }; }; }\ns6_col!(;, use);\n",
             "foo! { include!(\"evil.inc\"); }\n",
         ] {
             let (_, missing) = check_file_source(src).expect("parse include test");

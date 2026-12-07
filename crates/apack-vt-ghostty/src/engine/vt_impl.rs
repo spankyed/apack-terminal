@@ -721,7 +721,13 @@ impl GhosttyEngine {
         }
 
         let mut formatter: sys::Formatter = std::ptr::null_mut();
-        if case_sensitive && !raw_matches.is_empty() {
+        // `ghostty_search` uses `std.ascii.findIgnoreCase` over `Plain`/`unwrap=true`/`trim=true`
+        // page text, so it is already byte-exact for every non-ASCII-letter byte. Only invoke the
+        // verification formatter (with the same `UNWRAP = true`, default `TRIM = true` options)
+        // when the needle contains an ASCII letter, and compare against `needle` trimmed of
+        // trailing `' '` / `'\n'` (which `PageFormatter` strips at selection end, including empty
+        // `\t`/CUF cells, and which contain no ASCII letters).
+        if case_sensitive && !raw_matches.is_empty() && needle.bytes().any(|b| b.is_ascii_alphabetic()) {
             // SAFETY: creating a single reused formatter for exact-case filtering; fail-closed on error.
             let _ = unsafe { sys::ghostty_formatter_terminal_new(std::ptr::null(), &raw mut formatter, self.handle) };
             if formatter.is_null() {

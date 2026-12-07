@@ -540,10 +540,18 @@ fn check_command(record: &CommandRecord) {
 
 /// `[op][len][payload; len]...` applied to one tracker.
 fn fuzz_marks_ops(mode: MarksMode, key: MarksKey, mut ops: &[u8]) {
+    // Allow slightly more than `MAX_COMMANDS` (256) steps so ring eviction is reachable
+    // while bounding worst-case work on 64 KiB fuzz-smoke inputs.
+    const MAX_OPS: usize = apack_proto::MAX_COMMANDS + 32;
     let mut tracker = MarksTracker::new(mode);
     let mut effects = Vec::new();
     let mut now = 1_700_000_000_000u64;
+    let mut steps = 0usize;
     while let [op, len, tail @ ..] = ops {
+        if steps >= MAX_OPS {
+            break;
+        }
+        steps += 1;
         let (payload, next) = tail.split_at(usize::from(*len).min(tail.len()));
         ops = next;
         let text = String::from_utf8_lossy(payload);
@@ -590,8 +598,8 @@ fn fuzz_marks_ops(mode: MarksMode, key: MarksKey, mut ops: &[u8]) {
                 MarkEffect::PromptArrived | MarkEffect::CwdChanged(_) => {}
             }
         }
-        check_commands(&tracker.commands());
     }
+    check_commands(&tracker.commands());
 }
 
 /// A keyframe's marks state and command ring, decoded as a recording holds them, restored into a

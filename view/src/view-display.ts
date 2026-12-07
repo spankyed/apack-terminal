@@ -246,8 +246,12 @@ export function createViewElements(
  * Copies selected text. Resolves synchronously in 0 ms when all selected rows are cached in
  * `RowStore`, falling back to async broker RPC + Promise `ClipboardItem` only for uncached lines.
  */
-export async function copySelection(selection: Selection, onCopy?: (text: string) => void): Promise<boolean> {
-  if (!selection.span) return false
+export async function copySelection(
+  selection: Selection,
+  onCopy?: (text: string) => void,
+  isDisposed: () => boolean = () => false,
+): Promise<boolean> {
+  if (isDisposed() || !selection.span) return false
   const sync = selection.syncText()
   if (sync !== null) {
     if (sync === '') return false
@@ -268,8 +272,9 @@ export async function copySelection(selection: Selection, onCopy?: (text: string
   const text = selection.text()
   if (onCopy) {
     const copied = await text.catch(() => '')
-    if (copied !== '') onCopy(copied)
-    return copied !== ''
+    if (isDisposed() || copied === '') return false
+    onCopy(copied)
+    return true
   }
   text.catch(() => {})
   const clipboard = navigator.clipboard
@@ -277,15 +282,15 @@ export async function copySelection(selection: Selection, onCopy?: (text: string
   try {
     if (typeof ClipboardItem === 'function' && typeof clipboard.write === 'function') {
       const plain = text.then((copied) => {
-        if (copied === '') throw new Error('nothing is selected')
+        if (isDisposed() || copied === '') throw new Error('nothing is selected')
         return new Blob([copied], { type: 'text/plain' })
       })
       plain.catch(() => {})
       await clipboard.write([new ClipboardItem({ 'text/plain': plain })])
-      return true
+      return !isDisposed()
     }
     const copied = await text
-    if (copied === '') return false
+    if (isDisposed() || copied === '') return false
     await clipboard.writeText(copied)
     return true
   } catch {

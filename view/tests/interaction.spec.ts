@@ -768,4 +768,102 @@ describe('hovering a detected link', () => {
     const keysAtFoldHeader = (painted().images ?? []).map((i) => i.key)
     expect(keysAtFoldHeader).not.toContain('imgB')
   })
+
+  it('Audit-15: Shift+double/triple-click selects word/line in mouse-reporting mode, and Shift+single-click clears', async () => {
+    const { source, view, painted, point } = mountedView({ mac: true })
+    const mouse = { altScreen: false, mouse: true, reverseVideo: false, bracketedPaste: false }
+    source.send(frame({ seq: 1, modes: mouse, size: { cols: 40, rows: 4 }, rows: [row(0, 'alpha beta gamma')] }))
+    painted()
+
+    // Shift+click 1 (cell), 2 (word), 3 (line) within double-click window at col 7 ('beta').
+    point('pointerdown', 7, 0, { button: 0, shiftKey: true, at: 10 })
+    point('pointerup', 7, 0, { button: 0, shiftKey: true, at: 12 })
+    expect(await view.selection.text()).toBe('')
+
+    point('pointerdown', 7, 0, { button: 0, shiftKey: true, at: 100 })
+    point('pointerup', 7, 0, { button: 0, shiftKey: true, at: 102 })
+    expect(await view.selection.text()).toBe('beta')
+
+    point('pointerdown', 7, 0, { button: 0, shiftKey: true, at: 200 })
+    point('pointerup', 7, 0, { button: 0, shiftKey: true, at: 202 })
+    expect(await view.selection.text()).toBe('alpha beta gamma')
+
+    // Subsequent Shift+single-click after the click window clears selection in mouse mode.
+    point('pointerdown', 0, 0, { button: 0, shiftKey: true, at: 1000 })
+    point('pointerup', 0, 0, { button: 0, shiftKey: true, at: 1002 })
+    expect(view.selection.span).toBeNull()
+  })
+
+  it('PR #149 review: normal-mode Shift+click extend does not pollute click count for follow-up clicks', async () => {
+    const { source, view, painted, point } = mountedView({ mac: true })
+    source.send(frame({ seq: 1, size: { cols: 40, rows: 4 }, rows: [row(0, 'alpha beta gamma')] }))
+    painted()
+
+    // Select 'alpha' (cols 0..4), then Shift+click col 7 twice rapidly (within 500ms) -> stays extended,
+    // never discards anchor to double-click 'beta'.
+    view.selection.begin({ line: 0, col: 0 }, 'word')
+    point('pointerdown', 7, 0, { button: 0, shiftKey: true, at: 1000 })
+    point('pointerup', 7, 0, { button: 0, shiftKey: true, at: 1002 })
+    expect(await view.selection.text()).toBe('alpha beta')
+
+    point('pointerdown', 7, 0, { button: 0, shiftKey: true, at: 1150 })
+    point('pointerup', 7, 0, { button: 0, shiftKey: true, at: 1152 })
+    expect(await view.selection.text()).toBe('alpha beta')
+
+    // Releasing Shift and plain-clicking col 7 within 500ms clears selection (does not double-click 'beta').
+    point('pointerdown', 7, 0, { button: 0, shiftKey: false, at: 1300 })
+    point('pointerup', 7, 0, { button: 0, shiftKey: false, at: 1302 })
+    expect(view.selection.span).toBeNull()
+  })
+
+  it('Audit-15: horizontal-only wheel events (deltaY === 0) preserve wheelOwed and do not preventDefault', () => {
+    const { source, view, painted } = mountedView({ mac: true })
+    const alt = { altScreen: true, mouse: false, reverseVideo: false, bracketedPaste: false }
+    source.send(frame({ seq: 1, modes: alt, size: { cols: 40, rows: 4 }, rows: [row(0, 'alt')] }))
+    painted()
+
+    // Cell height in test painter is 20px: deltaY=12 -> 0.6 lines (no notch yet).
+    const down1 = new WheelEvent('wheel', { deltaY: 12, deltaX: 0, deltaMode: 0, cancelable: true })
+    view.element.dispatchEvent(down1)
+    expect(down1.defaultPrevented).toBe(true)
+    expect(source.keys).toEqual([])
+
+    // Horizontal-only jitter (deltaY === 0) must not preventDefault or wipe wheelOwed.
+    const horiz = new WheelEvent('wheel', { deltaY: 0, deltaX: 8, deltaMode: 0, cancelable: true })
+    view.element.dispatchEvent(horiz)
+    expect(horiz.defaultPrevented).toBe(false)
+
+    // Second 0.6 lines completes >= 1.0 notch -> ArrowDown sent.
+    const down2 = new WheelEvent('wheel', { deltaY: 12, deltaX: 0, deltaMode: 0, cancelable: true })
+    view.element.dispatchEvent(down2)
+    expect(source.keys.map((k) => k.code)).toEqual(['ArrowDown'])
+  })
+
+  it('Audit-15: async copy() aborts without invoking onCopy after TerminalView.dispose()', async () => {
+    const copied: string[] = []
+    const { source, view, painted } = mountedView({ mac: true, onCopy: (t) => copied.push(t) })
+    let resolveRpc!: (text: string) => void
+    source.textOf = () =>
+      new Promise<string>((resolve) => {
+        resolveRpc = resolve
+      })
+    source.send(frame({
+      seq: 1,
+      size: { cols: 40, rows: 4 },
+      firstActiveLine: 10,
+      scrollbackLines: 10,
+      rows: [row(10, 'live')],
+      fullSync: true,
+    }))
+    painted()
+    // Select across uncached scrollback line 0..10 so syncText() returns null and copy() awaits source.textOf().
+    view.selection.begin({ line: 0, col: 0 }, 'cell')
+    view.selection.extendTo({ line: 10, col: 4 })
+
+    const pending = view.copy()
+    view.dispose()
+    resolveRpc('uncached scrollback text')
+    expect(await pending).toBe(false)
+    expect(copied).toEqual([])
+  })
 })

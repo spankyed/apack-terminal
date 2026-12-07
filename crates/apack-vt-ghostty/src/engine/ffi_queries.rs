@@ -343,6 +343,17 @@ pub(super) fn copy_kitty_pixels(img: sys::KittyGraphicsImage) -> Option<(u32, u3
     Some((width, height, channels, slice.to_vec()))
 }
 
+fn trim_trailing_space_nl(mut s: &[u8]) -> &[u8] {
+    while let Some((&last, rest)) = s.split_last() {
+        if last == b' ' || last == b'\n' {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    s
+}
+
 pub(super) fn selection_matches_exact(formatter: sys::Formatter, sel: &sys::Selection, needle: &[u8]) -> bool {
     let mut ptr: *mut u8 = std::ptr::null_mut();
     let mut len: usize = 0;
@@ -355,10 +366,11 @@ pub(super) fn selection_matches_exact(formatter: sys::Formatter, sel: &sys::Sele
         }
         r
     };
+    let expected = trim_trailing_space_nl(needle);
     let matched = match NonNull::new(ptr).filter(|_| res == sys::Result::SUCCESS) {
-        None => needle.is_empty(),
+        None => expected.is_empty(),
         // SAFETY: `ptr` is non-null and initialized for `len` bytes.
-        Some(nn) => unsafe { std::slice::from_raw_parts(nn.as_ptr(), len) == needle },
+        Some(nn) => unsafe { trim_trailing_space_nl(std::slice::from_raw_parts(nn.as_ptr(), len)) == expected },
     };
     // SAFETY: `ghostty_free` accepts null pointers.
     unsafe { sys::ghostty_free(std::ptr::null(), ptr, len) };
