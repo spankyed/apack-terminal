@@ -242,6 +242,14 @@ pub struct VisualKeyframe {
     pub commands: Vec<CommandRecord>,
 }
 
+fn truncate_utf8_to_max(s: &mut String, max_bytes: usize) -> bool {
+    if s.len() <= max_bytes {
+        return false;
+    }
+    s.truncate(s.floor_char_boundary(max_bytes));
+    true
+}
+
 impl VisualKeyframe {
     fn validate_bounds(&self) -> Result<(), WalError> {
         let Self {
@@ -264,11 +272,25 @@ impl VisualKeyframe {
         check_payload_limit(palette.palette.len(), MAX_PALETTE_OVERRIDES, "visual palette overrides")?;
         check_payload_limit(primary_rows.len(), MAX_VISUAL_PRIMARY_ROWS, "visual primary_rows")?;
         check_payload_limit(alt_rows.len(), MAX_VISUAL_ALT_ROWS, "visual alt_rows")?;
+        let mut total_links = 0usize;
+        for row in primary_rows.iter().chain(alt_rows.iter()) {
+            row.validate()?;
+            total_links = total_links.saturating_add(row.links.len());
+            check_payload_limit(total_links, apack_proto::MAX_TOTAL_PACKED_LINKS, "total packed links")?;
+        }
         check_payload_limit(images.len(), MAX_VISUAL_IMAGES, "visual images")?;
         if let Some(cwd) = last_cwd {
             check_payload_limit(cwd.len(), apack_proto::MAX_STRING_BYTES, "visual last_cwd")?;
         }
         check_payload_limit(commands.len(), MAX_COMMANDS, "visual commands")?;
+        for cmd in commands {
+            if let Some(text) = &cmd.command {
+                check_payload_limit(text.len(), apack_proto::MAX_STRING_BYTES, "visual command text")?;
+            }
+            if let Some(cwd) = &cmd.cwd {
+                check_payload_limit(cwd.len(), apack_proto::MAX_STRING_BYTES, "visual command cwd")?;
+            }
+        }
         Ok(())
     }
 
@@ -278,7 +300,7 @@ impl VisualKeyframe {
         let Self {
             size: _,
             cell_px: _,
-            active_alt_screen: _,
+            active_alt_screen,
             cursor: _,
             modes: _,
             palette,
@@ -296,18 +318,37 @@ impl VisualKeyframe {
         degraded |= clamp_front(&mut palette.palette, MAX_PALETTE_OVERRIDES);
         degraded |= clamp_front(primary_rows, MAX_VISUAL_PRIMARY_ROWS);
         degraded |= clamp_front(alt_rows, MAX_VISUAL_ALT_ROWS);
-        degraded |= clamp_front(images, MAX_VISUAL_IMAGES);
-        if let Some(cwd) = last_cwd
-            && cwd.len() > apack_proto::MAX_STRING_BYTES
-        {
-            let mut cut = apack_proto::MAX_STRING_BYTES;
-            while !cwd.is_char_boundary(cut) {
-                cut -= 1;
+        for row in primary_rows.iter_mut().chain(alt_rows.iter_mut()) {
+            degraded |= row.sanitize_structural();
+        }
+        // Enforce aggregate `MAX_TOTAL_PACKED_LINKS` by stripping links from inactive/oldest rows first.
+        let mut remaining_links = apack_proto::MAX_TOTAL_PACKED_LINKS;
+        let (active_first, inactive_second) =
+            if *active_alt_screen { (alt_rows, primary_rows) } else { (primary_rows, alt_rows) };
+        for row in active_first.iter_mut().rev().chain(inactive_second.iter_mut().rev()) {
+            if row.links.len() <= remaining_links {
+                remaining_links -= row.links.len();
+            } else {
+                row.links.clear();
+                for run in &mut row.runs {
+                    run.link_idx = 0;
+                }
+                degraded = true;
             }
-            cwd.truncate(cut);
-            degraded = true;
+        }
+        degraded |= clamp_front(images, MAX_VISUAL_IMAGES);
+        if let Some(cwd) = last_cwd {
+            degraded |= truncate_utf8_to_max(cwd, apack_proto::MAX_STRING_BYTES);
         }
         degraded |= clamp_front(commands, MAX_COMMANDS);
+        for cmd in commands.iter_mut() {
+            if let Some(text) = &mut cmd.command {
+                degraded |= truncate_utf8_to_max(text, apack_proto::MAX_STRING_BYTES);
+            }
+            if let Some(cwd) = &mut cmd.cwd {
+                degraded |= truncate_utf8_to_max(cwd, apack_proto::MAX_STRING_BYTES);
+            }
+        }
         degraded
     }
 
@@ -334,7 +375,8 @@ impl VisualKeyframe {
             total = total
                 .saturating_add(row.text.len())
                 .saturating_add(row.runs.len().saturating_mul(16))
-                .saturating_add(row.links.iter().map(|u| u.len().saturating_add(4)).sum::<usize>())
+                .saturating_add(row.styles.len().saturating_mul(16))
+                .saturating_add(row.links.iter().map(|u| u.len().saturating_add(24)).sum::<usize>())
                 .saturating_add(row.pieces.len().saturating_mul(48))
                 .saturating_add(32);
         }
@@ -376,8 +418,10 @@ impl VisualKeyframe {
         let cursor = CursorState::decode(r)?;
         let modes = ViewModes::decode(r)?;
         let palette = PaletteOverrides::decode(r)?;
-        let primary_rows = r.vec_bounded(MAX_VISUAL_PRIMARY_ROWS, "visual primary_rows", PackedRow::decode)?;
-        let alt_rows = r.vec_bounded(MAX_VISUAL_ALT_ROWS, "visual alt_rows", PackedRow::decode)?;
+        let mut remaining_links = apack_proto::MAX_TOTAL_PACKED_LINKS;
+        let primary_rows =
+            PackedRow::decode_vec_bounded(r, MAX_VISUAL_PRIMARY_ROWS, "visual primary_rows", &mut remaining_links)?;
+        let alt_rows = PackedRow::decode_vec_bounded(r, MAX_VISUAL_ALT_ROWS, "visual alt_rows", &mut remaining_links)?;
         let images = r.vec_bounded(MAX_VISUAL_IMAGES, "visual images", ImagePlacement::decode)?;
         let marks_key = r.opt(MarksKey::decode)?;
         let marks_last_seq = r.var_u64()?;
@@ -559,17 +603,22 @@ impl KeyframeV2 {
             self.engine = None;
             fits = self.fits_limits(max_uncompressed, max_compressed);
         }
-        // 4. Trim oldest viewport rows if hostile dense rows alone exceed limits.
-        while !fits && !self.visual.primary_rows.is_empty() {
-            let drop_n = self.visual.primary_rows.len().div_ceil(2);
-            self.visual.primary_rows.drain(..drop_n);
-            fits = self.fits_limits(max_uncompressed, max_compressed);
-        }
-        while !fits && !self.visual.alt_rows.is_empty() {
-            let drop_n = self.visual.alt_rows.len().div_ceil(2);
-            self.visual.alt_rows.drain(..drop_n);
-            fits = self.fits_limits(max_uncompressed, max_compressed);
-        }
+        // 4. Trim inactive screen rows FIRST so the visible viewport is preserved as long as
+        //    possible, then trim oldest visible viewport rows only if they alone exceed limits.
+        let active_alt = self.visual.active_alt_screen;
+        let mut trim_rows = |alt: bool| {
+            while !fits {
+                let rows = if alt { &mut self.visual.alt_rows } else { &mut self.visual.primary_rows };
+                if rows.is_empty() {
+                    break;
+                }
+                let drop_n = rows.len().div_ceil(2);
+                rows.drain(..drop_n);
+                fits = self.fits_limits(max_uncompressed, max_compressed);
+            }
+        };
+        trim_rows(!active_alt);
+        trim_rows(active_alt);
         // 5. Trim oldest image placements / commands / `last_cwd` as a last resort.
         while !fits && !self.visual.images.is_empty() {
             let drop_n = self.visual.images.len().div_ceil(2);
@@ -671,6 +720,9 @@ pub(crate) fn check_payload_limit(len: usize, max: usize, what: &'static str) ->
 
 /// Encodes one framed record (`16B header + payload + 4B CRC32C`) into `out`.
 pub fn encode_framed_record(at_ms: u64, record: &WalRecord, out: &mut Vec<u8>) -> Result<(), WalError> {
+    if at_ms > MAX_WAL_TIMESTAMP_MS {
+        return Err(WalError::InvalidFormat("record timestamp past MAX_WAL_TIMESTAMP_MS"));
+    }
     let (kind, flags, payload): (u8, u8, Vec<u8>) = match record {
         WalRecord::Keyframe(kf) => {
             kf.validate_bounds()?;

@@ -4500,3 +4500,110 @@ fn audit10_vt_snapshot_kitty_caps_continuations_cmd_differentials_and_probe_quer
     // SAFETY: `raw_dec` was allocated by `ghostty_snapshot_decoder_new_buf` above and is freed once here.
     unsafe { ghostty_vt_rs_sys::ghostty_snapshot_decoder_free(raw_dec) };
 }
+
+#[test]
+fn audit12_png_exif_cap_image_store_encoding_and_snapshot_anim_frames() {
+    use crate::image_store::{ImageStore, decode_png_rgba, encode_png_rgba};
+
+    fn ieee_crc32(chunks: &[&[u8]]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for chunk in chunks {
+            for &b in *chunk {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+        }
+        !crc
+    }
+
+    let make_vt = |store: Arc<Mutex<ImageStore>>| {
+        let mut cfg = GhosttyConfig::new(GridSize::new(20, 4).unwrap());
+        cfg.scrollback_lines = 100;
+        cfg.image_store = Some(store);
+        GhosttyEngine::new(cfg).unwrap()
+    };
+
+    // 1. Standard 40 KiB `eXIf` metadata chunk on a 64x1 PNG succeeds (no false rejection under
+    //    `png 0.18` buffer-doubling + scanline reservation), while a hostile 300 KiB `eXIf` chunk
+    //    is rejected before global-heap amplification.
+    let splice_exif = |png_bytes: &[u8], payload_len: usize| {
+        let mut out = Vec::with_capacity(png_bytes.len() + payload_len + 12);
+        out.extend_from_slice(&png_bytes[..33]);
+        let payload = vec![0u8; payload_len];
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(b"eXIf");
+        out.extend_from_slice(&payload);
+        out.extend_from_slice(&ieee_crc32(&[b"eXIf", &payload]).to_be_bytes());
+        out.extend_from_slice(&png_bytes[33..]);
+        out
+    };
+    let valid_png = encode_png_rgba(1, 1, &[1, 2, 3, 255]).expect("encode 1x1 png");
+    assert!(decode_png_rgba(&valid_png).is_some());
+    let wide_png = encode_png_rgba(64, 1, &vec![255u8; 64 * 4]).expect("encode 64x1 png");
+    let ok_exif_png = splice_exif(&wide_png, 40 * 1024);
+    assert!(decode_png_rgba(&ok_exif_png).is_some(), "standard 40 KiB eXIf on 64px PNG must decode cleanly");
+    let bad_exif_png = splice_exif(&valid_png, 300 * 1024);
+    assert!(decode_png_rgba(&bad_exif_png).is_none(), "oversized eXIf chunk must be rejected by tight png::Limits");
+
+    // 2. `ImageStore::insert_encoded` rejects encoding mismatch on identical content hash.
+    let mut store = ImageStore::new(1024 * 1024);
+    let h1 = store.insert_encoded(ImageEncoding::Png, valid_png.clone()).expect("insert png");
+    assert_eq!(store.insert_encoded(ImageEncoding::Png, valid_png.clone()), Some(h1));
+    assert_eq!(
+        store.insert_encoded(ImageEncoding::ZstdRgba, valid_png),
+        None,
+        "conflicting ImageEncoding for same hash must return None"
+    );
+
+    // 3. `sync_images_cache_capped` drops stale `cache.blobs` when re-insertion into ImageStore fails.
+    let tiny_store = Arc::new(Mutex::new(ImageStore::new(16)));
+    let mut vt_tiny = make_vt(tiny_store);
+    let mut ev = Vec::new();
+    let px = "AQID/w==";
+    vt_tiny.feed(format!("\x1b_Ga=T,f=32,s=1,v=1,i=1,q=2;{px}\x1b\\").as_bytes(), &mut ev);
+    assert!(vt_tiny.images().is_empty(), "image failing ImageStore cap must not remain in cache.blobs");
+
+    // 4. `restore_snapshot` counts Kitty animation frames (`frame >= 2`) per screen against `max_restored`
+    //    and folds them into `restored_kitty_floor` even when `KittyTrailer` is stripped.
+    let mut vt = make_vt(Arc::new(Mutex::new(ImageStore::new(1024 * 1024))));
+    vt.set_max_stored_images(100);
+    vt.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=1,q=2;{px}\x1b\\").as_bytes(), &mut ev);
+    for _ in 0..20 {
+        vt.feed(format!("\x1b_Ga=f,f=32,s=1,v=1,i=1,q=2;{px}\x1b\\").as_bytes(), &mut ev);
+    }
+    let snap = vt.export_snapshot(4 * 1024 * 1024).expect("export animated snapshot");
+    let (lib_only, _) = crate::engine::KittyTrailer::split(&snap);
+
+    // Exact-boundary snapshot: 1 base + 17 frames == 18 == max_restored(2) MUST succeed!
+    let mut vt_exact = make_vt(Arc::new(Mutex::new(ImageStore::new(1024 * 1024))));
+    vt_exact.set_max_stored_images(100);
+    vt_exact.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=1,q=2;{px}\x1b\\").as_bytes(), &mut ev);
+    for _ in 0..17 {
+        vt_exact.feed(format!("\x1b_Ga=f,f=32,s=1,v=1,i=1,q=2;{px}\x1b\\").as_bytes(), &mut ev);
+    }
+    let snap_exact = vt_exact.export_snapshot(4 * 1024 * 1024).expect("export exact-cap animated snapshot");
+    let (lib_exact, _) = crate::engine::KittyTrailer::split(&snap_exact);
+    let mut vt_at_cap = make_vt(Arc::new(Mutex::new(ImageStore::new(1024 * 1024))));
+    vt_at_cap.set_max_stored_images(2);
+    vt_at_cap.restore_snapshot(lib_exact).expect("1 base + 17 frames == max_restored(18) must succeed");
+    assert_eq!(vt_at_cap.stored_images_tracked(), 18);
+
+    // Restoring into an engine with `max_stored_images = 2` (`max_restored = 18`) must reject 1 base + 20 frames = 21!
+    let mut vt_small_cap = make_vt(Arc::new(Mutex::new(ImageStore::new(1024 * 1024))));
+    vt_small_cap.set_max_stored_images(2);
+    let err = vt_small_cap.restore_snapshot(lib_only).expect_err("21 base+frames must exceed max_restored=18");
+    assert_eq!(err.call, "restore_snapshot(kitty_image_frames)");
+
+    // Restoring into a higher-cap engine must preserve the full floor (1 base + 20 frames = 21) even without trailer.
+    let mut vt_ok = make_vt(Arc::new(Mutex::new(ImageStore::new(1024 * 1024))));
+    vt_ok.set_max_stored_images(100);
+    vt_ok.restore_snapshot(lib_only).expect("restore trailerless animated snapshot");
+    assert!(
+        vt_ok.stored_images_tracked() >= 21,
+        "trailerless snapshot must count base + animation frames, got {}",
+        vt_ok.stored_images_tracked()
+    );
+}

@@ -154,7 +154,10 @@ pub(crate) fn write_blob_hashed(
         if !meta.is_file() {
             return Err(WalError::InvalidFormat("blob target is not a regular file"));
         }
-        if meta.len() == bytes.len() as u64 {
+        if meta.len() == bytes.len() as u64
+            && let Ok(existing) = read_regular_file_bounded(&final_path, MAX_BLOB_FILE_BYTES, "image blob file size")
+            && verify_existing_blob_hash(&existing, hash)
+        {
             return Ok(hash);
         }
     }

@@ -24,9 +24,6 @@ use super::{ApcState, GhosttyEngine, NamedImageProbe};
 const REVERSE_VIDEO_MODE: u16 = 5;
 const BRACKETED_PASTE_MODE: u16 = 2004;
 
-/// A Kitty image as the cache keys it: `(image_id, image_generation)`.
-type ImageKey = (u32, u64);
-
 /// Silent `q=2` APC prefix prepended before a [`NamedImageProbe`] to abandon any in-flight `m=1`
 /// direct transfer so it cannot hijack the probe's `AA==` payload (shared with WAL recording so
 /// live VT and replay stay bit-for-bit identical).
@@ -439,27 +436,25 @@ impl GhosttyEngine {
             stored.into_iter().filter(|&(_, hash)| store.touch(hash)).map(|(k, _)| k).collect()
         };
 
-        // Copy and encode the pixels of images not stored OUTSIDE the global `ImageStore` lock so
-        // slow work never stalls other sessions/shards.
-        let mut encoded: Vec<(ImageKey, u32, u32, Vec<u8>)> = Vec::new();
+        // Copy and encode each non-resident image OUTSIDE the global `ImageStore` lock, inserting
+        // one at a time so we never buffer all encoded PNGs simultaneously on the global heap, and
+        // removing any stale `cache.blobs` entry when encoding or insertion fails.
         for &key in active.iter().filter(|k| !resident.contains(*k)) {
             // SAFETY: `graphics` is live for `&self`.
             let img = unsafe { sys::ghostty_kitty_graphics_image(graphics, key.0) };
-            if img.is_null() {
-                continue;
-            }
-            if let Some((w, h, ch, px)) = copy_kitty_pixels(img)
+            let inserted = if !img.is_null()
+                && let Some((w, h, ch, px)) = copy_kitty_pixels(img)
                 && let Some(png) = encode_png_pixels(w, h, ch, &px)
             {
-                encoded.push((key, w, h, png));
-            }
-        }
-        if !encoded.is_empty() {
-            let mut store = self.image_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (key, w, h, png) in encoded {
-                if let Some(hash) = store.insert_encoded(ImageEncoding::Png, png) {
-                    cache.blobs.insert(key, (hash, w, h));
-                }
+                let mut store = self.image_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                store.insert_encoded(ImageEncoding::Png, png).map(|hash| (hash, w, h))
+            } else {
+                None
+            };
+            if let Some(entry) = inserted {
+                cache.blobs.insert(key, entry);
+            } else {
+                cache.blobs.remove(&key);
             }
         }
     }

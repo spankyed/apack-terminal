@@ -251,3 +251,80 @@ test('quoteCmdArg safely escapes Windows trailing backslashes and %VAR% and reje
     assert.throws(() => quoteCmdArg(bad), /unsafe Windows cmd\.exe argument/);
   }
 });
+
+test('packAll rejects empty suffix, package.json collision, unsafe filenames, symlinks, and case duplicates', async (t) => {
+  const { assertPortablePackageFilename } = await import('../release/pack.mjs');
+  for (const unsafe of [
+    '.',
+    '..',
+    '.\\package.json',
+    '..\\evil.dll',
+    'a/b',
+    'foo:stream',
+    'foo*bar',
+    'a?b',
+    'a<b',
+    'a>b',
+    'a"b',
+    'a|b',
+    'CON.txt',
+    'foo. ',
+    'a\0b',
+  ]) {
+    assert.throws(() => assertPortablePackageFilename('assets', 'win32-x64__', unsafe), /unsafe filename/);
+  }
+  assert.throws(() => assertPortablePackageFilename('assets', 'win32-x64__', ''), /empty suffix/);
+  assert.throws(
+    () => assertPortablePackageFilename('assets', 'win32-x64__', 'PACKAGE.JSON'),
+    /collides with generated package\.json/,
+  );
+
+  const dir1 = assets(t);
+  fs.writeFileSync(path.join(dir1, `${PLATFORMS[0].platform}__`), 'empty-suffix');
+  assert.throws(
+    () => packAll({ commit: COMMIT, files: dir1, out: mktemp(t, 'apack-terminal-out-'), repo: REPO }),
+    /empty suffix/,
+  );
+
+  const dir2 = assets(t);
+  fs.writeFileSync(path.join(dir2, `${PLATFORMS[0].platform}__package.json`), '{}');
+  assert.throws(
+    () => packAll({ commit: COMMIT, files: dir2, out: mktemp(t, 'apack-terminal-out-'), repo: REPO }),
+    /collides with generated package\.json/,
+  );
+
+  // On POSIX, `.` / `..` / backslashes / symlinks / case-differing duplicates are legal on disk and must be refused.
+  if (process.platform !== 'win32') {
+    for (const unsafe of ['.', '..', '.\\package.json', '..\\evil.dll', 'foo:stream']) {
+      const dir = assets(t);
+      fs.writeFileSync(path.join(dir, `${PLATFORMS[0].platform}__${unsafe}`), 'x');
+      assert.throws(
+        () => packAll({ commit: COMMIT, files: dir, out: mktemp(t, 'apack-terminal-out-'), repo: REPO }),
+        /unsafe filename/,
+      );
+    }
+
+    const dirSym = assets(t);
+    const outside = mktemp(t, 'apack-terminal-symtarget-');
+    const symTarget = path.join(outside, 'host-secret');
+    fs.writeFileSync(symTarget, 'secret');
+    fs.symlinkSync(symTarget, path.join(dirSym, `${PLATFORMS[0].platform}__extra.txt`));
+    assert.throws(
+      () => packAll({ commit: COMMIT, files: dirSym, out: mktemp(t, 'apack-terminal-out-'), repo: REPO }),
+      /not a regular file/,
+    );
+
+    // Case-insensitive duplicate check (runs on case-sensitive filesystems such as Linux CI).
+    const dirDup = assets(t);
+    const aPath = path.join(dirDup, `${PLATFORMS[0].platform}__extra.dll`);
+    const bPath = path.join(dirDup, `${PLATFORMS[0].platform}__EXTRA.DLL`);
+    fs.writeFileSync(aPath, 'a');
+    if (!fs.existsSync(bPath)) {
+      fs.writeFileSync(bPath, 'b');
+      assert.throws(
+        () => packAll({ commit: COMMIT, files: dirDup, out: mktemp(t, 'apack-terminal-out-'), repo: REPO }),
+        /case-insensitive duplicate/,
+      );
+    }
+  }
+});

@@ -105,7 +105,7 @@ impl ImageStore {
     /// Inserts an already-encoded blob, deduplicating by SHA-256 hash and evicting LRU entries
     /// in $O(1)$ amortized time to stay within `cap_bytes`. Returns `None` if `bytes` alone exceeds
     /// `cap_bytes` or `u32::MAX`.
-    pub fn insert_encoded(&mut self, encoding: ImageEncoding, bytes: Vec<u8>) -> Option<BlobHash> {
+    pub fn insert_encoded(&mut self, encoding: ImageEncoding, mut bytes: Vec<u8>) -> Option<BlobHash> {
         let cost = entry_cost(bytes.len());
         if bytes.is_empty() || cost > self.cap_bytes || u32::try_from(bytes.len()).is_err() {
             return None;
@@ -114,10 +114,14 @@ impl ImageStore {
         self.clock += 1;
         let tick = self.clock;
         if let Some(existing) = self.blobs.get_mut(&hash) {
+            if existing.encoding != encoding {
+                return None;
+            }
             existing.last_used = tick;
             self.push_lru(hash, tick);
             return Some(hash);
         }
+        bytes.shrink_to_fit();
         while self.used_bytes.saturating_add(cost) > self.cap_bytes {
             let Some((victim, stamp)) = self.lru.pop_front() else {
                 break;
@@ -229,6 +233,7 @@ pub(crate) fn encode_png_pixels(width: u32, height: u32, channels: u8, pixels: &
         let mut writer = encoder.write_header().ok()?;
         writer.write_image_data(pixels).ok()?;
     }
+    out.shrink_to_fit();
     Some(out)
 }
 
@@ -254,17 +259,29 @@ pub(crate) fn png_rgba_pixel_count(width: u32, height: u32, max_bytes: u64) -> O
     usize::try_from(pixels).ok()
 }
 
+/// Maximum metadata/ancillary bytes `png` may allocate while parsing pre-`IDAT` chunks.
+///
+/// `png 0.18`'s `Limits::bytes` is shared by both power-of-2 chunk buffer doubling (a standard
+/// 64 KiB `eXIf` chunk doubles `raw_bytes` to 128 KiB, reserving ~128 KiB) and the output scanline
+/// reservation (`MAX_PNG_DIMENSION * 4 = 40_000 B`), totaling ~168 KiB. Capping at 256 KiB accepts
+/// legitimate full-width EXIF-bearing PNGs while cutting peak global-heap amplification 500x below
+/// `png 0.18`'s 128 MiB default.
+const MAX_PNG_METADATA_BYTES: usize = 262_144;
+
 fn decode_png_into<'a>(encoded: &[u8], allocate: impl FnOnce(usize) -> Option<&'a mut [u8]>) -> Option<(u32, u32)> {
     let mut decoder = png::Decoder::new(Cursor::new(encoded));
-    // Skip text & ICC chunks so malicious zTXt/iTXt/iCCP bombs cannot inflate up to 64 MiB.
+    decoder.set_limits(png::Limits { bytes: MAX_PNG_METADATA_BYTES });
+    // Skip text & ICC chunks so malicious zTXt/iTXt/iCCP bombs cannot inflate pre-IDAT metadata.
     decoder.set_ignore_text_chunk(true);
     decoder.set_ignore_iccp_chunk(true);
     decoder.set_transformations(
         png::Transformations::EXPAND.union(png::Transformations::STRIP_16).union(png::Transformations::ALPHA),
     );
-    let mut reader = decoder.read_info().ok()?;
-    let (width, height) = (reader.info().width, reader.info().height);
+    // Validate IHDR dimensions BEFORE parsing remaining pre-IDAT metadata chunks.
+    let header = decoder.read_header_info().ok()?;
+    let (width, height) = (header.width, header.height);
     let pixels = png_rgba_pixel_count(width, height, SESSION_IMAGE_STORAGE_BYTES)?;
+    let mut reader = decoder.read_info().ok()?;
     let decoded = reader.output_buffer_size()?;
     if decoded > pixels * 4 {
         return None;

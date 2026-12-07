@@ -352,6 +352,8 @@ impl Drop for UmaskGuard {
 ///   receives pipe access. A name that is already taken is [`OsError::AlreadyHeld`] only when the
 ///   pipe holding it is this user's; one held by another account is [`OsError::HeldByAnotherUser`].
 pub fn bind_local_listener(socket: &str) -> Result<Listener, OsError> {
+    #[cfg(windows)]
+    crate::transport_windows::validate_local_pipe_path(socket)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileTypeExt;

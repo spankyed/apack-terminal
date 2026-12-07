@@ -10,12 +10,14 @@ import {
   MAX_LEASE_GRACE_MS,
   MAX_PACKED_LINKS,
   MAX_PACKED_PIECES,
+  MAX_PACKED_ROW_LINK_BYTES,
   MAX_PACKED_ROW_TEXT_BYTES,
   MAX_PACKED_RUNS,
   MAX_PACKED_STYLES,
   MAX_PALETTE_OVERRIDES,
   MAX_PROGRESS_PERCENT,
   MAX_SEARCH_NEEDLE_BYTES,
+  MAX_TOTAL_PACKED_LINKS,
   MAX_WAIT_STATUSES,
 } from './constants.ts'
 import {
@@ -1248,9 +1250,14 @@ export function encodePackedRow(w: WireWriter, row: PackedRow): void {
     if (row.links.length > 0 && row.links[0] !== '') {
       throw new WireError('InvalidValue', 'links[0] must be empty')
     }
+    let totalLinkBytes = 0
     for (let i = 1; i < row.links.length; i += 1) {
       if (row.links[i] === '') {
         throw new WireError('InvalidValue', 'non-zero link entry must be non-empty')
+      }
+      totalLinkBytes += encodeUtf8(row.links[i]!).length
+      if (totalLinkBytes > MAX_PACKED_ROW_LINK_BYTES) {
+        throw new WireError('LimitExceeded', 'wire limit exceeded: packed row links')
       }
     }
     const pieces = row.pieces ?? []
@@ -1338,6 +1345,26 @@ export function encodePackedRow(w: WireWriter, row: PackedRow): void {
 }
 
 export function decodePackedRow(r: WireReader): PackedRow {
+  return decodePackedRowWithBudget(r, { remainingLinks: MAX_PACKED_LINKS })
+}
+
+export function encodePackedRows(w: WireWriter, rows: readonly PackedRow[]): void {
+  let totalLinks = 0
+  for (let i = 0; i < rows.length; i += 1) {
+    totalLinks += rows[i]!.links.length
+    if (totalLinks > MAX_TOTAL_PACKED_LINKS) {
+      throw new WireError('LimitExceeded', 'wire limit exceeded: total packed links')
+    }
+  }
+  w.slice(rows, encodePackedRow)
+}
+
+export function decodePackedRows(r: WireReader, maxRows: number, label: string): PackedRow[] {
+  const budget = { remainingLinks: MAX_TOTAL_PACKED_LINKS }
+  return r.vecBounded(maxRows, label, (rd) => decodePackedRowWithBudget(rd, budget))
+}
+
+function decodePackedRowWithBudget(r: WireReader, budget: { remainingLinks: number }): PackedRow {
   const line = r.varU64()
   const flags = r.u8()
   if (flags > RowFlag.ALL_MASK) throw new WireError('InvalidValue', 'unknown PackedRow flag bits')
@@ -1416,14 +1443,32 @@ export function decodePackedRow(r: WireReader): PackedRow {
     styles[base + 3] = sf
   }
 
-  const links = r.vecBounded(MAX_PACKED_LINKS, 'packed links', (rd) => rd.str())
-  if (links.length > 0 && links[0] !== '') {
-    throw new WireError('InvalidValue', 'links[0] must be empty')
+  const linkCount = r.varU32()
+  if (linkCount > MAX_PACKED_LINKS) {
+    throw new WireError('LimitExceeded', 'wire limit exceeded: packed links')
   }
-  for (let i = 1; i < links.length; i += 1) {
-    if (links[i] === '') {
+  if (linkCount > budget.remainingLinks) {
+    throw new WireError('LimitExceeded', 'wire limit exceeded: total packed links')
+  }
+  budget.remainingLinks -= linkCount
+  if (linkCount > r.remaining) {
+    throw new WireError('UnexpectedEof', 'truncated packed links')
+  }
+  const links: string[] = new Array(linkCount)
+  let totalLinkBytes = 0
+  for (let i = 0; i < linkCount; i += 1) {
+    const remainingBytes = MAX_PACKED_ROW_LINK_BYTES - totalLinkBytes
+    const linkBytes = r.bytesBounded(remainingBytes, 'packed row links')
+    const link = decodeUtf8Strict(linkBytes)
+    if (i === 0) {
+      if (link !== '') {
+        throw new WireError('InvalidValue', 'links[0] must be empty')
+      }
+    } else if (link === '') {
       throw new WireError('InvalidValue', 'non-zero link entry must be non-empty')
     }
+    totalLinkBytes += linkBytes.length
+    links[i] = link
   }
 
   const pieces = r.vecBounded(MAX_PACKED_PIECES, 'image pieces', decodeImagePiece)

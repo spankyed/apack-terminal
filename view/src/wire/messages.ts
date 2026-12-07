@@ -42,7 +42,7 @@ import {
   decodeMarksKey,
   decodeMetricsSnapshot,
   decodeNonZeroStreamId,
-  decodePackedRow,
+  decodePackedRows,
   decodePaletteOverrides,
   decodePasteOutcome,
   decodePointerInput,
@@ -76,7 +76,7 @@ import {
   encodeMarksKey,
   encodeMetricsSnapshot,
   encodeNonZeroStreamId,
-  encodePackedRow,
+  encodePackedRows,
   encodePaletteOverrides,
   encodePasteOutcome,
   encodePointerInput,
@@ -333,7 +333,7 @@ function encodeFrameUpdate(w: WireWriter, v: FrameUpdate): void {
     encodeCursorState(w, v.cursor)
     encodeViewModes(w, v.modes)
     w.opt(v.palette, encodePaletteOverrides)
-    w.slice(v.rows, encodePackedRow)
+    encodePackedRows(w, v.rows)
     w.varU64(v.imagesGen)
     w.bool(v.fullSync)
   })
@@ -351,7 +351,7 @@ function decodeFrameUpdate(r: WireReader): FrameUpdate {
   const cursor = decodeCursorState(r)
   const modes = decodeViewModes(r)
   const palette = r.opt(decodePaletteOverrides)
-  const rows = r.vecBounded(MAX_ROWS_PER_FETCH, 'frame rows', decodePackedRow)
+  const rows = decodePackedRows(r, MAX_ROWS_PER_FETCH, 'frame rows')
   const imagesGen = r.varU64()
   const fullSync = r.bool()
   return { seq, epoch, size, firstActiveLine, scrollbackLines, scrollDelta, cursor, modes, palette, rows, imagesGen, fullSync }
@@ -955,7 +955,7 @@ export function encodeBrokerPayload(msg: BrokerMsg): { readonly msgType: number;
     case 'rows':
       if (msg.rows.length > MAX_ROWS_PER_FETCH) throw new WireError('LimitExceeded', 'wire limit exceeded: rows reply')
       w.varU64(msg.epoch)
-      w.slice(msg.rows, encodePackedRow)
+      encodePackedRows(w, msg.rows)
       w.bool(msg.truncated)
       return { msgType: MsgType.ROWS, payload: w.toBytes() }
     case 'pasted':
@@ -1192,7 +1192,7 @@ export function decodeBrokerMsg(msgType: number, payload: Uint8Array): BrokerMsg
       msg = {
         kind: 'rows',
         epoch: r.varU64(),
-        rows: r.vecBounded(MAX_ROWS_PER_FETCH, 'rows reply', decodePackedRow),
+        rows: decodePackedRows(r, MAX_ROWS_PER_FETCH, 'rows reply'),
         truncated: r.bool(),
       }
       break

@@ -402,8 +402,9 @@ pub fn tree_members(leader: u32, reach: Reach) -> Vec<Member> {
             .filter(|(_, proc)| proc.status() != sysinfo::ProcessStatus::Zombie)
             .filter_map(|(pid, proc)| {
                 let (_, depth) = find_descendant_leader(lookup, &[leader], pid.as_u32(), reach)?;
-                let started = process_start_time(pid.as_u32(), proc)?;
-                Some(Member { pid: pid.as_u32(), started, sid: proc.session_id().map(|s| s.as_u32()), depth })
+                let match_mode = MemberMatch::from_snapshot(reach, depth, proc.parent().map(|p| p.as_u32()));
+                let (started, live_sid) = verified_member_identity(pid.as_u32(), proc, leader, match_mode)?;
+                Some(Member { pid: pid.as_u32(), started, sid: live_sid, depth })
             })
             .collect();
         // Deepest first, so signalling an intermediate `setsid()` parent cannot reparent its children
@@ -451,15 +452,94 @@ pub fn retain_running(members: &mut Vec<Member>) {
     }
 }
 
-/// Parses field 22 (`starttime`, monotonic clock ticks since boot) from raw Linux `/proc/<pid>/stat`
-/// bytes, locating the last `b')'` so process names containing spaces, parentheses, or arbitrary
-/// non-UTF-8 bytes (set via `prctl(PR_SET_NAME)`) cannot break parsing or shift fields.
+/// Parsed single-read identity fields from Linux `/proc/<pid>/stat` (fields 3, 4, 6, and 22).
 #[cfg(any(target_os = "linux", all(test, unix)))]
-fn parse_linux_proc_stat_starttime(stat: &[u8]) -> Option<u64> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LinuxProcStatIdentity {
+    state: u8,
+    ppid: u32,
+    sid: u32,
+    starttime: u64,
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+impl LinuxProcStatIdentity {
+    const fn is_zombie(self) -> bool {
+        self.state == b'Z'
+    }
+}
+
+/// How a candidate process matched `leader` in the `sysinfo` snapshot at T0, constraining what
+/// live T1 identity proves the process has not been PID-reused.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemberMatch {
+    /// Matched directly by `sid == leader` (`depth == 0`, including all `Reach::Session` matches).
+    /// Must still have `live_sid == Some(leader)` at T1 (never matches via a reparenting
+    /// subreaper such as `systemd --user`).
+    SameSession,
+    /// Matched via `Reach::Tree` parent chain (`depth > 0`) under non-init parent `snap_ppid > 1`.
+    ParentChain { snap_ppid: u32 },
+}
+
+#[cfg(unix)]
+impl MemberMatch {
+    fn from_snapshot(reach: Reach, depth: usize, snap_ppid: Option<u32>) -> Self {
+        match (reach, depth, snap_ppid) {
+            (Reach::Tree, d, Some(ppid)) if d > 0 && ppid > 1 => Self::ParentChain { snap_ppid: ppid },
+            _ => Self::SameSession,
+        }
+    }
+
+    fn matches_live(self, live_ppid: u32, live_sid: Option<u32>, leader: u32) -> bool {
+        match self {
+            Self::SameSession => live_sid == Some(leader),
+            Self::ParentChain { snap_ppid } => live_sid == Some(leader) || live_ppid == snap_ppid,
+        }
+    }
+}
+
+/// Pure cross-platform verification of a single-read live process identity against the `sysinfo`
+/// snapshot, rejecting zombies and PID-reuse mismatches.
+#[cfg(unix)]
+fn verify_live_member(
+    is_zombie: bool,
+    live_ppid: u32,
+    live_sid: Option<u32>,
+    match_mode: MemberMatch,
+    leader: u32,
+    started: u64,
+) -> Option<(u64, Option<u32>)> {
+    (!is_zombie && match_mode.matches_live(live_ppid, live_sid, leader)).then_some((started, live_sid))
+}
+
+/// Parses `(state, ppid, sid, starttime)` atomically from a single Linux `/proc/<pid>/stat` read,
+/// locating the last `b')'` so process names containing spaces, parentheses, or arbitrary non-UTF-8
+/// bytes (set via `prctl(PR_SET_NAME)`) cannot break parsing or shift fields.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn parse_linux_proc_stat_identity(stat: &[u8]) -> Option<LinuxProcStatIdentity> {
     let close = stat.iter().rposition(|&b| b == b')')?;
     let after_comm = std::str::from_utf8(&stat[close + 1..]).ok()?;
-    let ticks = after_comm.split_ascii_whitespace().nth(19)?.parse::<u64>().ok()?;
-    (ticks != 0).then_some(ticks)
+    let mut fields = after_comm.split_ascii_whitespace();
+    let state = *fields.next()?.as_bytes().first()?;
+    let ppid = fields.next()?.parse::<u32>().ok()?;
+    let _pgrp = fields.next()?;
+    let sid = fields.next()?.parse::<u32>().ok()?;
+    let starttime = fields.nth(15)?.parse::<u64>().ok()?;
+    (starttime != 0).then_some(LinuxProcStatIdentity { state, ppid, sid, starttime })
+}
+
+/// Parses field 22 (`starttime`, monotonic clock ticks since boot) from raw Linux `/proc/<pid>/stat`
+/// bytes.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn parse_linux_proc_stat_starttime(stat: &[u8]) -> Option<u64> {
+    parse_linux_proc_stat_identity(stat).map(|id| id.starttime)
+}
+
+/// Returns `true` when an XNU `proc_bsdinfo::pbi_status` indicates a zombie (`SZOMB == 5`).
+#[cfg(any(target_os = "macos", all(test, unix)))]
+const fn is_macos_zombie(status: u32) -> bool {
+    status == 5
 }
 
 /// Decodes a macOS `proc_pidinfo(PROC_PIDTBSDINFO)` return count and `(sec, usec)` into a non-zero
@@ -471,6 +551,47 @@ fn decode_macos_start_micros(rc: libc::c_int, expected: libc::c_int, sec: u64, u
     }
     let micros = sec.saturating_mul(1_000_000).saturating_add(usec);
     (micros != 0).then_some(micros)
+}
+
+/// Reads a live `(starttime, sid)` for `pid` and verifies in the same read that the process is not
+/// a zombie and still satisfies `match_mode` against `leader`.
+#[cfg(unix)]
+fn verified_member_identity(
+    pid: u32,
+    proc: &sysinfo::Process,
+    leader: u32,
+    match_mode: MemberMatch,
+) -> Option<(u64, Option<u32>)> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = proc;
+        let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+        let id = parse_linux_proc_stat_identity(&stat)?;
+        verify_live_member(id.is_zombie(), id.ppid, Some(id.sid), match_mode, leader, id.starttime)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = proc;
+        let raw_pid = i32::try_from(pid).ok()?;
+        // SAFETY: zero-initialized `libc::proc_bsdinfo` is valid writable storage for `proc_pidinfo`.
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let expected = size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        // SAFETY: `info` points to `expected` writable bytes matching `PROC_PIDTBSDINFO`.
+        let rc = unsafe {
+            libc::proc_pidinfo(raw_pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast::<libc::c_void>(), expected)
+        };
+        let started = decode_macos_start_micros(rc, expected, info.pbi_start_tvsec, info.pbi_start_tvusec)?;
+        // SAFETY: `getsid` is a read-only syscall for any positive PID.
+        let sid_rc = unsafe { libc::getsid(raw_pid) };
+        let live_sid = u32::try_from(sid_rc).ok().and_then(std::num::NonZeroU32::new).map(std::num::NonZeroU32::get);
+        verify_live_member(is_macos_zombie(info.pbi_status), info.pbi_ppid, live_sid, match_mode, leader, started)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (leader, match_mode);
+        let started = process_start_time(pid, proc)?;
+        Some((started, proc.session_id().map(|s| s.as_u32())))
+    }
 }
 
 /// Reads a non-zero sub-second start timestamp for `pid` to distinguish rapid same-second PID reuse.
@@ -1164,6 +1285,47 @@ mod tests {
         assert_eq!(members.len(), 1);
         assert_eq!(members[0].started, 200, "reused PID with newer started must replace stale entry");
         assert_eq!(members[0].depth, 3);
+
+        // Audit-12: single-read `(state, ppid, sid, starttime)` identity verification + typed
+        // `MemberMatch` closes split-read TOCTOU, subreaper reparenting reuse, and `Reach::Session` drift.
+        let id = parse_linux_proc_stat_identity(normal).expect("parse normal identity");
+        assert_eq!(id, LinuxProcStatIdentity { state: b'S', ppid: 1, sid: 1234, starttime: 987_654_321 });
+        assert!(!id.is_zombie());
+        assert!(LinuxProcStatIdentity { state: b'Z', ..id }.is_zombie());
+        assert!(is_macos_zombie(5));
+        assert!(!is_macos_zombie(2));
+
+        assert_eq!(MemberMatch::from_snapshot(Reach::Session, 0, Some(1500)), MemberMatch::SameSession);
+        assert_eq!(MemberMatch::from_snapshot(Reach::Session, 2, Some(1500)), MemberMatch::SameSession);
+        assert_eq!(MemberMatch::from_snapshot(Reach::Tree, 0, Some(1500)), MemberMatch::SameSession);
+        assert_eq!(MemberMatch::from_snapshot(Reach::Tree, 1, Some(1)), MemberMatch::SameSession);
+        assert_eq!(MemberMatch::from_snapshot(Reach::Tree, 1, None), MemberMatch::SameSession);
+        assert_eq!(MemberMatch::from_snapshot(Reach::Tree, 1, Some(500)), MemberMatch::ParentChain { snap_ppid: 500 });
+
+        let same_sess = MemberMatch::SameSession;
+        let parent_500 = MemberMatch::ParentChain { snap_ppid: 500 };
+        assert_eq!(verify_live_member(false, 1, Some(1234), same_sess, 1234, 99), Some((99, Some(1234))));
+        assert_eq!(verify_live_member(true, 1, Some(1234), same_sess, 1234, 99), None);
+        assert_eq!(
+            verify_live_member(false, 1500, Some(9999), same_sess, 1234, 99),
+            None,
+            "subreaper-reparented PID reused outside leader session must fail SameSession"
+        );
+        assert_eq!(
+            verify_live_member(false, 500, Some(500), parent_500, 1234, 99),
+            Some((99, Some(500))),
+            "setsid Tree child with same non-init ppid must pass ParentChain"
+        );
+        assert_eq!(
+            verify_live_member(false, 777, Some(1234), parent_500, 1234, 99),
+            Some((99, Some(1234))),
+            "Tree child still in leader session must pass ParentChain even if reparented"
+        );
+        assert_eq!(
+            verify_live_member(false, 777, Some(777), parent_500, 1234, 99),
+            None,
+            "PID reused under unrelated ppid/sid must fail ParentChain"
+        );
     }
 
     #[cfg(not(unix))]

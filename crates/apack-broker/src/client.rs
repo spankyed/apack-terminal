@@ -108,10 +108,14 @@ impl BrokerClient<Stream> {
 
 impl<T: Read + Write> BrokerClient<T> {
     /// Completes the v2 `Hello` + optional mutual HMAC-SHA256 handshake over `transport`.
+    ///
+    /// Enforces [`apack_proto::MAX_HELLO_FRAME_PAYLOAD`] (4 KiB) and exact single-frame
+    /// `StreamId::CONTROL` replies before authentication succeeds, raising the frame decoder cap
+    /// to [`apack_proto::MAX_FRAME_PAYLOAD`] only after mutual authentication completes.
     pub fn handshake(transport: T, auth: &AuthConfig, client_name: &str) -> Result<Self, ClientError> {
         let mut client = Self {
             transport,
-            decoder: FrameDecoder::new(),
+            decoder: FrameDecoder::with_max_payload(apack_proto::MAX_HELLO_FRAME_PAYLOAD),
             rx_buf: Vec::new(),
             next_req_id: 1,
             pending: std::collections::VecDeque::new(),
@@ -129,15 +133,16 @@ impl<T: Read + Write> BrokerClient<T> {
             &ClientMsg::Hello { protocol_version: PROTOCOL_VERSION, client_nonce, client_name: client_name.to_owned() },
         )?;
 
-        let (auth_required, server_nonce, word_delimiters, capabilities) = match client.wait_reply_ok(hello_req)? {
-            BrokerMsg::HelloOk { protocol_version, auth_required, server_nonce, word_delimiters, capabilities } => {
-                if protocol_version != PROTOCOL_VERSION {
-                    return Err(ClientError::AuthFailed(format!("protocol version mismatch: {protocol_version}")));
+        let (auth_required, server_nonce, word_delimiters, capabilities) =
+            match client.read_handshake_reply(hello_req)? {
+                BrokerMsg::HelloOk { protocol_version, auth_required, server_nonce, word_delimiters, capabilities } => {
+                    if protocol_version != PROTOCOL_VERSION {
+                        return Err(ClientError::AuthFailed(format!("protocol version mismatch: {protocol_version}")));
+                    }
+                    (auth_required, server_nonce, word_delimiters, capabilities)
                 }
-                (auth_required, server_nonce, word_delimiters, capabilities)
-            }
-            _ => return Err(ClientError::UnexpectedReply("expected HelloOk")),
-        };
+                _ => return Err(ClientError::UnexpectedReply("expected HelloOk")),
+            };
         client.word_delimiters = word_delimiters;
         client.capabilities = capabilities;
 
@@ -148,7 +153,7 @@ impl<T: Read + Write> BrokerClient<T> {
             let client_proof = compute_client_proof(key, &client_nonce, &server_nonce);
             let auth_req = client.alloc_req_id();
             client.send_raw(StreamId::CONTROL, auth_req, &ClientMsg::AuthProof { hmac: client_proof })?;
-            match client.wait_reply_ok(auth_req)? {
+            match client.read_handshake_reply(auth_req)? {
                 BrokerMsg::AuthOk { server_hmac } => {
                     if !verify_server_proof(key, &server_nonce, &client_nonce, &server_hmac) {
                         return Err(ClientError::AuthFailed(String::from("server HMAC verification failed")));
@@ -162,6 +167,7 @@ impl<T: Read + Write> BrokerClient<T> {
             )));
         }
 
+        client.decoder.set_max_payload(apack_proto::MAX_FRAME_PAYLOAD);
         Ok(client)
     }
 
@@ -360,6 +366,19 @@ impl<T: Read + Write> BrokerClient<T> {
         let req = self.alloc_req_id();
         self.send_raw(stream_id.as_stream_id(), req, msg)?;
         self.wait_reply(req)
+    }
+
+    /// Reads a single exact pre-auth handshake reply on `StreamId::CONTROL` matching `req_id`
+    /// without buffering unsolicited frames before authentication completes.
+    fn read_handshake_reply(&mut self, req_id: RequestId) -> Result<BrokerMsg, ClientError> {
+        let frame = self.read_one_from_wire()?;
+        if frame.stream_id != StreamId::CONTROL || frame.req_id != req_id {
+            return Err(ClientError::UnexpectedReply("unexpected frame during handshake"));
+        }
+        match frame.msg {
+            BrokerMsg::Error { code, message } => Err(ClientError::Broker { code, message }),
+            other => Ok(other),
+        }
     }
 
     /// Waits for a reply matching `req_id`, converting `BrokerMsg::Error` into [`ClientError::Broker`].

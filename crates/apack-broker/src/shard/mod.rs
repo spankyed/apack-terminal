@@ -80,7 +80,7 @@ use images::{PendingImageFeed, PendingImageLoad};
 #[cfg(windows)]
 pub(crate) use lifecycle::EndingStep;
 pub(crate) use lifecycle::{End, Ending};
-use protocol::{ExitedOnDrop, FgVerifyReq, Lane, ShardTelemetryAtomics, ShardWake, ThreadExited};
+use protocol::{ExitedOnDrop, FgVerifyReq, ShardTelemetryAtomics, ShardWake, ThreadExited};
 pub(crate) use vt_budget::VtBudget;
 #[cfg(test)]
 pub(crate) use vt_budget::{VT_SLICE_MAX_BYTES, VT_SLICE_TARGET, VT_TURN_BUDGET, next_slice};
@@ -682,9 +682,6 @@ impl ShardRunner {
             self.handle_cmd(cmd, permit);
         }
         let started = Instant::now();
-        // Connections whose next command reads a session still replaying a recording: it waits at
-        // the head of their lane until the replay is over, so it never sees the screen part way.
-        let mut held = HashSet::new();
         let mut ran = 0usize;
         while ran < MAX_CLIENT_CMDS_PER_TURN {
             if !self.running {
@@ -695,18 +692,11 @@ impl ShardRunner {
                 if client_batch_done(ran, state.priority_len(), started.elapsed()) {
                     return;
                 }
-                state.pop_client_except(&held)
+                state.pop_client_unblocked(|sid| self.sessions.get(&sid).is_some_and(|s| s.replay.is_some()))
             };
             let Some((cmd, permit)) = entry else {
                 return;
             };
-            if let (Some(session_id), Lane::Client(conn)) = (cmd.reads_session(), cmd.lane())
-                && self.sessions.get(&session_id).is_some_and(|s| s.replay.is_some())
-            {
-                self.mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_front_client(conn, (cmd, permit));
-                held.insert(conn);
-                continue;
-            }
             self.handle_cmd(cmd, permit);
             ran += 1;
         }

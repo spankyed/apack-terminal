@@ -126,20 +126,27 @@ export interface SelectedCells {
   readonly to: number
 }
 
-/** Extracts plain visible text of a `PackedRow` with spaces filling blank gaps (for DOM mirror / a11y). */
+/** Extracts plain visible text of a `PackedRow` with spaces filling blank/invisible runs (for DOM mirror / a11y). */
 export function rowPlainText(row: PackedRow): string {
-  const { runs, text } = row
+  const { runs, styles, text } = row
+  const styleCount = styles.length >>> 2
   let out = ''
   let col = 0
   for (let i = 0; i < runs.length; i += 4) {
     const colWord = runs[i]!
     const txtWord = runs[i + 1]!
+    const styleIdx = runs[i + 2]! & 0xffff
     const colStart = colWord & 0xffff
     const colLen = colWord >>> 16
     const u16Off = txtWord & 0xffff
     const u16Len = txtWord >>> 16
     if (colStart > col) out += ' '.repeat(colStart - col)
-    out += text.slice(u16Off, u16Off + u16Len)
+    const sf = styleIdx < styleCount ? styles[(styleIdx << 2) + 3]! : 0
+    if ((sf & PackedStyleFlag.INVISIBLE) !== 0 || u16Len === 0) {
+      out += ' '.repeat(colLen)
+    } else {
+      out += text.slice(u16Off, u16Off + u16Len)
+    }
     col = colStart + colLen
   }
   return out

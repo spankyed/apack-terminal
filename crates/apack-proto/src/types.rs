@@ -946,26 +946,33 @@ impl ImagePiece {
         }
     }
 
+    /// Validates this piece's column span, source crop rectangle, and destination pixel dimensions.
+    pub fn validate(&self) -> Result<(), WireError> {
+        if self.col_len == 0 || self.col_start.checked_add(self.col_len).is_none() {
+            return Err(WireError::InvalidValue("invalid ImagePiece column span"));
+        }
+        if self.src_rect[2] == 0
+            || self.src_rect[3] == 0
+            || self.src_rect[0].checked_add(self.src_rect[2]).is_none()
+            || self.src_rect[1].checked_add(self.src_rect[3]).is_none()
+        {
+            return Err(WireError::InvalidValue("invalid ImagePiece src_rect"));
+        }
+        if self.dst_px[0] == 0 || self.dst_px[1] == 0 {
+            return Err(WireError::InvalidValue("invalid ImagePiece dst_px"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn decode(r: &mut Reader<'_>) -> Result<Self, WireError> {
         let blob = BlobHash::decode(r)?;
         let col_start = r.u16()?;
         let col_len = r.u16()?;
-        if col_len == 0 || col_start.checked_add(col_len).is_none() {
-            return Err(WireError::InvalidValue("invalid ImagePiece column span"));
-        }
         let src_rect = [r.var_u32()?, r.var_u32()?, r.var_u32()?, r.var_u32()?];
-        if src_rect[2] == 0
-            || src_rect[3] == 0
-            || src_rect[0].checked_add(src_rect[2]).is_none()
-            || src_rect[1].checked_add(src_rect[3]).is_none()
-        {
-            return Err(WireError::InvalidValue("invalid ImagePiece src_rect"));
-        }
         let dst_px = [r.var_u32()?, r.var_u32()?];
-        if dst_px[0] == 0 || dst_px[1] == 0 {
-            return Err(WireError::InvalidValue("invalid ImagePiece dst_px"));
-        }
-        Ok(Self { blob, col_start, col_len, src_rect, dst_px })
+        let piece = Self { blob, col_start, col_len, src_rect, dst_px };
+        piece.validate()?;
+        Ok(piece)
     }
 }
 
@@ -1004,21 +1011,28 @@ impl PackedRun {
         w.u8(self.flags);
     }
 
+    /// Validates this run's column span and flags.
+    pub fn validate(&self) -> Result<(), WireError> {
+        if self.col_len == 0 || self.col_start.checked_add(self.col_len).is_none() {
+            return Err(WireError::InvalidValue("invalid PackedRun column span"));
+        }
+        if self.flags > Self::ALL_FLAGS_MASK {
+            return Err(WireError::InvalidValue("unknown PackedRun flag bits"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn decode(r: &mut Reader<'_>) -> Result<Self, WireError> {
         let col_start = r.u16()?;
         let col_len = r.u16()?;
-        if col_len == 0 || col_start.checked_add(col_len).is_none() {
-            return Err(WireError::InvalidValue("invalid PackedRun column span"));
-        }
         let byte_offset = r.var_u32()?;
         let byte_len = r.var_u32()?;
         let style_idx = r.u16()?;
         let link_idx = r.u16()?;
         let flags = r.u8()?;
-        if flags > Self::ALL_FLAGS_MASK {
-            return Err(WireError::InvalidValue("unknown PackedRun flag bits"));
-        }
-        Ok(Self { col_start, col_len, byte_offset, byte_len, style_idx, link_idx, flags })
+        let run = Self { col_start, col_len, byte_offset, byte_len, style_idx, link_idx, flags };
+        run.validate()?;
+        Ok(run)
     }
 }
 
@@ -1078,18 +1092,26 @@ impl PackedStyle {
         w.u32(self.flags);
     }
 
-    pub(crate) fn decode(r: &mut Reader<'_>) -> Result<Self, WireError> {
-        let fg = r.u32()?;
-        let bg = r.u32()?;
-        let underline_color = r.u32()?;
-        let flags = r.u32()?;
-        if !Self::is_valid_color(fg) || !Self::is_valid_color(bg) || !Self::is_valid_color(underline_color) {
+    /// Validates this style's packed colour encodings and attribute bitmask.
+    pub fn validate(&self) -> Result<(), WireError> {
+        if !Self::is_valid_color(self.fg)
+            || !Self::is_valid_color(self.bg)
+            || !Self::is_valid_color(self.underline_color)
+        {
             return Err(WireError::InvalidValue("invalid PackedStyle colour encoding"));
         }
-        if flags & !Self::ALL_FLAGS_MASK != 0 || (flags & Self::FLAG_UNDERLINE_MASK) > Self::FLAG_UNDERLINE_MAX {
+        if self.flags & !Self::ALL_FLAGS_MASK != 0
+            || (self.flags & Self::FLAG_UNDERLINE_MASK) > Self::FLAG_UNDERLINE_MAX
+        {
             return Err(WireError::InvalidValue("invalid PackedStyle flags"));
         }
-        Ok(Self { fg, bg, underline_color, flags })
+        Ok(())
+    }
+
+    pub(crate) fn decode(r: &mut Reader<'_>) -> Result<Self, WireError> {
+        let style = Self { fg: r.u32()?, bg: r.u32()?, underline_color: r.u32()?, flags: r.u32()? };
+        style.validate()?;
+        Ok(style)
     }
 }
 
@@ -1123,6 +1145,9 @@ impl PackedRow {
     pub const FLAG_HAS_PLACEHOLDER: u8 = 0x08;
     /// Mask of all defined row flag bits.
     pub const ALL_FLAGS_MASK: u8 = 0x0F;
+    /// Mask of row flag bits that remain valid when runs, styles, links, and pieces are cleared
+    /// (`FLAG_WRAPPED | FLAG_PROMPT`).
+    pub const PLAIN_FLAGS_MASK: u8 = 0x03;
 
     /// Safely resolves `style_idx`, returning [`PackedStyle::default`] for index `0` even when `styles` is omitted.
     pub fn style(&self, idx: u16) -> PackedStyle {
@@ -1145,8 +1170,113 @@ impl PackedRow {
         w.slice(&self.pieces, |w, p| p.encode(w));
     }
 
+    /// Validates all structural, index, UTF-8 boundary, and wire size invariants of this row.
+    ///
+    /// Shared by [`Self::decode_with_link_budget`] and external callers (e.g. WAL keyframe
+    /// serialization) so decode and pre-encode invariants cannot drift.
+    pub fn validate(&self) -> Result<(), WireError> {
+        if self.flags > Self::ALL_FLAGS_MASK {
+            return Err(WireError::InvalidValue("unknown PackedRow flag bits"));
+        }
+        if self.text.len() > crate::MAX_PACKED_ROW_TEXT_BYTES {
+            return Err(WireError::LimitExceeded("packed row text"));
+        }
+        if self.runs.len() > crate::MAX_PACKED_RUNS {
+            return Err(WireError::LimitExceeded("packed runs"));
+        }
+        if self.styles.len() > crate::MAX_PACKED_STYLES {
+            return Err(WireError::LimitExceeded("packed styles"));
+        }
+        if self.links.len() > crate::MAX_PACKED_LINKS {
+            return Err(WireError::LimitExceeded("packed links"));
+        }
+        if self.pieces.len() > crate::MAX_PACKED_PIECES {
+            return Err(WireError::LimitExceeded("image pieces"));
+        }
+        for s in &self.styles {
+            s.validate()?;
+        }
+        let mut total_link_bytes = 0usize;
+        for link in self.links.iter().skip(1) {
+            total_link_bytes = total_link_bytes.saturating_add(link.len());
+            if total_link_bytes > crate::MAX_PACKED_ROW_LINK_BYTES {
+                return Err(WireError::LimitExceeded("packed row links"));
+            }
+        }
+        for piece in &self.pieces {
+            piece.validate()?;
+        }
+        for run in &self.runs {
+            run.validate()?;
+        }
+        self.validate_tables_and_runs()
+    }
+
+    /// Ensures this row satisfies [`Self::validate`] in-place, degrading invalid or over-cap rows
+    /// to a valid plain-text row clamped to [`crate::MAX_PACKED_ROW_TEXT_BYTES`] on a UTF-8
+    /// boundary. Returns `true` iff any field was modified.
+    pub fn sanitize_structural(&mut self) -> bool {
+        if self.validate().is_ok() {
+            return false;
+        }
+        self.text.truncate(self.text.floor_char_boundary(crate::MAX_PACKED_ROW_TEXT_BYTES));
+        self.runs.clear();
+        self.styles.clear();
+        self.links.clear();
+        self.pieces.clear();
+        self.flags &= Self::PLAIN_FLAGS_MASK;
+        true
+    }
+
+    fn validate_tables_and_runs(&self) -> Result<(), WireError> {
+        if self.styles.first().is_some_and(|s| *s != PackedStyle::default()) {
+            return Err(WireError::InvalidValue("styles[0] must be default style"));
+        }
+        if self.links.first().is_some_and(|l| !l.is_empty()) {
+            return Err(WireError::InvalidValue("links[0] must be empty"));
+        }
+        if self.links.iter().skip(1).any(String::is_empty) {
+            return Err(WireError::InvalidValue("non-zero link entry must be non-empty"));
+        }
+        if !self.pieces.is_empty() && (self.flags & Self::FLAG_HAS_PLACEHOLDER == 0) {
+            return Err(WireError::InvalidValue("pieces require FLAG_HAS_PLACEHOLDER"));
+        }
+        // Validate every run's byte range and table indices up front (parse, don't validate later!).
+        for run in &self.runs {
+            let start = run.byte_offset as usize;
+            let len = run.byte_len as usize;
+            let end = start.checked_add(len).ok_or(WireError::InvalidValue("run range overflow"))?;
+            if end > self.text.len() || !self.text.is_char_boundary(start) || !self.text.is_char_boundary(end) {
+                return Err(WireError::InvalidValue("run byte range out of bounds or mid-UTF-8"));
+            }
+            if usize::from(run.style_idx) >= self.styles.len() && run.style_idx != 0 {
+                return Err(WireError::InvalidValue("run style_idx out of bounds"));
+            }
+            if usize::from(run.link_idx) >= self.links.len() && run.link_idx != 0 {
+                return Err(WireError::InvalidValue("run link_idx out of bounds"));
+            }
+        }
+        Ok(())
+    }
+
     /// Decodes and validates a packed row from `r`.
     pub fn decode(r: &mut Reader<'_>) -> Result<Self, WireError> {
+        let mut remaining_links = crate::MAX_PACKED_LINKS;
+        Self::decode_with_link_budget(r, &mut remaining_links)
+    }
+
+    /// Decodes a length-prefixed sequence of [`PackedRow`]s while enforcing an aggregate
+    /// `remaining_links` cap across all rows (neutralizing nested `Vec<String>` heap amplification).
+    pub fn decode_vec_bounded(
+        r: &mut Reader<'_>,
+        max_rows: usize,
+        what: &'static str,
+        remaining_links: &mut usize,
+    ) -> Result<Vec<Self>, WireError> {
+        r.vec_bounded(max_rows, what, |rd| Self::decode_with_link_budget(rd, remaining_links))
+    }
+
+    fn decode_with_link_budget(r: &mut Reader<'_>, remaining_links: &mut usize) -> Result<Self, WireError> {
         let line = r.var_u64()?;
         let flags = r.u8()?;
         if flags > Self::ALL_FLAGS_MASK {
@@ -1155,36 +1285,26 @@ impl PackedRow {
         let text = r.str_bounded(crate::MAX_PACKED_ROW_TEXT_BYTES, "packed row text")?;
         let runs = r.vec_bounded(crate::MAX_PACKED_RUNS, "packed runs", PackedRun::decode)?;
         let styles = r.vec_bounded(crate::MAX_PACKED_STYLES, "packed styles", PackedStyle::decode)?;
-        if styles.first().is_some_and(|s| *s != PackedStyle::default()) {
-            return Err(WireError::InvalidValue("styles[0] must be default style"));
+        let link_count = r.var_u32()? as usize;
+        if link_count > crate::MAX_PACKED_LINKS {
+            return Err(WireError::LimitExceeded("packed links"));
         }
-        let links = r.vec_bounded(crate::MAX_PACKED_LINKS, "packed links", Reader::str)?;
-        if links.first().is_some_and(|l| !l.is_empty()) {
-            return Err(WireError::InvalidValue("links[0] must be empty"));
+        if link_count > *remaining_links {
+            return Err(WireError::LimitExceeded("total packed links"));
         }
-        if links.iter().skip(1).any(String::is_empty) {
-            return Err(WireError::InvalidValue("non-zero link entry must be non-empty"));
+        *remaining_links -= link_count;
+        let mut links = Vec::with_capacity(link_count.min(r.remaining()));
+        let mut total_link_bytes = 0usize;
+        for _ in 0..link_count {
+            let remaining_bytes = crate::MAX_PACKED_ROW_LINK_BYTES.saturating_sub(total_link_bytes);
+            let link = r.str_bounded(remaining_bytes, "packed row links")?;
+            total_link_bytes += link.len();
+            links.push(link);
         }
         let pieces = r.vec_bounded(crate::MAX_PACKED_PIECES, "image pieces", ImagePiece::decode)?;
-        if !pieces.is_empty() && (flags & Self::FLAG_HAS_PLACEHOLDER == 0) {
-            return Err(WireError::InvalidValue("pieces require FLAG_HAS_PLACEHOLDER"));
-        }
-        // Validate every run's byte range and table indices up front (parse, don't validate later!).
-        for run in &runs {
-            let start = run.byte_offset as usize;
-            let len = run.byte_len as usize;
-            let end = start.checked_add(len).ok_or(WireError::InvalidValue("run range overflow"))?;
-            if end > text.len() || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
-                return Err(WireError::InvalidValue("run byte range out of bounds or mid-UTF-8"));
-            }
-            if usize::from(run.style_idx) >= styles.len() && run.style_idx != 0 {
-                return Err(WireError::InvalidValue("run style_idx out of bounds"));
-            }
-            if usize::from(run.link_idx) >= links.len() && run.link_idx != 0 {
-                return Err(WireError::InvalidValue("run link_idx out of bounds"));
-            }
-        }
-        Ok(Self { line, flags, text, runs, styles, links, pieces })
+        let row = Self { line, flags, text, runs, styles, links, pieces };
+        row.validate_tables_and_runs()?;
+        Ok(row)
     }
 }
 

@@ -629,8 +629,10 @@ impl WalWriter {
         // Previous active segment is now closed (evictable). Pin only the already-on-disk blobs
         // required by the incoming `keyframe` in `pending_blobs` so `write_blob` -> `evict_to_budget()`
         // cannot sweep or overshoot `live_blob_cap` on already-persisted incoming blobs while old-only
-        // blobs become evictable (`L4`).
-        self.pending_blobs = self.cap_keyframe_blobs(keyframe.referenced_blobs()).into_iter().collect();
+        // blobs become evictable (`L4`). Restore `pending_blobs` on any I/O error so failed starts
+        // never leak stale pins.
+        let next_pending = self.cap_keyframe_blobs(keyframe.referenced_blobs()).into_iter().collect();
+        let prev_pending = std::mem::replace(&mut self.pending_blobs, next_pending);
         let mut refused = Vec::new();
         for blob in blobs {
             match self.write_blob(blob.encoding(), blob.bytes()) {
@@ -638,16 +640,26 @@ impl WalWriter {
                 Err(WalError::LimitExceeded(LIVE_BLOB_REFUSAL)) => {
                     refused.push(crate::blobs::hash_blob(blob.bytes()));
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    self.pending_blobs = prev_pending;
+                    return Err(err);
+                }
             }
         }
 
         let at_ms = self.monotonic_ms(effective_at_ms);
         let path = self.dir.join(segment_filename(seg_id));
-        let mut file = create_private_append_file(&path)?;
+        let mut file = match create_private_append_file(&path) {
+            Ok(f) => f,
+            Err(err) => {
+                self.pending_blobs = prev_pending;
+                return Err(WalError::Io(err));
+            }
+        };
         if let Err(err) = file.write_all(&encoded_kf) {
             drop(file);
             let _ = fs::remove_file(&path);
+            self.pending_blobs = prev_pending;
             return Err(WalError::Io(err));
         }
         let _ = sync_dir(&self.dir);
@@ -1178,14 +1190,35 @@ fn run_worker_loop(
                         completed_blob_seq.store(seq, Ordering::Release);
                         res
                     }
-                    WorkerCmd::Output { at_ms, bytes, vt_at_ground } => writer
-                        .record_output(at_ms, &bytes, vt_at_ground)
-                        .map(|hint| note_rollover_hint(&rollover_needed, hint)),
-                    WorkerCmd::Resize { at_ms, size, cell_px } => writer
-                        .record_resize(at_ms, size, cell_px)
-                        .map(|hint| note_rollover_hint(&rollover_needed, hint)),
+                    WorkerCmd::Output { at_ms, bytes, vt_at_ground } => {
+                        if writer.active_segment_id().is_some() {
+                            writer
+                                .record_output(at_ms, &bytes, vt_at_ground)
+                                .map(|hint| note_rollover_hint(&rollover_needed, hint))
+                        } else {
+                            rollover_needed.store(true, Ordering::Release);
+                            Ok(())
+                        }
+                    }
+                    WorkerCmd::Resize { at_ms, size, cell_px } => {
+                        if writer.active_segment_id().is_some() {
+                            writer
+                                .record_resize(at_ms, size, cell_px)
+                                .map(|hint| note_rollover_hint(&rollover_needed, hint))
+                        } else {
+                            rollover_needed.store(true, Ordering::Release);
+                            Ok(())
+                        }
+                    }
                     WorkerCmd::Marks { at_ms, key, last_seq } => {
-                        writer.record_marks(at_ms, key, last_seq).map(|hint| note_rollover_hint(&rollover_needed, hint))
+                        if writer.active_segment_id().is_some() {
+                            writer
+                                .record_marks(at_ms, key, last_seq)
+                                .map(|hint| note_rollover_hint(&rollover_needed, hint))
+                        } else {
+                            rollover_needed.store(true, Ordering::Release);
+                            Ok(())
+                        }
                     }
                     WorkerCmd::BacklogGap { at_ms, dropped_bytes } => {
                         if writer.active_segment_id().is_some() {
@@ -1389,7 +1422,7 @@ impl WalHandle {
         if self.is_failed() {
             return false;
         }
-        let wal_blobs = self.filter_segment_blobs(blobs);
+        let (wal_blobs, dropped_hashes) = self.filter_segment_blobs(blobs);
         let blob_bytes: usize = wal_blobs.iter().map(|b| b.bytes().len()).fold(0usize, usize::saturating_add);
         let cost = keyframe.estimated_memory_bytes().max(1).saturating_add(blob_bytes);
         let (lock, cv) = &*self.shared;
@@ -1401,6 +1434,9 @@ impl WalHandle {
         state.control_queued += 1;
         state.next_blob_seq = state.next_blob_seq.saturating_add(1);
         let seq = state.next_blob_seq;
+        // Record refused dropped blobs BEFORE making `StartSegment { seq }` visible to the worker
+        // so `completed_blob_seq.store(seq, Release)` strictly happens-after `refused_live_blobs`.
+        self.record_dropped_segment_blobs(&dropped_hashes);
         self.submitted_blob_seq.store(seq, Ordering::Release);
         state
             .queue
@@ -1428,7 +1464,7 @@ impl WalHandle {
         if self.is_failed() {
             return false;
         }
-        let wal_blobs = self.filter_segment_blobs(blobs);
+        let (wal_blobs, dropped_hashes) = self.filter_segment_blobs(blobs);
         let blob_bytes: usize = wal_blobs.iter().map(|b| b.bytes().len()).fold(0usize, usize::saturating_add);
         let cost = keyframe.estimated_memory_bytes().max(1).saturating_add(blob_bytes);
         let (lock, cv) = &*self.shared;
@@ -1440,6 +1476,9 @@ impl WalHandle {
         state.control_queued += 1;
         state.next_blob_seq = state.next_blob_seq.saturating_add(1);
         let seq = state.next_blob_seq;
+        // Record refused dropped blobs BEFORE making `StartSegment { seq }` visible to the worker
+        // so `completed_blob_seq.store(seq, Release)` strictly happens-after `refused_live_blobs`.
+        self.record_dropped_segment_blobs(&dropped_hashes);
         self.submitted_blob_seq.store(seq, Ordering::Release);
         state
             .queue
@@ -1448,12 +1487,28 @@ impl WalHandle {
         true
     }
 
-    fn filter_segment_blobs(&self, blobs: Vec<(ImageEncoding, Vec<u8>)>) -> Vec<WalBlob> {
+    fn record_dropped_segment_blobs(&self, dropped_hashes: &[BlobHash]) {
+        if dropped_hashes.is_empty() {
+            return;
+        }
+        let mut refused = self.refused_live_blobs.lock().unwrap_or_else(|e| e.into_inner());
+        for &hash in dropped_hashes {
+            record_refused_live_blob(&mut refused, hash, MAX_REFUSED_LIVE_BLOBS);
+        }
+        self.has_refused_live_blobs.store(true, Ordering::Release);
+    }
+
+    fn filter_segment_blobs(&self, blobs: Vec<(ImageEncoding, Vec<u8>)>) -> (Vec<WalBlob>, Vec<BlobHash>) {
         let mut total = 0u64;
         let mut out = Vec::new();
+        let mut dropped = Vec::new();
         for (enc, bytes) in blobs {
             let len = bytes.len() as u64;
+            if len > self.max_blob {
+                continue;
+            }
             if total.saturating_add(len) > self.max_blob {
+                dropped.push(crate::blobs::hash_blob(&bytes));
                 continue;
             }
             if let Ok(wb) = WalBlob::new(enc, bytes) {
@@ -1461,7 +1516,7 @@ impl WalHandle {
                 out.push(wb);
             }
         }
-        out
+        (out, dropped)
     }
 
     /// Enqueues raw PTY output bytes without blocking; sheds with an in-order

@@ -16,7 +16,9 @@ use apack_proto::types::{NonZeroStreamId, RequestId, StreamId};
 use interprocess::local_socket::traits::Listener as _;
 use interprocess::local_socket::{Listener, Stream};
 
-use crate::transport_loop::{ConnState, MAX_CONNECTIONS, ReactorState, drain_deadline_expired};
+use crate::transport_loop::{
+    ConnState, MAX_CONNECTIONS, ReactorState, can_accept_pre_auth_conn, drain_deadline_expired,
+};
 use crate::{fill_random, now_monotonic_ms};
 
 const WIN_CONN_READ_BUF_BYTES: usize = 32_768;
@@ -68,10 +70,16 @@ pub(crate) struct DrainingWinConn {
     pub(crate) deadline: Instant,
 }
 
-/// Returns `true` when a newly accepted Windows named-pipe connection satisfies shutdown and
-/// connection-capacity checks.
-pub(crate) fn can_accept_win_conn(shutting_down: bool, active_conns: usize) -> bool {
-    !shutting_down && active_conns < MAX_CONNECTIONS
+/// Returns `true` when a newly accepted Windows named-pipe connection satisfies shutdown,
+/// total-connection, and pre-auth connection-capacity checks.
+pub(crate) fn can_accept_win_conn(shutting_down: bool, active_conns: usize, pre_auth_conns: usize) -> bool {
+    !shutting_down && active_conns < MAX_CONNECTIONS && can_accept_pre_auth_conn(pre_auth_conns)
+}
+
+/// Returns `true` when a bounded Windows write flush hit its per-turn frame cap with more outbound
+/// data still waiting so the reactor re-arms `WriteReady` for the next turn.
+pub(crate) fn win_write_needs_reschedule(hit_cap: bool, has_pending: bool, has_outbound: bool) -> bool {
+    hit_cap && (has_pending || has_outbound)
 }
 
 /// Returns `true` when closing a Windows named-pipe connection should flush gracefully (`let_go`)
@@ -316,7 +324,7 @@ impl ReactorState {
         match ev {
             WinTransportEvent::Accepted(stream) => {
                 let active_total = self.conns.len().saturating_add(self.draining_win.len());
-                if !can_accept_win_conn(self.shutting_down, active_total) {
+                if !can_accept_win_conn(self.shutting_down, active_total, self.core.pre_auth_connection_count()) {
                     let _ = hang_up(&stream);
                     return;
                 }
@@ -469,11 +477,27 @@ impl ReactorState {
         }
     }
 
+    /// Maximum outbound frames pushed per connection in one Windows reactor flush so one fast
+    /// connection cannot starve sibling connections on the same turn.
+    const WIN_WRITE_FRAMES_PER_TURN: usize = 64;
+
     pub(crate) fn flush_win_writes(&mut self, conn: ConnId) {
         if !self.flushing_conns.insert(conn) {
             return;
         }
-        while self.push_next_win_frame(conn) {}
+        let mut hit_cap = true;
+        for _ in 0..Self::WIN_WRITE_FRAMES_PER_TURN {
+            if !self.push_next_win_frame(conn) {
+                hit_cap = false;
+                break;
+            }
+        }
+        if self.conns.get(&conn).is_some_and(|c| {
+            win_write_needs_reschedule(hit_cap, c.win.pending_chunk.is_some(), self.core.has_outbound(conn))
+        }) {
+            let _ = self.win_ev_tx.try_send(WinTransportEvent::WriteReady(conn));
+            (self.win_wake)();
+        }
         self.flushing_conns.remove(&conn);
     }
 
@@ -712,5 +736,100 @@ mod tests {
             let rebound = bind_local_listener(&iter_name).expect("rebind after race release");
             drop(rebound);
         }
+    }
+
+    #[test]
+    fn audit12_flush_win_writes_batches_multiple_frames_and_reschedules_at_cap() {
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, mpsc};
+
+        use apack_core::flow::OutboundPriority;
+        use apack_core::lease::ConnId;
+        use apack_core::time::TimestampMs;
+        use apack_proto::messages::BrokerMsg;
+        use apack_proto::types::{RequestId, StreamId};
+
+        use super::{WinConnHandle, WinTransportEvent, WinWriteMsg};
+        use crate::transport_loop::{ConnState, ReactorState, new_win_flush_test_reactor};
+
+        let (ev_tx, ev_rx) = mpsc::sync_channel::<WinTransportEvent>(16);
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_bg = Arc::clone(&wakes);
+        let mut state = new_win_flush_test_reactor(
+            ev_tx,
+            Arc::new(move || {
+                wakes_bg.fetch_add(1, Ordering::AcqRel);
+            }),
+        );
+        let conn = ConnId::new(1).unwrap();
+        let now = TimestampMs::from_millis(1);
+        state.core.open_connection(conn, [0u8; 32], now).unwrap();
+        let (tx, rx) = mpsc::sync_channel::<WinWriteMsg>(128);
+        state.conns.insert(
+            conn,
+            ConnState {
+                win: WinConnHandle {
+                    tx,
+                    pending_chunk: None,
+                    writer_done: Arc::new(AtomicBool::new(false)),
+                    close_abrupt: Arc::new(|| {}),
+                },
+                stalled_frames: HashMap::new(),
+                queued_frame_streams: HashMap::new(),
+                inflight_shard_cmds: Arc::new(AtomicUsize::new(0)),
+                inflight_input_cmds: Arc::new(AtomicUsize::new(0)),
+                pending_waits: Arc::new(AtomicUsize::new(0)),
+                fin_pending: Arc::new(AtomicBool::new(false)),
+            },
+        );
+
+        let enqueue_n = |state: &mut ReactorState, n: usize| {
+            let mut actions = Vec::new();
+            for i in 0..n {
+                state.core.enqueue_message(
+                    conn,
+                    StreamId::CONTROL,
+                    RequestId::from_raw((i + 1) as u32),
+                    OutboundPriority::Control,
+                    BrokerMsg::Ok,
+                    now,
+                    &mut actions,
+                );
+            }
+        };
+
+        // 1. Sub-cap burst (3 frames): all 3 MUST flush in a single `flush_win_writes` call with
+        //    no spurious `WriteReady` reschedule (kills `delete ! in ReactorState::flush_win_writes`).
+        enqueue_n(&mut state, 3);
+        state.flush_win_writes(conn);
+        let mut drained = 0usize;
+        while rx.try_recv().is_ok() {
+            drained += 1;
+        }
+        assert_eq!(drained, 3, "flush_win_writes must batch multiple frames in one turn");
+        assert!(ev_rx.try_recv().is_err(), "sub-cap flush must not reschedule WriteReady");
+        assert!(!state.core.has_outbound(conn));
+
+        // 2. Over-cap burst (70 > WIN_WRITE_FRAMES_PER_TURN = 64): pushes exactly 64 frames, leaves
+        //    6 outbound, emits `WriteReady(conn)` + wakes reactor, then next call drains the 6.
+        enqueue_n(&mut state, 70);
+        state.flush_win_writes(conn);
+        let mut first_batch = 0usize;
+        while rx.try_recv().is_ok() {
+            first_batch += 1;
+        }
+        assert_eq!(first_batch, 64, "flush_win_writes must stop at WIN_WRITE_FRAMES_PER_TURN");
+        assert!(state.core.has_outbound(conn));
+        assert!(matches!(ev_rx.try_recv(), Ok(WinTransportEvent::WriteReady(c)) if c == conn));
+        assert!(wakes.load(Ordering::Acquire) >= 1);
+
+        state.flush_win_writes(conn);
+        let mut second_batch = 0usize;
+        while rx.try_recv().is_ok() {
+            second_batch += 1;
+        }
+        assert_eq!(second_batch, 6);
+        assert!(!state.core.has_outbound(conn));
     }
 }

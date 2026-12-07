@@ -1445,3 +1445,72 @@ fn audit_low_proxy_fails_when_the_broker_never_answers() {
     assert!(!crate::proxy::broker_never_answered(true, true));
     assert!(!crate::proxy::broker_never_answered(false, false), "nothing asked, nothing owed");
 }
+
+#[test]
+fn audit12_broker_client_handshake_caps_pre_auth_payload_and_rejects_unsolicited_frames() {
+    use std::io::{Cursor, Read, Write};
+
+    struct MockWire {
+        read: Cursor<Vec<u8>>,
+        written: Vec<u8>,
+    }
+    impl Read for MockWire {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.read.read(buf)
+        }
+    }
+    impl Write for MockWire {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // 1. Pre-auth oversized frame (> MAX_HELLO_FRAME_PAYLOAD = 4 KiB) is rejected immediately with FrameTooLarge.
+    let mut big_reply = Vec::new();
+    let payload_len = apack_proto::MAX_HELLO_FRAME_PAYLOAD + 1;
+    let body_len = (10 + payload_len) as u32;
+    big_reply.extend_from_slice(&body_len.to_le_bytes());
+    big_reply.extend_from_slice(&0u32.to_le_bytes());
+    big_reply.extend_from_slice(&apack_proto::messages::msg_type::HELLO_OK.to_le_bytes());
+    big_reply.extend_from_slice(&1u32.to_le_bytes());
+    big_reply.resize(big_reply.len() + payload_len, 0);
+    let err = match BrokerClient::handshake(
+        MockWire { read: Cursor::new(big_reply), written: Vec::new() },
+        &AuthConfig::None,
+        "audit12-client",
+    ) {
+        Ok(_) => panic!("oversized pre-auth frame must be rejected"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(err, crate::client::ClientError::Wire(apack_proto::codec::WireError::FrameTooLarge(_))),
+        "expected FrameTooLarge, got {err:?}"
+    );
+
+    // 2. Unsolicited frame (wrong req_id or non-CONTROL stream) during handshake is rejected without buffering.
+    let mut unsolicited = Vec::new();
+    BrokerMsg::Ok
+        .encode_to_frame(apack_proto::types::StreamId::CONTROL, RequestId::PUSH, &mut unsolicited)
+        .expect("encode unsolicited");
+    let err2 = match BrokerClient::handshake(
+        MockWire { read: Cursor::new(unsolicited), written: Vec::new() },
+        &AuthConfig::None,
+        "audit12-client",
+    ) {
+        Ok(_) => panic!("unsolicited pre-auth frame must be rejected immediately"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(err2, crate::client::ClientError::UnexpectedReply("unexpected frame during handshake")),
+        "expected UnexpectedReply, got {err2:?}"
+    );
+
+    // 3. Pre-auth connection pool cap boundary helper.
+    assert!(crate::transport_loop::can_accept_pre_auth_conn(0));
+    assert!(crate::transport_loop::can_accept_pre_auth_conn(crate::transport_loop::MAX_PRE_AUTH_CONNECTIONS - 1));
+    assert!(!crate::transport_loop::can_accept_pre_auth_conn(crate::transport_loop::MAX_PRE_AUTH_CONNECTIONS));
+}

@@ -156,7 +156,16 @@ export class DisplayController {
     const faces = (event as Event & { fontfaces?: readonly FontFace[] }).fontfaces
     const named = (family: string) => family.trim().replace(/^["']|["']$/g, '').toLowerCase()
     const own = new Set(this.host.font().family.split(',').map(named))
-    if (!faces || faces.some((face) => own.has(named(face.family)))) this.remeasure()
+    if (!faces || faces.some((face) => own.has(named(face.family)))) {
+      const before = this.host.painter.metrics
+      this.host.painter.setFont(this.host.font())
+      const after = this.host.painter.metrics
+      if (this.size() || after.cellWidth !== before.cellWidth || after.cellHeight !== before.cellHeight) {
+        this.fit()
+      }
+      this.host.refreshBox()
+      this.host.schedule()
+    }
   }
 
   private display(): void {

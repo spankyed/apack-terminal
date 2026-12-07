@@ -108,3 +108,53 @@ test('the manifest ships the runtime entry beside the types', () => {
   assert.ok(MAIN.files.includes('index.js'));
   assert.ok(MAIN.files.includes('index.d.ts'));
 });
+
+test('brokerBinary rejects path traversal, absolute paths, directories, and symlinks in platform manifest files', (t) => {
+  for (const bad of ['../package.json', '/etc/passwd', 'subdir', '', 'nonexistent/../' + 'x', 'sub\\file']) {
+    const { module, directory } = install(t);
+    if (bad === 'subdir') fs.mkdirSync(path.join(directory, 'subdir'), { recursive: true });
+    const manifestPath = path.join(directory, 'package.json');
+    const pkg = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    pkg.files = [module.BINARY_NAME, bad];
+    fs.writeFileSync(manifestPath, `${JSON.stringify(pkg)}\n`);
+    assert.equal(module.brokerBinary(), undefined, `must reject manifest file entry ${JSON.stringify(bad)}`);
+  }
+
+  // Directory symlink escape (`sub -> outsideDir`, `sub/secret.txt`) must be rejected on all OSes.
+  {
+    const { module, directory } = install(t);
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'apack-terminal-outside-'));
+    t.after(() => fs.rmSync(outside, { recursive: true, force: true }));
+    fs.writeFileSync(path.join(outside, 'secret.txt'), 'secret');
+    fs.symlinkSync(outside, path.join(directory, 'sub'), process.platform === 'win32' ? 'junction' : 'dir');
+    const manifestPath = path.join(directory, 'package.json');
+    const pkg = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    pkg.files = [module.BINARY_NAME, 'sub/secret.txt'];
+    fs.writeFileSync(manifestPath, `${JSON.stringify(pkg)}\n`);
+    assert.equal(module.brokerBinary(), undefined, 'must reject file reached through escaping directory symlink');
+  }
+
+  // Leaf symlink escape (`BINARY_NAME -> outsideFile`) must be rejected on POSIX (and when permitted on Windows).
+  if (process.platform !== 'win32') {
+    const { module, directory } = install(t);
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'apack-terminal-leaf-'));
+    t.after(() => fs.rmSync(outside, { recursive: true, force: true }));
+    const target = path.join(outside, 'evil-bin');
+    fs.writeFileSync(target, 'evil');
+    const binPath = path.join(directory, module.BINARY_NAME);
+    fs.rmSync(binPath);
+    fs.symlinkSync(target, binPath);
+    assert.equal(module.brokerBinary(), undefined, 'must reject leaf symlink for binary');
+  }
+
+  // Valid regular file whose name starts with `..` (e.g. `..foo`) inside the package root must be accepted.
+  {
+    const { module, directory } = install(t);
+    fs.writeFileSync(path.join(directory, '..foo'), 'ok');
+    const manifestPath = path.join(directory, 'package.json');
+    const pkg = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    pkg.files = [module.BINARY_NAME, '..foo'];
+    fs.writeFileSync(manifestPath, `${JSON.stringify(pkg)}\n`);
+    assert.equal(module.brokerBinary(), fs.realpathSync(path.join(directory, module.BINARY_NAME)));
+  }
+});

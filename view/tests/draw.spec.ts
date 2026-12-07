@@ -63,7 +63,7 @@ describe('drawRow & sessionTheme (v2 PackedRow)', () => {
     })
 
     expect(blinks(r)).toBe(true)
-    expect(rowPlainText(r)).toBe('ABCDX!')
+    expect(rowPlainText(r)).toBe('ABCD !')
 
     const shown = drawRow(r, theme, undefined, false)
     expect(shown.glyphs.map((g) => g.text)).toEqual(['AB', 'CD', '!'])

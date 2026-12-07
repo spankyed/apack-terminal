@@ -111,9 +111,11 @@ impl ShardRunner {
                     ending.swept = false;
                     ending.since = Instant::now();
                 }
-                // What the hang-up spared (left the session with `setsid`) is now hung up too.
+                // Rescan the live process tree so any `setsid` descendant spawned during the
+                // `HangUp` grace window is discovered and HUPed along with earlier spared members.
                 #[cfg(unix)]
                 if let Some(leader) = sess.pid.map(|p| p.pid() as u32) {
+                    apack_os::signal::merge_members(&mut ending.members, tree_members(leader, Reach::Tree));
                     for member in ending.members.iter().filter(|m| !m.in_session_of(leader)) {
                         let _ = signal_member(member, SignalKind::Hup);
                     }
@@ -404,7 +406,6 @@ impl ShardRunner {
         self.fg_inflight.remove(&session_id);
         let mut exit_effects = Vec::new();
         if let Some(sess) = self.sessions.get_mut(&session_id) {
-            sess.replay = None;
             sess.image_scanner = None;
             sess.image_ticket = sess.image_ticket.wrapping_add(1);
             sess.pending_image = None;
@@ -455,6 +456,9 @@ impl ShardRunner {
             {
                 wal_reaper.close_async(wal);
             }
+            // Clear any in-flight replay ONLY after `close_session_wal` so a mid-replay drop
+            // never snapshots a partially reconstructed VT into the recording.
+            sess.replay = None;
             // Resolve any registered `Wait`s (and release their holds) before removing the session
             // so clients waiting on a panicking shard never hang forever.
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

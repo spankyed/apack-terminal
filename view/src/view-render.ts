@@ -149,6 +149,7 @@ export class ViewRenderer {
 
     let blinking = false
     for (const line of lines) {
+      if (this.host.commands.foldStartingAt(line)) continue
       const row = this.host.store.row(line)
       if (row !== undefined && blinksIn(row)) {
         blinking = true
@@ -169,7 +170,10 @@ export class ViewRenderer {
       for (const line of this.drawings.keys()) {
         if (!keep.has(line)) this.drawings.delete(line)
       }
-      this.ask(all)
+      // While following live output at the bottom, only fetch missing visible lines so rows that
+      // just scrolled off into `nearby` (marked `doubted` in RowStore) do not trigger continuous
+      // `FetchRows` + rAF churn; prefetch `all` once the user scrolls up into scrollback.
+      this.ask(this.host.viewport.following ? visible : all)
       this.wantPictures(visible, nearby)
     }
 
@@ -375,14 +379,27 @@ export class ViewRenderer {
       const width = spanCols > 0 ? (pxW > 0 ? Math.min(pxW, maxW) : maxW) : pxW
       const height = spanRows > 0 ? (pxH > 0 ? Math.min(pxH, maxH) : maxH) : pxH
       if (!(width > 0) || !(height > 0)) continue
+      let x = placement.col * cellWidth + offX
+      let drawW = width
+      let cropX = sx
+      let cropW = sw
+      if (x < 0) {
+        const clipped = -x
+        if (clipped >= drawW) continue
+        const frac = clipped / drawW
+        cropX += cropW * frac
+        cropW -= cropW * frac
+        drawW -= clipped
+        x = 0
+      }
       images.push({
         key: decoded.key,
         picture: decoded.source,
-        x: placement.col * cellWidth + offX,
+        x,
         y: this.host.viewport.rowsBetween(first, placement.line) * cellHeight + offY,
-        width,
+        width: drawW,
         height,
-        source: { x: sx, y: sy, width: sw, height: sh },
+        source: { x: cropX, y: sy, width: cropW, height: sh },
         above: placement.zIndex >= 0,
         z: placement.zIndex,
       })

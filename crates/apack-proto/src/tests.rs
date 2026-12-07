@@ -1761,3 +1761,192 @@ fn audit15_wire_u64_domain_is_js_safe_integers() {
     // At most 8 bytes per wire u64 (53 bits in 7-bit groups).
     assert_eq!(encode(JS_MAX_SAFE).len(), 8);
 }
+
+#[test]
+fn audit12_packed_row_link_caps_and_sanitize_structural() {
+    // 1. `PackedRow::sanitize_structural` repairs invalid/over-cap rows in-place on a UTF-8 boundary
+    //    and leaves already-valid rows untouched (returns `false`).
+    let valid_plain = PackedRow {
+        line: 0,
+        flags: PackedRow::FLAG_WRAPPED,
+        text: "ok".to_owned(),
+        runs: vec![],
+        styles: vec![],
+        links: vec![],
+        pieces: vec![],
+    };
+    let mut untouched = valid_plain.clone();
+    assert!(!untouched.sanitize_structural());
+    assert_eq!(untouched, valid_plain);
+
+    // `MAX_PACKED_ROW_TEXT_BYTES` is odd (`65_535`), so repeated 2-byte `'é'` straddles index `65_535`
+    // at `[65_534..65_536]` and exercises `floor_char_boundary` stepping back to `65_534`.
+    let over_utf8 = "é".repeat(crate::MAX_PACKED_ROW_TEXT_BYTES / 2 + 8);
+    let mut corrupt = PackedRow {
+        line: 3,
+        flags: 0xFF,
+        text: over_utf8,
+        runs: vec![PackedRun {
+            col_start: 0,
+            col_len: 1,
+            byte_offset: 0,
+            byte_len: 1,
+            style_idx: 0,
+            link_idx: 0,
+            flags: 0,
+        }],
+        styles: vec![PackedStyle::default()],
+        links: vec![String::new(), "https://example.com".to_owned()],
+        pieces: vec![ImagePiece {
+            blob: sample_blob(1),
+            col_start: 0,
+            col_len: 1,
+            src_rect: [0, 0, 1, 1],
+            dst_px: [1, 1],
+        }],
+    };
+    assert!(corrupt.sanitize_structural());
+    assert_eq!(corrupt.text.len(), crate::MAX_PACKED_ROW_TEXT_BYTES - 1);
+    assert_eq!(corrupt.flags, PackedRow::FLAG_WRAPPED | PackedRow::FLAG_PROMPT);
+    assert!(corrupt.runs.is_empty());
+    assert!(corrupt.styles.is_empty());
+    assert!(corrupt.links.is_empty());
+    assert!(corrupt.pieces.is_empty());
+    assert!(corrupt.validate().is_ok());
+
+    // Exact boundary: text.len() == MAX_PACKED_ROW_TEXT_BYTES with invalid flags must NOT truncate text.
+    let mut exact_text_bad_flags = PackedRow {
+        line: 4,
+        flags: 0x10,
+        text: "x".repeat(crate::MAX_PACKED_ROW_TEXT_BYTES),
+        runs: vec![],
+        styles: vec![],
+        links: vec![],
+        pieces: vec![],
+    };
+    assert!(exact_text_bad_flags.sanitize_structural());
+    assert_eq!(exact_text_bad_flags.text.len(), crate::MAX_PACKED_ROW_TEXT_BYTES);
+    assert_eq!(exact_text_bad_flags.flags, 0);
+    assert!(exact_text_bad_flags.validate().is_ok());
+
+    // 2. PackedRow::decode and PackedRow::validate reject > MAX_PACKED_ROW_LINK_BYTES total link bytes.
+    let big_link = "x".repeat(40_000);
+    let bad_row = PackedRow {
+        line: 0,
+        flags: 0,
+        text: String::new(),
+        runs: vec![],
+        styles: vec![],
+        links: vec![String::new(), big_link.clone(), big_link],
+        pieces: vec![],
+    };
+    assert_eq!(bad_row.validate(), Err(WireError::LimitExceeded("packed row links")));
+    let mut w2 = Writer::new();
+    bad_row.encode(&mut w2);
+    assert_eq!(PackedRow::decode(&mut Reader::new(w2.as_slice())), Err(WireError::LimitExceeded("packed row links")));
+
+    // 3. PackedRow::decode_vec_bounded enforces aggregate MAX_TOTAL_PACKED_LINKS across multiple rows.
+    let row_with_links = |line: u64, n: usize| {
+        let mut links = Vec::with_capacity(n);
+        links.push(String::new());
+        for _ in 1..n {
+            links.push("a".to_owned());
+        }
+        PackedRow { line, flags: 0, text: String::new(), runs: vec![], styles: vec![], links, pieces: vec![] }
+    };
+    let mut w3 = Writer::new();
+    let rows: Vec<PackedRow> = (0..65u64).map(|i| row_with_links(i, 1_024)).collect();
+    w3.slice(&rows, |wr, row| row.encode(wr));
+    let mut remaining = crate::MAX_TOTAL_PACKED_LINKS;
+    let err = PackedRow::decode_vec_bounded(&mut Reader::new(w3.as_slice()), 2_000, "rows", &mut remaining);
+    assert_eq!(err, Err(WireError::LimitExceeded("total packed links")));
+
+    // Exact boundary tests for `PackedRow::validate` and `decode_with_link_budget` (`MAX_PACKED_LINKS`,
+    // `MAX_PACKED_ROW_LINK_BYTES`, flags, text, runs, styles, pieces) plus `FrameDecoder::set_max_payload`.
+    let exact_links_row = row_with_links(0, crate::MAX_PACKED_LINKS);
+    assert!(exact_links_row.validate().is_ok());
+    let mut w_exact = Writer::new();
+    exact_links_row.encode(&mut w_exact);
+    assert_eq!(PackedRow::decode(&mut Reader::new(w_exact.as_slice())).unwrap(), exact_links_row);
+    for over_n in [crate::MAX_PACKED_LINKS + 1, crate::MAX_PACKED_LINKS + 2] {
+        let over_links = row_with_links(0, over_n);
+        assert_eq!(over_links.validate(), Err(WireError::LimitExceeded("packed links")));
+        let mut w_over = Writer::new();
+        over_links.encode(&mut w_over);
+        let mut rem_big = usize::MAX;
+        assert_eq!(
+            PackedRow::decode_vec_bounded(&mut Reader::new(w_over.as_slice()), 1, "r", &mut rem_big)
+                .err()
+                .or_else(|| PackedRow::decode(&mut Reader::new(w_over.as_slice())).err()),
+            Some(WireError::LimitExceeded("packed links"))
+        );
+    }
+    let exact_bytes_row = PackedRow {
+        line: 0,
+        flags: PackedRow::ALL_FLAGS_MASK,
+        text: "a".repeat(crate::MAX_PACKED_ROW_TEXT_BYTES),
+        runs: vec![
+            PackedRun {
+                col_start: 0,
+                col_len: 1,
+                byte_offset: 0,
+                byte_len: 1,
+                style_idx: 0,
+                link_idx: 0,
+                flags: 0
+            };
+            crate::MAX_PACKED_RUNS
+        ],
+        styles: vec![PackedStyle::default(); crate::MAX_PACKED_STYLES],
+        links: vec![String::new(), "x".repeat(crate::MAX_PACKED_ROW_LINK_BYTES)],
+        pieces: vec![
+            ImagePiece {
+                blob: sample_blob(1),
+                col_start: 0,
+                col_len: 1,
+                src_rect: [0, 0, 1, 1],
+                dst_px: [1, 1]
+            };
+            crate::MAX_PACKED_PIECES
+        ],
+    };
+    assert!(exact_bytes_row.validate().is_ok());
+    assert_eq!(
+        PackedRow { flags: PackedRow::ALL_FLAGS_MASK + 1, ..exact_bytes_row.clone() }.validate(),
+        Err(WireError::InvalidValue("unknown PackedRow flag bits"))
+    );
+    assert_eq!(
+        PackedRow { flags: PackedRow::ALL_FLAGS_MASK + 2, ..exact_bytes_row.clone() }.validate(),
+        Err(WireError::InvalidValue("unknown PackedRow flag bits"))
+    );
+    assert_eq!(
+        PackedRow { text: "a".repeat(crate::MAX_PACKED_ROW_TEXT_BYTES + 1), ..exact_bytes_row.clone() }.validate(),
+        Err(WireError::LimitExceeded("packed row text"))
+    );
+    assert_eq!(
+        PackedRow { text: "a".repeat(crate::MAX_PACKED_ROW_TEXT_BYTES + 2), ..exact_bytes_row.clone() }.validate(),
+        Err(WireError::LimitExceeded("packed row text"))
+    );
+    let mut over_runs = exact_bytes_row.clone();
+    over_runs.runs.push(over_runs.runs[0]);
+    assert_eq!(over_runs.validate(), Err(WireError::LimitExceeded("packed runs")));
+    over_runs.runs.push(over_runs.runs[0]);
+    assert_eq!(over_runs.validate(), Err(WireError::LimitExceeded("packed runs")));
+    let mut over_styles = exact_bytes_row.clone();
+    over_styles.styles.push(PackedStyle::default());
+    assert_eq!(over_styles.validate(), Err(WireError::LimitExceeded("packed styles")));
+    over_styles.styles.push(PackedStyle::default());
+    assert_eq!(over_styles.validate(), Err(WireError::LimitExceeded("packed styles")));
+    let mut over_pieces = exact_bytes_row.clone();
+    over_pieces.pieces.push(over_pieces.pieces[0]);
+    assert_eq!(over_pieces.validate(), Err(WireError::LimitExceeded("image pieces")));
+    over_pieces.pieces.push(over_pieces.pieces[0]);
+    assert_eq!(over_pieces.validate(), Err(WireError::LimitExceeded("image pieces")));
+
+    let mut dec = FrameDecoder::with_max_payload(64);
+    assert_eq!(dec.max_payload_len(), 64);
+    dec.set_max_payload(4_096);
+    assert_eq!(dec.max_payload_len(), 4_096);
+    dec.set_max_payload(usize::MAX);
+    assert_eq!(dec.max_payload_len(), crate::MAX_FRAME_PAYLOAD);
+}

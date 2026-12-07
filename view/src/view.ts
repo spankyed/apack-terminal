@@ -405,7 +405,6 @@ export class TerminalView {
   }
 
   unmount(): void {
-    this.display.detach()
     this.input.reset()
     try {
       this.pointer.releaseOnUnmount()
@@ -416,6 +415,7 @@ export class TerminalView {
         try {
           this.pause()
         } finally {
+          this.display.detach()
           this.element.remove()
         }
       }
