@@ -3339,22 +3339,9 @@ impl<'a> HygieneVisitor<'a> {
                     }
                 } else if let TokenTree::Punct(p) = &tts[i]
                     && p.as_char() == '!'
+                    && is_standalone_bang_token(tts, i)
                 {
-                    let prev = i.checked_sub(1).and_then(|idx| tts.get(idx));
-                    let next = tts.get(i + 1);
-                    let is_neq = matches!(next, Some(TokenTree::Punct(np)) if np.as_char() == '=');
-                    let is_inner_attr = matches!(prev, Some(TokenTree::Punct(pp)) if pp.as_char() == '#');
-                    let is_never_ret = i >= 2
-                        && matches!(
-                            (tts.get(i - 2), prev),
-                            (Some(TokenTree::Punct(a)), Some(TokenTree::Punct(b)))
-                                if a.as_char() == '-' && b.as_char() == '>'
-                        );
-                    let is_macro_or_neg = matches!(prev, Some(TokenTree::Ident(_)))
-                        || matches!(next, Some(TokenTree::Ident(_) | TokenTree::Literal(_) | TokenTree::Group(_)));
-                    if !is_neq && !is_inner_attr && !is_never_ret && !is_macro_or_neg {
-                        has_standalone_bang = true;
-                    }
+                    has_standalone_bang = true;
                 } else if let TokenTree::Punct(p) = &tts[i]
                     && p.as_char() == '$'
                 {
@@ -3665,12 +3652,12 @@ impl<'a> HygieneVisitor<'a> {
                         record_use_leaves(&u.tree, 0, false, self.shadowed_names);
                     }
                     Item::ExternCrate(ec) => {
-                        let bound = ec
-                            .rename
-                            .as_ref()
-                            .map(|(_, id)| ident_unraw_str(id))
-                            .unwrap_or_else(|| ident_unraw_str(&ec.ident));
-                        self.shadowed_names.insert(bound);
+                        let orig = ident_unraw_str(&ec.ident);
+                        let bound =
+                            ec.rename.as_ref().map(|(_, id)| ident_unraw_str(id)).unwrap_or_else(|| orig.clone());
+                        if bound != orig || !matches!(orig.as_str(), "std" | "core" | "alloc" | "cfg_if") {
+                            self.shadowed_names.insert(bound);
+                        }
                     }
                     _ => {}
                 }
@@ -3684,6 +3671,28 @@ impl<'a> HygieneVisitor<'a> {
         };
         collector.visit_file(file);
     }
+}
+
+fn is_standalone_bang_token(tts: &[TokenTree], i: usize) -> bool {
+    let prev = i.checked_sub(1).and_then(|idx| tts.get(idx));
+    let next = tts.get(i + 1);
+    let is_neq_or_unary_punct = matches!(
+        next,
+        Some(TokenTree::Punct(np)) if matches!(np.as_char(), '=' | '*' | '&' | '!' | ':' | '$')
+    );
+    let is_inner_attr = matches!(prev, Some(TokenTree::Punct(pp)) if pp.as_char() == '#');
+    let is_never_ret = i >= 2
+        && matches!(
+            (tts.get(i - 2), prev),
+            (Some(TokenTree::Punct(a)), Some(TokenTree::Punct(b))) if a.as_char() == '-' && b.as_char() == '>'
+        );
+    let is_never_type = (matches!(prev, Some(TokenTree::Punct(pp)) if matches!(pp.as_char(), '<' | ',' | ':' | '='))
+        && matches!(next, Some(TokenTree::Punct(np)) if np.as_char() == '>'))
+        || (matches!(prev, Some(TokenTree::Punct(pp)) if pp.as_char() == ':')
+            && matches!(next, None | Some(TokenTree::Punct(_))));
+    let is_macro_or_neg = matches!(prev, Some(TokenTree::Ident(_)))
+        || matches!(next, Some(TokenTree::Ident(_) | TokenTree::Literal(_) | TokenTree::Group(_)));
+    !is_neq_or_unary_punct && !is_inner_attr && !is_never_ret && !is_never_type && !is_macro_or_neg
 }
 
 /// Returns `Some(line)` if `stream` (across any nested group depth) contains BOTH an unaliased
@@ -3700,22 +3709,8 @@ fn find_token_split_include_bang(stream: TokenStream) -> Option<usize> {
                         *bare_include_line = Some(id.span().start().line);
                     }
                 }
-                TokenTree::Punct(p) if p.as_char() == '!' => {
-                    let prev = i.checked_sub(1).and_then(|idx| tts.get(idx));
-                    let next = tts.get(i + 1);
-                    let is_neq = matches!(next, Some(TokenTree::Punct(np)) if np.as_char() == '=');
-                    let is_inner_attr = matches!(prev, Some(TokenTree::Punct(pp)) if pp.as_char() == '#');
-                    let is_never_ret = i >= 2
-                        && matches!(
-                            (tts.get(i - 2), prev),
-                            (Some(TokenTree::Punct(a)), Some(TokenTree::Punct(b)))
-                                if a.as_char() == '-' && b.as_char() == '>'
-                        );
-                    let is_macro_or_neg = matches!(prev, Some(TokenTree::Ident(_)))
-                        || matches!(next, Some(TokenTree::Ident(_) | TokenTree::Literal(_) | TokenTree::Group(_)));
-                    if !is_neq && !is_inner_attr && !is_never_ret && !is_macro_or_neg {
-                        *has_standalone_bang = true;
-                    }
+                TokenTree::Punct(p) if p.as_char() == '!' && is_standalone_bang_token(&tts, i) => {
+                    *has_standalone_bang = true;
                 }
                 TokenTree::Group(g) => walk(g.stream(), bare_include_line, has_standalone_bang),
                 _ => {}

@@ -1288,6 +1288,12 @@ impl<'ast> Visit<'ast> for SafetyCollector<'_> {
             self.include_lines.push(mac.path.span().start().line);
         }
         let is_macro_rules = last_name.as_deref() == Some("macro_rules");
+        if !is_macro_rules
+            && let Some(line) = find_token_split_include_bang(mac.tokens.clone())
+            && !self.include_lines.contains(&line)
+        {
+            self.include_lines.push(line);
+        }
         let is_braced = matches!(mac.delimiter, syn::MacroDelimiter::Brace(_));
         let open_line = mac.delimiter.span().open().start().line;
         let close_line = mac.delimiter.span().close().end().line;
@@ -2363,20 +2369,11 @@ fn collect_raw_include_lines(stream: TokenStream, out: &mut Vec<usize>) {
             i += 1;
         }
     }
-    fn walk_tokens(
-        stream: TokenStream,
-        out: &mut Vec<usize>,
-        bare_include_line: &mut Option<usize>,
-        has_standalone_bang: &mut bool,
-    ) {
+    fn walk_tokens(stream: TokenStream, out: &mut Vec<usize>) {
         let tts: Vec<TokenTree> = stream.into_iter().collect();
         for (i, tt) in tts.iter().enumerate() {
             match tt {
                 TokenTree::Ident(id) if is_unraw_include(id) => {
-                    let preceded_by_as = i > 0 && matches!(&tts[i - 1], TokenTree::Ident(prev) if prev == "as");
-                    if !preceded_by_as && bare_include_line.is_none() {
-                        *bare_include_line = Some(id.span().start().line);
-                    }
                     // `include!(...)`, `include! $arg;`, `include $b (...)`, `include $($b)* (...)`.
                     let bang_not_neq = matches!(tts.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!')
                         && !matches!(tts.get(i + 2), Some(TokenTree::Punct(p)) if p.as_char() == '=');
@@ -2395,21 +2392,17 @@ fn collect_raw_include_lines(stream: TokenStream, out: &mut Vec<usize>) {
                         }
                     }
                 }
-                TokenTree::Punct(p) if p.as_char() == '!' => {
-                    let prev = i.checked_sub(1).and_then(|idx| tts.get(idx));
-                    let next = tts.get(i + 1);
-                    let is_neq = matches!(next, Some(TokenTree::Punct(np)) if np.as_char() == '=');
-                    let is_inner_attr = matches!(prev, Some(TokenTree::Punct(pp)) if pp.as_char() == '#');
-                    let is_never_ret = i >= 2
-                        && matches!(
-                            (tts.get(i - 2), prev),
-                            (Some(TokenTree::Punct(a)), Some(TokenTree::Punct(b)))
-                                if a.as_char() == '-' && b.as_char() == '>'
-                        );
-                    let is_macro_or_neg = matches!(prev, Some(TokenTree::Ident(_)))
-                        || matches!(next, Some(TokenTree::Ident(_) | TokenTree::Literal(_) | TokenTree::Group(_)));
-                    if !is_neq && !is_inner_attr && !is_never_ret && !is_macro_or_neg {
-                        *has_standalone_bang = true;
+                // Check nested non-`macro_rules!` macro invocations inside macro bodies for
+                // token-split `include` + standalone `!`.
+                TokenTree::Ident(mac_id)
+                    if mac_id != "macro_rules"
+                        && matches!(tts.get(i + 1), Some(TokenTree::Punct(b)) if b.as_char() == '!')
+                        && let Some(TokenTree::Group(g)) = tts.get(i + 2) =>
+                {
+                    if let Some(line) = find_token_split_include_bang(g.stream())
+                        && !out.contains(&line)
+                    {
+                        out.push(line);
                     }
                 }
                 // `$m!(...)`, `$m! $arg;`, `$($m)*!(...)`, `$($m)*! $arg;`, and metavariable `use`.
@@ -2474,20 +2467,63 @@ fn collect_raw_include_lines(stream: TokenStream, out: &mut Vec<usize>) {
                         scan_use_include_lines(rest, true, false, out);
                     }
                 }
-                TokenTree::Group(g) => walk_tokens(g.stream(), out, bare_include_line, has_standalone_bang),
+                TokenTree::Group(g) => walk_tokens(g.stream(), out),
+                _ => {}
+            }
+        }
+    }
+    walk_tokens(stream, out);
+}
+
+fn is_standalone_bang_token(tts: &[TokenTree], i: usize) -> bool {
+    let prev = i.checked_sub(1).and_then(|idx| tts.get(idx));
+    let next = tts.get(i + 1);
+    let is_neq_or_unary_punct = matches!(
+        next,
+        Some(TokenTree::Punct(np)) if matches!(np.as_char(), '=' | '*' | '&' | '!' | ':' | '$')
+    );
+    let is_inner_attr = matches!(prev, Some(TokenTree::Punct(pp)) if pp.as_char() == '#');
+    let is_never_ret = i >= 2
+        && matches!(
+            (tts.get(i - 2), prev),
+            (Some(TokenTree::Punct(a)), Some(TokenTree::Punct(b))) if a.as_char() == '-' && b.as_char() == '>'
+        );
+    let is_never_type = (matches!(prev, Some(TokenTree::Punct(pp)) if matches!(pp.as_char(), '<' | ',' | ':' | '='))
+        && matches!(next, Some(TokenTree::Punct(np)) if np.as_char() == '>'))
+        || (matches!(prev, Some(TokenTree::Punct(pp)) if pp.as_char() == ':')
+            && matches!(next, None | Some(TokenTree::Punct(_))));
+    let is_macro_or_neg = matches!(prev, Some(TokenTree::Ident(_)))
+        || matches!(next, Some(TokenTree::Ident(_) | TokenTree::Literal(_) | TokenTree::Group(_)));
+    !is_neq_or_unary_punct && !is_inner_attr && !is_never_ret && !is_never_type && !is_macro_or_neg
+}
+
+/// Returns `Some(line)` if a macro invocation's token stream (across any nested group depth)
+/// contains BOTH an unaliased `include` / `r#include` identifier AND a standalone `!` token.
+fn find_token_split_include_bang(stream: TokenStream) -> Option<usize> {
+    fn walk(stream: TokenStream, bare_include_line: &mut Option<usize>, has_standalone_bang: &mut bool) {
+        let tts: Vec<TokenTree> = stream.into_iter().collect();
+        for (i, tt) in tts.iter().enumerate() {
+            match tt {
+                TokenTree::Ident(id) => {
+                    let s = id.to_string();
+                    let is_inc = s.strip_prefix("r#").unwrap_or(&s) == "include";
+                    let preceded_by_as = i > 0 && matches!(&tts[i - 1], TokenTree::Ident(prev) if prev == "as");
+                    if is_inc && !preceded_by_as && bare_include_line.is_none() {
+                        *bare_include_line = Some(id.span().start().line);
+                    }
+                }
+                TokenTree::Punct(p) if p.as_char() == '!' && is_standalone_bang_token(&tts, i) => {
+                    *has_standalone_bang = true;
+                }
+                TokenTree::Group(g) => walk(g.stream(), bare_include_line, has_standalone_bang),
                 _ => {}
             }
         }
     }
     let mut bare_include_line = None;
     let mut has_standalone_bang = false;
-    walk_tokens(stream, out, &mut bare_include_line, &mut has_standalone_bang);
-    if has_standalone_bang
-        && let Some(line) = bare_include_line
-        && !out.contains(&line)
-    {
-        out.push(line);
-    }
+    walk(stream, &mut bare_include_line, &mut has_standalone_bang);
+    if has_standalone_bang { bare_include_line } else { None }
 }
 
 fn collect_all_sites_with_includes(
@@ -4102,7 +4138,9 @@ mod tests {
              macro_rules! call_sub { ($m:ident, $item:ident) => { $m::sub::$item.run(); $m::sub::$item = 1; }; }\n\
              macro_rules! dsl_use { (use $x:ident) => { let $x = 1; }; }\n\
              macro_rules! binop { ($a:expr, $op:tt, $b:expr) => { $a $op ($b) }; }\n\
-             fn f(include: bool) -> impl Copy + use<> { let _ = format!(\"{}\", !include); include }\n\
+             macro_rules! neg { ($include:expr) => { !$include }; }\n\
+             fn f(include: &bool) -> bool { assert!(!*include); let _ = format!(\"{}\", !*include); !*include }\n\
+             fn f2(include: bool) -> impl Copy + use<> { let _ = format!(\"{}\", !include); include }\n\
              struct S { include: bool }\n",
         )
         .expect("idiomatic macros, `$ty::$c`, `dsl_use`, `binop`, and `as include` must not false-positive in check-safety");

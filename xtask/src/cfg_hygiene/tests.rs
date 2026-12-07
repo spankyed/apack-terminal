@@ -2009,12 +2009,16 @@ pub fn fp_paren_expr_after_win_block(x: usize) -> usize {
         macro_rules! call_sub { ($m:ident, $item:ident) => { $m::sub::$item.run(); $m::sub::$item = 1; }; }\n\
         macro_rules! dsl_use { (use $x:ident) => { let $x = 1; }; }\n\
         macro_rules! binop { ($a:expr, $op:tt, $b:expr) => { $a $op ($b) }; }\n\
+        macro_rules! neg { ($include:expr) => { !$include }; }\n\
+        extern crate alloc;\n\
         thread_local! {\n\
             #[cfg(windows)] static WIN_SLOT: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };\n\
             static BUF: core::cell::Cell<usize> = core::cell::Cell::new(1024 * 4);\n\
         }\n\
-        fn demo(a: usize, b: usize) {\n\
-            let _v = vec![#[cfg(windows)] win_const(), a + b];\n\
+        fn demo(a: usize, b: usize, include: &bool) {\n\
+            assert!(!*include);\n\
+            let _v = alloc::vec![#[cfg(windows)] win_const(), a + b];\n\
+            let _v2 = vec![#[cfg(windows)] win_const(), a + b];\n\
             let _s = format!(\"{}{}\", #[cfg(windows)] win_const(), a + b);\n\
         }\n\
         fn f(include: bool) -> impl Copy + use<> { let _ = format!(\"{}\", !include); include }\n\

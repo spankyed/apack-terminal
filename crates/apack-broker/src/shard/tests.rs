@@ -4850,4 +4850,41 @@ mod image_source_shard_tests {
         assert!(matches!(third.0, ShardCmd::Kill { session_id, .. } if session_id == s_replay));
         let _ = nz1;
     }
+
+    #[test]
+    fn fail_loop_stays_alive_across_multiple_refusals_until_shutdown() {
+        let (mut runner, rrx) = make_test_runner();
+        let mb = Arc::clone(&runner.mailbox);
+        let wake = runner.self_wake.clone();
+
+        let handle = std::thread::spawn(move || {
+            runner.fail();
+        });
+
+        let conn = ConnId::new(1).unwrap();
+
+        // 1st refusal command: proves `fail()` processes a command and loops back to wait
+        // (kills `delete !` on `if !self.running { break; }` in `ShardRunner::fail`).
+        mb.lock().unwrap().push_back(ShardCmd::ListSessions { list_id: 701, conn }, None);
+        wake.wake();
+        let ev1 = rrx.recv_timeout(Duration::from_secs(2)).expect("first refusal must arrive");
+        assert!(
+            matches!(ev1, ReactorEvent::SessionListPart { list_id: 701, ref sessions, .. } if sessions.is_empty()),
+            "expected empty SessionListPart(701), got {ev1:?}"
+        );
+
+        // 2nd refusal command after the shard returned to idle wait: fails immediately with
+        // Disconnected if `fail()` exited prematurely after the first command.
+        mb.lock().unwrap().push_back(ShardCmd::ListSessions { list_id: 702, conn }, None);
+        wake.wake();
+        let ev2 = rrx.recv_timeout(Duration::from_secs(2)).expect("second refusal must arrive after idle wait");
+        assert!(
+            matches!(ev2, ReactorEvent::SessionListPart { list_id: 702, ref sessions, .. } if sessions.is_empty()),
+            "expected empty SessionListPart(702), got {ev2:?}"
+        );
+
+        mb.lock().unwrap().push_back(ShardCmd::Shutdown, None);
+        wake.wake();
+        handle.join().expect("failed shard thread must exit cleanly on Shutdown");
+    }
 }
